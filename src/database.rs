@@ -20,7 +20,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use crate::connection::{Connection, ConnectionType, PostgresSession, mongodb_sql_refusal};
@@ -218,18 +218,6 @@ fn greeted(stream: &std::net::TcpStream, deadline: Instant) -> Result<(), String
     }
 }
 
-/// Open `connection`, named `name`, to look inside it. Its credentials are read from
-/// `secrets`, and a relative file path is read against `dir`.
-///
-/// A kind of database arc has no way into yet is refused. An extension DuckDB needs and
-/// does not hold is installed, unless arc is offline.
-///
-/// `seconds` is the time limit of the request that follows, which starts here: a server
-/// that does not answer is given up on within it, and the first request made of what
-/// this returns runs in what is left of it. Installing an extension is not held to it,
-/// nor is opening a DuckDB file at a web or object-store address, nor connecting to a
-/// PostgreSQL `host` that lists several hosts, each of which gets its own
-/// `connect_timeout`, nor connecting to a MySQL host named only by `MYSQL_HOST`.
 /// A browsing connection handle: either a DuckDB-attached SQL database or a MongoDB
 /// handle reached through `pymongo`.
 pub(crate) enum ConnectionHandle {
@@ -247,10 +235,28 @@ impl ConnectionHandle {
     ) -> Result<Sample, DatabaseError> {
         match self {
             Self::Attached(attached) => attached.query_duckdb(sql, protocol, into, limits),
-            Self::MongoDb(mongo) => Err(DatabaseError::new(
-                DatabaseErrorCode::Refused,
-                mongodb_sql_refusal(mongo.alias()),
-            )),
+            Self::MongoDb(mongo) => {
+                // Route through `query_duckdb_many` so a query naming only the Protocol's
+                // own tables succeeds, while any SQL naming the MongoDB connection is
+                // refused pointing at `mongodb_read`.
+                let mut connections = BTreeMap::new();
+                connections.insert(mongo.alias().to_string(), mongo.connection().clone());
+                let secrets = SecretResolver::new(None, HashMap::new());
+                query_duckdb_many(
+                    MultiDuckDbQuery {
+                        connections: &connections,
+                        secrets: &secrets,
+                        dir: Path::new("."),
+                        protocol,
+                        sql,
+                        into,
+                        limits,
+                        cancel: mongo.cancel_flag(),
+                        application_name: None,
+                    },
+                    |_| {},
+                )
+            }
         }
     }
 
@@ -265,13 +271,6 @@ impl ConnectionHandle {
         match self {
             Self::Attached(attached) => attached.pg_cancel_info(),
             Self::MongoDb(_) => None,
-        }
-    }
-
-    pub(super) fn mongo_cancel_pid(&self) -> Option<Arc<Mutex<Option<u32>>>> {
-        match self {
-            Self::Attached(_) => None,
-            Self::MongoDb(mongo) => Some(mongo.cancel_pid()),
         }
     }
 
@@ -339,6 +338,18 @@ impl Remote for ConnectionHandle {
     }
 }
 
+/// Open `connection`, named `name`, to look inside it. Its credentials are read from
+/// `secrets`, and a relative file path is read against `dir`.
+///
+/// A kind of database arc has no way into yet is refused. An extension DuckDB needs and
+/// does not hold is installed, unless arc is offline.
+///
+/// `seconds` is the time limit of the request that follows, which starts here: a server
+/// that does not answer is given up on within it, and the first request made of what
+/// this returns runs in what is left of it. Installing an extension is not held to it,
+/// nor is opening a DuckDB file at a web or object-store address, nor connecting to a
+/// PostgreSQL `host` that lists several hosts, each of which gets its own
+/// `connect_timeout`, nor connecting to a MySQL host named only by `MYSQL_HOST`.
 #[allow(dead_code)] // Trait-object factory retained for non-DuckDB Remote backends.
 pub(crate) fn open(
     name: &str,

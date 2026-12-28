@@ -15,7 +15,7 @@ Reads documents from a MongoDB collection into a table in the Protocol's DuckDB 
 
 - **Whole collection:** omit both `fields` and `pipeline`.
 - **Selected fields:** set `fields: [customer, total]` to project only those fields (leaving `_id` out unless listed).
-- **Aggregation pipeline:** set `pipeline:` as a JSON array string of stage objects. `$out` and `$merge` are refused anywhere inside the pipeline, including nested inside `$facet`, `$unionWith`, or `$lookup`.
+- **Aggregation pipeline:** set `pipeline:` as a JSON array string of stage objects. `$out` and `$merge` are refused anywhere inside the pipeline, including nested inside `$facet`, `$unionWith`, or `$lookup`. MongoDB Extended JSON wrappers (`{"$date": "2026-01-01T00:00:00Z"}`, `{"$oid": "..."}`, `{"$numberDecimal": "..."}`) are decoded with `bson.json_util` after the write-stage check so BSON dates and ObjectIds match natively in `$match`.
 
 `mongodb_read@1` always runs, because a remote collection's documents can change outside the Protocol.
 

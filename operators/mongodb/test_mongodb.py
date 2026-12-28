@@ -232,6 +232,82 @@ class ConnectionAndScrubTests(unittest.TestCase):
             "auth failed for ***REDACTED***",
         )
 
+    def test_unbounded_timeout_sets_no_socket_timeout(self) -> None:
+        _, kw = mongodb.build_client_kwargs(
+            {"host": "127.0.0.1", "port": 27018, "database": "arc_test"},
+            None,
+        )
+        self.assertNotIn("socketTimeoutMS", kw)
+        self.assertEqual(kw["serverSelectionTimeoutMS"], mongodb.DEFAULT_CONNECT_TIMEOUT_MS)
+
+
+class DuckDbTypeConversionTests(unittest.TestCase):
+    def test_typed_columns_preserve_dates_decimals_blobs_uuids_and_keep_plain_strings(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "rows.jsonl")
+            row = {
+                "d": "2026-12-28",
+                "ts": "2026-12-28 10:30:00",
+                "tstz": "2026-12-28 10:30:00+00",
+                "amount": "12345678901234.5678",
+                "raw": base64.b64encode(b"\x00\x01\xff").decode("ascii"),
+                "uid": "12345678-1234-5678-1234-567812345678",
+                "looks_like_date": "2026-12-28",
+                "nested": {"when": "2026-12-28 00:00:00", "price": 19.95},
+                "dates": ["2026-01-01", "2026-01-02"],
+            }
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps(row) + "\n")
+
+            col_types = {
+                "d": "DATE",
+                "ts": "TIMESTAMP",
+                "tstz": "TIMESTAMP WITH TIME ZONE",
+                "amount": "DECIMAL(18,4)",
+                "raw": "BLOB",
+                "uid": "UUID",
+                "looks_like_date": "VARCHAR",
+                "nested": "STRUCT(when TIMESTAMP, price DECIMAL(10,2))",
+                "dates": "DATE[]",
+            }
+            docs = mongodb.read_jsonl_documents(path, column_types=col_types)
+            self.assertEqual(len(docs), 1)
+            doc = docs[0]
+            self.assertEqual(
+                doc["d"],
+                datetime.datetime(2026, 12, 28, 0, 0, 0, tzinfo=datetime.timezone.utc),
+            )
+            self.assertEqual(
+                doc["ts"],
+                datetime.datetime(2026, 12, 28, 10, 30, 0, tzinfo=datetime.timezone.utc),
+            )
+            self.assertEqual(
+                doc["tstz"],
+                datetime.datetime(2026, 12, 28, 10, 30, 0, tzinfo=datetime.timezone.utc),
+            )
+            self.assertEqual(str(doc["amount"]), "12345678901234.5678")
+            self.assertEqual(bytes(doc["raw"]), b"\x00\x01\xff")
+            self.assertEqual(doc["uid"], uuid.UUID("12345678-1234-5678-1234-567812345678"))
+            self.assertIsInstance(doc["looks_like_date"], str)
+            self.assertEqual(doc["looks_like_date"], "2026-12-28")
+            self.assertEqual(
+                doc["nested"]["when"],
+                datetime.datetime(2026, 12, 28, 0, 0, 0, tzinfo=datetime.timezone.utc),
+            )
+            self.assertEqual(str(doc["nested"]["price"]), "19.95")
+            self.assertEqual(
+                doc["dates"],
+                [
+                    datetime.datetime(2026, 1, 1, 0, 0, 0, tzinfo=datetime.timezone.utc),
+                    datetime.datetime(2026, 1, 2, 0, 0, 0, tzinfo=datetime.timezone.utc),
+                ],
+            )
+
+    def test_hugeint_outside_bson_int64_range_refused(self) -> None:
+        with self.assertRaises(mongodb.MongoOpError) as ctx:
+            mongodb.convert_value_by_type(1 << 80, "HUGEINT")
+        self.assertEqual(ctx.exception.code, "refused")
+
 
 if __name__ == "__main__":
     unittest.main()

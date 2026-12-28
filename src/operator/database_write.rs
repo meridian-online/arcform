@@ -621,9 +621,22 @@ impl Write<'_> {
                 .map_err(|e| Stop::Failed(format!("create scratch dir: {e}")))?;
             let jsonl_path = scratch.path().join("rows.jsonl");
             let out_lit = format!("'{}'", jsonl_path.to_string_lossy().replace('\'', "''"));
+            // Cast top-level DECIMAL to VARCHAR (so every digit survives JSON without float
+            // rounding) and BLOB to base64 (so raw bytes survive JSON); mongodb.py restores
+            // native BSON types (date, Decimal128, Binary, UUID) from `columns`.
             let select = source
                 .iter()
-                .map(|(col, _)| ident(col))
+                .map(|(col, ty)| {
+                    let q = ident(col);
+                    let upper = ty.trim().to_ascii_uppercase();
+                    if upper.starts_with("DECIMAL") || upper.starts_with("NUMERIC") {
+                        format!("CAST({q} AS VARCHAR) AS {q}")
+                    } else if matches!(upper.as_str(), "BLOB" | "BYTEA" | "BINARY" | "VARBINARY") {
+                        format!("base64({q}) AS {q}")
+                    } else {
+                        q
+                    }
+                })
                 .collect::<Vec<_>>()
                 .join(", ");
             conn.execute_batch(&format!(
@@ -649,14 +662,12 @@ impl Write<'_> {
                 if left.is_zero() {
                     return Err(Stop::TimedOut);
                 }
-                left
+                Some(left)
             }
-            // MongoDB's default transaction lifetime limit is 60 seconds.
-            None => std::time::Duration::from_secs(DESCRIBE_SECONDS),
+            None => None,
         };
-        let timeout_ms = u64::try_from(timeout.as_millis())
-            .unwrap_or(u64::MAX)
-            .max(1);
+        let timeout_ms =
+            timeout.map(|limit| u64::try_from(limit.as_millis()).unwrap_or(u64::MAX).max(1));
         let req = serde_json::json!({
             "action": "write",
             "connection": conn_payload,
@@ -671,28 +682,25 @@ impl Write<'_> {
             "made_here": made_here,
             "connection_name": self.handed.name,
             "step_name": self.step(),
+            "columns": source,
             "timeout_ms": timeout_ms,
         });
 
-        let wall = if self.deadline.is_some() {
-            timeout
-        } else {
-            timeout.saturating_add(std::time::Duration::from_secs(5))
-        };
-        let payload = crate::database::mongodb::run_script(
+        let payload = crate::database::mongodb::run_script_checked(
             &req,
             &secrets,
-            wall,
-            None,
+            timeout,
             None,
             Some(self.ctx.strip_env),
         )
-        .map_err(|e| {
-            if e.code == crate::database::DatabaseErrorCode::TimeLimit {
+        .map_err(|err| match err {
+            crate::database::mongodb::ScriptError::Unsure(msg) => Stop::Unsure(msg),
+            crate::database::mongodb::ScriptError::Database(e)
+                if e.code == crate::database::DatabaseErrorCode::TimeLimit =>
+            {
                 Stop::TimedOut
-            } else {
-                Stop::Failed(e.message)
             }
+            crate::database::mongodb::ScriptError::Database(e) => Stop::Failed(e.message),
         })?;
         drop(scratch);
 

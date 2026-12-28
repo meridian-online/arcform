@@ -32,7 +32,7 @@ use serde_json::{Value, json};
 
 use super::{
     ConnectionHandle, DatabaseError, DatabaseErrorCode, Limits, MultiDuckDbQuery, PgCancelInfo,
-    QueryIn, Remote, TableRef, cancel_postgres_backend, cancelled_error, mongodb, open_handle,
+    QueryIn, Remote, TableRef, cancel_postgres_backend, cancelled_error, open_handle,
     query_duckdb_many,
 };
 use crate::connection::{Connection, ConnectionType};
@@ -316,7 +316,6 @@ struct RunningCancel {
     id: u64,
     cancelled: Arc<AtomicBool>,
     interrupt: Option<Arc<duckdb::InterruptHandle>>,
-    mongo_pid: Option<Arc<Mutex<Option<u32>>>>,
     pg_cancel: Vec<PgCancelInfo>,
     pg_cancel_handles: Vec<std::thread::JoinHandle<()>>,
 }
@@ -378,11 +377,6 @@ fn trigger_cancel(cancel_state: &Arc<Mutex<CancelState>>, target_id: u64) {
         running.cancelled.store(true, Ordering::SeqCst);
         if let Some(handle) = &running.interrupt {
             handle.interrupt();
-        }
-        if let Some(pid_slot) = &running.mongo_pid
-            && let Some(pid) = *pid_slot.lock().unwrap_or_else(|e| e.into_inner())
-        {
-            mongodb::kill_pid(pid);
         }
         let pg_targets = std::mem::take(&mut running.pg_cancel);
         for info in pg_targets {
@@ -609,7 +603,6 @@ impl Session {
                     id,
                     cancelled: Arc::clone(&cancelled),
                     interrupt: None,
-                    mongo_pid: None,
                     pg_cancel,
                     pg_cancel_handles: Vec::new(),
                 });
@@ -645,11 +638,10 @@ impl Session {
         let target = self.resolve_target_name(request.on())?;
         let mut retried = false;
         loop {
-            let (interrupt, mongo_pid, pg_cancel, is_network) = {
+            let (interrupt, pg_cancel, is_network) = {
                 let remote = self.remotes.get(&target).expect("target resolved");
                 (
                     remote.interrupt_handle(),
-                    remote.mongo_cancel_pid(),
                     remote.pg_cancel_info().into_iter().collect::<Vec<_>>(),
                     remote.is_network(),
                 )
@@ -671,7 +663,6 @@ impl Session {
                     id,
                     cancelled: Arc::clone(&cancelled),
                     interrupt,
-                    mongo_pid,
                     pg_cancel,
                     pg_cancel_handles: Vec::new(),
                 });

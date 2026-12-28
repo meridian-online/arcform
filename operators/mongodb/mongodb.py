@@ -38,6 +38,7 @@ WRITE_STAGES = frozenset({"$out", "$merge"})
 
 BATCH_SIZE = 1000
 DESCRIBE_SAMPLE_DOCS = 100
+DEFAULT_CONNECT_TIMEOUT_MS = 10_000
 
 
 class MongoOpError(Exception):
@@ -88,6 +89,15 @@ def _check_no_write_stages(node: Any) -> None:
     elif isinstance(node, list):
         for item in node:
             _check_no_write_stages(item)
+
+
+def decode_extended_json_pipeline(pipeline: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Decode MongoDB Extended JSON wrappers (`$date`, `$oid`, `$numberDecimal`, etc.)
+    in a validated read-only pipeline so BSON literals match natively in `$match`.
+    """
+    from bson import json_util
+
+    return json_util.loads(json.dumps(pipeline, ensure_ascii=False, allow_nan=False))
 
 
 def bson_to_json(value: Any) -> Any:
@@ -227,6 +237,261 @@ def summarize_columns(docs: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return columns
 
 
+# ---------------------------------------------------------------------------
+# DuckDB type parsing and BSON conversion for database_write
+# ---------------------------------------------------------------------------
+
+
+def _split_top_level(text: str, sep: str = ",") -> list[str]:
+    """Split `text` on `sep` outside parentheses and double quotes."""
+    parts: list[str] = []
+    depth = 0
+    in_quote = False
+    start = 0
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if ch == '"':
+            if in_quote and i + 1 < len(text) and text[i + 1] == '"':
+                i += 2
+                continue
+            in_quote = not in_quote
+        elif not in_quote:
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth = max(0, depth - 1)
+            elif ch == sep and depth == 0:
+                parts.append(text[start:i].strip())
+                start = i + 1
+        i += 1
+    tail = text[start:].strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def parse_struct_fields(duckdb_type: str) -> dict[str, str]:
+    """Parse `STRUCT(a INT, "b c" VARCHAR)` into `{field_name: field_type}`."""
+    s = duckdb_type.strip()
+    upper = s.upper()
+    if not (upper.startswith("STRUCT(") and s.endswith(")")):
+        return {}
+    inner = s[7:-1]
+    fields: dict[str, str] = {}
+    for entry in _split_top_level(inner, ","):
+        if not entry:
+            continue
+        if entry.startswith('"'):
+            # Parse double-quoted field name with `""` escapes.
+            i = 1
+            name_chars: list[str] = []
+            while i < len(entry):
+                if entry[i] == '"':
+                    if i + 1 < len(entry) and entry[i + 1] == '"':
+                        name_chars.append('"')
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                name_chars.append(entry[i])
+                i += 1
+            name = "".join(name_chars)
+            ftype = entry[i:].strip()
+        else:
+            parts = entry.split(None, 1)
+            if len(parts) != 2:
+                continue
+            name, ftype = parts[0], parts[1].strip()
+        fields[name] = ftype
+    return fields
+
+
+def _parse_iso_utc_datetime(raw: str) -> datetime.datetime:
+    """Parse a DuckDB DATE or TIMESTAMP/TIMESTAMPTZ string into a UTC datetime."""
+    text = raw.strip()
+    if len(text) == 10 and text[4] == "-" and text[7] == "-":
+        d = datetime.date.fromisoformat(text)
+        return datetime.datetime(d.year, d.month, d.day, tzinfo=datetime.timezone.utc)
+    # Normalize trailing Z or bare timezone offset like +00 / +1000 / space separator.
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    elif " " in text and "T" not in text:
+        date_part, rest = text.split(" ", 1)
+        text = f"{date_part}T{rest}"
+    # DuckDB may write `+00` without `:00` minutes on TIMESTAMPTZ.
+    for sign in ("+", "-"):
+        pos = text.rfind(sign)
+        if pos > 10:
+            tz = text[pos + 1 :]
+            if len(tz) == 2 and tz.isdigit():
+                text = text + ":00"
+            elif len(tz) == 4 and tz.isdigit():
+                text = text[: pos + 1] + tz[:2] + ":" + tz[2:]
+            break
+    # Truncate nanoseconds to microseconds (Python datetime resolution).
+    if "." in text:
+        head, tail = text.split(".", 1)
+        frac_end = 0
+        while frac_end < len(tail) and tail[frac_end].isdigit():
+            frac_end += 1
+        frac = tail[:frac_end]
+        suffix = tail[frac_end:]
+        if len(frac) > 6:
+            frac = frac[:6]
+        text = f"{head}.{frac}{suffix}"
+    dt = datetime.datetime.fromisoformat(text)
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=datetime.timezone.utc)
+    return dt.astimezone(datetime.timezone.utc)
+
+
+def _make_decimal128(value: Any) -> Any:
+    dec = value if isinstance(value, decimal.Decimal) else decimal.Decimal(str(value))
+    try:
+        from bson.decimal128 import Decimal128
+
+        return Decimal128(dec)
+    except ImportError:
+        return dec
+
+
+def _make_binary(raw_bytes: bytes) -> Any:
+    try:
+        from bson.binary import Binary
+
+        return Binary(raw_bytes)
+    except ImportError:
+        return raw_bytes
+
+
+def _decode_duckdb_blob(value: str, top_level: bool) -> bytes:
+    """Decode a BLOB value: base64 at top level (exported via `base64(col)`), or
+    DuckDB's JSON hex-escape string (`\\xNN`) inside nested structs/lists.
+    """
+    if top_level:
+        return base64.b64decode(value)
+    out = bytearray()
+    i = 0
+    while i < len(value):
+        if value[i] == "\\" and i + 3 < len(value) and value[i + 1] == "x":
+            try:
+                out.append(int(value[i + 2 : i + 4], 16))
+                i += 4
+                continue
+            except ValueError:
+                pass
+        out.extend(value[i].encode("utf-8"))
+        i += 1
+    return bytes(out)
+
+
+def _normalize_untyped(value: Any) -> Any:
+    """Convert any parsed Decimal back to float for untyped / JSON / float values."""
+    if isinstance(value, decimal.Decimal):
+        return float(value)
+    if isinstance(value, dict):
+        return {k: _normalize_untyped(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_normalize_untyped(item) for item in value]
+    return value
+
+
+def convert_value_by_type(value: Any, duckdb_type: str, top_level: bool = True) -> Any:
+    """Convert one JSON-decoded value into the matching BSON/Python type for `duckdb_type`."""
+    if value is None:
+        return None
+    t = duckdb_type.strip()
+    upper = t.upper()
+
+    # Fixed-size or variable-size arrays (`TYPE[]` or `TYPE[N]`)
+    if t.endswith("]"):
+        bracket = t.rfind("[")
+        if bracket > 0:
+            elem_type = t[:bracket].strip()
+            if isinstance(value, list):
+                return [convert_value_by_type(item, elem_type, top_level=False) for item in value]
+
+    # Embedded STRUCT(...)
+    if upper.startswith("STRUCT(") and t.endswith(")"):
+        if isinstance(value, dict):
+            field_types = parse_struct_fields(t)
+            return {
+                k: (
+                    convert_value_by_type(v, field_types[k], top_level=False)
+                    if k in field_types
+                    else _normalize_untyped(v)
+                )
+                for k, v in value.items()
+            }
+
+    if upper == "DATE" or upper.startswith("TIMESTAMP"):
+        if isinstance(value, str):
+            return _parse_iso_utc_datetime(value)
+        return value
+
+    if upper.startswith("DECIMAL") or upper.startswith("NUMERIC"):
+        return _make_decimal128(value)
+
+    if upper in ("BLOB", "BYTEA", "BINARY", "VARBINARY"):
+        if isinstance(value, str):
+            return _make_binary(_decode_duckdb_blob(value, top_level=top_level))
+        return value
+
+    if upper == "UUID":
+        if isinstance(value, str):
+            return uuid.UUID(value)
+        return value
+
+    if upper in ("DOUBLE", "FLOAT", "REAL", "FLOAT4", "FLOAT8"):
+        return float(value)
+
+    if upper in (
+        "TINYINT",
+        "SMALLINT",
+        "INTEGER",
+        "INT",
+        "BIGINT",
+        "UTINYINT",
+        "USMALLINT",
+        "UINTEGER",
+        "UBIGINT",
+        "HUGEINT",
+        "UHUGEINT",
+    ):
+        val = int(value)
+        # BSON int64 holds signed 64-bit integers; huge integers outside that range are refused.
+        if val < -(1 << 63) or val >= (1 << 63):
+            raise MongoOpError(
+                "refused",
+                f"integer value {val} in column of type {t} exceeds MongoDB 64-bit signed range",
+            )
+        return val
+
+    if upper == "BOOLEAN" or upper == "BOOL":
+        return bool(value)
+
+    if upper in ("VARCHAR", "TEXT", "STRING", "CHAR", "BPCHAR"):
+        # Plain strings that merely look like dates stay BSON strings.
+        return str(value)
+
+    # JSON or any other nested type: keep JSON values, normalizing Decimal -> float.
+    return _normalize_untyped(value)
+
+
+def convert_doc_by_types(doc: dict[str, Any], column_types: dict[str, str]) -> dict[str, Any]:
+    """Convert every field of `doc` according to its DuckDB column type."""
+    if not column_types:
+        return _normalize_untyped(doc)
+    out: dict[str, Any] = {}
+    for key, value in doc.items():
+        if key in column_types:
+            out[key] = convert_value_by_type(value, column_types[key], top_level=True)
+        else:
+            out[key] = _normalize_untyped(value)
+    return out
+
+
 def write_jsonl_atomic(docs_iter: Any, out_path: str) -> int:
     """Stream documents as JSON Lines to `<out_path>.part`, then rename atomically."""
     parent = os.path.dirname(os.path.abspath(out_path))
@@ -248,7 +513,7 @@ def write_jsonl_atomic(docs_iter: Any, out_path: str) -> int:
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(part_path, out_path)
-    except Exception:
+    except BaseException:
         try:
             if os.path.exists(part_path):
                 os.remove(part_path)
@@ -258,16 +523,22 @@ def write_jsonl_atomic(docs_iter: Any, out_path: str) -> int:
     return count
 
 
-def read_jsonl_documents(in_path: str) -> list[dict[str, Any]]:
-    """Read JSON Lines documents from `in_path`, validating each line is a JSON object."""
+def read_jsonl_documents(
+    in_path: str,
+    column_types: dict[str, str] | None = None,
+) -> list[dict[str, Any]]:
+    """Read JSON Lines documents from `in_path`, preserving exact decimals via `parse_float`
+    and converting fields according to `column_types` when provided.
+    """
     docs: list[dict[str, Any]] = []
+    types = column_types or {}
     with open(in_path, "r", encoding="utf-8") as fh:
         for lineno, raw in enumerate(fh, start=1):
             stripped = raw.strip()
             if not stripped:
                 continue
             try:
-                parsed = json.loads(stripped)
+                parsed = json.loads(stripped, parse_float=decimal.Decimal)
             except json.JSONDecodeError as exc:
                 raise MongoOpError(
                     "failed",
@@ -278,7 +549,7 @@ def read_jsonl_documents(in_path: str) -> list[dict[str, Any]]:
                     "refused",
                     f"line {lineno} of input rows is not a JSON object",
                 )
-            docs.append(parsed)
+            docs.append(convert_doc_by_types(parsed, types))
     return docs
 
 
@@ -299,7 +570,7 @@ def validate_add_new_keys(docs: list[dict[str, Any]], key_fields: list[str]) -> 
                     "refused",
                     f"`key` column '{field}' is NULL in a row of the step",
                 )
-            parts.append(val)
+            parts.append(bson_to_json(val))
         canonical = json.dumps(parts, sort_keys=True, separators=(",", ":"), allow_nan=False)
         if canonical in seen:
             raise MongoOpError(
@@ -309,7 +580,10 @@ def validate_add_new_keys(docs: list[dict[str, Any]], key_fields: list[str]) -> 
         seen.add(canonical)
 
 
-def build_client_kwargs(conn: dict[str, Any], timeout_ms: int) -> tuple[str | None, dict[str, Any]]:
+def build_client_kwargs(
+    conn: dict[str, Any],
+    timeout_ms: int | None,
+) -> tuple[str | None, dict[str, Any]]:
     """Build `(uri_or_none, kwargs)` for `pymongo.MongoClient` without embedding credentials in a URI."""
     host = (conn.get("host") or "").strip()
     if not host:
@@ -337,12 +611,20 @@ def build_client_kwargs(conn: dict[str, Any], timeout_ms: int) -> tuple[str | No
             "a mongodb connection with srv: true cannot specify port",
         )
 
-    effective_timeout = max(1000, int(timeout_ms))
     kwargs: dict[str, Any] = {
-        "serverSelectionTimeoutMS": effective_timeout,
-        "connectTimeoutMS": effective_timeout,
-        "socketTimeoutMS": effective_timeout,
+        "uuidRepresentation": "standard",
     }
+    if timeout_ms is not None:
+        effective_timeout = max(1000, int(timeout_ms))
+        kwargs["serverSelectionTimeoutMS"] = effective_timeout
+        kwargs["connectTimeoutMS"] = effective_timeout
+        kwargs["socketTimeoutMS"] = effective_timeout
+    else:
+        # Unbounded step: keep a short connect timeout so an unreachable server fails promptly,
+        # without capping how long a large read or bulk write may run.
+        kwargs["serverSelectionTimeoutMS"] = DEFAULT_CONNECT_TIMEOUT_MS
+        kwargs["connectTimeoutMS"] = DEFAULT_CONNECT_TIMEOUT_MS
+
     user = conn.get("user")
     password = conn.get("password")
     if user:
@@ -401,29 +683,38 @@ def classify_pymongo_error(exc: Exception) -> tuple[str, str]:
     return ("failed", msg)
 
 
-def _remaining_ms(deadline: float) -> int:
+def _remaining_ms(deadline: float | None) -> int | None:
+    if deadline is None:
+        return None
     left = int((deadline - time.monotonic()) * 1000)
     if left <= 0:
         raise MongoOpError("time_limit", "the request ran past its time limit")
     return max(1, left)
 
 
-def _find_collection_info(db: Any, name: str, deadline: float) -> dict[str, Any] | None:
-    entries = list(
-        db.list_collections(filter={"name": name}, maxTimeMS=_remaining_ms(deadline))
-    )
+def _max_time_kw(deadline: float | None, snake: bool = False) -> dict[str, int]:
+    ms = _remaining_ms(deadline)
+    if ms is None:
+        return {}
+    return {"max_time_ms": ms} if snake else {"maxTimeMS": ms}
+
+
+def _find_collection_info(db: Any, name: str, deadline: float | None) -> dict[str, Any] | None:
+    entries = list(db.list_collections(filter={"name": name}, **_max_time_kw(deadline)))
     for entry in entries:
         if entry.get("name") == name:
             return entry
     return None
 
 
-def _is_transactional(client: Any, deadline: float) -> bool:
-    hello = client.admin.command("hello", maxTimeMS=_remaining_ms(deadline))
+def _is_transactional(client: Any, deadline: float | None) -> bool:
+    hello = client.admin.command("hello", **_max_time_kw(deadline))
     return bool(hello.get("setName") or hello.get("msg") == "isdbgrid")
 
 
-def _extract_index_specs(index_info: dict[str, Any]) -> list[tuple[list[tuple[str, Any]], dict[str, Any]]]:
+def _extract_index_specs(
+    index_info: dict[str, Any],
+) -> list[tuple[list[tuple[str, Any]], dict[str, Any]]]:
     """Extract non-_id_ index definitions suitable for `create_index` on a staging collection."""
     allowed_opts = {
         "unique",
@@ -452,8 +743,13 @@ def _extract_index_specs(index_info: dict[str, Any]) -> list[tuple[list[tuple[st
     return specs
 
 
-def action_list(client: Any, db: Any, _req: dict[str, Any], deadline: float) -> dict[str, Any]:
-    entries = list(db.list_collections(maxTimeMS=_remaining_ms(deadline)))
+def action_list(
+    client: Any,
+    db: Any,
+    _req: dict[str, Any],
+    deadline: float | None,
+) -> dict[str, Any]:
+    entries = list(db.list_collections(**_max_time_kw(deadline)))
     tables: list[dict[str, Any]] = []
     for entry in sorted(entries, key=lambda e: e.get("name", "")):
         name = entry.get("name", "")
@@ -464,7 +760,7 @@ def action_list(client: Any, db: Any, _req: dict[str, Any], deadline: float) -> 
         estimated_rows: int | None = None
         if not is_view:
             estimated_rows = int(
-                db[name].estimated_document_count(maxTimeMS=_remaining_ms(deadline))
+                db[name].estimated_document_count(**_max_time_kw(deadline))
             )
         tables.append(
             {
@@ -479,7 +775,12 @@ def action_list(client: Any, db: Any, _req: dict[str, Any], deadline: float) -> 
     return {"tables": tables}
 
 
-def action_describe(client: Any, db: Any, req: dict[str, Any], deadline: float) -> dict[str, Any]:
+def action_describe(
+    client: Any,
+    db: Any,
+    req: dict[str, Any],
+    deadline: float | None,
+) -> dict[str, Any]:
     collection = req.get("collection") or ""
     if not collection:
         raise MongoOpError("refused", "describe requires a collection name")
@@ -500,7 +801,7 @@ def action_describe(client: Any, db: Any, req: dict[str, Any], deadline: float) 
             cols = [str(field) for field, _ in details.get("key", [])]
             if cols:
                 unique_keys.append(cols)
-    cursor = db[collection].find({}, max_time_ms=_remaining_ms(deadline)).limit(
+    cursor = db[collection].find({}, **_max_time_kw(deadline, snake=True)).limit(
         DESCRIBE_SAMPLE_DOCS
     )
     sample_docs = list(cursor)
@@ -519,7 +820,12 @@ def action_describe(client: Any, db: Any, req: dict[str, Any], deadline: float) 
     }
 
 
-def action_sample(client: Any, db: Any, req: dict[str, Any], deadline: float) -> dict[str, Any]:
+def action_sample(
+    client: Any,
+    db: Any,
+    req: dict[str, Any],
+    deadline: float | None,
+) -> dict[str, Any]:
     collection = req.get("collection") or ""
     out_path = req.get("out_path") or ""
     rows = max(1, int(req.get("rows", 1000)))
@@ -533,7 +839,7 @@ def action_sample(client: Any, db: Any, req: dict[str, Any], deadline: float) ->
         )
     cursor = db[collection].aggregate(
         [{"$sample": {"size": rows}}],
-        maxTimeMS=_remaining_ms(deadline),
+        **_max_time_kw(deadline),
     )
     count = write_jsonl_atomic(cursor, out_path)
     return {
@@ -543,7 +849,12 @@ def action_sample(client: Any, db: Any, req: dict[str, Any], deadline: float) ->
     }
 
 
-def action_read(client: Any, db: Any, req: dict[str, Any], deadline: float) -> dict[str, Any]:
+def action_read(
+    client: Any,
+    db: Any,
+    req: dict[str, Any],
+    deadline: float | None,
+) -> dict[str, Any]:
     collection = req.get("collection") or ""
     out_path = req.get("out_path") or ""
     fields = req.get("fields")
@@ -568,21 +879,21 @@ def action_read(client: Any, db: Any, req: dict[str, Any], deadline: float) -> d
         )
 
     if pipeline is not None:
-        effective = list(pipeline)
+        effective = decode_extended_json_pipeline(pipeline)
         if limit is not None:
             effective.append({"$limit": max(1, int(limit))})
-        cursor = db[collection].aggregate(effective, maxTimeMS=_remaining_ms(deadline))
+        cursor = db[collection].aggregate(effective, **_max_time_kw(deadline))
     elif fields is not None:
         if not isinstance(fields, list) or not fields:
             raise MongoOpError("refused", "`fields` must be a non-empty list of field names")
         projection: dict[str, int] = {str(f): 1 for f in fields}
         if "_id" not in projection:
             projection["_id"] = 0
-        cursor = db[collection].find({}, projection, max_time_ms=_remaining_ms(deadline))
+        cursor = db[collection].find({}, projection, **_max_time_kw(deadline, snake=True))
         if limit is not None:
             cursor = cursor.limit(max(1, int(limit)))
     else:
-        cursor = db[collection].find({}, max_time_ms=_remaining_ms(deadline))
+        cursor = db[collection].find({}, **_max_time_kw(deadline, snake=True))
         if limit is not None:
             cursor = cursor.limit(max(1, int(limit)))
 
@@ -613,9 +924,11 @@ def _create_staging_with_options(
 def _insert_in_batches(
     coll: Any,
     docs: list[dict[str, Any]],
+    deadline: float | None,
     session: Any = None,
 ) -> None:
     for start in range(0, len(docs), BATCH_SIZE):
+        _remaining_ms(deadline)
         batch = docs[start : start + BATCH_SIZE]
         if session is not None:
             coll.insert_many(batch, ordered=True, session=session)
@@ -623,8 +936,21 @@ def _insert_in_batches(
             coll.insert_many(batch, ordered=True)
 
 
-def action_write(client: Any, db: Any, req: dict[str, Any], deadline: float) -> dict[str, Any]:
+def _drop_staging_quietly(db: Any, staging: str) -> None:
+    try:
+        db.drop_collection(staging)
+    except BaseException:
+        pass
+
+
+def action_write(
+    client: Any,
+    db: Any,
+    req: dict[str, Any],
+    deadline: float | None,
+) -> dict[str, Any]:
     from pymongo import UpdateOne
+    from pymongo.errors import BulkWriteError
 
     collection = req.get("collection") or ""
     in_path = req.get("in_path") or ""
@@ -634,13 +960,15 @@ def action_write(client: Any, db: Any, req: dict[str, Any], deadline: float) -> 
     made_here = bool(req.get("made_here", False))
     connection_name = req.get("connection_name") or "mongodb"
     step_name = req.get("step_name") or "database_write"
+    raw_columns = req.get("columns") or []
+    column_types = {str(pair[0]): str(pair[1]) for pair in raw_columns if len(pair) == 2}
 
     if not collection or not in_path:
         raise MongoOpError("refused", "write requires collection and in_path")
     if mode not in ("replace", "add_new"):
         raise MongoOpError("refused", f"unknown mode '{mode}'; expected replace or add_new")
 
-    docs = read_jsonl_documents(in_path)
+    docs = read_jsonl_documents(in_path, column_types=column_types)
     if mode == "add_new":
         validate_add_new_keys(docs, key_fields)
 
@@ -664,16 +992,23 @@ def action_write(client: Any, db: Any, req: dict[str, Any], deadline: float) -> 
     if mode == "replace":
         if not exists:
             staging = f"__arc_stage_{uuid.uuid4().hex[:16]}"
+            renaming = False
             try:
+                _remaining_ms(deadline)
                 _create_staging_with_options(db, staging, None, [])
                 if docs:
-                    _insert_in_batches(db[staging], docs)
+                    _insert_in_batches(db[staging], docs, deadline)
+                _remaining_ms(deadline)
+                renaming = True
                 db[staging].rename(collection, dropTarget=False)
-            except Exception:
-                try:
-                    db.drop_collection(staging)
-                except Exception:
-                    pass
+            except BaseException as exc:
+                _drop_staging_quietly(db, staging)
+                if renaming and not isinstance(exc, MongoOpError):
+                    raise MongoOpError(
+                        "unsure",
+                        f"creating {collection} failed while finalizing the rename; check "
+                        f"whether the collection was created before running again: {exc}",
+                    ) from exc
                 raise
             return {
                 "created": True,
@@ -687,18 +1022,25 @@ def action_write(client: Any, db: Any, req: dict[str, Any], deadline: float) -> 
             # A collection this step made: load into a staging collection carrying the
             # same indexes and validators, then swap it atomically over the old one.
             index_specs = _extract_index_specs(db[collection].index_information())
-            deleted = int(db[collection].count_documents({}, maxTimeMS=_remaining_ms(deadline)))
+            deleted = int(db[collection].count_documents({}, **_max_time_kw(deadline)))
             staging = f"__arc_stage_{uuid.uuid4().hex[:16]}"
+            renaming = False
             try:
+                _remaining_ms(deadline)
                 _create_staging_with_options(db, staging, info, index_specs)
                 if docs:
-                    _insert_in_batches(db[staging], docs)
+                    _insert_in_batches(db[staging], docs, deadline)
+                _remaining_ms(deadline)
+                renaming = True
                 db[staging].rename(collection, dropTarget=True)
-            except Exception:
-                try:
-                    db.drop_collection(staging)
-                except Exception:
-                    pass
+            except BaseException as exc:
+                _drop_staging_quietly(db, staging)
+                if renaming and not isinstance(exc, MongoOpError):
+                    raise MongoOpError(
+                        "unsure",
+                        f"replacing {collection} failed while finalizing the rename; check "
+                        f"its contents before running again: {exc}",
+                    ) from exc
                 raise
             return {
                 "created": False,
@@ -718,11 +1060,29 @@ def action_write(client: Any, db: Any, req: dict[str, Any], deadline: float) -> 
                 "replica set (this server is standalone)",
             )
         with client.start_session() as session:
-            with session.start_transaction():
+            session.start_transaction()
+            committing = False
+            try:
+                _remaining_ms(deadline)
                 del_res = db[collection].delete_many({}, session=session)
                 deleted = int(del_res.deleted_count)
                 if docs:
-                    _insert_in_batches(db[collection], docs, session=session)
+                    _insert_in_batches(db[collection], docs, deadline, session=session)
+                _remaining_ms(deadline)
+                committing = True
+                session.commit_transaction()
+            except BaseException as exc:
+                if not committing:
+                    try:
+                        session.abort_transaction()
+                    except BaseException:
+                        pass
+                    raise
+                raise MongoOpError(
+                    "unsure",
+                    f"replacing {collection} failed while committing the transaction; check "
+                    f"whether the new documents were kept before running again: {exc}",
+                ) from exc
         return {
             "created": False,
             "deleted": deleted,
@@ -734,16 +1094,23 @@ def action_write(client: Any, db: Any, req: dict[str, Any], deadline: float) -> 
     # mode == "add_new"
     if not exists:
         staging = f"__arc_stage_{uuid.uuid4().hex[:16]}"
+        renaming = False
         try:
+            _remaining_ms(deadline)
             _create_staging_with_options(db, staging, None, [])
             if docs:
-                _insert_in_batches(db[staging], docs)
+                _insert_in_batches(db[staging], docs, deadline)
+            _remaining_ms(deadline)
+            renaming = True
             db[staging].rename(collection, dropTarget=False)
-        except Exception:
-            try:
-                db.drop_collection(staging)
-            except Exception:
-                pass
+        except BaseException as exc:
+            _drop_staging_quietly(db, staging)
+            if renaming and not isinstance(exc, MongoOpError):
+                raise MongoOpError(
+                    "unsure",
+                    f"creating {collection} failed while finalizing the rename; check "
+                    f"whether the collection was created before running again: {exc}",
+                ) from exc
             raise
         return {
             "created": True,
@@ -774,8 +1141,11 @@ def action_write(client: Any, db: Any, req: dict[str, Any], deadline: float) -> 
     already_present = 0
     if transactional:
         with client.start_session() as session:
-            with session.start_transaction():
+            session.start_transaction()
+            committing = False
+            try:
                 for start in range(0, len(ops), BATCH_SIZE):
+                    _remaining_ms(deadline)
                     res = db[collection].bulk_write(
                         ops[start : start + BATCH_SIZE],
                         ordered=True,
@@ -783,14 +1153,57 @@ def action_write(client: Any, db: Any, req: dict[str, Any], deadline: float) -> 
                     )
                     inserted += int(res.upserted_count)
                     already_present += int(res.matched_count)
+                _remaining_ms(deadline)
+                committing = True
+                session.commit_transaction()
+            except BaseException as exc:
+                if not committing:
+                    try:
+                        session.abort_transaction()
+                    except BaseException:
+                        pass
+                    raise
+                raise MongoOpError(
+                    "unsure",
+                    f"adding rows to {collection} failed while committing the transaction; "
+                    f"check whether the new documents were kept before running again: {exc}",
+                ) from exc
     else:
-        for start in range(0, len(ops), BATCH_SIZE):
-            res = db[collection].bulk_write(
-                ops[start : start + BATCH_SIZE],
-                ordered=True,
-            )
-            inserted += int(res.upserted_count)
-            already_present += int(res.matched_count)
+        # Standalone server has no multi-document transactions. Record every `_id`
+        # inserted by this run so a later batch/document failure deletes only what this
+        # run added and leaves pre-existing documents untouched.
+        inserted_ids: list[Any] = []
+        try:
+            for start in range(0, len(ops), BATCH_SIZE):
+                _remaining_ms(deadline)
+                res = db[collection].bulk_write(
+                    ops[start : start + BATCH_SIZE],
+                    ordered=True,
+                )
+                inserted += int(res.upserted_count)
+                already_present += int(res.matched_count)
+                if res.upserted_ids:
+                    inserted_ids.extend(res.upserted_ids.values())
+        except BaseException as exc:
+            if isinstance(exc, BulkWriteError):
+                details = exc.details or {}
+                for up in details.get("upserted") or []:
+                    if "_id" in up:
+                        inserted_ids.append(up["_id"])
+            if inserted_ids:
+                try:
+                    for pos in range(0, len(inserted_ids), BATCH_SIZE):
+                        db[collection].delete_many(
+                            {"_id": {"$in": inserted_ids[pos : pos + BATCH_SIZE]}}
+                        )
+                except BaseException as rollback_exc:
+                    raise MongoOpError(
+                        "unsure",
+                        f"adding rows to {collection} failed ({exc}) after inserting "
+                        f"{len(inserted_ids)} document(s), and arc could not remove them "
+                        f"({rollback_exc}); check the collection before running again",
+                    ) from exc
+            raise
 
     return {
         "created": False,
@@ -827,9 +1240,12 @@ def dispatch(req: dict[str, Any]) -> dict[str, Any]:
     if action == "read" and req.get("pipeline") is not None:
         validate_pipeline(req["pipeline"])
 
-    timeout_ms = int(req.get("timeout_ms", 10_000))
+    raw_timeout = req.get("timeout_ms")
+    timeout_ms: int | None = int(raw_timeout) if raw_timeout is not None else None
     uri, kwargs = build_client_kwargs(conn, timeout_ms)
-    deadline = time.monotonic() + max(0.5, timeout_ms / 1000.0)
+    deadline: float | None = (
+        time.monotonic() + max(0.5, timeout_ms / 1000.0) if timeout_ms is not None else None
+    )
 
     from pymongo import MongoClient
 
@@ -843,7 +1259,7 @@ def dispatch(req: dict[str, Any]) -> dict[str, Any]:
 
 def _install_sigterm_handler() -> None:
     def _handle(_signum: int, _frame: Any) -> None:
-        sys.exit(143)
+        raise SystemExit(143)
 
     signal.signal(signal.SIGTERM, _handle)
 

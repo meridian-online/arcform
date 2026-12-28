@@ -5,7 +5,6 @@
 
 use std::collections::BTreeSet;
 use std::path::Path;
-use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::{Value as Json, json};
@@ -23,9 +22,6 @@ use crate::operator::table_cells::failed;
 use crate::operator::{ConnectionUse, OpAssets, OpContext, Operator};
 
 const NAME: &str = "mongodb_read";
-
-/// Default timeout for a full collection read when the step sets no `timeout_sec:`.
-const DEFAULT_READ_TIMEOUT_SECS: u64 = 300;
 
 /// Typed `with:` configuration for `mongodb_read@1`.
 #[derive(Debug, Clone, Deserialize)]
@@ -179,12 +175,9 @@ impl Operator for MongodbRead {
             .map_err(|e| failed(NAME, format!("create scratch dir: {e}")))?;
         let jsonl_path = scratch.path().join("rows.jsonl");
 
-        let timeout = ctx
+        let timeout_ms = ctx
             .timeout
-            .unwrap_or_else(|| Duration::from_secs(DEFAULT_READ_TIMEOUT_SECS));
-        let timeout_ms = u64::try_from(timeout.as_millis())
-            .unwrap_or(u64::MAX)
-            .max(1);
+            .map(|limit| u64::try_from(limit.as_millis()).unwrap_or(u64::MAX).max(1));
 
         let mut req = json!({
             "action": "read",
@@ -200,13 +193,8 @@ impl Operator for MongodbRead {
             req["pipeline"] = pipeline.clone();
         }
 
-        let wall = if ctx.timeout.is_some() {
-            timeout
-        } else {
-            timeout.saturating_add(Duration::from_secs(5))
-        };
         let payload =
-            run_script(&req, &secrets, wall, None, None, Some(ctx.strip_env)).map_err(|e| {
+            run_script(&req, &secrets, ctx.timeout, None, Some(ctx.strip_env)).map_err(|e| {
                 if e.code == DatabaseErrorCode::TimeLimit {
                     Error::StepTimeout {
                         step: ctx.step_name.to_string(),

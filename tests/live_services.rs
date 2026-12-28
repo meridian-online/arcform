@@ -2591,8 +2591,8 @@ fn mongodb_is_browsed_and_read_with_nesting_kept() {
     let coll = unique("mongo_browse");
     server.eval(&format!(
         "db.getCollection({coll:?}).insertMany([\
-           {{ sku: 'A', customer: {{ name: 'Ann', city: 'Sydney' }}, tags: ['vip', 'early'], score: 42 }},\
-           {{ sku: 'B', customer: {{ name: 'Bo', city: 'Melbourne' }}, tags: ['new'], score: 'pending' }}\
+           {{ sku: 'A', created: ISODate('2026-01-15T00:00:00Z'), customer: {{ name: 'Ann', city: 'Sydney' }}, tags: ['vip', 'early'], score: 42 }},\
+           {{ sku: 'B', created: ISODate('2026-06-20T00:00:00Z'), customer: {{ name: 'Bo', city: 'Melbourne' }}, tags: ['new'], score: 'pending' }}\
          ]);"
     ));
 
@@ -2604,7 +2604,7 @@ fn mongodb_is_browsed_and_read_with_nesting_kept() {
            collection: {coll}\n      output: projected\n      fields: [sku, customer]\n  \
          - name: read_pipe\n    op: mongodb_read@1\n    with:\n      connection: docs\n      \
            collection: {coll}\n      output: filtered\n      \
-           pipeline: '[{{\"$match\": {{\"sku\": \"A\"}}}}, {{\"$project\": {{\"_id\": 0, \"sku\": 1, \"city\": \"$customer.city\"}}}}]'\n",
+           pipeline: '[{{\"$match\": {{\"created\": {{\"$gte\": {{\"$date\": \"2026-05-01T00:00:00Z\"}}}}}}}}, {{\"$project\": {{\"_id\": 0, \"sku\": 1, \"city\": \"$customer.city\"}}}}]'\n",
         server.connection_yaml("docs", true),
     )));
 
@@ -2756,8 +2756,26 @@ fn mongodb_is_browsed_and_read_with_nesting_kept() {
     );
     assert_eq!(
         p.rows("SELECT sku, city FROM filtered"),
-        json!([["A", "Sydney"]])
+        json!([["B", "Melbourne"]])
     );
+
+    // 4. `arc database query --in duckdb` against a Protocol with a MongoDB connection
+    // succeeds when reading only Protocol tables, and refuses SQL naming `docs`.
+    let proto_query_dir = tempfile::tempdir().unwrap();
+    let proto_q: Value = serde_json::from_str(&p.arc(&[
+        "database",
+        "query",
+        "SELECT sku FROM all_orders ORDER BY sku",
+        "--connection",
+        "docs",
+        "--in",
+        "duckdb",
+        "--into",
+        proto_query_dir.path().to_str().unwrap(),
+        "--json",
+    ]))
+    .unwrap();
+    assert_eq!(proto_q["files"][0]["rows"], 2, "{proto_q:#}");
 
     server.drop(&coll);
 }
@@ -2990,6 +3008,99 @@ fn add_new_leaves_existing_documents_alone() {
     // Second publish adds nothing and still leaves both documents untouched.
     let second = p.arc(&["run", "--publish"]);
     let _ = second;
+    assert_eq!(
+        server.eval(&format!("db.getCollection({coll:?}).countDocuments({{}})")),
+        "2"
+    );
+
+    // Standalone add_new rollback: with a unique index on a non-key column, a conflicting
+    // second row rolls back the first newly inserted row and leaves pre-existing rows intact.
+    server.eval(&format!(
+        "db.getCollection({coll:?}).createIndex({{ amount: 1 }}, {{ unique: true }});"
+    ));
+    p.write(
+        "rows.sql",
+        "CREATE OR REPLACE TABLE rows AS \
+         SELECT 'C' AS sku, 30 AS amount UNION ALL SELECT 'D', 30;\n",
+    );
+    let err = p.run_fails();
+    assert!(
+        err.to_lowercase().contains("duplicate") || err.contains("E11000"),
+        "expected unique-index error:\n{err}"
+    );
+    assert_eq!(
+        server.eval(&format!(
+            "JSON.stringify(db.getCollection({coll:?}).find({{}}, {{_id: 0}}).sort({{sku: 1}}).toArray())"
+        )),
+        r#"[{"sku":"A","amount":999,"note":"hand-edited"},{"sku":"B","amount":20}]"#
+    );
+
+    server.drop(&coll);
+}
+
+#[test]
+#[ignore = "needs MongoDB and uv: scripts/test-services.sh up"]
+fn mongodb_write_preserves_bson_types_and_matches_date_keys() {
+    let server = MongoTestServer::standalone();
+    let coll = unique("mongo_types");
+
+    let p = server.attach_env(Protocol::new(&format!(
+        "name: mongo_types\nconnections:\n{}steps:\n  \
+         - name: rows\n    sql: rows.sql\n  \
+         - name: send\n    op: database_write@1\n    with:\n      table: rows\n      \
+           connection: docs\n      into: {coll}\n      mode: replace\n",
+        server.connection_yaml("docs", false),
+    )));
+    p.write(
+        "rows.sql",
+        "CREATE OR REPLACE TABLE rows AS \
+         SELECT \
+           TIMESTAMP '2026-12-28 10:30:00' AS at_ts, \
+           DATE '2026-12-28' AS at_date, \
+           CAST('12345678901234.5678' AS DECIMAL(18, 4)) AS amount, \
+           '\\x01\\x02\\xFF'::BLOB AS payload, \
+           '2026-12-28' AS plain_text;\n",
+    );
+    p.arc(&["run", "--publish"]);
+
+    let bson_types = server.eval(&format!(
+        "JSON.stringify(db.getCollection({coll:?}).aggregate([{{ $project: {{ \
+           _id: 0, \
+           at_ts: {{ $type: '$at_ts' }}, \
+           at_date: {{ $type: '$at_date' }}, \
+           amount: {{ $type: '$amount' }}, \
+           payload: {{ $type: '$payload' }}, \
+           plain_text: {{ $type: '$plain_text' }} \
+         }} }}]).toArray()[0])"
+    ));
+    assert_eq!(
+        serde_json::from_str::<Value>(&bson_types).unwrap(),
+        json!({
+            "at_ts": "date",
+            "at_date": "date",
+            "amount": "decimal",
+            "payload": "binData",
+            "plain_text": "string",
+        })
+    );
+
+    // `add_new` keyed on a TIMESTAMP column matches the existing BSON date and inserts no duplicate.
+    let p_add = server.attach_env(Protocol::new(&format!(
+        "name: mongo_types_add\nconnections:\n{}steps:\n  \
+         - name: rows\n    sql: rows.sql\n  \
+         - name: send\n    op: database_write@1\n    with:\n      table: rows\n      \
+           connection: docs\n      into: {coll}\n      mode: add_new\n      key: [at_ts]\n      \
+           existing: true\n",
+        server.connection_yaml("docs", false),
+    )));
+    p_add.write(
+        "rows.sql",
+        "CREATE OR REPLACE TABLE rows AS \
+         SELECT TIMESTAMP '2026-12-28 10:30:00' AS at_ts, 'existing' AS tag \
+         UNION ALL \
+         SELECT TIMESTAMP '2026-12-29 10:30:00' AS at_ts, 'new' AS tag;\n",
+    );
+    p_add.arc(&["run", "--publish"]);
     assert_eq!(
         server.eval(&format!("db.getCollection({coll:?}).countDocuments({{}})")),
         "2"

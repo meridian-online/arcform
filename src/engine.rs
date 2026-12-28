@@ -1106,7 +1106,7 @@ const STOP_GRACE: Duration = Duration::from_secs(2);
 /// `child` is stopped.
 ///
 /// They stay in arc's own process group, so that Ctrl-C still reaches them.
-fn stop_with_descendants(child: &mut std::process::Child) {
+pub(crate) fn stop_with_descendants(child: &mut std::process::Child) {
     #[cfg(unix)]
     {
         // SAFETY: `kill` takes no pointers.

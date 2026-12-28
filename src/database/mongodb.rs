@@ -11,8 +11,8 @@ use std::collections::{BTreeSet, HashMap};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -216,14 +216,18 @@ pub(crate) fn connection_payload(
     Ok((payload, secrets))
 }
 
-/// Kill a process by PID (SIGTERM, then SIGKILL if needed). Best-effort for `serve` cancel.
-pub(super) fn kill_pid(pid: u32) {
-    #[cfg(unix)]
-    unsafe {
-        let _ = libc::kill(pid as libc::pid_t, libc::SIGTERM);
+/// Structured failure from running `mongodb.py`, separating `Unsure` (interrupted or
+/// lost during rename/commit or standalone rollback, never auto-retried) from ordinary
+/// `DatabaseError`s.
+pub(crate) enum ScriptError {
+    Database(DatabaseError),
+    Unsure(String),
+}
+
+impl From<DatabaseError> for ScriptError {
+    fn from(err: DatabaseError) -> Self {
+        Self::Database(err)
     }
-    #[cfg(not(unix))]
-    let _ = pid;
 }
 
 /// Run `operators/mongodb/mongodb.py` via `uv run --script`, sending `request` on stdin
@@ -231,15 +235,24 @@ pub(super) fn kill_pid(pid: u32) {
 pub(crate) fn run_script(
     request: &Value,
     secrets: &[String],
-    timeout: Duration,
+    timeout: Option<Duration>,
     cancel: Option<&Arc<AtomicBool>>,
-    active_pid: Option<&Arc<Mutex<Option<u32>>>>,
     strip_env: Option<&BTreeSet<String>>,
 ) -> Result<Value, DatabaseError> {
-    if cancel.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
-        return Err(cancelled_error());
-    }
+    run_script_checked(request, secrets, timeout, cancel, strip_env).map_err(|err| match err {
+        ScriptError::Database(e) => e,
+        ScriptError::Unsure(msg) => DatabaseError::new(DatabaseErrorCode::Failed, msg),
+    })
+}
 
+/// [`run_script`] preserving [`ScriptError::Unsure`] for `database_write@1`.
+pub(crate) fn run_script_checked(
+    request: &Value,
+    secrets: &[String],
+    timeout: Option<Duration>,
+    cancel: Option<&Arc<AtomicBool>>,
+    strip_env: Option<&BTreeSet<String>>,
+) -> Result<Value, ScriptError> {
     let script_path = materialize_frozen_script_as(
         "mongodb",
         MONGODB_SCRIPT_VERSION,
@@ -247,17 +260,42 @@ pub(crate) fn run_script(
         MONGODB_PY,
     )
     .map_err(|e| DatabaseError::new(DatabaseErrorCode::Failed, e.to_string()))?;
+    run_script_with_program(
+        "uv",
+        &[
+            "run".to_string(),
+            "--script".to_string(),
+            script_path.to_string_lossy().into_owned(),
+        ],
+        request,
+        secrets,
+        timeout,
+        cancel,
+        strip_env,
+    )
+}
+
+fn run_script_with_program(
+    program: &str,
+    args: &[String],
+    request: &Value,
+    secrets: &[String],
+    timeout: Option<Duration>,
+    cancel: Option<&Arc<AtomicBool>>,
+    strip_env: Option<&BTreeSet<String>>,
+) -> Result<Value, ScriptError> {
+    if cancel.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+        return Err(ScriptError::Database(cancelled_error()));
+    }
 
     let body = serde_json::to_vec(request)
         .map_err(|e| DatabaseError::new(DatabaseErrorCode::Failed, e.to_string()))?;
 
-    let mut cmd = Command::new("uv");
+    let mut cmd = Command::new(program);
     if let Some(vars) = strip_env {
         crate::secrets::strip_secret_vars(&mut cmd, vars);
     }
-    cmd.arg("run")
-        .arg("--script")
-        .arg(&script_path)
+    cmd.args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -271,24 +309,10 @@ pub(crate) fn run_script(
         } else {
             DatabaseError::new(
                 DatabaseErrorCode::Failed,
-                format!("could not start uv for MongoDB: {e}"),
+                format!("could not start {program} for MongoDB: {e}"),
             )
         }
     })?;
-
-    let pid = child.id();
-    if let Some(slot) = active_pid {
-        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(pid);
-    }
-    struct PidGuard<'a>(Option<&'a Arc<Mutex<Option<u32>>>>);
-    impl Drop for PidGuard<'_> {
-        fn drop(&mut self) {
-            if let Some(slot) = self.0 {
-                *slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            }
-        }
-    }
-    let _pid_guard = PidGuard(active_pid);
 
     // Drain stdout and stderr on background threads so pipes never deadlock.
     let stdout_pipe = crate::engine::CapturedPipe::start(child.stdout.take());
@@ -298,35 +322,43 @@ pub(crate) fn run_script(
         let _ = stdin.write_all(&body);
     }
 
-    let deadline = Instant::now() + timeout;
+    let deadline = timeout.map(|limit| Instant::now() + limit);
     let status = loop {
         if cancel.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
-            kill_pid(pid);
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(cancelled_error());
+            crate::engine::stop_with_descendants(&mut child);
+            return Err(ScriptError::Database(cancelled_error()));
         }
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) => {
-                if Instant::now() >= deadline {
-                    kill_pid(pid);
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(DatabaseError::new(
-                        DatabaseErrorCode::TimeLimit,
-                        "the request ran past its time limit",
-                    ));
+                if let Some(end) = deadline {
+                    if Instant::now() >= end {
+                        crate::engine::stop_with_descendants(&mut child);
+                        // If Python had already written an `unsure` verdict before exit
+                        // (for instance while finalizing a rename or commit), preserve it.
+                        let stdout_bytes = stdout_pipe.finish_failed();
+                        let stdout_text = String::from_utf8_lossy(&stdout_bytes);
+                        if let Some(ScriptError::Unsure(msg)) =
+                            parse_script_error_line(&stdout_text, secrets)
+                        {
+                            return Err(ScriptError::Unsure(msg));
+                        }
+                        return Err(ScriptError::Database(DatabaseError::new(
+                            DatabaseErrorCode::TimeLimit,
+                            "the request ran past its time limit",
+                        )));
+                    }
+                    let sleep_for = end
+                        .saturating_duration_since(Instant::now())
+                        .min(Duration::from_millis(20));
+                    std::thread::sleep(sleep_for);
+                } else {
+                    std::thread::sleep(Duration::from_millis(20));
                 }
-                let sleep_for = deadline
-                    .saturating_duration_since(Instant::now())
-                    .min(Duration::from_millis(20));
-                std::thread::sleep(sleep_for);
             }
             Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(failed(&e.to_string(), secrets));
+                crate::engine::stop_with_descendants(&mut child);
+                return Err(ScriptError::Database(failed(&e.to_string(), secrets)));
             }
         }
     };
@@ -337,7 +369,7 @@ pub(crate) fn run_script(
     let stderr_text = String::from_utf8_lossy(&stderr_bytes);
 
     if cancel.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
-        return Err(cancelled_error());
+        return Err(ScriptError::Database(cancelled_error()));
     }
 
     // Parse the last non-empty JSON line on stdout (uv itself writes status to stderr).
@@ -352,13 +384,8 @@ pub(crate) fn run_script(
         if let Some(ok) = parsed.get("ok") {
             return Ok(ok.clone());
         }
-        if let Some(code_str) = parsed.get("error").and_then(Value::as_str) {
-            let message = parsed
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("MongoDB request failed");
-            let scrubbed = crate::engine::scrub_secrets(message, secrets);
-            return Err(DatabaseError::new(parse_error_code(code_str), scrubbed));
+        if let Some(err) = decode_error_json(&parsed, secrets) {
+            return Err(err);
         }
     }
 
@@ -370,7 +397,37 @@ pub(crate) fn run_script(
         format!("MongoDB helper exited with status {status}")
     };
     let scrubbed = crate::engine::scrub_secrets(&detail, secrets);
-    Err(DatabaseError::new(DatabaseErrorCode::Failed, scrubbed))
+    Err(ScriptError::Database(DatabaseError::new(
+        DatabaseErrorCode::Failed,
+        scrubbed,
+    )))
+}
+
+fn parse_script_error_line(stdout_text: &str, secrets: &[String]) -> Option<ScriptError> {
+    let line = stdout_text
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty())?;
+    let parsed = serde_json::from_str::<Value>(line).ok()?;
+    decode_error_json(&parsed, secrets)
+}
+
+fn decode_error_json(parsed: &Value, secrets: &[String]) -> Option<ScriptError> {
+    let code_str = parsed.get("error").and_then(Value::as_str)?;
+    let message = parsed
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or("MongoDB request failed");
+    let scrubbed = crate::engine::scrub_secrets(message, secrets);
+    if code_str == "unsure" {
+        Some(ScriptError::Unsure(scrubbed))
+    } else {
+        Some(ScriptError::Database(DatabaseError::new(
+            parse_error_code(code_str),
+            scrubbed,
+        )))
+    }
 }
 
 fn parse_error_code(code: &str) -> DatabaseErrorCode {
@@ -435,7 +492,6 @@ pub(crate) struct MongoDb {
     conn_payload: Value,
     secrets: Vec<String>,
     cancel: RefCell<Option<Arc<AtomicBool>>>,
-    active_pid: Arc<Mutex<Option<u32>>>,
 }
 
 impl MongoDb {
@@ -463,7 +519,6 @@ impl MongoDb {
             conn_payload,
             secrets,
             cancel: RefCell::new(None),
-            active_pid: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -471,12 +526,16 @@ impl MongoDb {
         &self.alias
     }
 
-    pub(super) fn set_cancel(&self, flag: Option<Arc<AtomicBool>>) {
-        *self.cancel.borrow_mut() = flag;
+    pub(super) fn connection(&self) -> &Connection {
+        &self.connection
     }
 
-    pub(super) fn cancel_pid(&self) -> Arc<Mutex<Option<u32>>> {
-        Arc::clone(&self.active_pid)
+    pub(super) fn cancel_flag(&self) -> Option<Arc<AtomicBool>> {
+        self.cancel.borrow().clone()
+    }
+
+    pub(super) fn set_cancel(&self, flag: Option<Arc<AtomicBool>>) {
+        *self.cancel.borrow_mut() = flag;
     }
 
     fn call(&self, mut req: Value, seconds: u64) -> Result<Value, DatabaseError> {
@@ -489,31 +548,25 @@ impl MongoDb {
         // Give uv a small startup buffer beyond MongoDB's own timeout so MongoDB's
         // server-side timeout maps cleanly while still bounding total wall time.
         let wall = Duration::from_secs(seconds.max(1)).saturating_add(Duration::from_secs(5));
-        run_script(
-            &req,
-            &self.secrets,
-            wall,
-            cancel.as_ref(),
-            Some(&self.active_pid),
-            None,
-        )
+        run_script(&req, &self.secrets, Some(wall), cancel.as_ref(), None)
     }
 
     fn parse_query_spec(&self, sql: &str) -> Result<(String, Value), DatabaseError> {
-        let parsed: Value = serde_json::from_str(sql).map_err(|_| {
-            DatabaseError::new(DatabaseErrorCode::Refused, mongodb_sql_refusal(&self.alias))
-        })?;
-        let Some(obj) = parsed.as_object() else {
-            return Err(DatabaseError::new(
+        let query_refusal = || {
+            DatabaseError::new(
                 DatabaseErrorCode::Refused,
-                mongodb_sql_refusal(&self.alias),
-            ));
+                format!(
+                    "{}, or pass JSON {{\"collection\": \"<name>\", \"pipeline\": [...]}}",
+                    mongodb_sql_refusal(&self.alias)
+                ),
+            )
+        };
+        let parsed: Value = serde_json::from_str(sql).map_err(|_| query_refusal())?;
+        let Some(obj) = parsed.as_object() else {
+            return Err(query_refusal());
         };
         let Some(collection) = obj.get("collection").and_then(Value::as_str) else {
-            return Err(DatabaseError::new(
-                DatabaseErrorCode::Refused,
-                mongodb_sql_refusal(&self.alias),
-            ));
+            return Err(query_refusal());
         };
         if collection.trim().is_empty() {
             return Err(DatabaseError::new(
@@ -711,5 +764,51 @@ impl Remote for MongoDb {
     fn estimate(&self, sql: &str) -> Result<Option<u64>, DatabaseError> {
         let _ = self.parse_query_spec(sql)?;
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn run_script_stops_descendant_processes_on_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("child.pid");
+        let fake_uv = dir.path().join("fake_uv.sh");
+        std::fs::write(
+            &fake_uv,
+            format!(
+                "#!/bin/sh\nsleep 30 &\necho $! > {}\nwait\n",
+                pid_file.display()
+            ),
+        )
+        .unwrap();
+        let err = run_script_with_program(
+            "/bin/sh",
+            &[fake_uv.to_string_lossy().into_owned()],
+            &json!({"action": "list"}),
+            &[],
+            Some(Duration::from_millis(300)),
+            None,
+            None,
+        )
+        .expect_err("should time out");
+        assert!(
+            matches!(err, ScriptError::Database(ref e) if e.code == DatabaseErrorCode::TimeLimit),
+            "expected TimeLimit"
+        );
+        let child_pid: i32 = std::fs::read_to_string(&pid_file)
+            .expect("child pid recorded")
+            .trim()
+            .parse()
+            .expect("valid pid");
+        // Signal 0 checks whether the descendant process still exists.
+        let alive = unsafe { libc::kill(child_pid as libc::pid_t, 0) } == 0;
+        assert!(
+            !alive,
+            "descendant process {child_pid} must be stopped before run_script returns"
+        );
     }
 }
