@@ -279,7 +279,12 @@ pub(super) fn compute_staleness(inputs: &mut StalenessInputs<'_>) -> Result<Stal
                                 if is_through {
                                     other_sa.through_creates.contains(asset)
                                 } else {
-                                    other_sa.creates.contains(asset)
+                                    let kind = sa
+                                        .declared_kind
+                                        .get(asset)
+                                        .copied()
+                                        .unwrap_or(AssetKind::Table);
+                                    other_sa.creates_matching(asset, kind)
                                 }
                             });
                         if other_creates

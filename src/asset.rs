@@ -1438,20 +1438,55 @@ fn check_written_path_against_inputs(
     Ok(())
 }
 
-/// Canonical comparison key for an asset: filesystem assets (`File`, `Directory`, `Pattern`)
-/// use [`crate::manifest::normalize_declared_path`] (lowercased) so `./build/out.csv` and
-/// `build/out.csv` compare equal, while tables and remotes keep their lowercased names.
-pub(crate) fn canonical_asset_key(name: &str, kind: AssetKind) -> String {
-    match kind {
-        AssetKind::File | AssetKind::Directory | AssetKind::Pattern => {
-            crate::manifest::normalize_declared_path(name).to_lowercase()
-        }
-        AssetKind::Table | AssetKind::Remote => name.to_lowercase(),
+fn normalize_fs_key(name: &str) -> String {
+    crate::manifest::normalize_declared_path(name).to_lowercase()
+}
+
+/// Whether `(a, a_kind)` and `(b, b_kind)` name the same asset.
+///
+/// Two filesystem assets (`File`, `Directory`, `Pattern`) compare by normalised
+/// lowercased path so `./build/out.csv` matches `build/out.csv` and `./sales` matches
+/// `sales/`. Two non-filesystem assets (`Table`, `Remote`) compare by lowercased name.
+/// A `Table` and a `File` match only when their raw lowercased names are identical, so a
+/// `command:` step's bare `produces: [orders]` (classified as `File`) matches SQL table
+/// `orders`, while an explicitly path-shaped `./orders` or a `Directory` like `./sales`
+/// stays distinct from table `orders` / `sales`.
+pub(crate) fn assets_match(a: &str, a_kind: AssetKind, b: &str, b_kind: AssetKind) -> bool {
+    let is_fs = |k: AssetKind| {
+        matches!(
+            k,
+            AssetKind::File | AssetKind::Directory | AssetKind::Pattern
+        )
+    };
+    if is_fs(a_kind) && is_fs(b_kind) {
+        normalize_fs_key(a) == normalize_fs_key(b)
+    } else if a_kind == b_kind
+        || matches!(
+            (a_kind, b_kind),
+            (AssetKind::Table, AssetKind::File) | (AssetKind::File, AssetKind::Table)
+        )
+    {
+        a.to_lowercase() == b.to_lowercase()
+    } else {
+        false
     }
 }
 
 impl StepAssets {
-    /// Whether this step produces `read_asset` directly, or produces a `Directory` asset
+    /// Whether this step creates an asset matching `(asset, kind)` by [`assets_match`].
+    pub(crate) fn creates_matching(&self, asset: &str, kind: AssetKind) -> bool {
+        self.creates.iter().any(|made| {
+            let made_kind = self
+                .declared_kind
+                .get(made)
+                .copied()
+                .unwrap_or(AssetKind::Table);
+            assets_match(made, made_kind, asset, kind)
+        })
+    }
+
+    /// Whether this step produces `read_asset` directly (normalising filesystem paths so
+    /// `./build/out.csv` and `build/out.csv` match), or produces a `Directory` asset
     /// containing `read_asset`.
     pub(crate) fn produces_or_contains(&self, read_asset: &str, read_kind: AssetKind) -> bool {
         self.set_or_contains(&self.produces, read_asset, read_kind)
@@ -1465,32 +1500,16 @@ impl StepAssets {
         if self.set_or_contains(&self.creates, read_asset, read_kind) {
             return true;
         }
-        if matches!(
-            read_kind,
-            AssetKind::File | AssetKind::Directory | AssetKind::Pattern
-        ) {
-            let read_norm = canonical_asset_key(read_asset, read_kind);
+        if read_kind == AssetKind::File {
+            let read_norm = normalize_fs_key(read_asset);
             let read_parts: Vec<&str> = read_norm.split('/').collect();
             return self.creates.iter().any(|made| {
-                let made_kind = self
-                    .declared_kind
-                    .get(made)
-                    .copied()
-                    .unwrap_or(AssetKind::Table);
-                if !matches!(
-                    made_kind,
-                    AssetKind::File | AssetKind::Directory | AssetKind::Pattern
-                ) {
+                if self.declared_kind.get(made).copied() != Some(AssetKind::Pattern) {
                     return false;
                 }
-                let made_norm = canonical_asset_key(made, made_kind);
-                made_norm == read_norm
-                    || (made_kind == AssetKind::Directory
-                        && asset_under_directory(&read_norm, &made_norm))
-                    || (read_kind == AssetKind::File && made_kind == AssetKind::Pattern && {
-                        let pat_parts: Vec<&str> = made_norm.split('/').collect();
-                        crate::runner::pattern_matches(&pat_parts, &read_parts)
-                    })
+                let made_norm = normalize_fs_key(made);
+                let pat_parts: Vec<&str> = made_norm.split('/').collect();
+                crate::runner::pattern_matches(&pat_parts, &read_parts)
             });
         }
         false
@@ -1582,9 +1601,23 @@ impl StepAssets {
         ) {
             return false;
         }
+        let read_norm = normalize_fs_key(read_asset);
         set.iter().any(|made| {
-            self.declared_kind.get(made) == Some(&AssetKind::Directory)
-                && asset_under_directory(read_asset, made)
+            let made_kind = self
+                .declared_kind
+                .get(made)
+                .copied()
+                .unwrap_or(AssetKind::Table);
+            if !matches!(
+                made_kind,
+                AssetKind::File | AssetKind::Directory | AssetKind::Pattern
+            ) {
+                return false;
+            }
+            let made_norm = normalize_fs_key(made);
+            made_norm == read_norm
+                || (made_kind == AssetKind::Directory
+                    && asset_under_directory(&read_norm, &made_norm))
         })
     }
 
@@ -3887,24 +3920,81 @@ steps:
     }
 
     #[test]
-    fn canonical_asset_key_and_creates_or_contains_normalise_filesystem_paths() {
-        assert_eq!(
-            canonical_asset_key("./build/Out.csv", AssetKind::File),
-            "build/out.csv"
-        );
-        assert_eq!(
-            canonical_asset_key("./build/dir/", AssetKind::Directory),
-            "build/dir"
-        );
-        assert_eq!(
-            canonical_asset_key("./build/*.csv", AssetKind::Pattern),
-            "build/*.csv"
-        );
-        assert_eq!(canonical_asset_key("Sales", AssetKind::Table), "sales");
-        assert_eq!(
-            canonical_asset_key("https://Example.com/a", AssetKind::Remote),
-            "https://example.com/a"
-        );
+    fn assets_match_and_step_assets_normalise_paths_without_colliding_tables() {
+        assert!(assets_match(
+            "./build/Out.csv",
+            AssetKind::File,
+            "build/out.csv",
+            AssetKind::File
+        ));
+        assert!(assets_match(
+            "./out.csv",
+            AssetKind::File,
+            "out.csv",
+            AssetKind::File
+        ));
+        assert!(assets_match(
+            "./sales",
+            AssetKind::Directory,
+            "sales/",
+            AssetKind::Directory
+        ));
+        assert!(assets_match(
+            "Sales",
+            AssetKind::Table,
+            "sales",
+            AssetKind::Table
+        ));
+        assert!(assets_match(
+            "https://Example.com/a",
+            AssetKind::Remote,
+            "https://example.com/a",
+            AssetKind::Remote
+        ));
+        // Bare `command:` `produces: [orders]` (File) matches SQL table `orders`, while
+        // explicitly path-shaped `./orders` or directory `./sales` / `sales` stays distinct.
+        assert!(assets_match(
+            "orders",
+            AssetKind::File,
+            "orders",
+            AssetKind::Table
+        ));
+        assert!(assets_match(
+            "orders",
+            AssetKind::Table,
+            "orders",
+            AssetKind::File
+        ));
+        assert!(!assets_match(
+            "./orders",
+            AssetKind::File,
+            "orders",
+            AssetKind::Table
+        ));
+        assert!(!assets_match(
+            "./sales",
+            AssetKind::Directory,
+            "sales",
+            AssetKind::Table
+        ));
+        assert!(!assets_match(
+            "sales",
+            AssetKind::Directory,
+            "sales",
+            AssetKind::Table
+        ));
+        assert!(!assets_match(
+            "orders",
+            AssetKind::Table,
+            "orders",
+            AssetKind::Remote
+        ));
+        assert!(!assets_match(
+            "https://example.com/a",
+            AssetKind::Remote,
+            "https://example.com/a",
+            AssetKind::File
+        ));
 
         let mut sa = StepAssets::default();
         sa.record_created("./build/out.csv", AssetKind::File);
@@ -3912,10 +4002,19 @@ steps:
         sa.record_created("./build/raw/*.csv", AssetKind::Pattern);
         sa.record_created("tbl", AssetKind::Table);
 
+        assert!(sa.creates_matching("build/out.csv", AssetKind::File));
+        assert!(sa.creates_matching("build/dir", AssetKind::Directory));
+        assert!(sa.creates_matching("tbl", AssetKind::Table));
+        assert!(sa.creates_matching("tbl", AssetKind::File));
+        assert!(!sa.creates_matching("./tbl", AssetKind::File));
+        assert!(!sa.creates_matching("tbl", AssetKind::Directory));
+
+        assert!(sa.produces_or_contains("build/out.csv", AssetKind::File));
         assert!(sa.creates_or_contains("build/out.csv", AssetKind::File));
         assert!(sa.creates_or_contains("build/dir/sub.csv", AssetKind::File));
         assert!(sa.creates_or_contains("build/raw/a.csv", AssetKind::File));
         assert!(!sa.creates_or_contains("./tbl", AssetKind::File));
         assert!(!sa.creates_or_contains("build/other.csv", AssetKind::File));
+        assert!(!sa.creates_or_contains("missing_tbl", AssetKind::Table));
     }
 }

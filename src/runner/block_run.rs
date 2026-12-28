@@ -174,10 +174,15 @@ pub(super) fn is_upstream_skipped(
         .chain(&assets.destroys)
         .chain(&assets.tracks_creates)
     {
-        if assets.creates.contains(target) {
+        let target_kind = assets
+            .declared_kind
+            .get(target)
+            .copied()
+            .unwrap_or(AssetKind::Table);
+        if assets.creates_matching(target, target_kind) {
             continue;
         }
-        if all_makers_skipped(&|sa| sa.creates.contains(target)) {
+        if all_makers_skipped(&|sa| sa.creates_matching(target, target_kind)) {
             return Ok(true);
         }
     }
@@ -693,45 +698,59 @@ pub(super) fn run_block(
     // share. Only created assets (`creates`, which includes tables created, `COPY ... TO`
     // files, and declared/operator outputs) count as makers; in-place mutations (`changes`)
     // are not makers.
-    let mut block_assets: BTreeMap<String, String> = BTreeMap::new();
+    let mut block_assets: Vec<(String, AssetKind, String)> = Vec::new();
+    let mut block_through: BTreeSet<String> = BTreeSet::new();
     let record_step_assets = |sa: &crate::asset::StepAssets,
-                              target: &mut BTreeMap<String, String>| {
+                              assets: &mut Vec<(String, AssetKind, String)>,
+                              through: &mut BTreeSet<String>| {
         for created in &sa.creates {
             let kind = sa
                 .declared_kind
                 .get(created)
                 .copied()
                 .unwrap_or(AssetKind::Table);
-            target
-                .entry(crate::asset::canonical_asset_key(created, kind))
-                .or_insert_with(|| sa.as_written(created).to_string());
+            assets.push((created.clone(), kind, sa.as_written(created).to_string()));
         }
         for table in &sa.through_creates {
-            target.entry(table.clone()).or_insert_with(|| table.clone());
+            through.insert(table.clone());
         }
     };
     for inner in block.steps.as_deref().unwrap_or_default() {
         if let Some(sa) = run.asset_graph.steps.get(&inner.name) {
-            record_step_assets(sa, &mut block_assets);
+            record_step_assets(sa, &mut block_assets, &mut block_through);
         }
     }
     let placed = check::placed_block_assets_from_env()?;
     if placed.drive_skips
         && let Some(placed_sa) = placed.blocks.get(&block.name)
     {
-        record_step_assets(placed_sa, &mut block_assets);
+        record_step_assets(placed_sa, &mut block_assets, &mut block_through);
     }
-    for (earlier_block, earlier_assets) in &progress.yes_blocks {
-        if let Some((_, shared)) = block_assets
+    for earlier in &progress.yes_blocks {
+        let shared = block_assets
             .iter()
-            .find(|(key, _)| earlier_assets.contains(*key))
-        {
+            .find_map(|(created, kind, written)| {
+                earlier
+                    .assets
+                    .iter()
+                    .any(|(other, other_kind)| {
+                        crate::asset::assets_match(created, *kind, other, *other_kind)
+                    })
+                    .then_some(written.as_str())
+            })
+            .or_else(|| {
+                block_through
+                    .iter()
+                    .find(|table| earlier.through_creates.contains(*table))
+                    .map(String::as_str)
+            });
+        if let Some(shared) = shared {
             let err = Error::BlockFailed {
                 step: block.name.clone(),
                 reason: format!(
-                    "blocks '{earlier_block}' and '{}' both said yes, and both make '{shared}': \
+                    "blocks '{}' and '{}' both said yes, and both make '{shared}': \
                      make their conditions opposites",
-                    block.name
+                    earlier.name, block.name
                 ),
             };
             let elapsed = block_start.elapsed();
@@ -767,8 +786,15 @@ pub(super) fn run_block(
             return Err(err);
         }
     }
-    let asset_keys: BTreeSet<String> = block_assets.into_keys().collect();
-    progress.yes_blocks.push((block.name.clone(), asset_keys));
+    let recorded_assets: Vec<(String, AssetKind)> = block_assets
+        .into_iter()
+        .map(|(created, kind, _)| (created, kind))
+        .collect();
+    progress.yes_blocks.push(super::step_run::YesBlock {
+        name: block.name.clone(),
+        assets: recorded_assets,
+        through_creates: block_through,
+    });
 
     for inner in block.steps.as_deref().unwrap_or_default() {
         if let Err(err) = run.run(inner, progress) {
@@ -846,4 +872,94 @@ pub(super) fn run_block(
         },
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn skipped_outcome() -> StepOutcome {
+        StepOutcome {
+            state: "skipped".to_string(),
+            attempts: 0,
+            skip_reason: Some(SkipReason::ConditionNo),
+            error: None,
+            start_sec: None,
+            duration_sec: None,
+            report: None,
+            check: None,
+            measure: None,
+            packs: Vec::new(),
+            child_run: None,
+            block_info: None,
+        }
+    }
+
+    #[test]
+    fn is_upstream_skipped_matches_changed_targets_across_path_spellings() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        std::fs::create_dir_all(p.join("models")).unwrap();
+        std::fs::write(
+            p.join("models/insert_side.sql"),
+            "INSERT INTO side.t VALUES (1);\n",
+        )
+        .unwrap();
+        std::fs::write(
+            p.join("models/insert_sales.sql"),
+            "INSERT INTO sales VALUES ('west');\n",
+        )
+        .unwrap();
+
+        // Block creates `build/side.db`, connection is `./build/side.db`: later INSERT skips.
+        let manifest = Manifest::from_yaml_str(
+            "name: side_skip\nengine: duckdb\nconnections:\n  side:\n    type: duckdb\n    path: ./build/side.db\nsteps:\n  - name: b\n    only_if: \"SELECT false\"\n    steps:\n      - name: make_side\n        command: true\n        produces: [build/side.db]\n  - name: insert_side\n    sql: models/insert_side.sql\n",
+        )
+        .unwrap();
+        let graph = AssetGraph::build(&manifest, p);
+        let mut outcomes = HashMap::new();
+        outcomes.insert("make_side".to_string(), skipped_outcome());
+        let insert_step = manifest
+            .leaves()
+            .into_iter()
+            .find(|s| s.name == "insert_side")
+            .unwrap();
+        assert!(is_upstream_skipped(insert_step, &manifest, p, &graph, &outcomes).unwrap());
+
+        // When the later step creates `build/side.db` itself while changing `./build/side.db`
+        // (in an opposite conditional block), it is not skipped.
+        let self_make = Manifest::from_yaml_str(
+            "name: self_make\nengine: duckdb\nconnections:\n  side:\n    type: duckdb\n    path: ./build/side.db\nsteps:\n  - name: b\n    only_if: \"SELECT false\"\n    steps:\n      - name: make_side\n        command: true\n        produces: [build/side.db]\n  - name: b2\n    only_if: \"SELECT true\"\n    steps:\n      - name: insert_side\n        sql: models/insert_side.sql\n        produces: [build/side.db]\n",
+        )
+        .unwrap();
+        let self_graph = AssetGraph::build(&self_make, p);
+        let self_step = self_make
+            .leaves()
+            .into_iter()
+            .find(|s| s.name == "insert_side")
+            .unwrap();
+        assert!(!is_upstream_skipped(self_step, &self_make, p, &self_graph, &outcomes).unwrap());
+
+        // Skipped directory `./sales` does not skip a step changing table `sales`.
+        let dir_vs_table = Manifest::from_yaml_str(
+            "name: dir_vs_table\nengine: duckdb\nsteps:\n  - name: b\n    only_if: \"SELECT false\"\n    steps:\n      - name: export_sales\n        op: archive_extract\n        with:\n          archive: build/in.zip\n          pattern: '\\.csv$'\n          dest: ./sales\n  - name: insert_sales\n    sql: models/insert_sales.sql\n",
+        )
+        .unwrap();
+        let dvt_graph = AssetGraph::build(&dir_vs_table, p);
+        assert_eq!(
+            dvt_graph.steps["export_sales"].declared_kind.get("./sales"),
+            Some(&AssetKind::Directory)
+        );
+        let mut dvt_outcomes = HashMap::new();
+        dvt_outcomes.insert("export_sales".to_string(), skipped_outcome());
+        let insert_sales = dir_vs_table
+            .leaves()
+            .into_iter()
+            .find(|s| s.name == "insert_sales")
+            .unwrap();
+        assert!(
+            !is_upstream_skipped(insert_sales, &dir_vs_table, p, &dvt_graph, &dvt_outcomes)
+                .unwrap()
+        );
+    }
 }

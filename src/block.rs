@@ -1069,16 +1069,14 @@ pub(crate) fn refuse_conditional_outer_asset_writes(
 ) -> Result<()> {
     use std::collections::{BTreeMap, BTreeSet};
 
-    let asset_key = |sa: &crate::asset::StepAssets, asset: &str| {
-        let kind = sa
-            .declared_kind
+    let asset_kind = |sa: &crate::asset::StepAssets, asset: &str| {
+        sa.declared_kind
             .get(asset)
             .copied()
-            .unwrap_or(crate::asset_kind::AssetKind::Table);
-        crate::asset::canonical_asset_key(asset, kind)
+            .unwrap_or(crate::asset_kind::AssetKind::Table)
     };
 
-    let mut creators: BTreeMap<String, Vec<(&str, Option<&str>)>> = BTreeMap::new();
+    let mut creators: Vec<(&str, crate::asset_kind::AssetKind, &str, Option<&str>)> = Vec::new();
     let mut through_creators: BTreeMap<String, Vec<(&str, Option<&str>)>> = BTreeMap::new();
     for leaf in manifest.leaves() {
         let Some(sa) = graph.steps.get(&leaf.name) else {
@@ -1089,10 +1087,12 @@ pub(crate) fn refuse_conditional_outer_asset_writes(
             .filter(|b| b.only_if.is_some())
             .map(|b| b.name.as_str());
         for asset in &sa.creates {
-            creators
-                .entry(asset_key(sa, asset))
-                .or_default()
-                .push((leaf.name.as_str(), cond_block));
+            creators.push((
+                asset.as_str(),
+                asset_kind(sa, asset),
+                leaf.name.as_str(),
+                cond_block,
+            ));
         }
         for table in &sa.through_creates {
             through_creators
@@ -1106,19 +1106,19 @@ pub(crate) fn refuse_conditional_outer_asset_writes(
         if block.only_if.is_none() {
             continue;
         }
-        let mut created_in_block: BTreeSet<String> = BTreeSet::new();
+        let mut created_in_block: Vec<(&str, crate::asset_kind::AssetKind)> = Vec::new();
         let mut through_created_in_block: BTreeSet<String> = BTreeSet::new();
         for inner in block.steps.as_deref().unwrap_or_default() {
             let Some(sa) = graph.steps.get(&inner.name) else {
                 continue;
             };
             for asset in &sa.creates {
-                let key = asset_key(sa, asset);
-                if let Some((outer_step, _)) = creators
-                    .get(&key)
-                    .into_iter()
-                    .flatten()
-                    .find(|(_, owner_block)| owner_block.is_none())
+                let kind = asset_kind(sa, asset);
+                if let Some((_, _, outer_step, _)) =
+                    creators.iter().find(|(other, other_kind, _, owner_block)| {
+                        owner_block.is_none()
+                            && crate::asset::assets_match(asset, kind, other, *other_kind)
+                    })
                 {
                     let written = sa.as_written(asset);
                     return Err(Error::ManifestValidation(format!(
@@ -1128,7 +1128,7 @@ pub(crate) fn refuse_conditional_outer_asset_writes(
                         block.name, inner.name
                     )));
                 }
-                created_in_block.insert(key);
+                created_in_block.push((asset.as_str(), kind));
             }
             for table in &sa.through_creates {
                 if let Some((outer_step, _)) = through_creators
@@ -1147,15 +1147,17 @@ pub(crate) fn refuse_conditional_outer_asset_writes(
                 through_created_in_block.insert(table.clone());
             }
             for asset in sa.changes.iter().chain(&sa.destroys) {
-                let key = asset_key(sa, asset);
-                if created_in_block.contains(&key) {
+                let kind = asset_kind(sa, asset);
+                if created_in_block.iter().any(|(created, created_kind)| {
+                    crate::asset::assets_match(asset, kind, created, *created_kind)
+                }) {
                     continue;
                 }
-                if let Some((outer_step, _)) = creators
-                    .get(&key)
-                    .into_iter()
-                    .flatten()
-                    .find(|(_, owner_block)| *owner_block != Some(block.name.as_str()))
+                if let Some((_, _, outer_step, _)) =
+                    creators.iter().find(|(other, other_kind, _, owner_block)| {
+                        *owner_block != Some(block.name.as_str())
+                            && crate::asset::assets_match(asset, kind, other, *other_kind)
+                    })
                 {
                     let written = sa.as_written(asset);
                     return Err(Error::ManifestValidation(format!(
@@ -2070,5 +2072,91 @@ mod tests {
             .map(|(name, digest)| (name.to_string(), digest.to_string()))
             .collect();
         assert_eq!(now, before, "the fixtures now serialise as:\n{listing}");
+    }
+
+    #[test]
+    fn refuse_conditional_outer_asset_writes_keeps_tables_apart_from_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        std::fs::create_dir_all(p.join("models")).unwrap();
+
+        // Outer table `sales` + conditional directory `./sales`: distinct assets.
+        std::fs::write(
+            p.join("models/make_sales.sql"),
+            "CREATE OR REPLACE TABLE sales AS SELECT 'east' AS region, 1 AS amt;\n",
+        )
+        .unwrap();
+        let ok_manifest = Manifest::from_yaml_str(
+            "name: table_and_dir\nengine: duckdb\nsteps:\n  - name: make_sales\n    sql: models/make_sales.sql\n  - name: export_block\n    only_if: \"SELECT true\"\n    steps:\n      - name: export_sales\n        op: archive_extract\n        with:\n          archive: build/in.zip\n          pattern: '\\.csv$'\n          dest: ./sales\n",
+        )
+        .unwrap();
+        let ok_graph = crate::asset::AssetGraph::build(&ok_manifest, p);
+        assert_eq!(
+            ok_graph.steps["export_sales"].declared_kind.get("./sales"),
+            Some(&crate::asset_kind::AssetKind::Directory)
+        );
+        refuse_conditional_outer_asset_writes(&ok_manifest, &ok_graph).unwrap();
+
+        // Two spellings of the same file (`build/out.csv` vs `./build/out.csv`): refused.
+        std::fs::write(
+            p.join("models/outer_file.sql"),
+            "COPY (SELECT 1) TO 'build/out.csv';\n",
+        )
+        .unwrap();
+        std::fs::write(
+            p.join("models/inner_file.sql"),
+            "COPY (SELECT 2) TO './build/out.csv';\n",
+        )
+        .unwrap();
+        let file_clash = Manifest::from_yaml_str(
+            "name: file_clash\nengine: duckdb\nsteps:\n  - name: outer_file\n    sql: models/outer_file.sql\n  - name: b\n    only_if: \"SELECT true\"\n    steps:\n      - name: inner_file\n        sql: models/inner_file.sql\n",
+        )
+        .unwrap();
+        let file_clash_graph = crate::asset::AssetGraph::build(&file_clash, p);
+        let err = refuse_conditional_outer_asset_writes(&file_clash, &file_clash_graph)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("outer_file"), "{err}");
+
+        // Outer bare `command:` `produces: [orders]` + conditional `CREATE TABLE orders`: refused.
+        std::fs::write(
+            p.join("models/make_orders.sql"),
+            "CREATE OR REPLACE TABLE orders AS SELECT 1 AS id;\n",
+        )
+        .unwrap();
+        let bare_clash = Manifest::from_yaml_str(
+            "name: bare_clash\nengine: duckdb\nsteps:\n  - name: seed\n    command: true\n    produces: [orders]\n  - name: b\n    only_if: \"SELECT true\"\n    steps:\n      - name: make_orders\n        sql: models/make_orders.sql\n",
+        )
+        .unwrap();
+        let bare_clash_graph = crate::asset::AssetGraph::build(&bare_clash, p);
+        let err = refuse_conditional_outer_asset_writes(&bare_clash, &bare_clash_graph)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("seed"), "{err}");
+
+        // Outer file `build/side.db` + conditional step changing `./build/side.db`: refused,
+        // while creating `./build/side.db` inside the block and changing `build/side.db` in a
+        // later step of the same block is allowed.
+        std::fs::write(
+            p.join("models/insert_side.sql"),
+            "INSERT INTO side.t VALUES (1);\n",
+        )
+        .unwrap();
+        let outer_change = Manifest::from_yaml_str(
+            "name: outer_change\nengine: duckdb\nconnections:\n  side:\n    type: duckdb\n    path: ./build/side.db\nsteps:\n  - name: make_side\n    command: true\n    produces: [build/side.db]\n  - name: b\n    only_if: \"SELECT true\"\n    steps:\n      - name: insert_side\n        sql: models/insert_side.sql\n",
+        )
+        .unwrap();
+        let outer_change_graph = crate::asset::AssetGraph::build(&outer_change, p);
+        let err = refuse_conditional_outer_asset_writes(&outer_change, &outer_change_graph)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("make_side"), "{err}");
+
+        let same_block_change = Manifest::from_yaml_str(
+            "name: same_block_change\nengine: duckdb\nconnections:\n  side:\n    type: duckdb\n    path: build/side.db\nsteps:\n  - name: b\n    only_if: \"SELECT true\"\n    steps:\n      - name: make_side\n        command: true\n        produces: [./build/side.db]\n      - name: insert_side\n        sql: models/insert_side.sql\n",
+        )
+        .unwrap();
+        let same_block_graph = crate::asset::AssetGraph::build(&same_block_change, p);
+        refuse_conditional_outer_asset_writes(&same_block_change, &same_block_graph).unwrap();
     }
 }

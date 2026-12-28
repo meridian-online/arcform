@@ -1755,34 +1755,74 @@ fn build_assets(
     conn: Option<&duckdb::Connection>,
 ) -> Vec<AssetEntry> {
     // Walk steps in declared order so producer selection is deterministic.
-    let mut producers_by_asset: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut creators_by_asset: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut consumers: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut universe: BTreeSet<String> = BTreeSet::new();
+    // Normalise filesystem paths (`./build/out.csv` and `build/out.csv` share one entry)
+    // while keeping path-shaped filesystem assets (`./sales`) distinct from tables of the
+    // same name (`sales`), and keeping bare `produces: [orders]` tokens joined with table
+    // `orders`.
+    type AssetKey = (String, bool);
+    let table_names: BTreeSet<&str> = manifest
+        .in_run_order()
+        .into_iter()
+        .filter_map(|step| graph.steps.get(&step.name))
+        .flat_map(|sa| {
+            sa.declared_kind
+                .iter()
+                .filter(|(_, k)| **k == AssetKind::Table)
+                .map(|(name, _)| name.as_str())
+        })
+        .collect();
+    let mut producers_by_asset: BTreeMap<AssetKey, Vec<String>> = BTreeMap::new();
+    let mut creators_by_asset: BTreeMap<AssetKey, Vec<String>> = BTreeMap::new();
+    let mut consumers: BTreeMap<AssetKey, Vec<String>> = BTreeMap::new();
+    let mut universe: BTreeSet<AssetKey> = BTreeSet::new();
+    let mut raw_for_step: BTreeMap<(&str, AssetKey), (String, AssetKind)> = BTreeMap::new();
 
     for step in manifest.in_run_order() {
         let Some(sa) = graph.steps.get(&step.name) else {
             continue;
         };
+        let key_and_kind = |raw: &str| {
+            let kind = sa
+                .declared_kind
+                .get(raw)
+                .copied()
+                .unwrap_or_else(|| default_kind_for_declared_name(raw));
+            let key = match kind {
+                AssetKind::File | AssetKind::Directory | AssetKind::Pattern => {
+                    let norm = crate::manifest::normalize_declared_path(raw).to_lowercase();
+                    let matches_table = kind == AssetKind::File
+                        && raw == norm
+                        && table_names.contains(norm.as_str());
+                    (norm, !matches_table)
+                }
+                AssetKind::Table | AssetKind::Remote => (raw.to_string(), false),
+            };
+            (key, kind)
+        };
         for produced in &sa.produces {
-            universe.insert(produced.clone());
+            let (key, kind) = key_and_kind(produced);
+            universe.insert(key.clone());
+            raw_for_step.insert((step.name.as_str(), key.clone()), (produced.clone(), kind));
             producers_by_asset
-                .entry(produced.clone())
+                .entry(key)
                 .or_default()
                 .push(step.name.clone());
         }
         for created in &sa.creates {
+            let (key, _) = key_and_kind(created);
             creators_by_asset
-                .entry(created.clone())
+                .entry(key)
                 .or_default()
                 .push(step.name.clone());
         }
         for read in &sa.reads {
-            universe.insert(read.clone());
-            consumers
-                .entry(read.clone())
-                .or_default()
-                .push(step.name.clone());
+            let (key, kind) = key_and_kind(read);
+            universe.insert(key.clone());
+            raw_for_step.insert((step.name.as_str(), key.clone()), (read.clone(), kind));
+            let list = consumers.entry(key).or_default();
+            if !list.contains(&step.name) {
+                list.push(step.name.clone());
+            }
         }
     }
 
@@ -1796,8 +1836,9 @@ fn build_assets(
 
     universe
         .iter()
-        .map(|name| {
-            let (produced_by, from_earlier_run) = match producers_by_asset.get(name) {
+        .map(|key| {
+            let name = &key.0;
+            let (produced_by, from_earlier_run) = match producers_by_asset.get(key) {
                 None => (None, None),
                 Some(producers) => {
                     if let Some(active) = producers
@@ -1812,12 +1853,12 @@ fn build_assets(
                         // that skipped steps only change (such as a hook-created table)
                         // was not skipped from creation.
                         let has_skipped_creator =
-                            creators_by_asset.get(name).is_some_and(|creators| {
+                            creators_by_asset.get(key).is_some_and(|creators| {
                                 !creators.is_empty()
                                     && creators.iter().all(|c| is_condition_skipped(outcomes, c))
                             });
                         if has_skipped_creator {
-                            let latest = creators_by_asset[name]
+                            let latest = creators_by_asset[key]
                                 .iter()
                                 .filter_map(|p| last_made_at(conn, p).map(|ts| (ts, p)))
                                 .max_by(|a, b| a.0.cmp(&b.0));
@@ -1831,7 +1872,7 @@ fn build_assets(
                     }
                 }
             };
-            let consumed_by = consumers.get(name).cloned().unwrap_or_default();
+            let consumed_by = consumers.get(key).cloned().unwrap_or_default();
             let expand_tilde = produced_by
                 .as_deref()
                 .map(|step_name| tilde_steps.contains(step_name))
@@ -1850,17 +1891,13 @@ fn build_assets(
             // load-time warning already reports separately).
             let asset_kind = produced_by
                 .as_deref()
-                .and_then(|step_name| graph.steps.get(step_name))
-                .and_then(|sa| sa.declared_kind.get(name))
-                .copied()
+                .and_then(|step_name| raw_for_step.get(&(step_name, key.clone())).map(|(_, k)| *k))
                 .or_else(|| {
-                    consumers.get(name).and_then(|readers| {
+                    consumers.get(key).and_then(|readers| {
                         readers.iter().find_map(|step_name| {
-                            graph
-                                .steps
-                                .get(step_name)
-                                .and_then(|sa| sa.declared_kind.get(name))
-                                .copied()
+                            raw_for_step
+                                .get(&(step_name.as_str(), key.clone()))
+                                .map(|(_, k)| *k)
                         })
                     })
                 })
@@ -1891,8 +1928,14 @@ fn build_assets(
             let written = produced_by
                 .iter()
                 .chain(&consumed_by)
-                .find_map(|step_name| graph.steps.get(step_name))
-                .map_or(name.as_str(), |sa| sa.as_written(name));
+                .find_map(|step_name| {
+                    let sa = graph.steps.get(step_name)?;
+                    let raw = raw_for_step
+                        .get(&(step_name.as_str(), key.clone()))
+                        .map_or(name.as_str(), |(r, _)| r.as_str());
+                    Some(sa.as_written(raw))
+                })
+                .unwrap_or(name.as_str());
             // Measure the asset net-new. Files and directories are measured on disk;
             // relational assets (table/source) are measured through the engine.
             let (path, bytes, row_count, content_hash) = match kind {
@@ -2603,6 +2646,106 @@ steps:
         // for a file because it happens to have no extension or because nothing
         // stats the filesystem to check.
         assert_eq!(by_name["build/out"].kind, "directory");
+    }
+
+    #[test]
+    fn build_assets_normalises_paths_and_separates_tables_from_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        std::fs::create_dir_all(p.join("models")).unwrap();
+        std::fs::write(
+            p.join("models/make_sales.sql"),
+            "CREATE OR REPLACE TABLE sales AS SELECT 'east' AS region, 1 AS amt;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            p.join("models/write_a.sql"),
+            "COPY (SELECT 1 AS n) TO './build/out.csv' (HEADER);\n",
+        )
+        .unwrap();
+        std::fs::write(
+            p.join("models/write_b.sql"),
+            "COPY (SELECT 2 AS n) TO 'build/out.csv' (HEADER);\n",
+        )
+        .unwrap();
+        std::fs::write(
+            p.join("models/read_out.sql"),
+            "CREATE OR REPLACE TABLE summary AS SELECT * FROM read_csv('build/out.csv');\n",
+        )
+        .unwrap();
+        std::fs::write(
+            p.join("models/read_orders.sql"),
+            "CREATE OR REPLACE TABLE order_count AS SELECT count(*) AS n FROM orders;\n",
+        )
+        .unwrap();
+
+        let manifest = Manifest::from_yaml_str(
+            "name: norm_assets\nengine: duckdb\nsteps:\n  - name: make_sales\n    sql: models/make_sales.sql\n  - name: export_sales\n    op: archive_extract\n    with:\n      archive: build/in.zip\n      pattern: '\\.csv$'\n      dest: sales\n  - name: a_block\n    only_if: \"SELECT true\"\n    steps:\n      - name: write_a\n        sql: models/write_a.sql\n  - name: b_block\n    only_if: \"SELECT false\"\n    steps:\n      - name: write_b\n        sql: models/write_b.sql\n  - name: read_out\n    sql: models/read_out.sql\n  - name: seed_orders\n    command: true\n    produces: [orders]\n  - name: read_orders\n    sql: models/read_orders.sql\n  - name: read_orders_file\n    command: true\n    depends_on: [./orders]\n  - name: dup_paths\n    command: true\n    produces: [./build/dup.csv, build/dup.csv]\n    depends_on: [./build/in.csv, build/in.csv]\n",
+        )
+        .unwrap();
+        let graph = AssetGraph::build(&manifest, p);
+        let mut outcomes = HashMap::new();
+        outcomes.insert(
+            "write_b".to_string(),
+            StepOutcome {
+                state: "skipped".to_string(),
+                attempts: 0,
+                skip_reason: Some(crate::state::SkipReason::ConditionNo),
+                error: None,
+                start_sec: None,
+                duration_sec: None,
+                report: None,
+                check: None,
+                measure: None,
+                packs: Vec::new(),
+                child_run: None,
+                block_info: None,
+            },
+        );
+        let assets = build_assets(&manifest, p, &graph, &outcomes, None);
+
+        // Table `sales` and bare-named directory `sales` stay two distinct entries.
+        let sales_entries: Vec<&AssetEntry> = assets.iter().filter(|a| a.name == "sales").collect();
+        assert_eq!(sales_entries.len(), 2, "{sales_entries:?}");
+        assert!(
+            sales_entries
+                .iter()
+                .any(|a| a.kind == "table" && a.produced_by.as_deref() == Some("make_sales"))
+        );
+        assert!(
+            sales_entries
+                .iter()
+                .any(|a| a.kind == "directory" && a.produced_by.as_deref() == Some("export_sales"))
+        );
+
+        // Opposite blocks with `./build/out.csv` and `build/out.csv` merge into one entry
+        // crediting the active producer with no `from_earlier_run`.
+        let out_entries: Vec<&AssetEntry> = assets
+            .iter()
+            .filter(|a| a.name == "build/out.csv")
+            .collect();
+        assert_eq!(out_entries.len(), 1, "{out_entries:?}");
+        assert_eq!(out_entries[0].produced_by.as_deref(), Some("write_a"));
+        assert_eq!(out_entries[0].consumed_by, vec!["read_out"]);
+        assert!(out_entries[0].from_earlier_run.is_none());
+
+        // Bare `produces: [orders]` joins with SQL table `orders`, while explicitly
+        // path-shaped `./orders` stays a separate file entry.
+        let order_entries: Vec<&AssetEntry> =
+            assets.iter().filter(|a| a.name == "orders").collect();
+        assert_eq!(order_entries.len(), 2, "{order_entries:?}");
+        assert!(order_entries.iter().any(|a| {
+            a.produced_by.as_deref() == Some("seed_orders") && a.consumed_by == vec!["read_orders"]
+        }));
+        assert!(order_entries.iter().any(|a| {
+            a.kind == "file" && a.produced_by.is_none() && a.consumed_by == vec!["read_orders_file"]
+        }));
+
+        // Duplicate spellings on one step deduplicate in consumers and producers.
+        let in_entry = assets.iter().find(|a| a.name == "build/in.csv").unwrap();
+        assert_eq!(in_entry.consumed_by, vec!["dup_paths"]);
+        let dup_entry = assets.iter().find(|a| a.name == "build/dup.csv").unwrap();
+        assert_eq!(dup_entry.produced_by.as_deref(), Some("dup_paths"));
     }
 
     /// The graph names an asset in lower case, and the file on disk has the name the step

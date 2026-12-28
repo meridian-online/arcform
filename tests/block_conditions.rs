@@ -4065,3 +4065,191 @@ steps:
         "{l3}"
     );
 }
+
+#[test]
+fn opposite_sql_blocks_with_different_file_spellings_rerun_reader_and_log_active_producer() {
+    let dir = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+params:
+  mode:
+    type: string
+    default: b
+steps:
+  - name: block_a
+    only_if: "SELECT getenv('ARC_PARAM_MODE') = 'a'"
+    steps:
+      - name: write_a
+        sql: write_a.sql
+  - name: block_b
+    only_if: "SELECT getenv('ARC_PARAM_MODE') = 'b'"
+    steps:
+      - name: write_b
+        sql: write_b.sql
+  - name: read_out
+    sql: read_out.sql
+"#,
+        ),
+        (
+            "write_a.sql",
+            "COPY (SELECT 1 AS id) TO './build/out.csv' (HEADER, DELIMITER ',');",
+        ),
+        (
+            "write_b.sql",
+            "COPY (SELECT 2 AS id) TO 'build/out.csv' (HEADER, DELIMITER ',');",
+        ),
+        (
+            "read_out.sql",
+            "CREATE OR REPLACE TABLE summary AS SELECT id FROM read_csv_auto('build/out.csv');",
+        ),
+    ]);
+
+    // Run 1 (b): write_b creates build/out.csv with id=2; read_out loads 2.
+    let (code, stdout, stderr) = run_params(dir.path(), &[("mode", "b")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(rows(dir.path(), "SELECT id FROM summary"), vec![vec!["2"]]);
+
+    // Run 2 (a): write_a creates ./build/out.csv with id=1. Downstream staleness must
+    // link write_a to read_out (not skip read_out as hash_clean), summary must hold 1,
+    // and the run log must record build/out.csv with produced_by = write_a and no
+    // from_earlier_run.
+    let (code, stdout, stderr) = run_params(dir.path(), &[("mode", "a")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let l2 = log(dir.path());
+    assert_eq!(entry(&l2, "read_out")["status"]["state"], "success", "{l2}");
+    assert_eq!(rows(dir.path(), "SELECT id FROM summary"), vec![vec!["1"]]);
+    let out_asset = asset(&l2, "build/out.csv");
+    assert_eq!(out_asset["produced_by"], "write_a", "{out_asset}");
+    assert!(
+        out_asset.get("from_earlier_run").is_none(),
+        "active write_a must not carry from_earlier_run: {out_asset}"
+    );
+}
+
+#[test]
+fn outer_table_and_conditional_directory_of_same_name_load_and_run() {
+    let dir = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: make_sales
+    sql: make_sales.sql
+  - name: export_block
+    only_if: "SELECT true"
+    steps:
+      - name: export_sales
+        sql: export_sales.sql
+  - name: make_other_block
+    only_if: "SELECT true"
+    steps:
+      - name: make_orders
+        sql: make_orders.sql
+  - name: export_other_block
+    only_if: "SELECT true"
+    steps:
+      - name: export_orders
+        sql: export_orders.sql
+"#,
+        ),
+        (
+            "make_sales.sql",
+            "CREATE OR REPLACE TABLE sales AS SELECT 'east' AS region, 1 AS amt;",
+        ),
+        (
+            "export_sales.sql",
+            "COPY sales TO './sales' (FORMAT parquet, PARTITION_BY (region), OVERWRITE_OR_IGNORE);",
+        ),
+        (
+            "make_orders.sql",
+            "CREATE OR REPLACE TABLE orders AS SELECT 'west' AS region, 2 AS amt;",
+        ),
+        (
+            "export_orders.sql",
+            "COPY orders TO './orders' (FORMAT parquet, PARTITION_BY (region), OVERWRITE_OR_IGNORE);",
+        ),
+    ]);
+
+    let (code, stdout, stderr) = run_params(dir.path(), &[]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(dir.path().join("sales").is_dir());
+    assert!(dir.path().join("orders").is_dir());
+    let l = log(dir.path());
+    let assets = l["assets"].as_array().unwrap();
+    assert!(
+        assets
+            .iter()
+            .any(|a| a["name"] == "sales" && a["kind"] == "table"),
+        "{l}"
+    );
+    assert!(
+        assets
+            .iter()
+            .any(|a| a["name"] == "sales" && a["kind"] == "directory"),
+        "{l}"
+    );
+}
+
+#[test]
+fn conditional_block_skips_downstream_local_connection_insert_across_path_spellings() {
+    let dir = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+connections:
+  side:
+    type: duckdb
+    path: ./build/side.db
+    read_only: false
+params:
+  make_side:
+    type: string
+    default: no
+steps:
+  - name: side_block
+    only_if: "SELECT getenv('ARC_PARAM_MAKE_SIDE') = 'yes'"
+    steps:
+      - name: init_side
+        command: "mkdir -p build && duckdb build/side.db \"CREATE TABLE IF NOT EXISTS t (id INT);\""
+        produces: [build/side.db]
+        preconditions:
+          - tool:
+              name: duckdb
+              version: "$ARC_TOOL --version"
+  - name: insert_side
+    sql: insert_side.sql
+"#,
+        ),
+        ("insert_side.sql", "INSERT INTO side.t VALUES (1);"),
+    ]);
+
+    // Run 1 (yes): creates build/side.db and inserts into side.t via path ./build/side.db.
+    let (code, stdout, stderr) = run_params(dir.path(), &[("make_side", "yes")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let l1 = log(dir.path());
+    assert_eq!(
+        entry(&l1, "insert_side")["status"]["state"],
+        "success",
+        "{l1}"
+    );
+
+    // Run 2 (no): even with build/side.db still on disk from run 1, insert_side must be
+    // upstream_skipped across the path spelling difference.
+    let (code, stdout, stderr) = run_params(dir.path(), &[("make_side", "no")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let l2 = log(dir.path());
+    assert_eq!(
+        entry(&l2, "init_side")["status"]["skip_reason"],
+        "condition_no",
+        "{l2}"
+    );
+    assert_eq!(
+        entry(&l2, "insert_side")["status"]["skip_reason"],
+        "upstream_skipped",
+        "{l2}"
+    );
+}

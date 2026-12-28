@@ -59,14 +59,22 @@ pub(super) struct Progress {
     pub(super) run_written: Vec<WrittenOutput>,
     /// Downstream steps made stale at runtime after an upstream step executed.
     pub(super) live_stale: std::collections::HashSet<String>,
-    /// Conditional blocks that already answered yes in this run, with the lower-cased
-    /// assets their inner steps produce, so a second block saying yes and sharing one is
-    /// stopped before its steps start.
-    pub(super) yes_blocks: Vec<(String, std::collections::BTreeSet<String>)>,
+    /// Conditional blocks that already answered yes in this run, with the assets and
+    /// connection-table targets their inner steps create, so a second block saying yes
+    /// and sharing one is stopped before its steps start.
+    pub(super) yes_blocks: Vec<YesBlock>,
     pub(super) executed: usize,
     pub(super) succeeded: usize,
     pub(super) skipped: usize,
     pub(super) total_retries: usize,
+}
+
+/// A conditional block that answered yes in the current run, recording the created
+/// assets and connection-table targets its steps own.
+pub(super) struct YesBlock {
+    pub(super) name: String,
+    pub(super) assets: Vec<(String, crate::asset_kind::AssetKind)>,
+    pub(super) through_creates: std::collections::BTreeSet<String>,
 }
 
 /// The status the run's state row takes when a step ends the run with `err`.
