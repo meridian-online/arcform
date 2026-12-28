@@ -1017,7 +1017,9 @@ pub(crate) fn refuse_conditional_check_reads_outer(
                             }
                         }
                     }
-                    for table in named_table_measures(&sql_lower) {
+                    let (table_measures, has_wildcard_table_measure) =
+                        named_table_measures(&sql_lower);
+                    for table in table_measures {
                         named_any = true;
                         let made_in_block = earlier_steps
                             .iter()
@@ -1031,7 +1033,7 @@ pub(crate) fn refuse_conditional_check_reads_outer(
                             )));
                         }
                     }
-                    if !named_any {
+                    if !named_any || has_wildcard_table_measure {
                         let has_outer_measured_before = leaves
                             .iter()
                             .take_while(|other| other.name != step.name)
@@ -1072,9 +1074,11 @@ pub(crate) fn refuse_conditional_check_reads_outer(
 }
 
 /// Table names referenced as built-in table measures (`'table:<table>.<metric>'`) inside a
-/// single SQL string literal in lowercased SQL.
-fn named_table_measures(sql_lower: &str) -> Vec<&str> {
+/// single SQL string literal in lowercased SQL, plus whether any `'table:...` literal used
+/// a wildcard (`%`, `*`, `?`) in the table name (treated as an unfiltered measures read).
+fn named_table_measures(sql_lower: &str) -> (Vec<&str>, bool) {
     let mut out = Vec::new();
+    let mut has_wildcard = false;
     let mut rest = sql_lower;
     while let Some(pos) = rest.find("'table:") {
         let after = &rest[pos + "'table:".len()..];
@@ -1084,13 +1088,15 @@ fn named_table_measures(sql_lower: &str) -> Vec<&str> {
         let literal = &after[..quote];
         if let Some(dot) = literal.find('.') {
             let table = &literal[..dot];
-            if !table.is_empty() && !out.contains(&table) {
+            if table.contains(['%', '*', '?']) {
+                has_wildcard = true;
+            } else if !table.is_empty() && !out.contains(&table) {
                 out.push(table);
             }
         }
         rest = &after[quote + 1..];
     }
-    out
+    (out, has_wildcard)
 }
 
 /// Whether any outer step (or declared `inputs:` slot) creates an asset that overlaps
@@ -2619,13 +2625,48 @@ mod tests {
         let ok_unfiltered_graph = AssetGraph::build(&ok_unfiltered, p);
         refuse_conditional_check_reads_outer(&ok_unfiltered, p, &ok_unfiltered_graph).unwrap();
 
-        // `named_table_measures` stops at the closing quote and ignores literals without `.`.
+        // Wildcard after `'table:` (`LIKE 'table:%.row_count'`) is treated as unfiltered:
+        // refused when an outer table precedes the block, allowed when nothing outside has
+        // been measured before it.
+        std::fs::write(
+            p.join("models/chk_wildcard_table.sql"),
+            "SELECT * FROM measures WHERE name LIKE 'table:%.row_count' AND value = 0;\n",
+        )
+        .unwrap();
+        let bad_wildcard = Manifest::from_yaml_str(
+            "name: bad_w\nengine: duckdb\nsteps:\n  - name: make_orders\n    sql: models/make_orders.sql\n  - name: b\n    only_if: \"SELECT false\"\n    steps:\n      - name: chk\n        check: models/chk_wildcard_table.sql\n        risk: empty table\n",
+        )
+        .unwrap();
+        let bad_wildcard_graph = AssetGraph::build(&bad_wildcard, p);
+        let err = refuse_conditional_check_reads_outer(&bad_wildcard, p, &bad_wildcard_graph)
+            .unwrap_err()
+            .to_string();
         assert!(
-            named_table_measures("where name = 'table:' || 'inner_t' || '.row_count'").is_empty()
+            err.contains("reads measures without naming one")
+                && err.contains("move the check after the block"),
+            "{err}"
+        );
+
+        let ok_wildcard = Manifest::from_yaml_str(
+            "name: ok_w\nengine: duckdb\nsteps:\n  - name: b\n    only_if: \"SELECT true\"\n    steps:\n      - name: make_inner\n        sql: models/make_inner.sql\n      - name: chk\n        check: models/chk_wildcard_table.sql\n        risk: empty inner\n",
+        )
+        .unwrap();
+        let ok_wildcard_graph = AssetGraph::build(&ok_wildcard, p);
+        refuse_conditional_check_reads_outer(&ok_wildcard, p, &ok_wildcard_graph).unwrap();
+
+        // `named_table_measures` stops at the closing quote, ignores literals without `.`,
+        // and flags wildcard table patterns rather than returning `%` as a table name.
+        assert_eq!(
+            named_table_measures("where name = 'table:' || 'inner_t' || '.row_count'"),
+            (Vec::<&str>::new(), false)
         );
         assert_eq!(
             named_table_measures("where name = 'table:orders.row_count'"),
-            vec!["orders"]
+            (vec!["orders"], false)
+        );
+        assert_eq!(
+            named_table_measures("where name like 'table:%.row_count'"),
+            (Vec::<&str>::new(), true)
         );
     }
 }

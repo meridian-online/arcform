@@ -4909,6 +4909,63 @@ steps:
 }
 
 #[test]
+fn ungated_folder_producer_writing_constant_bytes_skips_appending_folder_reader() {
+    let dir = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+hooks:
+  on_init:
+    name: init_t
+    sql: init_t.sql
+params:
+  ver:
+    type: string
+    default: "1"
+steps:
+  - name: emit_dir
+    command: "mkdir -p build/raw && printf 'id\\n%s\\n' \"$ARC_PARAM_VER\" > build/raw/a.csv"
+    produces: [build/raw/]
+  - name: append_dir
+    sql: append_dir.sql
+    depends_on: [build/raw/]
+"#,
+        ),
+        ("init_t.sql", "CREATE TABLE IF NOT EXISTS t (id INT);"),
+        ("append_dir.sql", "INSERT INTO t VALUES (1);"),
+    ]);
+
+    // Run 1: emits build/raw/ (ver=1), appends 1 row.
+    let (code, stdout, stderr) = run_params(dir.path(), &[("ver", "1")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(rows(dir.path(), "SELECT count(*) FROM t"), vec![vec!["1"]]);
+
+    // Run 2 (unchanged): ungated emit_dir rewrites identical bytes; append_dir hashes the
+    // folder contents and stays hash_clean (still 1 row).
+    let (code, stdout, stderr) = run_params(dir.path(), &[("ver", "1")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let l2 = log(dir.path());
+    assert_eq!(
+        entry(&l2, "append_dir")["status"]["skip_reason"],
+        "hash_clean",
+        "{l2}"
+    );
+    assert_eq!(rows(dir.path(), "SELECT count(*) FROM t"), vec![vec!["1"]]);
+
+    // Run 3 (ver=2): folder contents change, so append_dir re-runs (2 rows).
+    let (code, stdout, stderr) = run_params(dir.path(), &[("ver", "2")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let l3 = log(dir.path());
+    assert_eq!(
+        entry(&l3, "append_dir")["status"]["state"],
+        "success",
+        "{l3}"
+    );
+    assert_eq!(rows(dir.path(), "SELECT count(*) FROM t"), vec![vec!["2"]]);
+}
+
+#[test]
 fn local_connection_split_drop_and_create_reruns_downstream_insert_on_rerun() {
     let dir = folder(&[
         (

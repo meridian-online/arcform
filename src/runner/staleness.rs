@@ -385,30 +385,13 @@ pub(super) fn compute_staleness(inputs: &mut StalenessInputs<'_>) -> Result<Stal
         }
 
         // When only local artifacts differed (not config, remote validators, packs,
-        // parameters, captures, or preconditions) and this step has an upstream-fed read
-        // hashed by `produced_artifact_hash` (absent from `all_produced`, not under a
-        // produced directory), keep its provisional skip reason so `upstream_unchanged`
-        // rechecks `produced_artifact_hash` after the upstream producer has run: a
-        // deleted or rewritten file restored with the same bytes leaves the step skipped.
-        let artifact_only_with_upstream_read = hash_check == HashCheck::ArtifactStale
-            && !param_undecided
-            && asset_graph.steps.get(&step.name).is_some_and(|sa| {
-                let Some(pos) = asset_graph.step_order.iter().position(|n| n == &step.name) else {
-                    return false;
-                };
-                sa.reads.iter().any(|read| {
-                    let kind = declared_kind_of(sa, read);
-                    is_hashable_kind(sa, read)
-                        && !all_produced.contains(read.as_str())
-                        && !asset_graph.is_under_earlier_produced_directory(&step.name, read, kind)
-                        && asset_graph.step_order[..pos].iter().any(|earlier| {
-                            asset_graph
-                                .steps
-                                .get(earlier)
-                                .is_some_and(|esa| esa.feeds_read(read, kind))
-                        })
-                })
-            });
+        // parameters, captures, or preconditions) and `is_hash_stale` confirmed an
+        // upstream-fed read is hashed by `produced_artifact_hash`, keep the provisional
+        // skip reason so `upstream_unchanged` rechecks `produced_artifact_hash` after the
+        // upstream producer has run: a deleted or rewritten file restored with the same
+        // bytes leaves the step skipped.
+        let artifact_only_with_upstream_read =
+            hash_check == HashCheck::ArtifactStale && !param_undecided;
 
         if step.preconditions.is_empty() {
             // No preconditions — hash + remote validators + parameters.
@@ -1550,7 +1533,10 @@ pub(super) fn is_hash_stale(
                 None => true,
                 Some(current_artifact_hash) => current_artifact_hash != prior_state.artifact_hash,
             };
-            if artifact_stale && !allow_network {
+            if artifact_stale
+                && (!allow_network
+                    || !has_upstream_fed_artifact_read(step, asset_graph, all_produced))
+            {
                 return Ok(HashCheck::Stale);
             }
 
@@ -1585,6 +1571,32 @@ pub(super) fn is_hash_stale(
             }
         }
     }
+}
+
+/// Whether `step` has a read hashed by `produced_artifact_hash` (absent from
+/// `all_produced` and not under an earlier produced directory) that an earlier step feeds.
+fn has_upstream_fed_artifact_read(
+    step: &crate::manifest::Step,
+    asset_graph: &AssetGraph,
+    all_produced: &std::collections::HashSet<String>,
+) -> bool {
+    asset_graph.steps.get(&step.name).is_some_and(|sa| {
+        let Some(pos) = asset_graph.step_order.iter().position(|n| n == &step.name) else {
+            return false;
+        };
+        sa.reads.iter().any(|read| {
+            let kind = declared_kind_of(sa, read);
+            is_hashable_kind(sa, read)
+                && !all_produced.contains(read.as_str())
+                && !asset_graph.is_under_earlier_produced_directory(&step.name, read, kind)
+                && asset_graph.step_order[..pos].iter().any(|earlier| {
+                    asset_graph
+                        .steps
+                        .get(earlier)
+                        .is_some_and(|esa| esa.feeds_read(read, kind))
+                })
+        })
+    })
 }
 
 /// Whether `step` has a skip path at all (false for un-gated command steps, checks,
@@ -2299,22 +2311,25 @@ pub(super) fn missed_upstream(read: &UpstreamInputs, read_at: &str, now: &Upstre
 ///
 /// For each asset it reads that another step produces:
 ///
-/// - when one or more earlier steps produce a `Directory` containing (or naming the same
-///   folder as) the read, those directory producers (and any exact producers) enter by
-///   `last_run_at`. If additional earlier steps only partly cover the read (such as a step
-///   writing one file into a read glob), those partial producers enter by the read's
-///   content hash (with their latest run in `runs`) so unchanged rewrites stay skipped.
+/// - when one or more earlier steps produce a `Directory` strictly containing the read
+///   (not matching the folder itself), those containing-directory producers (and any exact
+///   producers) enter by `last_run_at`. If additional earlier steps only partly cover the
+///   read (such as a step writing one file into a read glob), those partial producers
+///   enter by the read's content hash (with their latest run in `runs`) so unchanged
+///   rewrites stay skipped.
 /// - otherwise, a FILE, DIRECTORY or PATTERN whose raw name is absent from `all_produced`
-///   (for example a read fed only by partial producers, or a single non-directory producer
-///   of the same kind spelled differently such as `./build/out.csv` vs `build/out.csv`),
-///   with at most one exact producer, read but not also written by this step, is already
-///   hashed on disk by [`produced_artifact_hash`], which [`upstream_unchanged`] compares
-///   first. It adds no entry here, preserving 0.3.0 state compatibility on upgrade while
-///   still re-running whenever matching bytes change.
-/// - otherwise, a FILE, DIRECTORY or PATTERN with one exact producer (and any number of
-///   partial producers), read but not also written by this step, enters by its content,
-///   hashed as [`produced_artifact_hash`] hashes a name. Its spelling and kind are the
-///   exact producer's, and `runs` keeps the latest run across all linked producers.
+///   and not under an earlier produced directory (for example a read fed only by partial
+///   producers, or a single file/pattern producer of the same kind spelled differently
+///   such as `./build/out.csv` vs `build/out.csv`), with at most one exact producer, read
+///   but not also written by this step, is already hashed on disk by
+///   [`produced_artifact_hash`], which [`upstream_unchanged`] compares first. It adds no
+///   entry here, preserving 0.3.0 state compatibility on upgrade while still re-running
+///   whenever matching bytes change.
+/// - otherwise, a FILE, DIRECTORY or PATTERN with one exact producer (including a folder
+///   spelled with or without a trailing slash, plus any number of partial producers), read
+///   but not also written by this step, enters by its content, hashed as
+///   [`produced_artifact_hash`] hashes a name. Its spelling and kind are the exact
+///   producer's, and `runs` keeps the latest run across all linked producers.
 /// - anything else (a table or remote object, which has no bytes arc reads; a name
 ///   more than one step produces exactly; a file this step also rewrites in place) enters
 ///   by the identity of each producer's last execution
@@ -2377,13 +2392,13 @@ pub(super) fn upstream_inputs(
             .collect();
         let self_produces = assets.produces_matching(read, read_kind).is_some();
         let mut dir_producers: Vec<&String> = Vec::new();
-        let mut exact_non_dir: Vec<(&String, &StepAssets, &String)> = Vec::new();
+        let mut exact_producers: Vec<(&String, &StepAssets, &String)> = Vec::new();
         let mut partial_producers: Vec<&String> = Vec::new();
         for (name, sa) in &producers {
-            if sa.produces_containing_directory(read, read_kind) {
+            if let Some(prod_asset) = sa.produces_matching(read, read_kind) {
+                exact_producers.push((*name, *sa, prod_asset));
+            } else if sa.produces_containing_directory(read, read_kind) {
                 dir_producers.push(*name);
-            } else if let Some(prod_asset) = sa.produces_matching(read, read_kind) {
-                exact_non_dir.push((*name, *sa, prod_asset));
             } else {
                 partial_producers.push(*name);
             }
@@ -2402,7 +2417,7 @@ pub(super) fn upstream_inputs(
             for name in &dir_producers {
                 entries.insert(format!("ran\u{1f}{name}"), last_run(name)?);
             }
-            for (name, _, _) in &exact_non_dir {
+            for (name, _, _) in &exact_producers {
                 entries.insert(format!("ran\u{1f}{name}"), last_run(name)?);
             }
             if !partial_producers.is_empty() && !self_produces && is_hashable_kind(assets, read) {
@@ -2445,12 +2460,13 @@ pub(super) fn upstream_inputs(
             }
         } else if !producers.is_empty()
             && !self_produces
-            && exact_non_dir.len() <= 1
-            && exact_non_dir
+            && exact_producers.len() <= 1
+            && exact_producers
                 .iter()
                 .all(|(_, sa, p)| declared_kind_of(sa, p) == read_kind)
             && is_hashable_kind(assets, read)
             && !all_produced.contains(read.as_str())
+            && !asset_graph.is_under_earlier_produced_directory(&step.name, read, read_kind)
         {
             // Already hashed on disk by `produced_artifact_hash`, which `upstream_unchanged`
             // compares before `upstream_inputs`. Leaving it out keeps 0.3.0 state rows
@@ -2458,10 +2474,10 @@ pub(super) fn upstream_inputs(
             // reads of the same kind under a different path spelling) while still
             // re-running whenever bytes change.
         } else if !self_produces
-            && exact_non_dir.len() == 1
-            && is_hashable_kind(exact_non_dir[0].1, exact_non_dir[0].2)
+            && exact_producers.len() == 1
+            && is_hashable_kind(exact_producers[0].1, exact_producers[0].2)
         {
-            let (producer_name, producer, prod_asset) = exact_non_dir[0];
+            let (producer_name, producer, prod_asset) = exact_producers[0];
             let raw = match producer.declared_case.get(prod_asset) {
                 Some(raws) if raws.len() == 1 => raws.iter().next().unwrap(),
                 Some(raws) if raws.len() > 1 => return Ok(None),
@@ -2817,8 +2833,9 @@ mod tests {
             .unwrap();
         assert_ne!(mixed_first.all, mixed_second.all);
 
-        // File read inside a produced directory, and a folder read without trailing slash
-        // (`build/dir` vs `build/dir/`), compare by producer `last_run_at`.
+        // File read strictly inside a produced directory compares by producer `last_run_at`,
+        // while a folder read matching the produced directory (`build/dir` vs `build/dir/`)
+        // hashes the folder contents using the producer's kind (`Directory`).
         let dir_step = leaves.iter().find(|s| s.name == "read_in_dir").unwrap();
         let dir_inputs = upstream_inputs(dir_step, &leaves, p, &state, &graph, &all_produced)
             .unwrap()
@@ -2834,10 +2851,11 @@ mod tests {
                 .unwrap()
                 .unwrap();
         assert!(
-            bare_dir_inputs.before.contains_key("ran\u{1f}emit_dir"),
+            bare_dir_inputs.before.contains_key("read\u{1f}build/dir"),
             "{:?}",
             bare_dir_inputs.before
         );
+        assert!(!bare_dir_inputs.before.contains_key("ran\u{1f}emit_dir"));
 
         // Glob read fed by a containing directory producer (`emit_dir`) plus a partial file
         // producer (`emit_dir_extra`) tracks `emit_dir` by `ran` and hashes the glob bytes
