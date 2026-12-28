@@ -266,7 +266,11 @@ fn in_copy<T>(
                 )
             })
             .collect();
-        let json = serde_json::to_string(&encoded)
+        let payload = serde_json::json!({
+            "blocks": encoded,
+            "drive_skips": plan.placed_assets_drive_skips,
+        });
+        let json = serde_json::to_string(&payload)
             .map_err(|e| format!("could not encode {BLOCK_ASSETS_FILE}: {e}"))?;
         std::fs::write(&file, json)
             .map_err(|e| format!("could not write {BLOCK_ASSETS_FILE}: {e}"))?;
@@ -1065,6 +1069,7 @@ LINE 1: SELECT error('x')\n         ^\n";
             removed_connections: Vec::new(),
             engine_to_duckdb: false,
             placed_block_assets: Default::default(),
+            placed_assets_drive_skips: false,
         };
         let test = ProtocolTest {
             name: "n".into(),
@@ -1120,6 +1125,7 @@ LINE 1: SELECT error('x')\n         ^\n";
             removed_connections: Vec::new(),
             engine_to_duckdb: false,
             placed_block_assets: Default::default(),
+            placed_assets_drive_skips: false,
         };
         let test = ProtocolTest {
             name: "n".into(),
@@ -1161,6 +1167,7 @@ LINE 1: SELECT error('x')\n         ^\n";
             removed_connections: Vec::new(),
             engine_to_duckdb: false,
             placed_block_assets: Default::default(),
+            placed_assets_drive_skips: false,
         };
         rewrite_manifest(dir.path(), &test, &plan).unwrap();
         let manifest = Manifest::load(dir.path()).unwrap();
@@ -1288,6 +1295,7 @@ LINE 1: SELECT error('x')\n         ^\n";
             removed_connections: Vec::new(),
             engine_to_duckdb: false,
             placed_block_assets: Default::default(),
+            placed_assets_drive_skips: false,
         };
         rewrite_manifest(dir.path(), &plain_test(vec!["SELECT 1".into()]), &plan).unwrap();
         assert_eq!(
@@ -1329,6 +1337,7 @@ LINE 1: SELECT error('x')\n         ^\n";
             removed_connections: vec!["app_db".into()],
             engine_to_duckdb: true,
             placed_block_assets: Default::default(),
+            placed_assets_drive_skips: false,
         };
         rewrite_manifest(dir.path(), &plain_test(Vec::new()), &plan).unwrap();
         assert_eq!(
@@ -1398,6 +1407,7 @@ LINE 1: SELECT error('x')\n         ^\n";
             removed_connections: Vec::new(),
             engine_to_duckdb: false,
             placed_block_assets: Default::default(),
+            placed_assets_drive_skips: false,
         };
         let err = rewrite_manifest(dir.path(), &plain_test(Vec::new()), &plan).unwrap_err();
         assert_eq!(
@@ -1433,6 +1443,7 @@ LINE 1: SELECT error('x')\n         ^\n";
             removed_connections: Vec::new(),
             engine_to_duckdb: false,
             placed_block_assets: Default::default(),
+            placed_assets_drive_skips: false,
         };
         let err = rewrite_manifest(dir.path(), &plain_test(Vec::new()), &plan).unwrap_err();
         assert!(err.contains("could not be rewritten"), "{err}");

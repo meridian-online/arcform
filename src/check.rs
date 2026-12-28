@@ -846,23 +846,35 @@ pub(crate) fn refuse_check_shapes_with_sql(
     Ok(())
 }
 
+/// Placed conditional-block assets passed via [`BLOCK_ASSETS_FILE_ENV`].
+#[derive(Default)]
+pub(crate) struct PlacedBlockAssets {
+    pub(crate) blocks: std::collections::BTreeMap<String, crate::asset::StepAssets>,
+    pub(crate) drive_skips: bool,
+}
+
 /// Read placed block assets written by `arc test` or `arc lake check` from
 /// [`BLOCK_ASSETS_FILE_ENV`], returning an empty map for an ordinary `arc run`.
-pub(crate) fn placed_block_assets_from_env()
--> std::collections::BTreeMap<String, crate::asset::StepAssets> {
+pub(crate) fn placed_block_assets_from_env() -> PlacedBlockAssets {
+    #[derive(Deserialize)]
+    struct WirePlacedBlockAssets {
+        blocks: std::collections::BTreeMap<String, Vec<(String, String)>>,
+        #[serde(default)]
+        drive_skips: bool,
+    }
+
     let Some(path) = std::env::var_os(BLOCK_ASSETS_FILE_ENV) else {
-        return std::collections::BTreeMap::new();
+        return PlacedBlockAssets::default();
     };
     let Ok(text) = std::fs::read_to_string(path) else {
-        return std::collections::BTreeMap::new();
+        return PlacedBlockAssets::default();
     };
-    let Ok(raw): std::result::Result<std::collections::BTreeMap<String, Vec<(String, String)>>, _> =
-        serde_json::from_str(&text)
+    let Ok(wire): std::result::Result<WirePlacedBlockAssets, _> = serde_json::from_str(&text)
     else {
-        return std::collections::BTreeMap::new();
+        return PlacedBlockAssets::default();
     };
-    let mut out = std::collections::BTreeMap::new();
-    for (block, assets) in raw {
+    let mut blocks = std::collections::BTreeMap::new();
+    for (block, assets) in wire.blocks {
         let mut sa = crate::asset::StepAssets::default();
         for (name, kind_str) in assets {
             let kind = match kind_str.as_str() {
@@ -874,9 +886,12 @@ pub(crate) fn placed_block_assets_from_env()
             };
             sa.record_created(&name, kind);
         }
-        out.insert(block, sa);
+        blocks.insert(block, sa);
     }
-    out
+    PlacedBlockAssets {
+        blocks,
+        drive_skips: wire.drive_skips,
+    }
 }
 
 /// Refuse a `check:` step inside a conditional block when it reads an asset that the block
@@ -893,7 +908,7 @@ pub(crate) fn refuse_conditional_check_reads_outer(
         }
         let inner = block.steps.as_deref().unwrap_or_default();
         let mut earlier_steps: Vec<&crate::asset::StepAssets> = Vec::new();
-        if let Some(sa) = placed.get(&block.name) {
+        if let Some(sa) = placed.blocks.get(&block.name) {
             earlier_steps.push(sa);
         }
         for step in inner {

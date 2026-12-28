@@ -45,6 +45,11 @@ pub(crate) struct TestPlan {
     /// served files), keyed by block name, so the copy's `arc run` still counts them as
     /// made by the block.
     pub placed_block_assets: BTreeMap<String, Vec<(String, AssetKind)>>,
+    /// Whether `placed_block_assets` should also drive `upstream_skipped` and two-yes
+    /// checks in the copy (`true` for `arc test`, where a fixtured conditional block's
+    /// condition still decides whether downstream steps run; `false` for `arc lake check`,
+    /// where the served file is already present on disk).
+    pub placed_assets_drive_skips: bool,
 }
 
 /// One path a test's run writes, and who writes it.
@@ -613,6 +618,7 @@ pub(crate) fn plan_test(
         removed_connections,
         engine_to_duckdb,
         placed_block_assets,
+        placed_assets_drive_skips: true,
     })
 }
 

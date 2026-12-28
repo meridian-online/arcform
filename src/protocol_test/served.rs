@@ -563,6 +563,7 @@ fn inspect(
         removed_connections,
         engine_to_duckdb,
         placed_block_assets,
+        placed_assets_drive_skips: false,
     })
 }
 
@@ -1473,6 +1474,105 @@ steps:
                 .values()
                 .any(|v| v.iter().any(|s| s == "inner_check")),
             "inner_check should be in left_out: {:?}",
+            served.left_out
+        );
+    }
+
+    #[test]
+    fn served_ordinary_check_runs_when_one_of_two_opposite_export_blocks_says_no() {
+        let dir = tempfile::tempdir().unwrap();
+        let served_file = dir.path().join("served_t.parquet");
+        write_test_parquet(&served_file, "SELECT 1 AS id, -5 AS val");
+
+        std::fs::write(
+            dir.path().join("arcform.yaml"),
+            r#"name: p
+db: build/p.duckdb
+params:
+  mode:
+    type: string
+    default: file
+steps:
+  - name: from_api
+    only_if: "SELECT getenv('ARC_PARAM_MODE') = 'api'"
+    steps:
+      - name: export_api
+        sql: export_api.sql
+      - name: check_api
+        check: check_api.sql
+        risk: negative value in api export
+  - name: from_file
+    only_if: "SELECT getenv('ARC_PARAM_MODE') = 'file'"
+    steps:
+      - name: export_file
+        sql: export_file.sql
+  - name: outer_check
+    check: outer_check.sql
+    risk: negative value in served table
+  - name: publish
+    op: ducklake_write@1
+    with:
+      public_base: https://lake.example/
+      catalog: catalog/open.ducklake
+      data_path: lake/
+      local_catalog: build/lake/open.ducklake
+      tables:
+        - table: main.t
+          from: build/t.parquet
+          descriptor: t.datapackage.json
+          readable_copy: main/t.parquet
+      credential:
+        type: r2
+        bucket: lake
+        env: { key_id: K, secret: S, account_id: A }
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("export_api.sql"),
+            "COPY (SELECT 1 AS id, 10 AS val) TO 'build/t.parquet' (FORMAT parquet);",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("check_api.sql"),
+            "SELECT * FROM read_parquet('build/t.parquet') WHERE val < 0;",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("export_file.sql"),
+            "COPY (SELECT 1 AS id, 20 AS val) TO 'build/t.parquet' (FORMAT parquet);",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("outer_check.sql"),
+            "SELECT * FROM read_parquet('build/t.parquet') WHERE val < 0;",
+        )
+        .unwrap();
+
+        let placed = [Placed {
+            path: "build/t.parquet".to_string(),
+            file: Ok(served_file),
+            table: Some("main.t".to_string()),
+            others: false,
+        }];
+        let mut params = IndexMap::new();
+        params.insert("mode".to_string(), "file".to_string());
+        let served = run_over_served(dir.path(), &placed, &params)
+            .expect("ordinary check on served file must run when the other export block says no");
+        assert!(
+            served.ran.contains(&"outer_check".to_string()),
+            "outer_check must run over served file: {:?}",
+            served.ran
+        );
+        assert_eq!(served.found.len(), 1, "{:?}", served.found);
+        assert_eq!(served.found[0].step, "outer_check");
+        assert_eq!(
+            served
+                .left_out
+                .get("are in a block whose condition said no")
+                .map(Vec::as_slice),
+            Some(["check_api".to_string()].as_slice()),
+            "{:?}",
             served.left_out
         );
     }

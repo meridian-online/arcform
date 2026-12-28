@@ -78,14 +78,19 @@ pub(super) fn is_upstream_skipped(
                     .is_some_and(|sa| sa.creates_or_contains(read, read_kind))
             })
             .collect();
-        let placed_blocks: Vec<&String> = placed_block_assets
-            .iter()
-            .filter(|(block_name, placed_sa)| {
-                earlier.iter().any(|name| name == *block_name)
-                    && placed_sa.creates_or_contains(read, read_kind)
-            })
-            .map(|(block_name, _)| block_name)
-            .collect();
+        let placed_blocks: Vec<&String> = if placed_block_assets.drive_skips {
+            placed_block_assets
+                .blocks
+                .iter()
+                .filter(|(block_name, placed_sa)| {
+                    earlier.iter().any(|name| name == *block_name)
+                        && placed_sa.creates_or_contains(read, read_kind)
+                })
+                .map(|(block_name, _)| block_name)
+                .collect()
+        } else {
+            Vec::new()
+        };
         if (!producers.is_empty() || !placed_blocks.is_empty())
             && producers
                 .iter()
@@ -557,7 +562,10 @@ pub(super) fn run_block(
             }
         }
     }
-    if let Some(placed_sa) = check::placed_block_assets_from_env().get(&block.name) {
+    let placed = check::placed_block_assets_from_env();
+    if placed.drive_skips
+        && let Some(placed_sa) = placed.blocks.get(&block.name)
+    {
         for created in &placed_sa.creates {
             block_assets
                 .entry(created.clone())
