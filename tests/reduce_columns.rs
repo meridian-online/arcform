@@ -36,7 +36,14 @@ fn write_protocol(root: &Path, with: &str) {
 
 /// One `arc run`: whether it succeeded, and all it printed.
 fn run(root: &Path) -> (bool, String) {
-    let out = Command::new(env!("CARGO_BIN_EXE_arc"))
+    run_with(root, |_| ())
+}
+
+/// [`run`], with the command changed first.
+fn run_with(root: &Path, change: impl FnOnce(&mut Command)) -> (bool, String) {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_arc"));
+    change(&mut command);
+    let out = command
         .current_dir(root)
         .env("ARCFORM_DB_DIR", std::env::temp_dir().join("arc-tests-db"))
         .args(["run", "--force"])
@@ -255,6 +262,7 @@ fn a_step_that_fails_part_way_leaves_the_output_alone() {
         .collect();
     assert!(left.is_empty(), "{left:?}");
     assert!(!root.join("build/new_fit.json").exists(), "{said}");
+    assert!(!said.contains("left behind"), "{said}");
 
     // With the way clear the same step runs and keeps its fit; a later failure leaves it.
     std::fs::remove_dir_all(&out).unwrap();
@@ -349,10 +357,46 @@ fn a_spec_or_a_version_log_is_not_written_over() {
         write_protocol(root, &format!("columns: [a, b]\nmethod: pca\nfit: {kept}"));
         let (ok, said) = run(root);
         assert!(
-            !ok && said.contains("does not write over"),
+            !ok && said.contains("the step does not write over"),
             "{kept}\n{said}"
         );
         assert_eq!(std::fs::read_to_string(root.join(kept)).unwrap(), "kept");
         assert!(!root.join("build/out.parquet").exists(), "{kept}");
     }
+}
+
+/// The output is made in the temporary folder and the fit in a folder of its own. With
+/// either one closed to the step it fails, and neither file is left.
+#[cfg(unix)]
+#[test]
+fn a_file_that_cannot_be_made_fails_the_step() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_input(root, 20);
+    let fit = root.join("kept/fit.json");
+    std::fs::create_dir(root.join("kept")).unwrap();
+    write_protocol(root, "columns: [a, b]\nmethod: pca\nfit: kept/fit.json");
+    let fails = |change: &dyn Fn(&mut Command), why: &str| {
+        let (ok, said) = run_with(root, change);
+        assert!(!ok && said.contains(why), "{why}\n{said}");
+        assert!(!root.join("build/out.parquet").exists(), "{why}");
+        assert!(!fit.exists(), "{why}");
+    };
+    fails(
+        &|arc| {
+            arc.env("TMPDIR", root.join("no such folder"));
+        },
+        "write build/out.parquet:",
+    );
+
+    let allow = |mode| {
+        let mode = std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(root.join("kept"), mode).unwrap();
+    };
+    allow(0o555);
+    fails(&|_| (), "write the fit kept/fit.json:");
+    allow(0o755);
+    runs(root);
+    assert!(fit.exists());
 }

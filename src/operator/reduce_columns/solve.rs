@@ -121,13 +121,19 @@ pub(super) fn run(cfg: &ReduceColumnsConfig, dir: &Path) -> Outcome<String> {
     }
     if let Err(e) = replace_file(dir, &at(&cfg.out), &bytes) {
         // A fit left by a run that wrote no rows would hold every later run to it.
-        let left = made.and_then(|(name, path, _)| {
-            let e = remove(dir, &path).err()?;
-            Some(format!("; its new fit {name} is left behind: {e}"))
-        });
-        return Err(failed(e.to_string()) + &left.unwrap_or_default());
+        let left = made.map_or_else(String::new, |(name, path, _)| withdraw(dir, name, &path));
+        return Err(failed(e.to_string()) + &left);
     }
     Ok(said)
+}
+
+/// Remove the fit `name`, at `path`, that this run made, and give what to add to the
+/// step's error when it cannot be removed.
+fn withdraw(dir: &Path, name: &str, path: &Path) -> String {
+    match remove(dir, path) {
+        Ok(()) => String::new(),
+        Err(e) => format!("; its new fit {name} is left behind: {e}"),
+    }
 }
 
 /// Remove the file at `path`, a place in the Protocol at `dir`.
@@ -660,9 +666,11 @@ fn perplexity_for(set: Option<f64>, rows: usize) -> Outcome<f64> {
     }
     let most = (rows - 1) as f64 / 3.0;
     match set {
+        // Rounded down, so the number said is one the step takes.
         Some(asked) if asked > most => Err(format!(
-            "`perplexity: {asked}` is too large for {rows} rows: it can be at most {most:.1}, \
-             a third of the other rows"
+            "`perplexity: {asked}` is too large for {rows} rows: it can be at most {:.1}, \
+             a third of the other rows",
+            (most * 10.0).floor() / 10.0
         )),
         Some(asked) => Ok(asked),
         None => Ok(USUAL_PERPLEXITY.min(most)),
@@ -954,6 +962,44 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_fit_is_withdrawn_or_said_to_be_left_behind() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("p");
+        std::fs::create_dir_all(dir.join("build")).unwrap();
+        let fit = dir.join("build/fit.json");
+        std::fs::write(&fit, "a fit").unwrap();
+        assert_eq!(withdraw(&dir, "build/fit.json", &fit), "");
+        assert!(!fit.exists());
+
+        let outside = root.path().join("fit.json");
+        std::fs::write(&outside, "kept").unwrap();
+        for (path, why) in [
+            (fit, "os error"),
+            (dir.join("missing/fit.json"), "os error"),
+            (outside.clone(), "outside the Protocol"),
+            (Path::new("/").to_path_buf(), "no folder"),
+        ] {
+            let said = withdraw(&dir, "the_fit", &path);
+            assert!(
+                said.starts_with("; its new fit the_fit is left behind: ") && said.contains(why),
+                "{}: {said}",
+                path.display()
+            );
+        }
+        assert!(!dir.join("missing").exists(), "removing makes no folder");
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "kept");
+    }
+
+    /// DuckDB's own words reach the step's error when it cannot write the output.
+    #[test]
+    fn an_output_duckdb_cannot_write_is_an_error() {
+        // This table was never read from a file, so there are no input columns to write.
+        let given = table(Array2::ones((3, 2)));
+        let said = given.parquet(&Array2::ones((3, 1)), "id").unwrap_err();
+        assert!(said.contains("arc_src"), "{said}");
+    }
+
     /// Three groups of forty rows, far apart in six dimensions.
     fn groups() -> Array2<f64> {
         let noise = starting_layout(120 * 6, 7);
@@ -1023,6 +1069,8 @@ mod tests {
         assert_eq!(perplexity_for(Some(10.0), 31), Ok(10.0));
         let said = perplexity_for(Some(10.5), 31).unwrap_err();
         assert!(said.contains("at most 10.0"), "{said}");
+        let said = perplexity_for(Some(6.7), 21).unwrap_err();
+        assert!(said.contains("at most 6.6"), "{said}");
         assert!(perplexity_for(None, 3).unwrap_err().contains("4 or more"));
     }
 
