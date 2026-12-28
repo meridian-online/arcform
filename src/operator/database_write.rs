@@ -338,39 +338,62 @@ pub(crate) fn canonical(path: &Path) -> std::path::PathBuf {
 
 /// Whether `file` is `input` under another name, or a file somewhere inside the folder
 /// `input` under another name: a hard link reaches an input from outside its path.
+/// What cannot be looked at is taken to be the file. On Windows, paths alone are
+/// compared.
 pub(crate) fn same_file_within(file: &Path, input: &Path) -> bool {
-    if same_file(file, input) {
-        return true;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = match std::fs::metadata(file) {
+            Ok(meta) => meta,
+            // A file that is not there yet is no one's.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
+            Err(_) => return true,
+        };
+        // A file with one name is under no other.
+        if !meta.is_file() || meta.nlink() < 2 {
+            return false;
+        }
+        holds(input, (meta.dev(), meta.ino()))
     }
-    if !input.is_dir() {
+    #[cfg(not(unix))]
+    {
+        file == input
+    }
+}
+
+/// Whether `path` is the file with this device and inode, or a folder with it inside.
+/// A link to a folder is not followed, so a link back up the tree ends the search.
+#[cfg(unix)]
+fn holds(path: &Path, file: (u64, u64)) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let gone = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
+    let own = match std::fs::symlink_metadata(path) {
+        Ok(own) => own,
+        Err(e) => return !gone(&e),
+    };
+    let meta = match std::fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(e) => return !gone(&e),
+    };
+    if meta.is_file() {
+        return (meta.dev(), meta.ino()) == file;
+    }
+    if !meta.is_dir() || own.file_type().is_symlink() {
         return false;
     }
-    // A folder that cannot be read may hold the file: it is taken to.
-    let Ok(entries) = std::fs::read_dir(input) else {
+    let Ok(entries) = std::fs::read_dir(path) else {
         return true;
     };
     entries.into_iter().any(|entry| match entry {
-        Ok(entry) => same_file_within(file, &entry.path()),
+        Ok(entry) => holds(&entry.path(), file),
         Err(_) => true,
     })
 }
 
-/// Whether two paths that are both there name one file, as two hard links to it do.
-fn same_file(a: &Path, b: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        match (std::fs::metadata(a), std::fs::metadata(b)) {
-            (Ok(a), Ok(b)) => {
-                a.is_file() && b.is_file() && a.dev() == b.dev() && a.ino() == b.ino()
-            }
-            _ => false,
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        a == b
-    }
+/// Whether two column names are one, as DuckDB, which ignores case, reads them.
+fn same_name(a: &str, b: &str) -> bool {
+    a.to_lowercase() == b.to_lowercase()
 }
 
 /// A quoted identifier, as DuckDB reads one.
@@ -432,7 +455,7 @@ impl Plan {
     fn their_name<'a>(&'a self, column: &'a str) -> &'a str {
         self.source
             .iter()
-            .position(|(ours, _)| ours.eq_ignore_ascii_case(column))
+            .position(|(ours, _)| same_name(ours, column))
             .map_or(column, |at| self.columns[at].as_str())
     }
 }
@@ -698,10 +721,7 @@ impl Write<'_> {
             })
             .map_err(|e| format!("read `{table}`: {e}"))?;
         for column in &self.cfg.key {
-            if !columns
-                .iter()
-                .any(|(name, _)| name.eq_ignore_ascii_case(column))
-            {
+            if !columns.iter().any(|(name, _)| same_name(name, column)) {
                 return Err(format!(
                     "`key` names {column}, which is not a column of `{table}`"
                 ));
@@ -831,11 +851,7 @@ impl Write<'_> {
             // rows already there would hold nothing in it.
             let lost: Vec<&str> = lacking
                 .iter()
-                .filter(|(column, _)| {
-                    made.columns
-                        .iter()
-                        .any(|(put, _)| put.eq_ignore_ascii_case(column))
-                })
+                .filter(|(column, _)| made.columns.iter().any(|(put, _)| same_name(put, column)))
                 .map(|(column, _)| column.as_str())
                 .collect();
             if !lost.is_empty() {
@@ -845,9 +861,7 @@ impl Write<'_> {
                 ));
             }
             for (column, was) in &made.columns {
-                if let Some((_, now)) = source
-                    .iter()
-                    .find(|(ours, _)| ours.eq_ignore_ascii_case(column))
+                if let Some((_, now)) = source.iter().find(|(ours, _)| same_name(ours, column))
                     && now != was
                 {
                     differs.push(format!(
@@ -1081,11 +1095,11 @@ impl Write<'_> {
                 .collect::<Vec<_>>()
                 .join(" AND ");
             // A key column the step is about to add holds nothing yet, so every row is new.
-            let adds_key = self.cfg.key.iter().any(|column| {
-                plan.add
-                    .iter()
-                    .any(|(added, _)| added.eq_ignore_ascii_case(column))
-            });
+            let adds_key = self
+                .cfg
+                .key
+                .iter()
+                .any(|column| plan.add.iter().any(|(added, _)| same_name(added, column)));
             let new_rows = if adds_key {
                 insert_from.clone()
             } else {
@@ -1543,7 +1557,8 @@ mod tests {
         assert_eq!(left().once(true), left());
     }
 
-    /// A folder of an input that cannot be read is taken to hold the file.
+    /// A folder of an input that cannot be looked into is taken to hold the file, where
+    /// the file has a second name at all.
     #[cfg(unix)]
     #[test]
     fn an_input_folder_that_cannot_be_read_is_taken_to_hold_the_file() {
@@ -1552,21 +1567,50 @@ mod tests {
         let dir = root.path();
         std::fs::create_dir_all(dir.join("given/closed")).unwrap();
         std::fs::write(dir.join("given/closed/app.db"), b"x").unwrap();
-        std::fs::write(dir.join("other.db"), b"y").unwrap();
         std::fs::hard_link(dir.join("given/closed/app.db"), dir.join("linked.db")).unwrap();
-        assert!(same_file_within(&dir.join("linked.db"), &dir.join("given")));
-        assert!(!same_file_within(&dir.join("other.db"), &dir.join("given")));
+        // A file of its own, with one name and with two.
+        std::fs::write(dir.join("single.db"), b"y").unwrap();
+        std::fs::write(dir.join("other.db"), b"y").unwrap();
+        std::fs::hard_link(dir.join("other.db"), dir.join("other-again.db")).unwrap();
+        let given = dir.join("given");
+        assert!(same_file_within(&dir.join("linked.db"), &given));
+        assert!(same_file_within(
+            &dir.join("linked.db"),
+            &given.join("closed/app.db")
+        ));
+        assert!(!same_file_within(&dir.join("other.db"), &given));
         assert!(!same_file_within(
             &dir.join("other.db"),
             &dir.join("missing")
         ));
-        let closed = dir.join("given/closed");
-        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000)).unwrap();
-        let unreadable = std::fs::read_dir(&closed).is_err();
-        let taken = same_file_within(&dir.join("other.db"), &dir.join("given"));
-        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o755)).unwrap();
-        // Root reads any folder, so there is nothing to refuse there.
-        assert_eq!(taken, unreadable);
+        assert!(!same_file_within(&dir.join("not-made-yet.db"), &given));
+        // A link back up the tree does not send the search round again.
+        std::os::unix::fs::symlink(dir, given.join("up")).unwrap();
+        assert!(!same_file_within(&dir.join("other.db"), &given));
+
+        let closed = given.join("closed");
+        // Not listable at all, then listable with nothing in it to be looked at.
+        for mode in [0o000, 0o444] {
+            std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(mode)).unwrap();
+            // Root looks into any folder, so there is nothing to refuse there.
+            let shut = std::fs::metadata(closed.join("app.db")).is_err();
+            let taken = same_file_within(&dir.join("other.db"), &given);
+            let single = same_file_within(&dir.join("single.db"), &given);
+            std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(taken, shut, "mode {mode:o}");
+            assert!(
+                !single,
+                "a file with one name is no one's link (mode {mode:o})"
+            );
+        }
+    }
+
+    /// Column names are one whatever their case, in any script.
+    #[test]
+    fn column_names_are_compared_without_case() {
+        assert!(same_name("Région", "RÉGION"));
+        assert!(same_name("É", "é"));
+        assert!(!same_name("region", "regions"));
     }
 
     #[test]
