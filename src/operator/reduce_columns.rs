@@ -17,7 +17,6 @@ use super::{OpAssets, OpContext, Operator};
 use crate::asset_kind::AssetKind;
 use crate::engine::StepOutput;
 use crate::error::{Error, Result};
-use crate::manifest::{normalize_declared_path, normalized_paths_overlap};
 
 #[cfg(feature = "reduce-columns")]
 mod solve;
@@ -141,23 +140,8 @@ impl ReduceColumnsConfig {
                 )));
             }
         }
-        let written: Vec<String> = std::iter::once(&self.out)
-            .chain(&self.fit)
-            .cloned()
-            .collect();
-        crate::manifest::validate_relative_output_paths(&written, "reduce_columns: with")?;
-        for write in &written {
-            if normalized_paths_overlap(
-                &normalize_declared_path(&self.input),
-                &normalize_declared_path(write),
-            ) {
-                return Err(refused(format!(
-                    "{write:?} is written over {:?}, which the step reads",
-                    self.input
-                )));
-            }
-        }
-        Ok(())
+        let written: Vec<&String> = std::iter::once(&self.out).chain(&self.fit).collect();
+        super::packaged_script::refuse_unsafe_writes(NAME, &[&self.input], &written)
     }
 
     /// Refuse an `out` or `fit` arc may not replace, before anything is read or created:

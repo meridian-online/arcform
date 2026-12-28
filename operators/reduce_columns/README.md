@@ -89,7 +89,7 @@ The file is JSON. It holds each column's mean, each component's weights (`direct
 
 - **Memory:** the columns are held in memory as 64-bit numbers.
 - **t-SNE on large tables:** it compares every row with every other, then lays them out on one processor core. For more rows, take a sample first, or use `umap_project`.
-- **`timeout_sec:` does not stop it**, because the work happens inside arc.
+- **`timeout_sec:` does not stop it**: the step does not check its time limit while it works, so it runs to its end.
 
 ## Making the test's expected answers again
 

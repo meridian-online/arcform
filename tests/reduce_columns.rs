@@ -237,9 +237,13 @@ fn a_step_that_fails_part_way_leaves_the_output_alone() {
     std::fs::write(root.join("data/in.parquet"), "not Parquet").unwrap();
     refuses("read data/in.parquet:");
 
-    // A folder stands where the file goes: the write fails, and clears up after itself.
+    // A folder stands where the file goes: the write fails, and clears up after itself,
+    // the fit it had just made included.
     write("");
-    write_protocol(root, "columns: [a, b]\nmethod: pca");
+    write_protocol(
+        root,
+        "columns: [a, b]\nmethod: pca\nfit: build/new_fit.json",
+    );
     std::fs::remove_file(&out).unwrap();
     std::fs::create_dir_all(out.join("held")).unwrap();
     let (ok, said) = run(root);
@@ -250,6 +254,19 @@ fn a_step_that_fails_part_way_leaves_the_output_alone() {
         .filter(|name| name.ends_with(".tmp"))
         .collect();
     assert!(left.is_empty(), "{left:?}");
+    assert!(!root.join("build/new_fit.json").exists(), "{said}");
+
+    // With the way clear the same step runs and keeps its fit; a later failure leaves it.
+    std::fs::remove_dir_all(&out).unwrap();
+    runs(root);
+    let kept = std::fs::read(root.join("build/new_fit.json")).unwrap();
+    std::fs::remove_file(&out).unwrap();
+    std::fs::create_dir_all(out.join("held")).unwrap();
+    assert!(!run(root).0);
+    assert_eq!(
+        std::fs::read(root.join("build/new_fit.json")).unwrap(),
+        kept
+    );
 }
 
 #[test]

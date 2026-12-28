@@ -27,9 +27,11 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::{Method, NAME, ReduceColumnsConfig, USUAL_PERPLEXITY};
+use crate::bound_dir::BoundDir;
 use crate::contract::quote_ident;
 use crate::manifest::normalize_declared_path;
 use crate::operator::finetype_validate::sql_lit;
+use crate::protocol_files::replace_file;
 
 /// Why a step cannot go on, as one sentence.
 type Outcome<T> = std::result::Result<T, String>;
@@ -67,6 +69,8 @@ pub(super) fn run(cfg: &ReduceColumnsConfig, dir: &Path) -> Outcome<String> {
     let table = Table::read(&dir.join(&cfg.input), &cfg.input, &cfg.columns, k)?;
     let rows = table.matrix.nrows();
 
+    // The fit this run makes, to be kept once the output is ready to write.
+    let mut made = None;
     let (parts, fit_id, said) = if cfg.method == Method::Tsne {
         let perplexity = perplexity_for(cfg.perplexity, rows)?;
         let parts = tsne(&table.matrix, k, perplexity, cfg.seed)?;
@@ -91,10 +95,7 @@ pub(super) fn run(cfg: &ReduceColumnsConfig, dir: &Path) -> Outcome<String> {
             }
             None => {
                 let fit = Fit::make(cfg.method, &table, k)?;
-                if let Some((name, path)) = &kept {
-                    fit.write(dir, path)
-                        .map_err(|e| format!("write the fit {name}: {e}"))?;
-                }
+                made = kept.map(|(name, path)| (name, path, fit.clone()));
                 (fit, String::new())
             }
         };
@@ -112,10 +113,33 @@ pub(super) fn run(cfg: &ReduceColumnsConfig, dir: &Path) -> Outcome<String> {
         (fit.project(&table.matrix)?, fit.fit_id, said)
     };
 
-    table
-        .write(dir, &at(&cfg.out), &parts, &fit_id)
-        .map_err(|e| format!("write {}: {e}", cfg.out))?;
+    let failed = |e: String| format!("write {}: {e}", cfg.out);
+    let bytes = table.parquet(&parts, &fit_id).map_err(failed)?;
+    if let Some((name, path, fit)) = &made {
+        fit.write(dir, path)
+            .map_err(|e| format!("write the fit {name}: {e}"))?;
+    }
+    if let Err(e) = replace_file(dir, &at(&cfg.out), &bytes) {
+        // A fit left by a run that wrote no rows would hold every later run to it.
+        let left = made.and_then(|(name, path, _)| {
+            let e = remove(dir, &path).err()?;
+            Some(format!("; its new fit {name} is left behind: {e}"))
+        });
+        return Err(failed(e.to_string()) + &left.unwrap_or_default());
+    }
     Ok(said)
+}
+
+/// Remove the file at `path`, a place in the Protocol at `dir`.
+fn remove(dir: &Path, path: &Path) -> Outcome<()> {
+    let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err("it has no folder".to_string());
+    };
+    BoundDir::open(dir, folder, false)
+        .map_err(|e| e.to_string())?
+        .ok_or("its folder is outside the Protocol")?
+        .remove(name)
+        .map_err(|e| e.to_string())
 }
 
 // ── The table ────────────────────────────────────────────────────────────────
@@ -284,9 +308,8 @@ impl Table {
         })
     }
 
-    /// Write every input column, then `parts` and `fit_id`, to `out`, a place in the
-    /// Protocol at `dir`, which is replaced only by a file written in full.
-    fn write(&self, dir: &Path, out: &Path, parts: &Array2<f64>, fit_id: &str) -> Outcome<()> {
+    /// The output file's bytes: every input column, then `parts` and `fit_id`.
+    fn parquet(&self, parts: &Array2<f64>, fit_id: &str) -> Outcome<Vec<u8>> {
         let shown = |e: duckdb::Error| e.to_string();
         let names: Vec<String> = (0..parts.ncols()).map(component).collect();
         self.conn
@@ -321,8 +344,7 @@ impl Table {
                 sql_lit(&part.display().to_string())
             ))
             .map_err(shown)?;
-        let bytes = std::fs::read(&part).map_err(|e| e.to_string())?;
-        crate::protocol_files::replace_file(dir, out, &bytes).map_err(|e| e.to_string())
+        std::fs::read(&part).map_err(|e| e.to_string())
     }
 }
 
@@ -497,7 +519,7 @@ impl Fit {
     fn write(&self, dir: &Path, path: &Path) -> Outcome<()> {
         let mut text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
         text.push('\n');
-        crate::protocol_files::replace_file(dir, path, text.as_bytes()).map_err(|e| e.to_string())
+        replace_file(dir, path, text.as_bytes()).map_err(|e| e.to_string())
     }
 
     /// Each row's components. A row's answer depends on that row alone, added up in one
