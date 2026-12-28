@@ -974,28 +974,16 @@ pub(crate) fn refuse_conditional_check_reads_outer(
                     // whether that outer file is tested. For partial matches (block writes
                     // only one file inside a glob/folder check), refuse if ANY step outside
                     // this block also makes a covered file.
-                    let outer_conflict = if made_in_block {
-                        outer_creates_overlapping(
+                    let allowed = (made_in_block || partial_in_block)
+                        && !outer_creates_overlapping(
                             manifest,
                             graph,
                             &block.name,
                             asset,
                             read_kind,
-                            true,
-                        )
-                    } else if partial_in_block {
-                        outer_creates_overlapping(
-                            manifest,
-                            graph,
-                            &block.name,
-                            asset,
-                            read_kind,
-                            false,
-                        )
-                    } else {
-                        false
-                    };
-                    if (!made_in_block && !partial_in_block) || outer_conflict {
+                            made_in_block,
+                        );
+                    if !allowed {
                         return Err(Error::ManifestValidation(format!(
                             "check '{}' reads '{asset}', which block '{}' doesn't make, so the \
                              block's condition would decide whether it is tested: move the check \
@@ -1013,10 +1001,10 @@ pub(crate) fn refuse_conditional_check_reads_outer(
     Ok(())
 }
 
-/// Whether any outer step (or declared `inputs:` slot) creates a filesystem asset that
-/// overlaps `read_asset` (`File`, `Directory`, or `Pattern`). When `unconditional_only` is
-/// `true`, only steps outside any `only_if:` block (and declared inputs) are checked so
-/// opposite conditional blocks making the same asset remain allowed.
+/// Whether any outer step (or declared `inputs:` slot) creates an asset that overlaps
+/// `read_asset`. When `unconditional_only` is `true`, only steps outside any `only_if:`
+/// block (and declared inputs) are checked so opposite conditional blocks making the same
+/// asset remain allowed.
 fn outer_creates_overlapping(
     manifest: &Manifest,
     graph: &AssetGraph,
@@ -1025,12 +1013,6 @@ fn outer_creates_overlapping(
     read_kind: AssetKind,
     unconditional_only: bool,
 ) -> bool {
-    if !matches!(
-        read_kind,
-        AssetKind::File | AssetKind::Directory | AssetKind::Pattern
-    ) {
-        return false;
-    }
     let read_norm = crate::manifest::normalize_declared_path(read_asset).to_lowercase();
     let pat_parts: Vec<&str> = read_norm.split('/').collect();
     for spec in manifest.inputs.values() {

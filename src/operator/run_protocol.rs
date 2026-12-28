@@ -3774,4 +3774,72 @@ steps:
         let conn_ok_m = Manifest::from_yaml_str(conn_ok_yaml).unwrap();
         validate_child_containment(&conn_ok_m, &conn_ok_dir, "call_child").unwrap();
     }
+
+    #[test]
+    fn stage_listed_output_dir_copies_listed_files_and_detects_unlisted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        write_file(&root.join("build/site/index.html"), "<h1>ok</h1>");
+        write_file(&root.join("build/site/sub/extra.txt"), "extra");
+        let listed = vec![crate::contract::OutputFile {
+            path: "build/site/index.html".to_string(),
+            bytes: 11,
+            sha256: "abc".to_string(),
+        }];
+        assert!(dir_has_unlisted_files(&root, &root.join("build/site"), &listed).unwrap());
+        let all_listed = vec![
+            listed[0].clone(),
+            crate::contract::OutputFile {
+                path: "build/site/sub/extra.txt".to_string(),
+                bytes: 5,
+                sha256: "def".to_string(),
+            },
+        ];
+        assert!(!dir_has_unlisted_files(&root, &root.join("build/site"), &all_listed).unwrap());
+
+        let staged = stage_listed_output_dir(&root, "build/site", &listed).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(staged.join("index.html")).unwrap(),
+            "<h1>ok</h1>"
+        );
+        assert!(!staged.join("sub/extra.txt").exists());
+        std::fs::remove_dir_all(&staged).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stage_listed_output_dir_returns_err_and_cleans_up_when_copy_fails() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let src = root.join("build/site/index.html");
+        write_file(&src, "<h1>ok</h1>");
+        std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let listed = vec![crate::contract::OutputFile {
+            path: "build/site/index.html".to_string(),
+            bytes: 11,
+            sha256: "abc".to_string(),
+        }];
+        let res = stage_listed_output_dir(&root, "build/site", &listed);
+        std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        assert!(
+            res.is_err(),
+            "unreadable source file must fail stage_listed_output_dir"
+        );
+        let leftover_temp = std::fs::read_dir(&root)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".arc-handback-")
+            });
+        assert!(
+            !leftover_temp,
+            "failed stage_listed_output_dir must remove its temporary directory"
+        );
+    }
 }

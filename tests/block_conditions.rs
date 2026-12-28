@@ -3854,3 +3854,54 @@ steps:
         vec![vec!["1"]]
     );
 }
+
+#[test]
+fn two_opposite_blocks_making_same_file_each_allow_inner_check() {
+    let dir = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+params:
+  branch:
+    type: string
+    default: a
+steps:
+  - name: block_a
+    only_if: "SELECT getenv('ARC_PARAM_BRANCH') = 'a'"
+    steps:
+      - name: write_a
+        command: "mkdir -p build && printf 'id\\n1\\n' > build/raw.csv"
+        produces:
+          - build/raw.csv
+      - name: check_a
+        check: check_raw.sql
+        risk: non-positive id in branch a raw.csv
+  - name: block_b
+    only_if: "SELECT getenv('ARC_PARAM_BRANCH') = 'b'"
+    steps:
+      - name: write_b
+        command: "mkdir -p build && printf 'id\\n2\\n' > build/raw.csv"
+        produces:
+          - build/raw.csv
+      - name: check_b
+        check: check_raw.sql
+        risk: non-positive id in branch b raw.csv
+"#,
+        ),
+        (
+            "check_raw.sql",
+            "SELECT * FROM read_csv_auto('build/raw.csv') WHERE id <= 0;",
+        ),
+    ]);
+
+    let (code, stdout, stderr) = run_params(dir.path(), &[("branch", "a")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let l1 = log(dir.path());
+    assert_eq!(entry(&l1, "check_a")["status"]["state"], "success", "{l1}");
+    assert_eq!(
+        entry(&l1, "check_b")["status"]["skip_reason"],
+        "condition_no",
+        "{l1}"
+    );
+}
