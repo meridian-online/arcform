@@ -1710,3 +1710,55 @@ steps:
         "expected failing Protocol check on fixtured file, got:\n{combined}"
     );
 }
+
+#[test]
+fn hook_table_with_skipped_conditional_insert_still_runs_downstream_reader_and_check() {
+    let dir = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+hooks:
+  on_init:
+    name: init_raw
+    sql: init_raw.sql
+steps:
+  - name: maybe_add
+    only_if: "SELECT false"
+    steps:
+      - name: add_row
+        sql: add_row.sql
+  - name: report
+    sql: report.sql
+  - name: check_raw
+    check: check_raw.sql
+    risk: negative value in raw
+"#,
+        ),
+        (
+            "init_raw.sql",
+            "CREATE TABLE IF NOT EXISTS raw (id INT); DELETE FROM raw; INSERT INTO raw VALUES (1);",
+        ),
+        ("add_row.sql", "INSERT INTO raw VALUES (2);"),
+        (
+            "report.sql",
+            "CREATE OR REPLACE TABLE summary AS SELECT count(*) AS n FROM raw;",
+        ),
+        ("check_raw.sql", "SELECT * FROM raw WHERE id < 0;"),
+    ]);
+
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let l = log(dir.path());
+    assert_eq!(entry(&l, "add_row")["status"]["state"], "skipped", "{l}");
+    assert_eq!(
+        entry(&l, "add_row")["status"]["skip_reason"],
+        "condition_no",
+        "{l}"
+    );
+    assert_eq!(entry(&l, "report")["status"]["state"], "success", "{l}");
+    assert_eq!(entry(&l, "check_raw")["status"]["state"], "success", "{l}");
+    assert_eq!(l["run"]["checks"]["passed"], 1, "{l}");
+    assert!(l["run"]["checks"].get("not_run").is_none(), "{l}");
+    assert_eq!(rows(dir.path(), "SELECT n FROM summary"), vec![vec!["1"]]);
+}

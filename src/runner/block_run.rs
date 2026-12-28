@@ -71,7 +71,7 @@ pub(super) fn is_upstream_skipped(
                 asset_graph
                     .steps
                     .get(*name)
-                    .is_some_and(|sa| sa.produces_or_contains(read, read_kind))
+                    .is_some_and(|sa| sa.creates_or_contains(read, read_kind))
             })
             .collect();
         let placed_by_active_block = placed_block_assets.iter().any(|(block_name, placed_sa)| {
