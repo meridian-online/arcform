@@ -1,5 +1,5 @@
-//! `mlp_train@1` (model): train a small neural network with scikit-learn, save it, and
-//! score a table with it when asked. `op: mlp_train@1` addresses the exact script bytes
+//! `sklearn_mlp@1` (model): train a small neural network with scikit-learn, save it, and
+//! score a table with it when asked. `op: sklearn_mlp@1` addresses the exact script bytes
 //! embedded below.
 //!
 //! It runs Python under `uv` because no vetted DuckDB extension trains a multilayer
@@ -21,14 +21,14 @@ use crate::asset_kind::AssetKind;
 use crate::engine::StepOutput;
 use crate::error::{Error, Result};
 
-const NAME: &str = "mlp_train";
+const NAME: &str = "sklearn_mlp";
 
 /// The script, pinned into the binary. `@1` == these exact bytes.
-const SCRIPT: &str = include_str!("../../operators/mlp_train/mlp_train.py");
+const SCRIPT: &str = include_str!("../../operators/sklearn_mlp/sklearn_mlp.py");
 
 /// The script cache directory `materialize_frozen_script` builds for this operator.
 #[cfg(test)]
-pub(super) const CACHE_DIR: &str = "arcform-op-mlp_train-1.0.0";
+pub(super) const CACHE_DIR: &str = "arcform-op-sklearn_mlp-1.0.0";
 
 /// What the network learns to predict, how its units respond and how it is trained, as
 /// the script names them.
@@ -39,12 +39,12 @@ pub(super) const SOLVERS: &[&str] = &["adam", "lbfgs", "sgd"];
 /// The largest seed scikit-learn's random generator takes.
 const MAX_SEED: u64 = u32::MAX as u64;
 
-pub(super) struct MlpTrain;
+pub(super) struct SklearnMlp;
 
 #[derive(Deserialize)]
 #[cfg_attr(test, derive(Debug))]
 #[serde(deny_unknown_fields)]
-pub(super) struct MlpTrainConfig {
+pub(super) struct SklearnMlpConfig {
     /// The training Parquet (a `reads` asset).
     train: String,
     /// The column the network learns to predict.
@@ -72,7 +72,7 @@ pub(super) struct MlpTrainConfig {
     prediction_column: Option<String>,
 }
 
-impl MlpTrainConfig {
+impl SklearnMlpConfig {
     /// Read the configuration, refusing at manifest load what is decidable without
     /// reading a file. The script repeats the rules its own options can break, so it
     /// refuses the same values when run outside arc.
@@ -155,7 +155,7 @@ impl MlpTrainConfig {
     }
 }
 
-impl Operator for MlpTrain {
+impl Operator for SklearnMlp {
     fn name(&self) -> &'static str {
         NAME
     }
@@ -165,7 +165,7 @@ impl Operator for MlpTrain {
     }
 
     fn assets(&self, with: &Value) -> Result<OpAssets> {
-        let cfg = MlpTrainConfig::parse(with)?;
+        let cfg = SklearnMlpConfig::parse(with)?;
         let mut assets = OpAssets::default();
         assets.record_reads(cfg.train, AssetKind::File);
         if let Some(score) = cfg.score {
@@ -179,7 +179,7 @@ impl Operator for MlpTrain {
     }
 
     fn run(&self, with: &Value, ctx: &OpContext) -> Result<StepOutput> {
-        let cfg = MlpTrainConfig::parse(with)?;
+        let cfg = SklearnMlpConfig::parse(with)?;
         refuse_writes_outside(&cfg, ctx.dir)?;
         let args = invocation(&cfg, ctx.dir)?;
         run_process("uv", &args, ctx, OutputMode::Inherit, NAME)
@@ -189,7 +189,7 @@ impl Operator for MlpTrain {
 /// Refuse a `model` or `out` that a symbolic link carries out of the Protocol's folder, or
 /// that is a spec or a version log, before anything is created. The script renames its
 /// file over a link at `out` itself, but refuses one at `model`.
-fn refuse_writes_outside(cfg: &MlpTrainConfig, dir: &Path) -> Result<()> {
+fn refuse_writes_outside(cfg: &SklearnMlpConfig, dir: &Path) -> Result<()> {
     if !crate::protocol_files::resolves_inside(dir, Path::new(&path_in(dir, &cfg.model)))? {
         return Err(write_resolves_outside(NAME, "model", &cfg.model));
     }
@@ -204,7 +204,7 @@ fn refuse_writes_outside(cfg: &MlpTrainConfig, dir: &Path) -> Result<()> {
 /// one only when the manifest set it, so the script's defaults are the one place they are
 /// applied. A value goes in one argument with its flag, so a column named `-x` is not
 /// read as an option.
-pub(super) fn invocation(cfg: &MlpTrainConfig, dir: &Path) -> Result<Vec<String>> {
+pub(super) fn invocation(cfg: &SklearnMlpConfig, dir: &Path) -> Result<Vec<String>> {
     let script = materialize_frozen_script(NAME, "1.0.0", SCRIPT)?;
     let at = |p: &String| path_in(dir, p);
     let mut extra = Vec::new();
@@ -248,13 +248,13 @@ mod tests {
 
     #[test]
     fn it_reads_the_tables_and_writes_the_model_and_the_predictions() {
-        let assets = MlpTrain
+        let assets = SklearnMlp
             .assets(&with("score: build/new.parquet\nout: build/out.parquet"))
             .unwrap();
         assert_eq!(assets.reads, ["build/train.parquet", "build/new.parquet"]);
         assert_eq!(assets.produces, ["build/net", "build/out.parquet"]);
         assert_eq!(assets.kinds["build/net"], AssetKind::Directory);
-        let bare = MlpTrain.assets(&with("")).unwrap();
+        let bare = SklearnMlp.assets(&with("")).unwrap();
         assert_eq!(bare.reads, ["build/train.parquet"]);
         assert_eq!(bare.produces, ["build/net"]);
     }
@@ -287,7 +287,9 @@ mod tests {
             ),
             ("threads: 4", "unknown field"),
         ] {
-            let err = MlpTrainConfig::parse(&with(extra)).unwrap_err().to_string();
+            let err = SklearnMlpConfig::parse(&with(extra))
+                .unwrap_err()
+                .to_string();
             assert!(err.contains(says), "{extra}: {err}");
         }
     }
@@ -309,7 +311,7 @@ mod tests {
                 "train: build/train.parquet\nlabel: kind\nmodel: {model}\nout: {out}"
             ))
             .unwrap();
-            assert!(MlpTrainConfig::parse(&with).is_err(), "{model}, {out}");
+            assert!(SklearnMlpConfig::parse(&with).is_err(), "{model}, {out}");
         }
     }
 
@@ -329,7 +331,7 @@ mod tests {
                 "train: t.parquet\nlabel: kind\nmodel: {model}\nout: {out}"
             ))
             .unwrap();
-            let err = MlpTrain.run(&with, &ctx).unwrap_err().to_string();
+            let err = SklearnMlp.run(&with, &ctx).unwrap_err().to_string();
             assert!(
                 err.contains(&format!("`{key}: ")) && err.contains("outside the Protocol"),
                 "{err}"
@@ -341,7 +343,7 @@ mod tests {
     #[test]
     fn the_argv_carries_each_key_set_in_order_and_no_other() {
         let args = |extra: &str| {
-            let cfg = MlpTrainConfig::parse(&with(extra)).unwrap();
+            let cfg = SklearnMlpConfig::parse(&with(extra)).unwrap();
             invocation(&cfg, Path::new("proto")).unwrap()[3..].to_vec()
         };
         let required = [

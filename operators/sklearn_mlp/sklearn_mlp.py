@@ -10,13 +10,13 @@
 #   "threadpoolctl==3.8.0",
 # ]
 # ///
-"""mlp_train -- arcform operator `mlp_train@1`: train a small neural network and save it.
+"""sklearn_mlp -- arcform operator `sklearn_mlp@1`: train a small neural network and save it.
 
 Everything dataset-specific arrives from the Protocol's `with:`: the training table, the
 label, the features, the network's shape, the table to score and where to write. The
 script holds no source's columns.
 
-    mlp_train.py --train PATH --label COL --model DIR [--task T] [--feature COL ...]
+    sklearn_mlp.py --train PATH --label COL --model DIR [--task T] [--feature COL ...]
                  [--hidden-layer N ...] [--activation A] [--solver S] [--max-iter N]
                  [--validation-fraction F] [--seed N]
                  [--out PATH [--score PATH] [--prediction-column COL]]
@@ -217,12 +217,12 @@ def _replace_dir(staged: str, final: str) -> None:
 
 def _refuse(lines) -> int:
     for line in lines:
-        print(f"mlp_train: {line}", file=sys.stderr)
+        print(f"sklearn_mlp: {line}", file=sys.stderr)
     return 2
 
 
 def main(argv=None) -> int:
-    p = argparse.ArgumentParser(prog="mlp_train.py")
+    p = argparse.ArgumentParser(prog="sklearn_mlp.py")
     p.add_argument("--train", required=True)
     p.add_argument("--label", required=True)
     p.add_argument("--model", required=True)
@@ -418,7 +418,7 @@ def run(*, train_path, label, model_path, task, features, hidden_layers, activat
                 predictions = score.append_column(prediction_column, pa.array(values, pa.float64()))
 
     if network.n_iter_ >= max_iter:
-        print(f"mlp_train: training used all {max_iter} of max_iter and may not have settled; "
+        print(f"sklearn_mlp: training used all {max_iter} of max_iter and may not have settled; "
               "raise max_iter if the predictions are poor", file=sys.stderr)
     held_back = getattr(network, "best_validation_score_", None)
     # Only training reads the optimiser, and a file without it loads with no type to trust.

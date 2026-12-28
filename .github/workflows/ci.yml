@@ -110,11 +110,11 @@ jobs:
       # highs.py likewise imports HiGHS inside `run()`.
       - name: highs tests
         run: python3 operators/highs/test_highs.py
-      # mlp_train.py and rules.py import scikit-learn and the rule libraries inside
+      # sklearn_mlp.py and rules.py import scikit-learn and the rule libraries inside
       # `run()`, so their refusals, what a saved network may replace and how a rule is
       # written as SQL are tested here with the standard library alone.
-      - name: mlp_train tests
-        run: python3 operators/mlp_train/test_mlp_train.py
+      - name: sklearn_mlp tests
+        run: python3 operators/sklearn_mlp/test_sklearn_mlp.py
       - name: rules tests
         run: python3 operators/rules/test_rules.py
       # rest_fetch.py, the dlt operator's script, likewise imports dlt inside `fetch()`,
@@ -542,12 +542,12 @@ jobs:
       - name: highs end to end
         run: uv run operators/highs/test_highs_e2e.py
 
-      # `mlp_train@1` and `rules@1` end to end, on tables scikit-learn ships. They pin
+      # `sklearn_mlp@1` and `rules@1` end to end, on tables scikit-learn ships. They pin
       # what the stdlib suites cannot reach: that each gives the answer its library gives
       # on the same data, that two runs with one seed agree, that a saved network loads
       # back, and that DuckDB counts the rows each rule's condition says it covers.
-      - name: mlp_train end to end
-        run: uv run operators/mlp_train/test_mlp_train_e2e.py
+      - name: sklearn_mlp end to end
+        run: uv run operators/sklearn_mlp/test_sklearn_mlp_e2e.py
       - name: rules end to end
         run: uv run operators/rules/test_rules_e2e.py
 
@@ -598,10 +598,10 @@ jobs:
         run: |
           cargo test --workspace --test tools highs:: -- --include-ignored
 
-      # `mlp_train@1` and `rules@1` driven through `arc run`, for the same reason.
-      - name: mlp_train and rules through arc
+      # `sklearn_mlp@1` and `rules@1` driven through `arc run`, for the same reason.
+      - name: sklearn_mlp and rules through arc
         run: |
-          cargo test --workspace --test tools mlp_rules:: -- --include-ignored
+          cargo test --workspace --test tools sklearn_mlp_rules:: -- --include-ignored
 
       # `find_topics@1` driven through `arc run`, on a real corpus under `uv`.
       - name: find_topics through arc

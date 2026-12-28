@@ -301,12 +301,12 @@ fn no_packaged_script_writes_over_the_spec() {
             "input: t.parquet\norder_by: t\nvalues: [v]\nstates: 2\nout: new/o.parquet\nparameters: arcform.yaml",
         ),
         (
-            "mlp_train",
+            "sklearn_mlp",
             "model",
             "train: t.parquet\nlabel: y\nmodel: arcform.yaml",
         ),
         (
-            "mlp_train",
+            "sklearn_mlp",
             "out",
             "train: t.parquet\nlabel: y\nmodel: new/net\nout: arcform.yaml",
         ),

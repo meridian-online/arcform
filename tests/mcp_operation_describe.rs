@@ -401,7 +401,7 @@ fn called_with_no_argument_it_lists_operations_and_explorer_facing_operators_onl
         "surprise",
         "hmmlearn",
         "highs",
-        "mlp_train",
+        "sklearn_mlp",
         "rules",
         "dlt",
         "umap_project",

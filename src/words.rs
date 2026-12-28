@@ -1021,7 +1021,7 @@ mod tests {
             ("surprise", Stage::Model),
             ("hmmlearn", Stage::Model),
             ("highs", Stage::Model),
-            ("mlp_train", Stage::Model),
+            ("sklearn_mlp", Stage::Model),
             ("rules", Stage::Model),
             ("umap_project", Stage::Model),
             ("image_embed", Stage::Model),

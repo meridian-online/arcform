@@ -53,7 +53,6 @@ mod html_link_discover;
 mod http_fetch;
 mod image_embed;
 mod lake_descriptor;
-mod mlp_train;
 mod model_store;
 mod opendal_fetch;
 mod opendal_list;
@@ -68,6 +67,7 @@ pub(crate) mod pinned_script;
 mod process;
 mod reconcile;
 mod sklearn_linear;
+mod sklearn_mlp;
 // Only its test reads it: the generated README sections are checked, not built.
 #[cfg(test)]
 mod reference;
@@ -502,7 +502,7 @@ static STATSFORECAST: Statsforecast = Statsforecast;
 static SURPRISE: Surprise = Surprise;
 static HMMLEARN: hmmlearn::Hmmlearn = hmmlearn::Hmmlearn;
 static HIGHS: highs::Highs = highs::Highs;
-static MLP_TRAIN: mlp_train::MlpTrain = mlp_train::MlpTrain;
+static SKLEARN_MLP: sklearn_mlp::SklearnMlp = sklearn_mlp::SklearnMlp;
 static RULES: rules::Rules = rules::Rules;
 static YDF_APPLY: ydf_apply::YdfApply = ydf_apply::YdfApply;
 static SKLEARN_LINEAR: sklearn_linear::SklearnLinear = sklearn_linear::SklearnLinear;
@@ -563,7 +563,7 @@ fn catalog() -> Vec<&'static dyn Operator> {
         &SURPRISE,
         &HMMLEARN,
         &HIGHS,
-        &MLP_TRAIN,
+        &SKLEARN_MLP,
         &RULES,
         &DLT,
         &UMAP_PROJECT,
@@ -838,7 +838,7 @@ pub(crate) fn default_stage(op_ref: &str) -> Option<&'static str> {
         | "standardise_contact"
         | "parse_international_address" => Some("shape"),
         "splink" | "ydf" | "ydf_apply" | "sklearn_linear" | "model_store" | "statsforecast"
-        | "surprise" | "hmmlearn" | "highs" | "mlp_train" | "rules" | "umap_project"
+        | "surprise" | "hmmlearn" | "highs" | "sklearn_mlp" | "rules" | "umap_project"
         | "reconcile" | "image_embed" | "analyse_text" | "find_topics" => Some("model"),
         "parquet_export"
         | "datapackage_describe"
@@ -1198,16 +1198,16 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
             }),
             &["variables", "variable", "sense", "out", "summary"],
         ),
-        "mlp_train" => object(
+        "sklearn_mlp" => object(
             json!({
                 "train": { "type": "string", "description": "The Parquet file the network is trained on, relative to the protocol directory." },
                 "label": { "type": "string", "description": "The column the network learns to predict. A training row with a NULL label is refused: filter it out in a SQL step first." },
                 "model": { "type": "string", "description": "The directory the trained network is saved to, as `model.skops` (the fitted scikit-learn pipeline, which `skops.io.load` reads back without running code from the file) and `model.json` (the library and version that trained it, the SHA-256 of `model.skops`, the features, and how training went). Replaced on every run, so it must be absent, empty or a model this step saved already; the step refuses to replace any other directory. The saved files differ in their bytes from run to run even when the network is the same, so a step reading the directory re-runs after every training." },
-                "task": { "type": "string", "enum": mlp_train::TASKS, "default": "classification", "description": "What the label is. `classification`: a class, held as text, an integer or a boolean, and the prediction is the most probable class. `regression`: a number, and the prediction is a number." },
+                "task": { "type": "string", "enum": sklearn_mlp::TASKS, "default": "classification", "description": "What the label is. `classification`: a class, held as text, an integer or a boolean, and the prediction is the most probable class. `regression`: a number, and the prediction is a number." },
                 "features": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "The columns the network learns from. Leave it out to learn from every column of `train` but the label, which includes an id column if the table has one; name the features to leave such a column out. Each is a number, a boolean or text. Numbers are scaled to mean 0 and variance 1, and each value of a text column becomes an input of its own, up to 1,000 values. A NULL is refused: fill or filter it in a SQL step first." },
                 "hidden_layers": { "type": "array", "items": { "type": "integer", "minimum": 1 }, "minItems": 1, "description": "How many units each hidden layer has, from the input side: `[64, 32]` is a layer of 64, then one of 32. Unset, one layer of 100." },
-                "activation": { "type": "string", "enum": mlp_train::ACTIVATIONS, "default": "relu", "description": "How a hidden unit responds to its input." },
-                "solver": { "type": "string", "enum": mlp_train::SOLVERS, "default": "adam", "description": "How the weights are found. `adam`: gradient descent that sets its own step sizes. `sgd`: plain stochastic gradient descent. `lbfgs`: a method that uses every row at once, often the best on a small table and slow on a large one." },
+                "activation": { "type": "string", "enum": sklearn_mlp::ACTIVATIONS, "default": "relu", "description": "How a hidden unit responds to its input." },
+                "solver": { "type": "string", "enum": sklearn_mlp::SOLVERS, "default": "adam", "description": "How the weights are found. `adam`: gradient descent that sets its own step sizes. `sgd`: plain stochastic gradient descent. `lbfgs`: a method that uses every row at once, often the best on a small table and slow on a large one." },
                 "max_iter": { "type": "integer", "minimum": 1, "default": 200, "description": "The most passes training makes over the rows, or, for `lbfgs`, the most iterations. Training that uses them all prints a line saying so." },
                 "validation_fraction": { "type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1, "description": "The share of the training rows held back to decide when to stop: training ends once the score on them stops improving, and the best network is kept. `model.json` records that score: the share classified correctly, or R squared for a regression. Unset, every row is trained on. Refused with `lbfgs`." },
                 "seed": { "type": "integer", "minimum": 0, "exclusiveMaximum": 4294967296u64, "default": 123456, "description": "The random seed for the starting weights, the order rows are visited in and the rows held back. The same seed and the same rows in the same order train the same network: training runs on one thread." },
@@ -3191,7 +3191,7 @@ const DESCRIBED: &[Described] = &[
         sources: &[],
     },
     Described {
-        name: "mlp_train",
+        name: "sklearn_mlp",
         stage: crate::words::Stage::Model,
         explorer_facing: true,
         summary: "Trains a small neural network with scikit-learn on a Parquet file, saves it, and writes its predictions when asked.",
@@ -3216,7 +3216,7 @@ const DESCRIBED: &[Described] = &[
             },
         ],
         example: r#"- name: predict_demand
-  op: mlp_train@1
+  op: sklearn_mlp@1
   with:
     train: build/orders_past.parquet
     label: units_sold

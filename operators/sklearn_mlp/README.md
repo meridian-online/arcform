@@ -1,6 +1,6 @@
-# mlp_train
+# sklearn_mlp
 
-Trains a small neural network and saves it. `op: mlp_train@1` reads a Parquet file, learns to predict one column from the others with [scikit-learn](https://scikit-learn.org), and saves the network to a directory. With `out` it also writes the rows of the training table, or of another table, back with a prediction column added, and for classification the probability of the predicted class.
+Trains a small neural network and saves it. `op: sklearn_mlp@1` reads a Parquet file, learns to predict one column from the others with [scikit-learn](https://scikit-learn.org), and saves the network to a directory. With `out` it also writes the rows of the training table, or of another table, back with a prediction column added, and for classification the probability of the predicted class.
 
 The network is a multilayer perceptron: one or more layers of units between the features and the answer. `hidden_layers` sets how many layers there are and how large each is. A decision forest ([`ydf@1`](../ydf/README.md)) often predicts a table of rows and columns as well with less tuning, so compare the two on rows held back before choosing the network.
 
@@ -70,7 +70,7 @@ Trains a small neural network with scikit-learn on a Parquet file, saves it, and
 
 ```yaml
 - name: predict_demand
-  op: mlp_train@1
+  op: sklearn_mlp@1
   with:
     train: build/orders_past.parquet
     label: units_sold

@@ -7643,9 +7643,9 @@
     }
    ],
    "kind": "operator",
-   "long_name": "mlp_train",
+   "long_name": "sklearn_mlp",
    "sentence": "Train a small neural network for classification or regression on a Parquet file with scikit-learn, save it, and write its predictions when asked.",
-   "title": "Train a neural network"
+   "title": "Train a neural network with scikit-learn"
   },
   {
    "aliases": [

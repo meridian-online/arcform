@@ -1,4 +1,4 @@
-//! End to end for the `mlp_train` and `rules` operators: a real `arc run` of a two-step
+//! End to end for the `sklearn_mlp` and `rules` operators: a real `arc run` of a two-step
 //! Protocol, so the whole route is exercised, arc to `uv` to the frozen scripts to their
 //! libraries. The unit tests beside each operator read the argv; this is the test that
 //! would catch a script that cannot import its packages once arc has put it in the temp
@@ -11,13 +11,13 @@
 use std::process::Command;
 
 const MANIFEST: &str = r#"
-name: mlp_rules_fixture
+name: sklearn_mlp_rules_fixture
 engine: duckdb
 db: build/fixture.duckdb
 
 steps:
   - name: train_network
-    op: mlp_train@1
+    op: sklearn_mlp@1
     with:
       train: build/train.parquet
       label: kind

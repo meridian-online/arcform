@@ -484,7 +484,7 @@ fn configuration_fields_of(op: &str) -> BTreeMap<String, BTreeSet<String>> {
         "surprise" => configuration_fields::<SurpriseConfig>(),
         "hmmlearn" => configuration_fields::<hmmlearn::HmmlearnConfig>(),
         "highs" => configuration_fields::<highs::HighsConfig>(),
-        "mlp_train" => configuration_fields::<mlp_train::MlpTrainConfig>(),
+        "sklearn_mlp" => configuration_fields::<sklearn_mlp::SklearnMlpConfig>(),
         "rules" => configuration_fields::<rules::RulesConfig>(),
         "dlt" => configuration_fields::<DltConfig>(),
         "umap_project" => configuration_fields::<UmapProjectConfig>(),
@@ -1580,7 +1580,7 @@ const SCRIPT_OPERATORS: [&str; 13] = [
     "surprise",
     "hmmlearn",
     "highs",
-    "mlp_train",
+    "sklearn_mlp",
     "rules",
     "dlt",
     "umap_project",
@@ -1630,7 +1630,7 @@ fn script_invocation(op: &str, with: &Value, dir: &Path) -> Result<Vec<String>> 
             cfg.validate()?;
             highs::invocation(&cfg, dir)
         }
-        "mlp_train" => mlp_train::invocation(&mlp_train::MlpTrainConfig::parse(with)?, dir),
+        "sklearn_mlp" => sklearn_mlp::invocation(&sklearn_mlp::SklearnMlpConfig::parse(with)?, dir),
         "rules" => rules::invocation(&rules::RulesConfig::parse(with)?, dir),
         "dlt" => {
             let cfg = DltConfig::parse(with)?;
@@ -3149,7 +3149,7 @@ fn configured(op: &str, with: &Json) -> std::result::Result<String, String> {
         "surprise" => read_as::<SurpriseConfig>(with),
         "hmmlearn" => read_as::<hmmlearn::HmmlearnConfig>(with),
         "highs" => read_as::<highs::HighsConfig>(with),
-        "mlp_train" => read_as::<mlp_train::MlpTrainConfig>(with),
+        "sklearn_mlp" => read_as::<sklearn_mlp::SklearnMlpConfig>(with),
         "rules" => read_as::<rules::RulesConfig>(with),
         "dlt" => read_as::<DltConfig>(with),
         "umap_project" => read_as::<UmapProjectConfig>(with),

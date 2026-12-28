@@ -2,7 +2,7 @@
 # requires-python = ">=3.11"
 # dependencies = []
 # ///
-"""Cover what mlp_train.py decides with the standard library alone.
+"""Cover what sklearn_mlp.py decides with the standard library alone.
 
 scikit-learn and pyarrow load inside `run()`, so every refusal made from the settings and
 the column types, and what a saved model may replace, is testable here without them.
@@ -19,7 +19,7 @@ from contextlib import redirect_stderr
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import mlp_train as op
+import sklearn_mlp as op
 
 TRAIN = {"id": "int64", "size": "double", "colour": "string", "kind": "string"}
 
@@ -63,7 +63,7 @@ class Options(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d, redirect_stderr(said):
             code = op.main(["--train", "absent", "--label", "y", "--model", os.path.join(d, "m"),
                             "--max-iter", "0"])
-        self.assertEqual((code, said.getvalue()), (2, "mlp_train: max_iter 0 must be at least 1\n"))
+        self.assertEqual((code, said.getvalue()), (2, "sklearn_mlp: max_iter 0 must be at least 1\n"))
 
 
 class Tables(unittest.TestCase):

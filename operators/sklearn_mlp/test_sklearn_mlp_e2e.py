@@ -10,8 +10,8 @@
 #   "threadpoolctl==3.8.0",
 # ]
 # ///
-"""Run mlp_train.py end to end on tables scikit-learn ships, and hold its networks to the
-ones scikit-learn trains by itself: `uv run operators/mlp_train/test_mlp_train_e2e.py`."""
+"""Run sklearn_mlp.py end to end on tables scikit-learn ships, and hold its networks to the
+ones scikit-learn trains by itself: `uv run operators/sklearn_mlp/test_sklearn_mlp_e2e.py`."""
 from __future__ import annotations
 
 import contextlib
@@ -36,7 +36,7 @@ from sklearn.preprocessing import StandardScaler
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-import mlp_train as script
+import sklearn_mlp as script
 
 WINE = load_wine(as_frame=True).frame.rename(columns={"target": "cultivar"})
 DIABETES = load_diabetes(as_frame=True, scaled=False).frame
@@ -138,7 +138,7 @@ class EndToEnd(unittest.TestCase):
         started = {}
         for name, seed in [("a", "1"), ("b", "1"), ("c", "2")]:
             started[name] = subprocess.Popen(
-                [sys.executable, str(HERE / "mlp_train.py"), "--train", str(self.train), "--label", "cultivar",
+                [sys.executable, str(HERE / "sklearn_mlp.py"), "--train", str(self.train), "--label", "cultivar",
                  "--model", str(self.dir / name), "--out", str(self.dir / f"{name}.parquet"), "--seed", seed,
                  "--max-iter", "1000"], stderr=subprocess.PIPE, text=True)
         for process in started.values():

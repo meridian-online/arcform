@@ -586,14 +586,14 @@ fn a_script_cache_that_cannot_be_written_stops_the_step() {
                     highs::CACHE_DIR,
                 )
             }
-            "mlp_train" => {
+            "sklearn_mlp" => {
                 let with: Value =
                     serde_yaml::from_str("train: in.parquet\nlabel: kind\nmodel: net").unwrap();
                 (
-                    mlp_train::MlpTrain
+                    sklearn_mlp::SklearnMlp
                         .run(&with, &ctx)
                         .expect_err("a script cache that cannot be written must stop the step"),
-                    mlp_train::CACHE_DIR,
+                    sklearn_mlp::CACHE_DIR,
                 )
             }
             "rules" => {
@@ -670,7 +670,7 @@ fn a_script_cache_that_cannot_be_written_stops_the_step() {
         ("surprise", SURPRISE_CACHE_DIR, SURPRISE_SCRIPT_FILE),
         ("hmmlearn", hmmlearn::CACHE_DIR, hmmlearn::SCRIPT_FILE),
         ("highs", highs::CACHE_DIR, "highs.py"),
-        ("mlp_train", mlp_train::CACHE_DIR, "mlp_train.py"),
+        ("sklearn_mlp", sklearn_mlp::CACHE_DIR, "sklearn_mlp.py"),
         ("rules", rules::CACHE_DIR, "rules.py"),
         ("dlt", DLT_CACHE_DIR, DLT_SCRIPT_FILE),
         (
