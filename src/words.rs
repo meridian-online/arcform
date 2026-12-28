@@ -1027,6 +1027,7 @@ mod tests {
             ("image_embed", Stage::Model),
             ("analyse_text", Stage::Model),
             ("find_topics", Stage::Model),
+            ("reduce_columns", Stage::Model),
             ("parquet_export", Stage::Publish),
             ("ducklake_publish", Stage::Publish),
             ("datapackage_describe", Stage::Publish),

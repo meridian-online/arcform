@@ -27,7 +27,13 @@ fn html_link_discover_is_in_catalog() {
 }
 
 /// Each operator a transport feature carries, with a `with:` block it accepts.
-const TRANSPORT_OPERATORS: [(&str, &str, bool, &str); 10] = [
+const TRANSPORT_OPERATORS: [(&str, &str, bool, &str); 11] = [
+    (
+        "reduce_columns",
+        "reduce-columns",
+        cfg!(feature = "reduce-columns"),
+        "input: data/a.parquet\ncolumns: [a, b]\nmethod: pca\nout: build/a.parquet",
+    ),
     (
         "http_fetch",
         "http-fetch",

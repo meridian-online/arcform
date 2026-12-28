@@ -141,8 +141,9 @@ const QUERY_IN_DATABASE: &str = "query-in-database";
 /// feature gates only running `http_fetch`, `html_link_discover`, `ducklake_write`,
 /// `lake_descriptor`, `reconcile`, `google_sheets_write`, `stata_write`, `statistics_read`, `pdf_read`,
 /// `evtx_read` and the `opendal_*` operators,
-/// and `libpostal` only running `parse_international_address`.
-const OPERATORS: [&str; 46] = [
+/// `libpostal` only running `parse_international_address`, and `reduce-columns` only
+/// running `reduce_columns`.
+const OPERATORS: [&str; 47] = [
     "parquet_export",
     "archive_extract",
     "datapackage_describe",
@@ -189,6 +190,7 @@ const OPERATORS: [&str; 46] = [
     "image_embed",
     "analyse_text",
     "find_topics",
+    "reduce_columns",
 ];
 
 /// Internal publishing/discovery operators that remain resolvable by exact name
@@ -197,7 +199,7 @@ const OPERATORS: [&str; 46] = [
 const INTERNAL_OPERATORS: [&str; 3] = ["html_link_discover", "ducklake_write", "lake_descriptor"];
 
 /// Explorer-facing operators listed in `arc operation list`, in catalogue order.
-const EXPLORER_OPERATORS: [&str; 43] = [
+const EXPLORER_OPERATORS: [&str; 44] = [
     "parquet_export",
     "http_fetch",
     "opendal_fetch",
@@ -220,6 +222,7 @@ const EXPLORER_OPERATORS: [&str; 43] = [
     "rules",
     "dlt",
     "umap_project",
+    "reduce_columns",
     "uv",
     "bun",
     "uvr",

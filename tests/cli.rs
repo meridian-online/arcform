@@ -80,6 +80,7 @@ mod protocol_write_file;
 mod read_file;
 mod recognise_statement;
 mod record_contract;
+mod reduce_columns;
 mod remote_reads;
 mod report;
 mod report_resolve;
