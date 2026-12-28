@@ -11,6 +11,9 @@ Rationale for each change is recorded in the project's design notes and commit h
 
 ### Added
 
+- **`reduce_columns@1` reduces many numeric columns of a Parquet file to a few with PCA, truncated SVD or t-SNE, inside arc.** It keeps every input column and adds `component_1`, `component_2` and so on, with `component_fit_id` naming the fit they came from. Vector columns count as one feature for each element.
+  - **PCA and SVD** are worked out exactly. `fit:` keeps the result in a file, so rows added later are placed in the same space and earlier rows keep their components. A component's sign is settled, so it does not flip between runs.
+  - **t-SNE** takes a `seed:`: the same seed, data and settings give the same layout on the same machine.
 - **Six modelling and statistics operations join arc's operation catalogue (`train-linear-model`, `apply-model`, `cluster-rows`, `test-means`, `test-groups` and `test-counts`).** Each is checked against scikit-learn's or SciPy's answer on the same data.
   - **`train-linear-model`** trains a linear regression, a logistic regression or a naive Bayes classifier, and writes the model as a table of its parameters.
   - **`apply-model`** scores a table of any size with such a model, without its training data or any extension, and adds the predicted class's probability when asked.

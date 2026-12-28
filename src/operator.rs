@@ -66,6 +66,7 @@ mod pdf_read;
 pub(crate) mod pinned_script;
 mod process;
 mod reconcile;
+mod reduce_columns;
 mod sklearn_linear;
 mod sklearn_mlp;
 // Only its test reads it: the generated README sections are checked, not built.
@@ -538,6 +539,7 @@ static DATABASE_WRITE: database_write::DatabaseWrite = database_write::DatabaseW
 static IMAGE_EMBED: image_embed::ImageEmbed = image_embed::ImageEmbed;
 static ANALYSE_TEXT: analyse_text::AnalyseText = analyse_text::AnalyseText;
 static FIND_TOPICS: FindTopics = FindTopics;
+static REDUCE_COLUMNS: reduce_columns::ReduceColumns = reduce_columns::ReduceColumns;
 
 /// The built-in operator catalog: every operator, in every build.
 ///
@@ -595,6 +597,7 @@ fn catalog() -> Vec<&'static dyn Operator> {
         &IMAGE_EMBED,
         &ANALYSE_TEXT,
         &FIND_TOPICS,
+        &REDUCE_COLUMNS,
     ];
     // A test-only operator that requires the packs its `with:` names, so the run's pack
     // handling can be tested end to end with small packs a test makes. Present only in a debug build, and only when the tests ask for it.
@@ -839,7 +842,9 @@ pub(crate) fn default_stage(op_ref: &str) -> Option<&'static str> {
         | "parse_international_address" => Some("shape"),
         "splink" | "ydf" | "ydf_apply" | "sklearn_linear" | "model_store" | "statsforecast"
         | "surprise" | "hmmlearn" | "highs" | "sklearn_mlp" | "rules" | "umap_project"
-        | "reconcile" | "image_embed" | "analyse_text" | "find_topics" => Some("model"),
+        | "reconcile" | "image_embed" | "analyse_text" | "find_topics" | "reduce_columns" => {
+            Some("model")
+        }
         "parquet_export"
         | "datapackage_describe"
         | "describe_write"
@@ -1310,6 +1315,23 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
             }),
             &["input", "columns", "out"],
         ),
+        "reduce_columns" => {
+            let mut schema = object(
+                json!({
+                    "input": { "type": "string", "description": "The Parquet file holding the columns to reduce, relative to the protocol directory." },
+                    "columns": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "The numeric columns to reduce, in order. A column of numbers gives one feature; a list or array of numbers, such as a vector column, gives one for each element, and every row's list must be the same length. A NULL, a NaN or an infinity is refused. Nothing here scales a column, so one with a wider spread counts for more: scale them in a SQL step first if they should count alike." },
+                    "method": { "type": "string", "enum": reduce_columns::METHODS, "description": "How to reduce them. `pca` takes the mean off each column and finds the directions the rows vary most in. `svd` does the same without taking the mean off, which suits counts and other columns where 0 means none. `tsne` lays the rows out so that similar ones sit together: distances between far groups mean little, and a new row cannot be placed in an earlier layout. It compares every row with every other, so it is slow past some tens of thousands of rows." },
+                    "out": { "type": "string", "description": "The Parquet file to write, relative to the protocol directory: every input column in the input's row order, then `component_1`, `component_2` and so on as DOUBLE, and `component_fit_id`, the same text on every row, which names the fit (or, for `tsne`, the data and settings) the components came from." },
+                    "components": { "type": "integer", "minimum": 1, "default": 2, "description": "How many columns to reduce to. `pca` and `svd` take up to the number of features or of rows, whichever is smaller; `tsne` takes 2 or 3." },
+                    "fit": { "type": "string", "description": "For `pca` and `svd`: the file the fit is kept in, as JSON. The first run writes it and every later one reads it, so rows added later are placed in the same space and earlier rows keep their components. A step that changes `method`, `columns` or `components` while the file exists is refused; delete the file to fit again. Leave it out and every run fits the rows it is given. Refused with `tsne`." },
+                    "perplexity": { "type": "number", "minimum": 1, "description": "For `tsne`: roughly how many neighbours each row is kept near. Low draws small groups, high the overall shape. At most a third of the other rows. Unset, 30 or that bound, whichever is smaller. Refused with `pca` and `svd`." },
+                    "seed": { "type": "integer", "minimum": 0, "default": 0, "description": "Where `tsne` starts its layout. The same seed, data and settings give the same layout on the same machine. `pca` and `svd` are worked out exactly, with nothing random, so they give the same answer whatever the seed." }
+                }),
+                &["input", "columns", "method", "out"],
+            );
+            schema["x-at-most-one-of"] = json!(["fit", "perplexity"]);
+            schema
+        }
         "uv" => object(
             json!({
                 "script": { "type": "string", "description": "The Python script to run, relative to the protocol directory. The Protocol carries it; this operator never fetches one." },
@@ -3405,6 +3427,72 @@ const DESCRIBED: &[Described] = &[
                 "fit",
                 "file",
                 "The fit this run keeps, so a later run places appended rows into the same layout.",
+            ),
+        ],
+        sources: &[],
+    },
+    Described {
+        name: "reduce_columns",
+        stage: crate::words::Stage::Model,
+        explorer_facing: true,
+        summary: "Reduces the numeric columns of a Parquet file to a few with PCA, truncated SVD or t-SNE.",
+        wraps: &[
+            Wraps {
+                id: "linfa",
+                name: "linfa",
+                url: "https://github.com/rust-ml/linfa",
+                use_: "Its linear algebra crate, `linfa-linalg`, works out the decompositions PCA and SVD are read from.",
+            },
+            Wraps {
+                id: "bhtsne",
+                name: "bhtsne",
+                url: "https://github.com/frjnn/bhtsne",
+                use_: "Lays the rows out with Barnes-Hut t-SNE, from a start and neighbours arc works out.",
+            },
+            Wraps {
+                id: "duckdb",
+                name: "DuckDB",
+                url: "https://duckdb.org",
+                use_: "Reads the input Parquet and writes the output.",
+            },
+        ],
+        example: r#"- name: reduce
+  op: reduce_columns@1
+  with:
+    input: build/measurements.parquet
+    columns: [height, weight, age, income]
+    method: pca
+    components: 2
+    fit: build/measurements.pca.json
+    out: build/measurements_reduced.parquet
+"#,
+        reads: &[
+            role(
+                "input",
+                "file",
+                "The Parquet file holding the columns to reduce.",
+            ),
+            column_of(
+                "columns",
+                "input",
+                "The numeric columns of `input` to reduce, in order.",
+            ),
+            role(
+                "fit",
+                "file",
+                "The PCA or SVD fit an earlier run kept, read back so new rows are placed in the same space.",
+            ),
+        ],
+        writes: &[
+            role(
+                "out",
+                "file",
+                "The Parquet file written, every input column plus each row's components.",
+            ),
+            role(
+                "fit",
+                "file",
+                "The PCA or SVD fit this run keeps, so a later run places new rows in the same space.",
             ),
         ],
         sources: &[],

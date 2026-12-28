@@ -135,6 +135,16 @@ phonenumber = "0.3"
 # Both are pure Rust and need no network or downloaded model.
 vader-sentimental = { version = "0.1.3", default-features = false }
 whatlang = "0.18.0"
+# `reduce_columns@1` (model.reduce): PCA and SVD by linfa-linalg's QR and SVD (MIT OR
+# Apache-2.0), t-SNE by bhtsne (MIT), the engine under linfa-tsne, whose own API cannot
+# be given a seed. All pure Rust, behind `reduce-columns`. ndarray and rayon are named
+# to hand each its matrix and its thread. Pinned exact where a new release could move
+# the numbers a seed or a saved fit stands for: move one deliberately, with an operator
+# version.
+linfa-linalg = { version = "=0.2.1", default-features = false, optional = true }
+bhtsne = { version = "=0.5.12", default-features = false, optional = true }
+ndarray = { version = "0.16", optional = true }
+rayon = { version = "1", optional = true }
 humantime = "2"
 # The ureq-backed HTTP ingress path: the `http_fetch` + `html_link_discover`
 # operators and the `fresh` precondition's remote HEAD probe (blocking, http/https,
@@ -254,7 +264,7 @@ default = ["cli"]
 # crate that only wants the spec loader. Pulls in `http-fetch`: the engine only ever
 # runs a pipeline via the CLI, so the ingress operators ride with it and the shipped
 # binary is always whole.
-cli = ["dep:clap", "http-fetch", "file-readers", "file-writers", "image-embed", "dep:brush-core", "dep:brush-builtins", "dep:tokio"]
+cli = ["dep:clap", "http-fetch", "file-readers", "file-writers", "image-embed", "reduce-columns", "dep:brush-core", "dep:brush-builtins", "dep:tokio"]
 # The ureq-backed HTTP ingress path — the `http_fetch` + `html_link_discover`
 # operators and the `fresh` precondition's HEAD probe — and the lake publish step,
 # `ducklake_write`, whose object store sends its requests with ureq. Enabled via `cli` (never
@@ -276,6 +286,10 @@ file-writers = ["dep:polars-readstat-rs", "dep:polars-core"]
 # Rides with `cli` as `http-fetch` does, so the shipped binary can always run it, and a
 # library consumer that only reads specs builds without either.
 image-embed = ["dep:tract-onnx", "dep:image"]
+# Running `reduce_columns`: the matrix and t-SNE crates it works with. Enabled via `cli`,
+# as `http-fetch` is and for the same reason, so an app that links arc to read Protocols
+# compiles none of them, while still validating and describing a step that uses it.
+reduce-columns = ["dep:linfa-linalg", "dep:bhtsne", "dep:ndarray", "dep:rayon"]
 # Running the opendal_fetch, opendal_list and opendal_put operators (s3://, r2://, gcs://,
 # azblob://, ftp://, sftp://, webhdfs://) and the `arc storage ls` bridge.
 # Without it the operators are still validated and described, as above, and

@@ -405,6 +405,7 @@ fn called_with_no_argument_it_lists_operations_and_explorer_facing_operators_onl
         "rules",
         "dlt",
         "umap_project",
+        "reduce_columns",
         "uv",
         "bun",
         "uvr",

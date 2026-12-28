@@ -1850,6 +1850,7 @@ mod tests {
         ("opendal_put", &["to"]),
         ("run_protocol", &["params", "inputs", "outputs"]),
         ("archive_create", &["files"]),
+        ("reduce_columns", &["columns"]),
     ];
 
     #[test]
