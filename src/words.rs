@@ -1013,6 +1013,7 @@ mod tests {
             ("splink", Stage::Model),
             ("ydf", Stage::Model),
             ("ydf_apply", Stage::Model),
+            ("sklearn_linear", Stage::Model),
             ("model_store", Stage::Model),
             ("statsforecast", Stage::Model),
             ("surprise", Stage::Model),
