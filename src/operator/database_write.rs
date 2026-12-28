@@ -350,11 +350,10 @@ pub(crate) fn same_file_within(file: &Path, input: &Path) -> bool {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
             Err(_) => return true,
         };
-        // A file with one name is under no other.
-        if !meta.is_file() || meta.nlink() < 2 {
+        if !meta.is_file() {
             return false;
         }
-        holds(input, (meta.dev(), meta.ino()))
+        holds(input, (meta.dev(), meta.ino()), file)
     }
     #[cfg(not(unix))]
     {
@@ -363,9 +362,10 @@ pub(crate) fn same_file_within(file: &Path, input: &Path) -> bool {
 }
 
 /// Whether `path` is the file with this device and inode, or a folder with it inside.
-/// A link to a folder is not followed, so a link back up the tree ends the search.
+/// A link to a folder is not walked, so a link back up the tree ends the search: the
+/// file is inside such a folder where its own path, `at`, with links followed, is.
 #[cfg(unix)]
-fn holds(path: &Path, file: (u64, u64)) -> bool {
+fn holds(path: &Path, file: (u64, u64), at: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
     let gone = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
     let own = match std::fs::symlink_metadata(path) {
@@ -379,14 +379,17 @@ fn holds(path: &Path, file: (u64, u64)) -> bool {
     if meta.is_file() {
         return (meta.dev(), meta.ino()) == file;
     }
-    if !meta.is_dir() || own.file_type().is_symlink() {
+    if !meta.is_dir() {
         return false;
+    }
+    if own.file_type().is_symlink() {
+        return canonical(at).starts_with(canonical(path));
     }
     let Ok(entries) = std::fs::read_dir(path) else {
         return true;
     };
     entries.into_iter().any(|entry| match entry {
-        Ok(entry) => holds(&entry.path(), file),
+        Ok(entry) => holds(&entry.path(), file, at),
         Err(_) => true,
     })
 }
@@ -1557,8 +1560,7 @@ mod tests {
         assert_eq!(left().once(true), left());
     }
 
-    /// A folder of an input that cannot be looked into is taken to hold the file, where
-    /// the file has a second name at all.
+    /// A folder of an input that cannot be looked into is taken to hold the file.
     #[cfg(unix)]
     #[test]
     fn an_input_folder_that_cannot_be_read_is_taken_to_hold_the_file() {
@@ -1584,8 +1586,19 @@ mod tests {
             &dir.join("missing")
         ));
         assert!(!same_file_within(&dir.join("not-made-yet.db"), &given));
-        // A link back up the tree does not send the search round again.
-        std::os::unix::fs::symlink(dir, given.join("up")).unwrap();
+        // A file with one name is reached by a link to it inside the folder, and by
+        // a link inside the folder to the folder it is in.
+        std::fs::create_dir_all(dir.join("apart")).unwrap();
+        std::fs::write(dir.join("apart/lone.db"), b"z").unwrap();
+        assert!(!same_file_within(&dir.join("apart/lone.db"), &given));
+        std::os::unix::fs::symlink(dir.join("apart/lone.db"), given.join("lone.db")).unwrap();
+        assert!(same_file_within(&dir.join("apart/lone.db"), &given));
+        std::fs::remove_file(given.join("lone.db")).unwrap();
+        std::os::unix::fs::symlink(dir.join("apart"), given.join("apart")).unwrap();
+        assert!(same_file_within(&dir.join("apart/lone.db"), &given));
+        assert!(!same_file_within(&dir.join("other.db"), &given));
+        // A link round to the folder itself does not send the search round again.
+        std::os::unix::fs::symlink(&given, given.join("round")).unwrap();
         assert!(!same_file_within(&dir.join("other.db"), &given));
 
         let closed = given.join("closed");
@@ -1598,10 +1611,7 @@ mod tests {
             let single = same_file_within(&dir.join("single.db"), &given);
             std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o755)).unwrap();
             assert_eq!(taken, shut, "mode {mode:o}");
-            assert!(
-                !single,
-                "a file with one name is no one's link (mode {mode:o})"
-            );
+            assert_eq!(single, shut, "mode {mode:o}");
         }
     }
 
