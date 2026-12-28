@@ -350,9 +350,6 @@ pub(crate) fn same_file_within(file: &Path, input: &Path) -> bool {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
             Err(_) => return true,
         };
-        if !meta.is_file() {
-            return false;
-        }
         holds(input, (meta.dev(), meta.ino()), file)
     }
     #[cfg(not(unix))]
