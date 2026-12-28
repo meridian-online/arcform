@@ -1021,6 +1021,8 @@ mod tests {
             ("surprise", Stage::Model),
             ("hmmlearn", Stage::Model),
             ("highs", Stage::Model),
+            ("sklearn_mlp", Stage::Model),
+            ("rules", Stage::Model),
             ("umap_project", Stage::Model),
             ("image_embed", Stage::Model),
             ("analyse_text", Stage::Model),
@@ -1094,12 +1096,14 @@ mod tests {
             "dlt",
             "hmmlearn",
             "mlpack",
+            "pysubgroup",
             "scikit-learn",
             "statsforecast",
             "subtoken",
             "umap-learn",
             "uv",
             "uvr",
+            "wittgenstein",
         ];
         for words in operations() {
             assert!(

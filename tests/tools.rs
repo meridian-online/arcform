@@ -28,6 +28,7 @@ mod reader_parity;
 mod script_operators;
 mod sink_operations;
 mod sklearn_linear;
+mod sklearn_mlp_rules;
 mod spatial_operations;
 mod splink;
 mod statsforecast_surprise;

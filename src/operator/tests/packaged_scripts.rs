@@ -301,6 +301,21 @@ fn no_packaged_script_writes_over_the_spec() {
             "input: t.parquet\norder_by: t\nvalues: [v]\nstates: 2\nout: new/o.parquet\nparameters: arcform.yaml",
         ),
         (
+            "sklearn_mlp",
+            "model",
+            "train: t.parquet\nlabel: y\nmodel: arcform.yaml",
+        ),
+        (
+            "sklearn_mlp",
+            "out",
+            "train: t.parquet\nlabel: y\nmodel: new/net\nout: arcform.yaml",
+        ),
+        (
+            "rules",
+            "out",
+            "input: t.parquet\nlabel: y\npositive: a\nout: arcform.yaml",
+        ),
+        (
             "umap_project",
             "out",
             "input: t.parquet\ncolumns: [a, b]\nout: arcform.yaml",

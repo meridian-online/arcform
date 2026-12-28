@@ -484,6 +484,8 @@ fn configuration_fields_of(op: &str) -> BTreeMap<String, BTreeSet<String>> {
         "surprise" => configuration_fields::<SurpriseConfig>(),
         "hmmlearn" => configuration_fields::<hmmlearn::HmmlearnConfig>(),
         "highs" => configuration_fields::<highs::HighsConfig>(),
+        "sklearn_mlp" => configuration_fields::<sklearn_mlp::SklearnMlpConfig>(),
+        "rules" => configuration_fields::<rules::RulesConfig>(),
         "dlt" => configuration_fields::<DltConfig>(),
         "umap_project" => configuration_fields::<UmapProjectConfig>(),
         "uv" => configuration_fields::<UvConfig>(),
@@ -1569,7 +1571,7 @@ fn every_operators_schema_types_agree_with_what_its_configuration_admits() {
 /// The operators that run a frozen Python script and hand it their keys as options.
 /// `sklearn_linear` runs one too, but gives most of its keys to DuckDB, so [`plan_of`]
 /// builds its plan.
-const SCRIPT_OPERATORS: [&str; 11] = [
+const SCRIPT_OPERATORS: [&str; 13] = [
     "frictionless_validate",
     "splink",
     "ydf",
@@ -1578,6 +1580,8 @@ const SCRIPT_OPERATORS: [&str; 11] = [
     "surprise",
     "hmmlearn",
     "highs",
+    "sklearn_mlp",
+    "rules",
     "dlt",
     "umap_project",
     "find_topics",
@@ -1626,6 +1630,8 @@ fn script_invocation(op: &str, with: &Value, dir: &Path) -> Result<Vec<String>> 
             cfg.validate()?;
             highs::invocation(&cfg, dir)
         }
+        "sklearn_mlp" => sklearn_mlp::invocation(&sklearn_mlp::SklearnMlpConfig::parse(with)?, dir),
+        "rules" => rules::invocation(&rules::RulesConfig::parse(with)?, dir),
         "dlt" => {
             let cfg = DltConfig::parse(with)?;
             let auth_file = cfg.auth.as_ref().map(|_| dir.join("probe_auth.json"));
@@ -3143,6 +3149,8 @@ fn configured(op: &str, with: &Json) -> std::result::Result<String, String> {
         "surprise" => read_as::<SurpriseConfig>(with),
         "hmmlearn" => read_as::<hmmlearn::HmmlearnConfig>(with),
         "highs" => read_as::<highs::HighsConfig>(with),
+        "sklearn_mlp" => read_as::<sklearn_mlp::SklearnMlpConfig>(with),
+        "rules" => read_as::<rules::RulesConfig>(with),
         "dlt" => read_as::<DltConfig>(with),
         "umap_project" => read_as::<UmapProjectConfig>(with),
         "uv" => read_as::<UvConfig>(with),
