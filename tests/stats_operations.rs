@@ -684,6 +684,20 @@ fn fit_survival_refuses_bad_arguments_and_degenerate_inputs() {
     );
     let err = p_zero.fails(&["run"]);
     assert!(err.contains("at least one event"), "{err}");
+
+    // Runtime refusal: grouped Kaplan-Meier where one group has zero events
+    let p_grp_zero = Protocol::new(
+        "CREATE OR REPLACE TABLE d AS\n\
+         SELECT * FROM (VALUES ('arm_a', 1.0, 1), ('arm_a', 2.0, 0), ('arm_b', 3.0, 0)) AS t(arm, t, ev);\n",
+    );
+    p_grp_zero.record(
+        "fit-survival",
+        "d",
+        "km_grp_zero",
+        &["time_column=t", "event_column=ev", "group_column=arm"],
+    );
+    let err = p_grp_zero.fails(&["run"]);
+    assert!(err.contains("arm_b") && err.contains("no events"), "{err}");
 }
 
 fn density_seed_sql(ref_doc: &Value) -> String {

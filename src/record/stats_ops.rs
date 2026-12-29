@@ -427,6 +427,20 @@ fn kaplan_meier_sql(recording: &Recording) -> String {
         None => (String::new(), "", "", "", "", String::new()),
     };
 
+    let group_event_check = if group_name.is_some() {
+        format!(
+            "WHEN (SELECT min(CAST(__arc_g AS VARCHAR)) FROM (\
+               SELECT __arc_g FROM __arc_raw GROUP BY __arc_g HAVING count(*) FILTER (WHERE __arc_ev) = 0\
+             )) IS NOT NULL THEN error('{FIT_SURVIVAL}: group ''' || (\
+               SELECT min(CAST(__arc_g AS VARCHAR)) FROM (\
+                 SELECT __arc_g FROM __arc_raw GROUP BY __arc_g HAVING count(*) FILTER (WHERE __arc_ev) = 0\
+               )\
+             ) || ''' has no events; at least one event is required per group')\n    "
+        )
+    } else {
+        String::new()
+    };
+
     format!(
         "CREATE OR REPLACE TABLE {step} AS\n\
          WITH __arc_raw AS MATERIALIZED (\n  \
@@ -438,7 +452,7 @@ fn kaplan_meier_sql(recording: &Recording) -> String {
            SELECT CASE\n    \
              WHEN count(*) = 0 THEN error('{FIT_SURVIVAL}: no complete rows to fit')\n    \
              WHEN count(*) FILTER (WHERE __arc_ev) = 0 THEN error('{FIT_SURVIVAL}: at least one event is required')\n    \
-             ELSE count(*) END AS __arc_n\n  \
+             {group_event_check}ELSE count(*) END AS __arc_n\n  \
            FROM __arc_raw\n\
          ),\n\
          __arc_times AS (\n  \

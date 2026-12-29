@@ -265,10 +265,10 @@ def main() -> None:
         },
         "exponential": {
             "params": {"rate": 2.0},
-            "x": xs_pos,
+            "x": [-1.0, *xs_pos],
             "p": ps,
-            "density": [float(stats.expon.pdf(v, scale=0.5)) for v in xs_pos],
-            "cdf": [float(stats.expon.cdf(v, scale=0.5)) for v in xs_pos],
+            "density": [float(stats.expon.pdf(v, scale=0.5)) for v in [-1.0, *xs_pos]],
+            "cdf": [float(stats.expon.cdf(v, scale=0.5)) for v in [-1.0, *xs_pos]],
             "quantile": [float(stats.expon.ppf(q, scale=0.5)) for q in ps],
         },
         "gamma": {
@@ -281,10 +281,10 @@ def main() -> None:
         },
         "beta": {
             "params": {"alpha": 2.0, "beta": 5.0},
-            "x": xs_unit,
+            "x": [*xs_unit, 1.5],
             "p": ps,
-            "density": [float(stats.beta.pdf(v, 2.0, 5.0)) for v in xs_unit],
-            "cdf": [float(stats.beta.cdf(v, 2.0, 5.0)) for v in xs_unit],
+            "density": [float(stats.beta.pdf(v, 2.0, 5.0)) for v in [*xs_unit, 1.5]],
+            "cdf": [float(stats.beta.cdf(v, 2.0, 5.0)) for v in [*xs_unit, 1.5]],
             "quantile": [float(stats.beta.ppf(q, 2.0, 5.0)) for q in ps],
         },
         "weibull": {
@@ -313,18 +313,18 @@ def main() -> None:
         },
         "uniform_int": {
             "params": {"min": 1, "max": 6},
-            "x": [1, 2.7, 3, 5, 6],
+            "x": [0, 1, 2.7, 3, 5, 6, 7],
             "p": [0.1, 0.5, 0.9],
-            "density": [float(stats.randint.pmf(v, 1, 7)) for v in [1, 2.7, 3, 5, 6]],
-            "cdf": [float(stats.randint.cdf(v, 1, 7)) for v in [1, 2.7, 3, 5, 6]],
+            "density": [float(stats.randint.pmf(v, 1, 7)) for v in [0, 1, 2.7, 3, 5, 6, 7]],
+            "cdf": [float(stats.randint.cdf(v, 1, 7)) for v in [0, 1, 2.7, 3, 5, 6, 7]],
             "quantile": [int(stats.randint.ppf(q, 1, 7)) for q in [0.1, 0.5, 0.9]],
         },
         "binomial": {
             "params": {"trials": 10, "prob": 0.3},
-            "x": xs_int,
+            "x": [-1, *xs_int, 12],
             "p": [0.1, 0.5, 0.9],
-            "density": [float(stats.binom.pmf(v, 10, 0.3)) for v in xs_int],
-            "cdf": [float(stats.binom.cdf(v, 10, 0.3)) for v in xs_int],
+            "density": [float(stats.binom.pmf(v, 10, 0.3)) for v in [-1, *xs_int, 12]],
+            "cdf": [float(stats.binom.cdf(v, 10, 0.3)) for v in [-1, *xs_int, 12]],
             "quantile": [float(stats.binom.ppf(q, 10, 0.3)) for q in [0.1, 0.5, 0.9]],
         },
         "poisson": {
