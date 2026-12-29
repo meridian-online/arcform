@@ -504,13 +504,34 @@ pub(crate) fn read_list(
     let (items, empty_label) = if let Some(values) = &list.values {
         let mut rows = Vec::with_capacity(values.len());
         for (at, yaml_val) in values.iter().enumerate() {
-            let json_val: serde_json::Value = serde_json::to_value(yaml_val).map_err(|e| {
-                fail(format!(
-                    "item {} of the list could not be read: {e}",
-                    at + 1
-                ))
-            })?;
-            rows.push(json_item_to_row(&block.name, at + 1, &list.key, json_val)?);
+            let row = if let serde_yaml::Value::Mapping(map) = yaml_val {
+                let mut row = IndexMap::with_capacity(map.len());
+                for (k, v) in map {
+                    let key_str = k.as_str().ok_or_else(|| {
+                        fail(format!(
+                            "item {} of the list has a non-text field name",
+                            at + 1
+                        ))
+                    })?;
+                    let json_v = serde_json::to_value(v).map_err(|e| {
+                        fail(format!(
+                            "item {} of the list could not be read: {e}",
+                            at + 1
+                        ))
+                    })?;
+                    row.insert(key_str.to_string(), json_v);
+                }
+                row
+            } else {
+                let json_val: serde_json::Value = serde_json::to_value(yaml_val).map_err(|e| {
+                    fail(format!(
+                        "item {} of the list could not be read: {e}",
+                        at + 1
+                    ))
+                })?;
+                json_item_to_row(&block.name, at + 1, &list.key, json_val)?
+            };
+            rows.push(row);
         }
         (items_from_rows(&block.name, &list.key, rows)?, None)
     } else if let Some(table) = &list.table {
@@ -556,6 +577,22 @@ pub(crate) fn read_list(
                 items_from_rows(&block.name, &list.key, rows)?
             }
             "json" | "jsonl" | "ndjson" => {
+                #[derive(serde::Deserialize)]
+                #[serde(untagged)]
+                enum OrderedJsonItem {
+                    Object(IndexMap<String, serde_json::Value>),
+                    Other(serde_json::Value),
+                }
+                let to_row = |at: usize,
+                              item: OrderedJsonItem|
+                 -> Result<IndexMap<String, serde_json::Value>> {
+                    match item {
+                        OrderedJsonItem::Object(map) => Ok(map),
+                        OrderedJsonItem::Other(val) => {
+                            json_item_to_row(&block.name, at, &list.key, val)
+                        }
+                    }
+                };
                 let text = std::fs::read_to_string(&full)
                     .map_err(|e| fail(format!("could not read list file '{file}': {e}")))?;
                 let trimmed = text.trim();
@@ -563,10 +600,10 @@ pub(crate) fn read_list(
                 if trimmed.is_empty() {
                     // Handled by the empty-list check below.
                 } else if ext == "json" && trimmed.starts_with('[') {
-                    let arr: Vec<serde_json::Value> = serde_json::from_str(trimmed)
+                    let arr: Vec<OrderedJsonItem> = serde_json::from_str(trimmed)
                         .map_err(|e| fail(format!("could not parse list file '{file}': {e}")))?;
                     for (at, val) in arr.into_iter().enumerate() {
-                        rows.push(json_item_to_row(&block.name, at + 1, &list.key, val)?);
+                        rows.push(to_row(at + 1, val)?);
                     }
                 } else {
                     for (at, line) in text.lines().enumerate() {
@@ -574,13 +611,13 @@ pub(crate) fn read_list(
                         if line.is_empty() {
                             continue;
                         }
-                        let val: serde_json::Value = serde_json::from_str(line).map_err(|e| {
+                        let val: OrderedJsonItem = serde_json::from_str(line).map_err(|e| {
                             fail(format!(
                                 "could not parse line {} of list file '{file}': {e}",
                                 at + 1
                             ))
                         })?;
-                        rows.push(json_item_to_row(&block.name, at + 1, &list.key, val)?);
+                        rows.push(to_row(at + 1, val)?);
                     }
                 }
                 items_from_rows(&block.name, &list.key, rows)?

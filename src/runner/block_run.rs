@@ -1383,7 +1383,7 @@ fn run_list_block(
     let mut pipeline_timed_out: Option<Error> = None;
 
     for (idx, (item, filled_steps)) in items.iter().zip(filled_all.iter()).enumerate() {
-        let mut scrubbed_values: serde_json::Map<String, serde_json::Value> = item
+        let mut scrubbed_values: IndexMap<String, serde_json::Value> = item
             .values
             .iter()
             .map(|(k, v)| {
@@ -1392,6 +1392,10 @@ fn run_list_block(
                 (k.clone(), cloned)
             })
             .collect();
+        let to_entry_values =
+            |vals: &IndexMap<String, serde_json::Value>| -> serde_json::Map<String, serde_json::Value> {
+                vals.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+            };
         let scrubbed_key = run.scrubber.scrub(&item.key);
 
         if pipeline_timed_out.is_none()
@@ -1409,7 +1413,7 @@ fn run_list_block(
             counts.not_run += 1;
             item_entries.push(ItemEntry {
                 key: scrubbed_key.clone(),
-                values: scrubbed_values.clone(),
+                values: to_entry_values(&scrubbed_values),
                 outcome: "not_run".to_string(),
                 message: None,
                 steps: Vec::new(),
@@ -1458,6 +1462,9 @@ fn run_list_block(
                     }
                 } else if step_res.entry.state == "skipped" {
                     agg.skipped += 1;
+                    if step_res.files.is_empty() {
+                        agg.has_non_file_outputs = true;
+                    }
                     agg.skipped_state_keys.push(super::step_run::item_state_key(
                         &filled.name,
                         &item.key,
@@ -1572,7 +1579,7 @@ fn run_list_block(
 
         item_entries.push(ItemEntry {
             key: scrubbed_key.clone(),
-            values: scrubbed_values.clone(),
+            values: to_entry_values(&scrubbed_values),
             outcome: outcome.to_string(),
             message: item_message.clone(),
             steps: this_item_steps,
@@ -1669,10 +1676,17 @@ fn run_list_block(
             }
             let summary_hash = crate::state::content_hash(summary_buf.as_bytes());
             let persist_res = (|| -> Result<bool> {
+                let prior_state = run.state.get_step_state(&inner.name)?;
+                let prior_same = !agg.has_non_file_outputs
+                    && !agg.item_file_hashes.is_empty()
+                    && prior_state.as_ref().is_some_and(|prev| {
+                        prev.status == StepStatus::Success && prev.artifact_hash == summary_hash
+                    });
                 if state_str == "skipped" {
-                    let summary_ts = run
-                        .state
-                        .get_step_state(&inner.name)?
+                    if prior_same {
+                        return Ok(false);
+                    }
+                    let summary_ts = prior_state
                         .filter(|s| s.status == StepStatus::Success)
                         .map(|s| s.last_run_at);
                     let mut behind = false;
@@ -1700,13 +1714,6 @@ fn run_list_block(
                     }
                     return Ok(behind);
                 }
-                let prior_same = if !agg.has_non_file_outputs && !agg.item_file_hashes.is_empty() {
-                    run.state.get_step_state(&inner.name)?.is_some_and(|prev| {
-                        prev.status == StepStatus::Success && prev.artifact_hash == summary_hash
-                    })
-                } else {
-                    false
-                };
                 if !prior_same || run.force {
                     run.state.record_step(
                         &inner.name,

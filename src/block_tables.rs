@@ -15,7 +15,7 @@ use crate::manifest::Step;
 #[derive(Debug, Clone)]
 pub(crate) struct ItemState {
     pub(crate) key: String,
-    pub(crate) values: serde_json::Map<String, Value>,
+    pub(crate) values: IndexMap<String, Value>,
     pub(crate) outcome: String,
     pub(crate) failed_step: Option<String>,
     pub(crate) message: Option<String>,
@@ -479,10 +479,7 @@ pub(crate) fn json_value_as_string(value: &Value) -> String {
 /// Look up a column value by exact name first, falling back to a case-insensitive match
 /// so rows that spell the same column in different case (`Note` vs `note`) still populate
 /// the deduplicated items-table column.
-fn lookup_column_ci<'a>(
-    values: &'a serde_json::Map<String, Value>,
-    col: &str,
-) -> Option<&'a Value> {
+fn lookup_column_ci<'a>(values: &'a IndexMap<String, Value>, col: &str) -> Option<&'a Value> {
     values.get(col).or_else(|| {
         values
             .iter()
@@ -513,11 +510,11 @@ steps:
         .top_level_steps()[0]
             .clone();
 
-        let mut v1 = serde_json::Map::new();
+        let mut v1 = IndexMap::new();
         v1.insert("ticker".to_string(), Value::String("ACME".into()));
         v1.insert("Note".to_string(), Value::String("x".into()));
         v1.insert("Count".to_string(), serde_json::json!(1));
-        let mut v2 = serde_json::Map::new();
+        let mut v2 = IndexMap::new();
         v2.insert("ticker".to_string(), Value::String("APEX".into()));
         v2.insert("note".to_string(), Value::String("y".into()));
         v2.insert("count".to_string(), serde_json::json!(2));
@@ -563,6 +560,26 @@ steps:
             vec![
                 ("ACME".to_string(), "x".to_string(), 1, 1),
                 ("APEX".to_string(), "y".to_string(), 2, 2),
+            ]
+        );
+
+        let mut desc = conn.prepare("DESCRIBE items_items").unwrap();
+        let cols: Vec<String> = desc
+            .query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(
+            cols,
+            vec![
+                "ticker",
+                "Note",
+                "Count",
+                "outcome",
+                "failed_step",
+                "message",
+                "attempts",
+                "asked_at",
             ]
         );
     }

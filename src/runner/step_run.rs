@@ -1500,7 +1500,7 @@ impl StepRun<'_> {
             ) {
                 Ok(true) => {
                     let current_files = collect_item_produced_files(step, self.dir);
-                    let current_reads = collect_item_read_fingerprint(
+                    let (current_reads, has_remote_read) = collect_item_read_fingerprint(
                         self.manifest,
                         step,
                         item_key,
@@ -1538,28 +1538,32 @@ impl StepRun<'_> {
                             o.stale_for_inputs(with, self.dir, &self.manifest.inputs)
                         })
                     });
-                    // Never skip a step that declares `output:`, so later steps of the same
-                    // item always receive its captured `$ARC_PARAM_<NAME>` value.
-                    let can_skip =
-                        if step_always_runs || step.output.is_some() || op_stale_for_inputs {
-                            false
-                        } else {
-                            match prior {
-                                Some(ref prev) => {
-                                    prev.status == StepStatus::Success
-                                        && config_hash
-                                            .as_deref()
-                                            .is_some_and(|ch| !ch.is_empty() && prev.sql_hash == ch)
-                                        && prev.param_hash == param_hash
-                                        && prev.artifact_hash == current_artifact_hash
-                                        && self
-                                            .pack_plan
-                                            .staleness_reason(&step.name, &prev.pack_hash)
-                                            .is_none()
-                                }
-                                None => step.command.is_some(),
+                    // Never skip a step that declares `output:` (so later steps of the same
+                    // item always receive its captured `$ARC_PARAM_<NAME>` value) or reads a
+                    // remote URL (since remote validators are not probed per item).
+                    let can_skip = if step_always_runs
+                        || step.output.is_some()
+                        || op_stale_for_inputs
+                        || has_remote_read
+                    {
+                        false
+                    } else {
+                        match prior {
+                            Some(ref prev) => {
+                                prev.status == StepStatus::Success
+                                    && config_hash
+                                        .as_deref()
+                                        .is_some_and(|ch| !ch.is_empty() && prev.sql_hash == ch)
+                                    && prev.param_hash == param_hash
+                                    && prev.artifact_hash == current_artifact_hash
+                                    && self
+                                        .pack_plan
+                                        .staleness_reason(&step.name, &prev.pack_hash)
+                                        .is_none()
                             }
-                        };
+                            None => step.command.is_some(),
+                        }
+                    };
                     if can_skip {
                         return ItemStepRun {
                             entry: contract::ItemStep {
@@ -1703,7 +1707,7 @@ impl StepRun<'_> {
                     }
                     write_held_stderr(&self.scrubber.scrub(&output.stderr));
                     let files = collect_item_produced_files(step, self.dir);
-                    let reads = collect_item_read_fingerprint(
+                    let (reads, _) = collect_item_read_fingerprint(
                         self.manifest,
                         step,
                         item_key,
@@ -2075,7 +2079,7 @@ fn collect_item_read_fingerprint(
     asset_graph: &AssetGraph,
     state: &dyn StateBackend,
     scrubber: &crate::secrets::SecretScrubber,
-) -> Vec<(String, String)> {
+) -> (Vec<(String, String)>, bool) {
     use crate::asset_kind::{AssetKind, default_kind_for_declared_name};
 
     let strip_main = |name: &str| {
@@ -2129,6 +2133,19 @@ fn collect_item_read_fingerprint(
     }
 
     let my_pos = asset_graph.step_order.iter().position(|s| s == &step.name);
+    let untyped_producers: std::collections::BTreeSet<&str> = manifest
+        .leaves()
+        .into_iter()
+        .filter(|s| {
+            s.command.is_some()
+                || s.op
+                    .as_deref()
+                    .and_then(|op| op.split('@').next())
+                    .map(str::trim)
+                    .is_some_and(operator::pinned_script::runs_a_carried_script)
+        })
+        .map(|s| s.name.as_str())
+        .collect();
     let table_producer_stamps = |table_name: &str| -> Option<String> {
         let read_key = strip_main(table_name);
         let mut stamps: Vec<String> = asset_graph
@@ -2142,6 +2159,7 @@ fn collect_item_read_fingerprint(
                 {
                     return None;
                 }
+                let producer_untyped = untyped_producers.contains(producer.as_str());
                 let mut matched_exact = false;
                 let mut matched_pattern = false;
                 for p in &sa.produces {
@@ -2154,10 +2172,17 @@ fn collect_item_read_fingerprint(
                     } else {
                         p.clone()
                     };
+                    let is_bare_untyped_pattern = prod_kind == AssetKind::Pattern
+                        && producer_untyped
+                        && !p.contains(['/', '\\'])
+                        && sa
+                            .declared_case
+                            .get(p)
+                            .is_some_and(|raws| raws.iter().any(|r| !r.contains(['/', '\\'])));
                     if crate::asset::assets_match(&prod_key, prod_kind, &read_key, AssetKind::Table)
                     {
                         matched_exact = true;
-                    } else if prod_kind == AssetKind::Table
+                    } else if (prod_kind == AssetKind::Table || is_bare_untyped_pattern)
                         && p.contains('*')
                         && (prod_key.contains('.') || !read_key.contains('.'))
                         && crate::asset_kind::component_patterns_meet(&prod_key, &read_key)
@@ -2198,6 +2223,7 @@ fn collect_item_read_fingerprint(
     };
 
     let mut out = Vec::with_capacity(reads.len());
+    let mut has_remote_read = false;
     for (asset, (kind, may_be_table)) in reads {
         let fp = match kind {
             AssetKind::File => match std::fs::read(dir.join(&asset)) {
@@ -2216,11 +2242,14 @@ fn collect_item_read_fingerprint(
             AssetKind::Table => {
                 table_producer_stamps(&asset).unwrap_or_else(|| "<external>".to_string())
             }
-            AssetKind::Remote => "<remote>".to_string(),
+            AssetKind::Remote => {
+                has_remote_read = true;
+                "<remote>".to_string()
+            }
         };
         out.push((asset, fp));
     }
-    out
+    (out, has_remote_read)
 }
 
 fn hash_item_state(reads: &[(String, String)], produced: &[(String, String)]) -> String {
@@ -2433,7 +2462,7 @@ steps:
         let graph = AssetGraph::build(&manifest, dir.path());
         let scrubber = crate::secrets::SecretScrubber::new(Vec::new());
         let files = collect_item_produced_files(&filled_a, dir.path());
-        let reads = collect_item_read_fingerprint(
+        let (reads, _) = collect_item_read_fingerprint(
             &manifest,
             &filled_a,
             "ACME",

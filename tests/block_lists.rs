@@ -3017,21 +3017,20 @@ fn pipeline_timeout_records_failed_state_so_truncated_file_reruns() {
         "arcform.yaml",
         r#"name: p
 db: build/p.duckdb
-timeout_sec: 3
+timeout_sec: 2
 steps:
   - name: items
     for_each: { values: [A], key: ticker }
     steps:
       - name: write_item
-        command: 'mkdir -p build && echo partial > "build/$ARC_ITEM_TICKER_FILE.txt"; if [ ! -f build/allow ]; then sleep 15; fi; echo complete > "build/$ARC_ITEM_TICKER_FILE.txt"'
+        command: 'mkdir -p build && echo partial > "build/$ARC_ITEM_TICKER_FILE.txt"; while [ ! -f build/allow ]; do :; done; echo complete > "build/$ARC_ITEM_TICKER_FILE.txt"'
         produces: ["build/{{ticker}}.txt"]
         preconditions:
-          - tool: { name: sleep, contents: true }
           - command: 'test -s "build/$ARC_ITEM_TICKER_FILE.txt"'
 "#,
     )]);
 
-    // Run 1: writes partial bytes then gets killed by pipeline timeout.
+    // Run 1: writes partial bytes then spins until killed by pipeline timeout.
     let (code, stdout, stderr) = run(dir.path());
     assert_ne!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
     assert_eq!(
@@ -3040,9 +3039,17 @@ steps:
             .trim(),
         "partial"
     );
+    assert_eq!(
+        rows(
+            dir.path(),
+            "SELECT status FROM _arcform_state WHERE step_name = 'write_item:A'"
+        ),
+        [["failed"]],
+        "pipeline timeout on a started item step must record a Failed state row"
+    );
 
-    // Run 2: manifest is identical and `test -s` passes on the truncated file, so only
-    // the recorded Failed state row forces write_item to re-run and finish cleanly.
+    // Run 2: manifest is identical and the only precondition (`test -s`) passes on the
+    // truncated file, so only the recorded Failed state row forces write_item to re-run.
     std::fs::write(dir.path().join("build/allow"), "").unwrap();
     let (code, stdout, stderr) = run(dir.path());
     assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
@@ -3056,5 +3063,131 @@ steps:
             .unwrap()
             .trim(),
         "complete"
+    );
+}
+
+#[test]
+fn items_table_preserves_non_alphabetical_list_column_order() {
+    let yaml = r#"name: p
+db: build/p.duckdb
+steps:
+  - name: companies
+    for_each:
+      key: ticker
+      values:
+        - { ticker: ACME, name: Acme Corp, cik: "0001" }
+    steps:
+      - name: work
+        command: "true"
+"#;
+    let dir = folder(&[("arcform.yaml", yaml)]);
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let cols: Vec<String> = rows(
+        dir.path(),
+        "SELECT column_name FROM (DESCRIBE companies_items)",
+    )
+    .into_iter()
+    .map(|r| r[0].clone())
+    .collect();
+    assert_eq!(
+        cols,
+        vec![
+            "ticker",
+            "name",
+            "cik",
+            "outcome",
+            "failed_step",
+            "message",
+            "attempts",
+            "asked_at",
+        ]
+    );
+}
+
+#[test]
+fn unchanged_file_only_list_skip_does_not_advance_summary_or_rebuild_downstream() {
+    let yaml = r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each: { values: [A], key: ticker }
+    steps:
+      - name: write_item
+        command: 'echo same > "build/$ARC_ITEM_TICKER_FILE.txt"'
+        produces: ["build/{{ticker}}.txt"]
+        preconditions:
+          - command: 'test -f "build/$ARC_ITEM_TICKER_FILE.txt"'
+  - name: downstream
+    sql: downstream.sql
+"#;
+    let dir = folder(&[
+        ("arcform.yaml", yaml),
+        (
+            "downstream.sql",
+            "CREATE OR REPLACE TABLE d AS SELECT count(*) AS n FROM read_csv('build/*.txt', header=false); EXPORT DATABASE 'build/exported' (FORMAT PARQUET);",
+        ),
+    ]);
+
+    // Run 1: initial run.
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+
+    // Run 2: force write_item to re-run with identical bytes by touching the precondition
+    // off (removing build/A.txt) — write_item re-runs with identical bytes, so its summary
+    // row stays at Run 1's timestamp while the per-item row gets a newer timestamp.
+    std::thread::sleep(std::time::Duration::from_millis(10));
+    std::fs::remove_file(dir.path().join("build/A.txt")).unwrap();
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(
+        entry(&log(dir.path()), "downstream")["status"]["state"],
+        "skipped",
+        "downstream must stay skipped when re-run writes identical bytes"
+    );
+
+    // Run 3: unchanged skip run — summary catch-up must see `prior_same` and NOT advance
+    // `write_item`'s summary timestamp or rebuild `downstream`.
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let run3 = log(dir.path());
+    assert_eq!(entry(&run3, "write_item")["status"]["state"], "skipped");
+    assert_eq!(
+        entry(&run3, "downstream")["status"]["state"],
+        "skipped",
+        "unchanged skip run with matching file hashes must not rebuild downstream"
+    );
+}
+
+#[test]
+fn precondition_gated_list_step_with_remote_depends_on_does_not_skip_stale() {
+    let site = companies_site();
+    site.pages("/ACME.csv", &[(200, "v1\n"), (200, "v2\n")]);
+    let manifest = format!(
+        r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each: {{ values: [ACME], key: ticker }}
+    steps:
+      - name: work
+        command: 'echo ran >> "build/$ARC_ITEM_TICKER_FILE.log"'
+        depends_on: ["{site}/{{{{ticker}}}}.csv"]
+        produces: ["build/{{{{ticker}}}}.log"]
+        preconditions:
+          - command: 'test -f "build/$ARC_ITEM_TICKER_FILE.log"'
+"#,
+        site = site.url
+    );
+    let dir = folder(&[("arcform.yaml", &manifest)]);
+
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(
+        entry(&log(dir.path()), "work")["status"]["state"],
+        "success",
+        "precondition-gated list step with a remote depends_on must not skip with stale output"
     );
 }

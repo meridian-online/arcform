@@ -171,6 +171,13 @@ impl StepAssets {
 }
 
 /// The asset graph together with the per-step SQL readings computed while building it.
+struct ListTableProducer {
+    writer: String,
+    read_table: Option<String>,
+    block_name: String,
+    produced_kind: AssetKind,
+}
+
 pub(crate) struct BuiltAssetGraph {
     pub(crate) graph: AssetGraph,
     pub(crate) sql_steps: BTreeMap<String, introspect::StepSql>,
@@ -587,10 +594,9 @@ impl AssetGraph {
         let mut unread_calls: Vec<(&str, String)> = Vec::new();
 
         // The files and per-item tables a list's steps write, each as the pattern over
-        // every item, lowercased, paired with (writer_step_name, list_read_from, block_name).
+        // every item, lowercased, paired with its producer metadata.
         let mut list_made: BTreeMap<String, (String, Option<String>, String)> = BTreeMap::new();
-        let mut list_made_tables: BTreeMap<String, (String, Option<String>, String)> =
-            BTreeMap::new();
+        let mut list_made_tables: BTreeMap<String, ListTableProducer> = BTreeMap::new();
 
         // Phase 1 & 2: Infer from SQL + merge declared fields. A block has a node of its
         // own, just before its steps', holding what its list and its condition read and
@@ -976,16 +982,67 @@ impl AssetGraph {
                         let lower = table.trim().to_lowercase();
                         lower.strip_prefix("main.").unwrap_or(&lower).to_string()
                     });
+                let is_carried = written
+                    .op
+                    .as_deref()
+                    .and_then(|op| op.split('@').next())
+                    .map(str::trim)
+                    .is_some_and(crate::operator::pinned_script::runs_a_carried_script);
+                let mut bare_untyped_patterns: BTreeSet<String> = BTreeSet::new();
+                let mut note_bare_pattern = |raw: &str| {
+                    let trimmed = raw.trim();
+                    if !trimmed.is_empty()
+                        && !trimmed.contains(['/', '\\'])
+                        && crate::block::holds_item_value(trimmed)
+                    {
+                        let pat = crate::block::as_pattern(trimmed, AssetKind::File).to_lowercase();
+                        if pat.contains('*') {
+                            bare_untyped_patterns.insert(pat);
+                        }
+                    }
+                };
+                for raw in &written.produces {
+                    note_bare_pattern(raw);
+                }
+                if is_carried
+                    && let Some(seq) = written
+                        .with
+                        .as_ref()
+                        .and_then(|v| v.as_mapping())
+                        .and_then(|m| m.get("produces"))
+                        .and_then(|v| v.as_sequence())
+                {
+                    for item in seq {
+                        if let Some(raw) = item.as_str() {
+                            note_bare_pattern(raw);
+                        }
+                    }
+                }
                 for name in &step_assets.produces {
                     match step_assets.declared_kind.get(name) {
                         Some(AssetKind::Pattern) => {
                             list_made.entry(name.clone()).or_insert_with(|| {
                                 (written.name.clone(), read_from.clone(), block_name.clone())
                             });
+                            if bare_untyped_patterns.contains(name) {
+                                list_made_tables.entry(name.clone()).or_insert_with(|| {
+                                    ListTableProducer {
+                                        writer: written.name.clone(),
+                                        read_table: read_table.clone(),
+                                        block_name: block_name.clone(),
+                                        produced_kind: AssetKind::Pattern,
+                                    }
+                                });
+                            }
                         }
                         Some(AssetKind::Table) if name.contains('*') => {
                             list_made_tables.entry(name.clone()).or_insert_with(|| {
-                                (written.name.clone(), read_table.clone(), block_name.clone())
+                                ListTableProducer {
+                                    writer: written.name.clone(),
+                                    read_table: read_table.clone(),
+                                    block_name: block_name.clone(),
+                                    produced_kind: AssetKind::Table,
+                                }
                             });
                         }
                         _ => {}
@@ -1146,7 +1203,7 @@ impl AssetGraph {
         &mut self,
         manifest: &Manifest,
         list_made: &BTreeMap<String, (String, Option<String>, String)>,
-        list_made_tables: &BTreeMap<String, (String, Option<String>, String)>,
+        list_made_tables: &BTreeMap<String, ListTableProducer>,
     ) {
         if list_made.is_empty() && list_made_tables.is_empty() {
             return;
@@ -1282,7 +1339,7 @@ impl AssetGraph {
                     });
                 list_made_tables
                     .iter()
-                    .filter(|(made, (writer, read_table, block_name))| {
+                    .filter(|(made, producer)| {
                         let made_key = strip_main(made);
                         // Keep unqualified/main table patterns (no schema dot) from
                         // matching non-main schema-qualified reads (e.g. `staging.foo`).
@@ -1295,7 +1352,7 @@ impl AssetGraph {
                             .rsplit('.')
                             .next()
                             .is_some_and(|seg| seg.bytes().all(|b| b == b'*'));
-                        let writer_pos = step_pos.get(writer.as_str()).copied();
+                        let writer_pos = step_pos.get(producer.writer.as_str()).copied();
                         let allowed_order = !unbounded_table
                             || reader_pos.zip(writer_pos).is_some_and(|(r, w)| r > w);
                         // Preserve `database_write` bare-SQL fallback when an earlier
@@ -1305,15 +1362,15 @@ impl AssetGraph {
                         let defer_to_earlier_bare = dw_has_earlier_bare
                             && (unbounded_table
                                 || writer_pos.zip(reader_pos).is_some_and(|(w, r)| w > r));
-                        writer != reader
-                            && reader != block_name
-                            && read_table.as_deref() != Some(read_key)
+                        producer.writer != *reader
+                            && *reader != producer.block_name
+                            && producer.read_table.as_deref() != Some(read_key)
                             && same_schema_scope
                             && allowed_order
                             && !defer_to_earlier_bare
                             && crate::asset_kind::component_patterns_meet(&made_key, read_key)
                     })
-                    .map(|(made, _)| (made.clone(), AssetKind::Table))
+                    .map(|(made, producer)| (made.clone(), producer.produced_kind))
                     .collect()
             };
             let found: Vec<LinkedRead> = assets
@@ -5364,6 +5421,57 @@ steps:
         graph_sql_file_before
             .validate_order(&graph_sql_file_before.step_order)
             .expect("SQL read_csv('staging.csv') before staging.c* list must stay a file read");
+
+        // 12. Bare untyped `command:` `produces: ["clean_{{part}}"]` links to SQL reads
+        //     of `clean_a` both downstream and out-of-order.
+        let graph_cmd_pattern_after = build_graph(
+            r#"name: p
+steps:
+  - name: run_cmd
+    for_each: { values: [a], key: part }
+    steps:
+      - name: make_cmd
+        command: "true"
+        produces: ["clean_{{part}}"]
+  - name: read_clean
+    sql: read_clean.sql
+"#,
+            &[(
+                "read_clean.sql",
+                "CREATE OR REPLACE TABLE out AS SELECT * FROM clean_a;",
+            )],
+        );
+        graph_cmd_pattern_after
+            .validate_order(&graph_cmd_pattern_after.step_order)
+            .unwrap();
+        assert!(
+            graph_cmd_pattern_after
+                .downstream_steps(&["make_cmd".to_string()])
+                .contains(&"read_clean".to_string()),
+            "SQL reading clean_a must link downstream of command produces:[clean_{{{{part}}}}]"
+        );
+
+        let graph_cmd_pattern_before = build_graph(
+            r#"name: p
+steps:
+  - name: read_clean
+    sql: read_clean.sql
+  - name: run_cmd
+    for_each: { values: [a], key: part }
+    steps:
+      - name: make_cmd
+        command: "true"
+        produces: ["clean_{{part}}"]
+"#,
+            &[(
+                "read_clean.sql",
+                "CREATE OR REPLACE TABLE out AS SELECT * FROM clean_a;",
+            )],
+        );
+        assert!(matches!(
+            graph_cmd_pattern_before.validate_order(&graph_cmd_pattern_before.step_order),
+            Err(crate::error::Error::DependencyOrder { .. })
+        ));
     }
 
     #[test]
