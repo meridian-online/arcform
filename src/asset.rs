@@ -847,6 +847,7 @@ impl AssetGraph {
                             sql_assets.has_unresolved_file_write;
                         step_assets.has_opaque_sql |= !step_sql.unread.is_empty()
                             || !sql_assets.unread_table_functions.is_empty()
+                            || sql_assets.has_unread_table_functions
                             || step_sql
                                 .statements
                                 .iter()
@@ -1697,13 +1698,13 @@ impl AssetGraph {
                 .cloned()
                 .collect();
             let earlier_reads = !reader_spellings.is_empty();
-            let earlier_mutates_only = !earlier_reads
-                && ea
-                    .changes
-                    .iter()
-                    .any(|c| normalize_fs_key(c) == file_norm && self.mutates_existing_file(ea, c));
-            if !earlier_reads && !earlier_mutates_only {
+            let earlier_creates = ea.creates.iter().any(|c| normalize_fs_key(c) == file_norm);
+            let earlier_changes = ea.changes.iter().any(|c| normalize_fs_key(c) == file_norm);
+            if !earlier_reads && !earlier_creates && !earlier_changes {
                 continue;
+            }
+            if earlier_creates {
+                return None;
             }
 
             let aliases = file_aliases.get(&file_norm)?;
@@ -1721,7 +1722,15 @@ impl AssetGraph {
             if writer_tables.is_empty() {
                 return None;
             }
-            if earlier_mutates_only {
+            if earlier_changes {
+                if !ea
+                    .changes
+                    .iter()
+                    .filter(|c| normalize_fs_key(c) == file_norm)
+                    .all(|c| self.mutates_existing_file(ea, c))
+                {
+                    return None;
+                }
                 let earlier_written: BTreeSet<(String, String)> = ea
                     .through_creates
                     .iter()
@@ -1733,34 +1742,30 @@ impl AssetGraph {
                 if earlier_written.is_empty() || !earlier_written.is_disjoint(&writer_tables) {
                     return None;
                 }
-                plans.insert(
-                    file_norm,
-                    FileRebaselinePlan {
-                        reader_spellings,
-                        read_tables: BTreeSet::new(),
-                        writer_tables,
-                    },
-                );
-                continue;
             }
 
-            // `earlier` reads `file_norm`: only safe to re-baseline when it is a fully
-            // parsed SQL step with no whole-file `depends_on:` and provably disjoint table
-            // reads across every spelling/alias of that file.
-            if earlier.sql_file().is_none() || explicit_depends.contains(&file_norm) {
-                return None;
-            }
-            let read_tables: BTreeSet<(String, String)> = ea
-                .through_reads
-                .iter()
-                .filter(|(k, _)| normalize_fs_key(k) == file_norm)
-                .flat_map(|(_, tables)| tables.iter())
-                .filter_map(|t| local_file_table_key(t, aliases))
-                .map(|(s, t)| (s.to_string(), t.to_string()))
-                .collect();
-            if read_tables.is_empty() || !read_tables.is_disjoint(&writer_tables) {
-                return None;
-            }
+            // When `earlier` reads `file_norm`, it is only safe to re-baseline if it is a
+            // fully parsed SQL step with no whole-file `depends_on:` and provably disjoint
+            // table reads across every spelling/alias of that file.
+            let read_tables = if earlier_reads {
+                if earlier.sql_file().is_none() || explicit_depends.contains(&file_norm) {
+                    return None;
+                }
+                let read_tables: BTreeSet<(String, String)> = ea
+                    .through_reads
+                    .iter()
+                    .filter(|(k, _)| normalize_fs_key(k) == file_norm)
+                    .flat_map(|(_, tables)| tables.iter())
+                    .filter_map(|t| local_file_table_key(t, aliases))
+                    .map(|(s, t)| (s.to_string(), t.to_string()))
+                    .collect();
+                if read_tables.is_empty() || !read_tables.is_disjoint(&writer_tables) {
+                    return None;
+                }
+                read_tables
+            } else {
+                BTreeSet::new()
+            };
             plans.insert(
                 file_norm,
                 FileRebaselinePlan {
@@ -5122,6 +5127,124 @@ steps:
         assert!(
             dl_refused.contains("data/meta.ducklake") && dl_refused.contains("send"),
             "{dl_refused}"
+        );
+
+        // An earlier step that BOTH reads one table (`orders`) and writes another
+        // (`summary`) in the same local database file must not be re-baselined when a
+        // later step writes or drops `summary`, even though `read_tables` (`orders`) is
+        // disjoint from `writer_tables` (`summary`). It stays eligible when the later
+        // step writes a third disjoint table (`audit`).
+        let (_dir_rw, manifest_rw, built_rw) = built_graph(
+            "\
+name: read_and_write_same_db
+engine: duckdb
+connections:
+  app_db:
+    type: duckdb
+    path: data/app.duckdb
+    read_only: false
+steps:
+  - name: build_summary
+    sql: build_summary.sql
+  - name: passthrough_plain
+    connection: app_db
+    sql: passthrough_plain.sql
+    as: local_orders
+  - name: passthrough_unread
+    connection: app_db
+    sql: passthrough_unread.sql
+    as: local_unread
+  - name: mutate_summary
+    sql: mutate_summary.sql
+  - name: write_audit
+    sql: write_audit.sql
+",
+            &[
+                (
+                    "build_summary.sql",
+                    "CREATE OR REPLACE TABLE app_db.main.summary AS \
+                     SELECT region, sum(amount) AS total FROM app_db.main.orders GROUP BY 1;\n",
+                ),
+                ("passthrough_plain.sql", "SELECT * FROM orders;\n"),
+                (
+                    "passthrough_unread.sql",
+                    "SELECT o.region, h.total FROM orders o \
+                     JOIN sqlite_query('app_db', 'SELECT * FROM history') h ON true;\n",
+                ),
+                (
+                    "mutate_summary.sql",
+                    "UPDATE app_db.main.summary SET total = total + 1;\n",
+                ),
+                (
+                    "write_audit.sql",
+                    "INSERT INTO app_db.main.audit VALUES (1);\n",
+                ),
+            ],
+        );
+        let rw_step = |name: &str| {
+            manifest_rw
+                .leaves()
+                .into_iter()
+                .find(|s| s.name == name)
+                .unwrap()
+        };
+        assert!(
+            built_rw
+                .graph
+                .rebaseline_check(
+                    rw_step("mutate_summary"),
+                    rw_step("build_summary"),
+                    &manifest_rw,
+                    &no_indirect,
+                )
+                .is_none(),
+            "earlier read+write step must not be re-baselined when writer mutates its output table"
+        );
+        let rw_disjoint = built_rw
+            .graph
+            .rebaseline_check(
+                rw_step("write_audit"),
+                rw_step("build_summary"),
+                &manifest_rw,
+                &no_indirect,
+            )
+            .expect("earlier read+write step disjoint from write_audit should be eligible");
+        assert_eq!(
+            rw_disjoint["data/app.duckdb"].read_tables,
+            BTreeSet::from([("main".to_string(), "orders".to_string())])
+        );
+        // Passthrough step on a local connection with an unread table function stays
+        // opaque for re-baselining without emitting manifest warnings, while a plain
+        // passthrough step over disjoint tables remains eligible.
+        assert!(
+            built_rw.graph.warnings.is_empty(),
+            "passthrough queries must not emit manifest unread_table_functions warnings: {:?}",
+            built_rw.graph.warnings
+        );
+        assert!(built_rw.graph.steps["passthrough_unread"].has_opaque_sql);
+        assert!(
+            built_rw
+                .graph
+                .rebaseline_check(
+                    rw_step("write_audit"),
+                    rw_step("passthrough_unread"),
+                    &manifest_rw,
+                    &no_indirect,
+                )
+                .is_none(),
+            "local-connection passthrough step with unread table function must not be re-baselined"
+        );
+        assert!(
+            built_rw
+                .graph
+                .rebaseline_check(
+                    rw_step("write_audit"),
+                    rw_step("passthrough_plain"),
+                    &manifest_rw,
+                    &no_indirect,
+                )
+                .is_some(),
+            "plain local-connection passthrough step over disjoint table should remain eligible"
         );
     }
 }

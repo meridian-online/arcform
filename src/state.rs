@@ -785,6 +785,11 @@ pub mod mock {
         /// How many `get_step_state` calls succeed before one fails. `None` fails none,
         /// and it is `None` again once one has.
         pub reads_before_failure: std::cell::Cell<Option<usize>>,
+        /// When `true`, `update_step_hashes` returns a state-backend error without mutating
+        /// any recorded row.
+        pub fail_update_step_hashes: std::cell::Cell<bool>,
+        /// Number of `update_step_hashes` calls received.
+        pub update_step_hashes_calls: std::cell::Cell<usize>,
         /// The table each step is remembered to have made.
         pub made: RefCell<HashMap<String, MadeTable>>,
     }
@@ -798,6 +803,8 @@ pub mod mock {
                 total_retries: std::cell::Cell::new(0),
                 writes: std::cell::Cell::new(0),
                 reads_before_failure: std::cell::Cell::new(None),
+                fail_update_step_hashes: std::cell::Cell::new(false),
+                update_step_hashes_calls: std::cell::Cell::new(0),
                 made: RefCell::new(HashMap::new()),
             }
         }
@@ -826,6 +833,11 @@ pub mod mock {
             artifact_hash: &str,
             input_hash: Option<&str>,
         ) -> Result<()> {
+            self.update_step_hashes_calls
+                .set(self.update_step_hashes_calls.get() + 1);
+            if self.fail_update_step_hashes.get() {
+                return Err(Error::StateBackend("update_step_hashes failed".to_string()));
+            }
             if let Some(state) = self.states.borrow_mut().get_mut(step_name)
                 && state.status == StepStatus::Success
             {

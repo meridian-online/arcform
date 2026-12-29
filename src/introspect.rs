@@ -99,6 +99,10 @@ pub struct SqlAssets {
     /// Whether this statement calls a dynamic table function (`query`, `query_table`,
     /// or `json_execute_serialized_sql`).
     pub(crate) dynamic_table_calls: bool,
+    /// Whether this statement called an unread table function before passthrough
+    /// rebuilding cleared `unread_table_functions`, so local-connection passthrough
+    /// steps stay opaque for re-baselining without emitting manifest warnings.
+    pub(crate) has_unread_table_functions: bool,
     /// Whether this statement reads the whole local Protocol database without naming
     /// individual tables (for example `EXPORT DATABASE 'dir'`), preventing incremental
     /// staleness checks from skipping it when earlier tables change.
@@ -130,6 +134,7 @@ impl Default for SqlAssets {
             form: StatementForm::Other,
             file_destination: None,
             dynamic_table_calls: false,
+            has_unread_table_functions: false,
             reads_whole_database: false,
             has_unresolved_file_write: false,
         }
@@ -656,6 +661,7 @@ fn merge(into: &mut SqlAssets, from: SqlAssets) {
         into.file_destination = from.file_destination;
     }
     into.dynamic_table_calls |= from.dynamic_table_calls;
+    into.has_unread_table_functions |= from.has_unread_table_functions;
     into.reads_whole_database |= from.reads_whole_database;
     into.has_unresolved_file_write |= from.has_unresolved_file_write;
 }
@@ -790,6 +796,8 @@ pub(crate) fn read_sql_on_connection(
         statement.form = read.form;
         statement.file_destination = read.file_destination;
         statement.dynamic_table_calls = read.dynamic_table_calls;
+        statement.has_unread_table_functions =
+            read.has_unread_table_functions || !read.unread_table_functions.is_empty();
     }
     step
 }
@@ -876,10 +884,9 @@ fn collect_function_names(statements: &[Statement]) -> Option<BTreeSet<String>> 
 pub(crate) fn read_sql_function_names(sql: &str, dialect: &str) -> Option<BTreeSet<String>> {
     let parse_sql = sql.strip_prefix('\u{feff}').unwrap_or(sql);
     let dialect = dialect_for_engine(dialect);
-    let statements = parse_sql_guarded(dialect.as_ref(), parse_sql).ok()?;
-    if statements.is_empty() {
-        return None;
-    }
+    let statements = parse_sql_guarded(dialect.as_ref(), parse_sql)
+        .ok()
+        .filter(|s| !s.is_empty())?;
     collect_function_names(&statements)
 }
 
@@ -899,10 +906,9 @@ pub(crate) fn read_view_relations(
 ) -> Option<ViewReading> {
     let parse_sql = sql.strip_prefix('\u{feff}').unwrap_or(sql);
     let dialect = dialect_for_engine(dialect);
-    let statements = parse_sql_guarded(dialect.as_ref(), parse_sql).ok()?;
-    if statements.is_empty() {
-        return None;
-    }
+    let statements = parse_sql_guarded(dialect.as_ref(), parse_sql)
+        .ok()
+        .filter(|s| !s.is_empty())?;
     let function_names = collect_function_names(&statements)?;
     let naming = Naming {
         connections: &NO_CONNECTIONS,

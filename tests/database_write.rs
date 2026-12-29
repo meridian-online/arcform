@@ -1852,6 +1852,73 @@ fn write_only_step_reruns_when_later_writer_table_has_trigger() {
     );
 }
 
+/// An earlier SQL step that both reads one table (`orders`) and creates another
+/// (`summary`) in the same local database file must not be re-baselined when a later step
+/// mutates `summary`, so editing the later mutation rebuilds `summary` cleanly instead of
+/// applying the mutation twice on a stale table.
+#[test]
+fn read_and_write_step_reruns_when_later_step_mutates_its_output_table() {
+    let shop = Shop::with_manifest(
+        Kind::Duckdb,
+        "name: shop\nengine: duckdb\ndb: build/shop.duckdb\n\n\
+         connections:\n  app_db:\n    type: duckdb\n    path: data/app.duckdb\n    \
+         read_only: false\n\n\
+         steps:\n  - name: build_summary\n    sql: models/build_summary.sql\n  \
+         - name: adjust_summary\n    sql: models/adjust_summary.sql\n",
+    );
+    shop.app(
+        "CREATE TABLE app_db.main.orders (region VARCHAR, amount INTEGER); \
+         INSERT INTO app_db.main.orders VALUES ('north', 10);",
+    );
+    std::fs::write(
+        shop.dir.join("models/build_summary.sql"),
+        "CREATE OR REPLACE TABLE app_db.main.summary AS \
+         SELECT region, sum(amount)::INTEGER AS total FROM app_db.main.orders GROUP BY 1;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        shop.dir.join("models/adjust_summary.sql"),
+        "UPDATE app_db.main.summary SET total = total + 5;\n",
+    )
+    .unwrap();
+
+    let step_state = |log: &Value, name: &str| {
+        log["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == name)
+            .unwrap_or_else(|| panic!("no step {name} in {log}"))["status"]["state"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+
+    let (log1, _) = shop.run_log();
+    assert_eq!(step_state(&log1, "build_summary"), "success", "{log1}");
+    assert_eq!(step_state(&log1, "adjust_summary"), "success", "{log1}");
+    assert_eq!(
+        shop.read("SELECT region, total FROM app_db.main.summary"),
+        ["{'region': north, 'total': 15}"]
+    );
+
+    // Edit the later mutation (`+ 5` -> `+ 7`): because `build_summary` was not
+    // re-baselined past `adjust_summary`, it re-runs to rebuild `summary` from `orders`
+    // (`10`) before `adjust_summary` applies `+ 7` (`17`, not `15 + 7 = 22`).
+    std::fs::write(
+        shop.dir.join("models/adjust_summary.sql"),
+        "UPDATE app_db.main.summary SET total = total + 7;\n",
+    )
+    .unwrap();
+    let (log2, _) = shop.run_log();
+    assert_eq!(step_state(&log2, "build_summary"), "success", "{log2}");
+    assert_eq!(step_state(&log2, "adjust_summary"), "success", "{log2}");
+    assert_eq!(
+        shop.read("SELECT region, total FROM app_db.main.summary"),
+        ["{'region': north, 'total': 17}"]
+    );
+}
+
 /// A Protocol may read one table of a database file and write another table of the
 /// same file.
 #[test]

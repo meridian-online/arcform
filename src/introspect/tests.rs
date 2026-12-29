@@ -3481,27 +3481,81 @@ fn read_view_relations_refuses_projection_fallback_and_collects_function_names()
         FROM orders o";
     assert!(read_view_relations(elided_sql, "duckdb", "main", &allowed).is_none());
 
-    // Normal stored views return both their read relations and all called function names.
+    // Empty SQL must fail closed (`None`) in both helpers.
+    assert!(read_view_relations("", "duckdb", "main", &allowed).is_none());
+    assert!(read_sql_function_names("", "duckdb").is_none());
+
+    // Normal stored views return both their read relations (1-, 2-, and allowed 3-part
+    // names) and all called function names, and reject external catalogues, non-table
+    // reads, unread table functions, and dynamic table calls.
     let view_sql = "CREATE VIEW v AS \
-        SELECT region, app_db.main.total() AS t FROM main.orders";
+        SELECT region, app_db.main.total() AS t \
+        FROM orders \
+        JOIN main.customers ON true \
+        JOIN app_db.analytics.items ON true";
     let reading = read_view_relations(view_sql, "duckdb", "main", &allowed)
         .expect("standard stored view should parse");
     assert_eq!(
         reading.relations,
-        BTreeSet::from([("main".to_string(), "orders".to_string())])
+        BTreeSet::from([
+            ("main".to_string(), "orders".to_string()),
+            ("main".to_string(), "customers".to_string()),
+            ("analytics".to_string(), "items".to_string()),
+        ])
     );
     assert_eq!(
         reading.function_names,
         BTreeSet::from(["total".to_string()])
     );
+    assert!(
+        read_view_relations(
+            "CREATE VIEW v AS SELECT * FROM other_db.main.orders",
+            "duckdb",
+            "main",
+            &allowed,
+        )
+        .is_none()
+    );
+    assert!(
+        read_view_relations(
+            "CREATE VIEW v AS SELECT * FROM 'orders.csv'",
+            "duckdb",
+            "main",
+            &allowed,
+        )
+        .is_none()
+    );
+    assert!(
+        read_view_relations(
+            "CREATE VIEW v AS SELECT * FROM custom_tvf('orders')",
+            "duckdb",
+            "main",
+            &allowed,
+        )
+        .is_none()
+    );
+    assert!(
+        read_view_relations(
+            "CREATE VIEW v AS SELECT * FROM query('SELECT * FROM orders')",
+            "duckdb",
+            "main",
+            &allowed,
+        )
+        .is_none()
+    );
 
-    // Direct SQL function extraction also fails closed on syntax needing projection elision.
+    // Direct SQL function extraction also fails closed on syntax needing projection
+    // elision, and collects scalar, table-function, and CALL names.
     assert!(read_sql_function_names(elided_sql, "duckdb").is_none());
     assert_eq!(
         read_sql_function_names(
-            "SELECT region, app_db.main.total() AS t, count(*) FROM app_db.main.orders",
+            "SELECT region, app_db.main.total() AS t, count(*) FROM app_db.main.recent();",
             "duckdb",
         ),
-        Some(BTreeSet::from(["total".to_string(), "count".to_string()]))
+        Some(BTreeSet::from([
+            "total".to_string(),
+            "count".to_string(),
+            "recent".to_string(),
+        ]))
     );
 }

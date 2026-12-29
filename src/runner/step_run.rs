@@ -1101,18 +1101,18 @@ impl StepRun<'_> {
                                 }
                                 Ok(None) => continue,
                                 Err(err) => {
-                                    return Err(self.fail_step_state(
-                                        step,
-                                        progress,
-                                        Some(ExecutedState {
-                                            attempts: attempt,
-                                            start_sec,
-                                            elapsed: step_start.elapsed(),
-                                            check: check_section.take(),
-                                            child_run: output.child_run,
-                                        }),
-                                        err,
-                                    ));
+                                    // `step` has already executed and committed `Success`
+                                    // in `_arcform_state`. Re-baselining is a skip
+                                    // optimisation; skipping it keeps every run record in
+                                    // agreement and safely lets `cand` re-run next time.
+                                    terminal::eprintln_warning_scrubbed(
+                                        format!(
+                                            "could not refresh recorded inputs for '{}' after '{}': {err}",
+                                            cand.step.name, step.name
+                                        ),
+                                        self.scrubber,
+                                    );
+                                    continue;
                                 }
                             }
                         } else {
@@ -1123,18 +1123,13 @@ impl StepRun<'_> {
                             &post_artifact,
                             post_input.as_deref(),
                         ) {
-                            return Err(self.fail_step_state(
-                                step,
-                                progress,
-                                Some(ExecutedState {
-                                    attempts: attempt,
-                                    start_sec,
-                                    elapsed: step_start.elapsed(),
-                                    check: check_section.take(),
-                                    child_run: output.child_run,
-                                }),
-                                err,
-                            ));
+                            terminal::eprintln_warning_scrubbed(
+                                format!(
+                                    "could not refresh recorded hashes for '{}' after '{}': {err}",
+                                    cand.step.name, step.name
+                                ),
+                                self.scrubber,
+                            );
                         }
                     }
                     progress.succeeded += 1;
