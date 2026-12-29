@@ -176,6 +176,29 @@ fn bq_list_timeout_error(listed: usize, total: usize, scoped: bool) -> DatabaseE
     }
 }
 
+/// Build the error for a failed per-dataset listing in `bq_list`, naming the dataset and
+/// suggesting `schema:` on unscoped multi-dataset connections so no dataset is ever
+/// silently omitted.
+fn bq_list_dataset_error(
+    dataset: &str,
+    err: DatabaseError,
+    scoped: bool,
+    total: usize,
+) -> DatabaseError {
+    if !scoped && total > 1 {
+        DatabaseError::new(
+            err.code,
+            format!(
+                "could not list BigQuery dataset '{dataset}': {} \
+                 (set schema: on the connection to list one dataset)",
+                err.message
+            ),
+        )
+    } else {
+        err
+    }
+}
+
 /// A `__TABLES__` metadata view reference in `project.dataset`.
 fn bq_tables_meta(project: &str, dataset: &str) -> String {
     format!("{}.{}.__TABLES__", bq_ident(project), bq_ident(dataset))
@@ -565,6 +588,12 @@ fn check_protocol_objects_over_bigquery(
 
     if clock.is_cancelled() {
         return Err(cancelled_error());
+    }
+    if !protocol_path.is_file() {
+        return Err(DatabaseError::new(
+            DatabaseErrorCode::Unreachable,
+            format!("no protocol database file at {}", protocol_path.display()),
+        ));
     }
     let Some(left) = clock.left() else {
         return Err(time_limit());
@@ -1028,26 +1057,26 @@ impl Attached {
             }
         };
 
-        // Fast path: list all datasets in one combined BigQuery job.
-        let union_with_meta = bq_list_union_sql(&project, &datasets, true);
-        match self.bq_rows(clock, &union_with_meta) {
-            Ok(rows) => {
-                append_rows(rows);
-                return Ok((all_tables, all_columns));
+        // Fast path for multi-dataset projects: list all datasets in one combined BigQuery job.
+        if datasets.len() > 1 {
+            let union_with_meta = bq_list_union_sql(&project, &datasets, true);
+            match self.bq_rows(clock, &union_with_meta) {
+                Ok(rows) => {
+                    append_rows(rows);
+                    return Ok((all_tables, all_columns));
+                }
+                Err(e) if e.code == DatabaseErrorCode::Cancelled => return Err(e),
+                Err(e) if e.code == DatabaseErrorCode::TimeLimit => {
+                    return Err(bq_list_timeout_error(0, datasets.len(), scoped));
+                }
+                Err(_) => {}
             }
-            Err(e) if e.code == DatabaseErrorCode::Cancelled => return Err(e),
-            Err(e) if e.code == DatabaseErrorCode::TimeLimit => {
-                return Err(bq_list_timeout_error(0, datasets.len(), scoped));
-            }
-            Err(_) => {}
         }
 
-        // Fallback: query datasets individually (handles multi-location projects,
-        // datasets without `__TABLES__`, or a single inaccessible dataset in an
-        // unscoped project).
+        // Single-dataset path and multi-dataset fallback (handles multi-location projects
+        // or datasets without `__TABLES__`, failing closed if any dataset cannot be listed).
         let total_datasets = datasets.len();
         let mut listed_datasets = 0usize;
-        let mut last_err: Option<DatabaseError> = None;
         for dataset in &datasets {
             if clock.is_cancelled() {
                 return Err(cancelled_error());
@@ -1092,14 +1121,8 @@ impl Attached {
                     listed_datasets += 1;
                     append_rows(rows);
                 }
-                Err(e) if scoped || total_datasets == 1 => return Err(e),
-                Err(e) => last_err = Some(e),
+                Err(e) => return Err(bq_list_dataset_error(dataset, e, scoped, total_datasets)),
             }
-        }
-        if listed_datasets == 0
-            && let Some(err) = last_err
-        {
-            return Err(err);
         }
         Ok((all_tables, all_columns))
     }
@@ -2508,6 +2531,41 @@ mod tests {
             !scoped_to.message.contains("schema:"),
             "{}",
             scoped_to.message
+        );
+
+        let multi_ds_err = bq_list_dataset_error(
+            "hr",
+            DatabaseError::new(DatabaseErrorCode::Failed, "Access Denied"),
+            false,
+            2,
+        );
+        assert_eq!(multi_ds_err.code, DatabaseErrorCode::Failed);
+        assert!(
+            multi_ds_err.message.contains("hr")
+                && multi_ds_err.message.contains("Access Denied")
+                && multi_ds_err.message.contains("schema:"),
+            "{}",
+            multi_ds_err.message
+        );
+        let scoped_ds_err = bq_list_dataset_error(
+            "hr",
+            DatabaseError::new(DatabaseErrorCode::Failed, "Access Denied"),
+            true,
+            1,
+        );
+        assert_eq!(scoped_ds_err.message, "Access Denied");
+
+        let missing_proto = dir.path().join("does_not_exist.duckdb");
+        assert_eq!(
+            check_protocol_objects_over_bigquery(
+                &missing_proto,
+                "SELECT * FROM local_only",
+                &bq_conns,
+                &clock,
+            )
+            .unwrap_err()
+            .code,
+            DatabaseErrorCode::Unreachable
         );
 
         // `SUMMARIZE bq.sales.big` and `SUMMARIZE TABLE bq.sales.big` alongside a matched
