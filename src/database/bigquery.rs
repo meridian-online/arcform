@@ -788,6 +788,25 @@ fn bigquery_function_connection(
     None
 }
 
+/// Whether token `i` immediately follows a DuckDB statement-style table opener
+/// (`SUMMARIZE`, `SUMMARIZE TABLE`, `PIVOT`, `UNPIVOT`, `PIVOT_WIDER`, `PIVOT_LONGER`)
+/// whose target cannot be rewritten in place but still reads the named relation.
+fn opens_duckdb_table_statement(tokens: &[SpanToken<'_>], i: usize) -> bool {
+    i > 0
+        && (is_keyword(
+            &tokens[i - 1],
+            &[
+                "SUMMARIZE",
+                "PIVOT",
+                "UNPIVOT",
+                "PIVOT_WIDER",
+                "PIVOT_LONGER",
+            ],
+        ) || (i > 1
+            && is_keyword(&tokens[i - 1], &["TABLE"])
+            && is_keyword(&tokens[i - 2], &["SUMMARIZE"])))
+}
+
 /// Whether `stmt` references local Protocol view `schema_name.view_name` in
 /// table-reference position (accepting unqualified and `__arc_protocol.<view>` only for
 /// `main`, and `<schema>.<view>` / `__arc_protocol.<schema>.<view>` for any schema),
@@ -810,7 +829,7 @@ fn sql_uses_protocol_view(stmt: &str, schema_name: &str, view_name: &str) -> boo
             } else {
                 RefOpener::None
             };
-            if opener != RefOpener::None
+            if (opener != RefOpener::None || opens_duckdb_table_statement(&tokens, i))
                 && tokens[i].is_ident
                 && !is_keyword(&tokens[i], ENDS_FROM_CLAUSE)
             {
@@ -1839,12 +1858,7 @@ fn find_matched_refs_detailed(
                 RefOpener::None
             };
             if opener == RefOpener::None {
-                let after_summarize = i > 0
-                    && (is_keyword(&tokens[i - 1], &["SUMMARIZE"])
-                        || (i > 1
-                            && is_keyword(&tokens[i - 1], &["TABLE"])
-                            && is_keyword(&tokens[i - 2], &["SUMMARIZE"])));
-                if after_summarize
+                if opens_duckdb_table_statement(&tokens, i)
                     && let Some(first_name) = tokens[i].unquoted.as_deref()
                     && let Some(&(orig_alias, _)) = bq_conns.get(&first_name.to_ascii_lowercase())
                     && !unresolved
@@ -2430,11 +2444,18 @@ mod tests {
             &clock,
         )
         .expect("column named `big` in derived-table SELECT list passes");
-        // Referencing the local Protocol view (unqualified or protocol-qualified) IS refused.
+        // Referencing the local Protocol view (unqualified, protocol-qualified, or via
+        // DuckDB statement-style SUMMARIZE / PIVOT) IS refused, while local tables pass.
+        check_protocol_objects_over_bigquery(&proto, "SUMMARIZE local_only", &bq_conns, &clock)
+            .expect("SUMMARIZE over local table passes");
         for query in [
             "SELECT * FROM big",
             "SELECT * FROM main.big",
             "SELECT * FROM __arc_protocol.main.big",
+            "SUMMARIZE big",
+            "SUMMARIZE TABLE big",
+            "SELECT * FROM (SUMMARIZE big)",
+            "PIVOT big ON id",
         ] {
             let err =
                 check_protocol_objects_over_bigquery(&proto, query, &bq_conns, &clock).unwrap_err();
@@ -2568,12 +2589,12 @@ mod tests {
             DatabaseErrorCode::Unreachable
         );
 
-        // `SUMMARIZE bq.sales.big` and `SUMMARIZE TABLE bq.sales.big` alongside a matched
-        // table mark `bq` unresolved so DuckDB-mode byte caps fail closed instead of
-        // scanning them unmetered.
+        // `SUMMARIZE`, `SUMMARIZE TABLE`, and `PIVOT` over a BigQuery alias alongside a
+        // matched table mark `bq` unresolved so DuckDB-mode byte caps fail closed.
         for summarize_q in [
             "SELECT * FROM bq.sales.small JOIN (SUMMARIZE bq.sales.big) s ON true",
             "SELECT * FROM bq.sales.small JOIN (SUMMARIZE TABLE bq.sales.big) s ON true",
+            "SELECT * FROM bq.sales.small JOIN (PIVOT bq.sales.big ON id) s ON true",
         ] {
             let (sum_matches, sum_unresolved) = find_matched_refs_detailed(summarize_q, &bq_conns);
             assert_eq!(sum_matches.len(), 1, "{summarize_q}");
