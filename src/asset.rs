@@ -10,6 +10,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
+use sha2::{Digest, Sha256};
+
 use crate::asset_kind::{AssetKind, default_kind_for_declared_name};
 use crate::connection::{
     ConnectionAssetTarget, ConnectionCatalog, ConnectionType, IMPLICIT_ENGINE_ALIAS,
@@ -114,6 +116,10 @@ pub struct StepAssets {
     /// dynamic SQL table calls (`query()`, `query_table()`, etc.), so its table-level reads
     /// and writes on local database files are not complete.
     pub(crate) has_opaque_sql: bool,
+    /// SHA-256 digest of the `sql:` file read when this `StepAssets` was built, if any.
+    /// Used at runtime to verify that a SQL file was not generated or rewritten mid-run
+    /// before trusting the graph's table-disjointness keys for re-baselining.
+    pub(crate) sql_file_digest: Option<[u8; 32]>,
 }
 
 impl StepAssets {
@@ -763,6 +769,8 @@ impl AssetGraph {
                 let full_path = manifest_dir.join(sql_path);
                 match std::fs::read_to_string(&full_path) {
                     Ok(sql_content) => 'read: {
+                        step_assets.sql_file_digest =
+                            Some(Sha256::digest(sql_content.as_bytes()).into());
                         let step_sql =
                             match read_step_sql(manifest, step, &sql_content, duckdb, &connections)
                             {

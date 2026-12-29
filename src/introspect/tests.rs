@@ -3667,6 +3667,24 @@ fn read_view_relations_refuses_projection_fallback_and_collects_function_names()
             .merged()
             .touches_session_or_catalog
     );
+    for bare_view in [
+        "SELECT * FROM duckdb_tables;",
+        "SELECT * FROM pragma_database_list;",
+        "SELECT * FROM pg_tables;",
+        "SELECT * FROM sqlite_master;",
+    ] {
+        assert!(
+            sqlparser_step(bare_view)
+                .merged()
+                .touches_session_or_catalog,
+            "expected bare catalogue view to flag touches_session_or_catalog: {bare_view}"
+        );
+    }
+    assert!(
+        !sqlparser_step("SELECT * FROM orders;")
+            .merged()
+            .touches_session_or_catalog
+    );
     assert!(!is_session_or_catalog_statement(""));
     assert!(!is_session_or_catalog_statement(
         "-- just a comment\n/* block */"

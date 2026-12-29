@@ -2089,6 +2089,186 @@ fn use_statement_and_catalog_metadata_query_prevent_stale_rebaseline() {
         shop2.protocol_rows("SELECT orders_n, tables_n FROM seen"),
         ["{'orders_n': 1, 'tables_n': 2}"]
     );
+
+    // Case 3: bare DuckDB catalogue views (`FROM duckdb_tables`, `FROM pg_tables`) without
+    // parentheses also read catalogue metadata and must not be re-baselined.
+    let shop3 = Shop::with_manifest(
+        Kind::Duckdb,
+        "name: shop\nengine: duckdb\ndb: build/shop.duckdb\n\n\
+         connections:\n  app_db:\n    type: duckdb\n    path: data/app.duckdb\n    \
+         read_only: false\n\n\
+         steps:\n  - name: read_bare_catalog\n    sql: models/read_bare_catalog.sql\n  \
+         - name: create_extra\n    sql: models/create_extra.sql\n",
+    );
+    shop3.app(
+        "CREATE TABLE app_db.main.orders (id INTEGER); \
+         INSERT INTO app_db.main.orders VALUES (1);",
+    );
+    std::fs::write(
+        shop3.dir.join("models/read_bare_catalog.sql"),
+        "CREATE OR REPLACE TABLE seen AS \
+         SELECT (SELECT count(*)::INTEGER FROM app_db.main.orders) AS orders_n, \
+                (SELECT count(*)::INTEGER FROM duckdb_tables \
+                 WHERE database_name = 'app_db') AS tables_n, \
+                (SELECT count(*)::INTEGER FROM pg_tables \
+                 WHERE schemaname = 'main') AS pg_n;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        shop3.dir.join("models/create_extra.sql"),
+        "CREATE OR REPLACE TABLE app_db.main.extra AS SELECT 1 AS id;\n",
+    )
+    .unwrap();
+
+    let (blog1, _) = shop3.run_log();
+    assert_eq!(
+        step_state(&blog1, "read_bare_catalog"),
+        "success",
+        "{blog1}"
+    );
+    assert_eq!(step_state(&blog1, "create_extra"), "success", "{blog1}");
+    assert_eq!(
+        shop3.protocol_rows("SELECT orders_n, tables_n FROM seen"),
+        ["{'orders_n': 1, 'tables_n': 1}"]
+    );
+
+    let (blog2, _) = shop3.run_log();
+    assert_eq!(
+        step_state(&blog2, "read_bare_catalog"),
+        "success",
+        "{blog2}"
+    );
+    assert_eq!(step_state(&blog2, "create_extra"), "skipped", "{blog2}");
+    assert_eq!(
+        shop3.protocol_rows("SELECT orders_n, tables_n FROM seen"),
+        ["{'orders_n': 1, 'tables_n': 2}"]
+    );
+}
+
+/// Rewriting a SQL file mid-run invalidates the pre-run `AssetGraph`'s table-disjointness
+/// reading, so re-baselining must not advance an earlier reader past a rewritten writer or
+/// advance a reader whose own SQL was rewritten when it ran.
+#[test]
+fn mid_run_sql_rewrite_prevents_stale_rebaseline() {
+    let py = if cfg!(windows) { "python" } else { "python3" };
+    let step_state = |log: &Value, name: &str| {
+        log["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == name)
+            .unwrap_or_else(|| panic!("no step {name} in {log}"))["status"]["state"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+
+    // Case 1: writer SQL file starts targeting `audit` at graph build, but an intermediate
+    // command rewrites it to write `orders` before the writer executes.
+    let shop1 = Shop::with_manifest(
+        Kind::Duckdb,
+        &format!(
+            "name: shop\nengine: duckdb\ndb: build/shop.duckdb\n\n\
+             connections:\n  app_db:\n    type: duckdb\n    path: data/app.duckdb\n    \
+             read_only: false\n\n\
+             steps:\n  - name: read_orders\n    sql: models/read_orders.sql\n  \
+             - name: rewrite_send\n    command: |\n      \
+               {py} -c \"import pathlib; \
+               pathlib.Path('models/send.sql').write_text('INSERT INTO app_db.main.orders VALUES (2);\\n'); \
+               pathlib.Path('build').mkdir(exist_ok=True); \
+               pathlib.Path('build/rewrote.txt').write_text('ok')\"\n    \
+             preconditions:\n      - tool: {{ name: {py}, contents: true }}\n    \
+             produces:\n      - build/rewrote.txt\n  \
+             - name: send\n    sql: models/send.sql\n"
+        ),
+    );
+    shop1.app(
+        "CREATE TABLE app_db.main.orders (id INTEGER); \
+         INSERT INTO app_db.main.orders VALUES (1); \
+         CREATE TABLE app_db.main.audit (id INTEGER);",
+    );
+    std::fs::write(
+        shop1.dir.join("models/read_orders.sql"),
+        "CREATE OR REPLACE TABLE seen AS SELECT count(*)::INTEGER AS n FROM app_db.main.orders;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        shop1.dir.join("models/send.sql"),
+        "INSERT INTO app_db.main.audit VALUES (99);\n",
+    )
+    .unwrap();
+
+    let (log1, _) = shop1.run_log();
+    assert_eq!(step_state(&log1, "read_orders"), "success", "{log1}");
+    assert_eq!(step_state(&log1, "rewrite_send"), "success", "{log1}");
+    assert_eq!(step_state(&log1, "send"), "success", "{log1}");
+    assert_eq!(shop1.protocol_rows("SELECT n FROM seen"), ["{'n': 1}"]);
+
+    // Run 2: `send`'s executed SQL differed from the pre-run graph, so `read_orders` was
+    // not re-baselined and re-runs to observe the newly inserted `orders` row.
+    let (log2, _) = shop1.run_log();
+    assert_eq!(step_state(&log2, "read_orders"), "success", "{log2}");
+    assert_eq!(step_state(&log2, "rewrite_send"), "skipped", "{log2}");
+    assert_eq!(step_state(&log2, "send"), "skipped", "{log2}");
+    assert_eq!(shop1.protocol_rows("SELECT n FROM seen"), ["{'n': 2}"]);
+
+    // Case 2: earlier reader's SQL is rewritten before it runs to also read `audit`, then
+    // restored before `write_audit` runs. `sql_changed_from_graph` must still prevent
+    // re-baselining `read_orders` past `write_audit`.
+    let shop2 = Shop::with_manifest(
+        Kind::Duckdb,
+        &format!(
+            "name: shop\nengine: duckdb\ndb: build/shop.duckdb\n\n\
+             connections:\n  app_db:\n    type: duckdb\n    path: data/app.duckdb\n    \
+             read_only: false\n\n\
+             steps:\n  - name: rewrite_reader\n    command: |\n      \
+               {py} -c \"import pathlib; \
+               pathlib.Path('models/read_orders.sql').write_text(\
+                 'CREATE OR REPLACE TABLE seen AS SELECT count(*)::INTEGER AS n FROM app_db.main.audit;\\n'\
+               ); \
+               pathlib.Path('build').mkdir(exist_ok=True); \
+               pathlib.Path('build/rewrote_reader.txt').write_text('ok')\"\n    \
+             preconditions:\n      - tool: {{ name: {py}, contents: true }}\n    \
+             produces:\n      - build/rewrote_reader.txt\n  \
+             - name: read_orders\n    sql: models/read_orders.sql\n  \
+             - name: restore_reader\n    command: |\n      \
+               {py} -c \"import pathlib; \
+               pathlib.Path('models/read_orders.sql').write_text(\
+                 'CREATE OR REPLACE TABLE seen AS SELECT count(*)::INTEGER AS n FROM app_db.main.orders;\\n'\
+               ); \
+               pathlib.Path('build/restored_reader.txt').write_text('ok')\"\n    \
+             preconditions:\n      - tool: {{ name: {py}, contents: true }}\n    \
+             produces:\n      - build/restored_reader.txt\n  \
+             - name: write_audit\n    sql: models/write_audit.sql\n"
+        ),
+    );
+    shop2.app(
+        "CREATE TABLE app_db.main.orders (id INTEGER); \
+         INSERT INTO app_db.main.orders VALUES (1); \
+         CREATE TABLE app_db.main.audit (id INTEGER);",
+    );
+    std::fs::write(
+        shop2.dir.join("models/read_orders.sql"),
+        "CREATE OR REPLACE TABLE seen AS SELECT count(*)::INTEGER AS n FROM app_db.main.orders;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        shop2.dir.join("models/write_audit.sql"),
+        "INSERT INTO app_db.main.audit VALUES (99);\n",
+    )
+    .unwrap();
+
+    let (rlog1, _) = shop2.run_log();
+    assert_eq!(step_state(&rlog1, "read_orders"), "success", "{rlog1}");
+    assert_eq!(step_state(&rlog1, "write_audit"), "success", "{rlog1}");
+    assert_eq!(shop2.protocol_rows("SELECT n FROM seen"), ["{'n': 0}"]);
+
+    // Run 2: `read_orders` re-runs (not skipped) because its executed SQL differed from
+    // the pre-run graph when it ran on run 1.
+    let (rlog2, _) = shop2.run_log();
+    assert_eq!(step_state(&rlog2, "read_orders"), "success", "{rlog2}");
+    assert_eq!(step_state(&rlog2, "write_audit"), "skipped", "{rlog2}");
+    assert_eq!(shop2.protocol_rows("SELECT n FROM seen"), ["{'n': 1}"]);
 }
 
 /// When `on_init` defines a Protocol view (`v_history`) over `app_db.main.history`, step 1

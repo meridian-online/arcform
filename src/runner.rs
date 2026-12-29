@@ -2579,6 +2579,7 @@ pub(crate) fn run_with_request(
         live_stale: std::collections::HashSet::new(),
         yes_blocks: Vec::new(),
         step_indirect_needs: HashMap::new(),
+        sql_changed_from_graph: std::collections::HashSet::new(),
         executed: 0,
         succeeded: 0,
         skipped: 0,

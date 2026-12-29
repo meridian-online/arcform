@@ -3426,7 +3426,8 @@ fn is_catalog_metadata_fn(fn_name: &str) -> bool {
 }
 
 /// Whether a lowercased table path reads database catalogue metadata
-/// (`information_schema.*`, `pg_catalog.*`, or SQLite's `sqlite_master`/`sqlite_schema`).
+/// (`information_schema.*`, `pg_catalog.*`, SQLite's `sqlite_master`/`sqlite_schema`,
+/// or DuckDB's unqualified built-in catalogue views `duckdb_*`, `pragma_*`, `pg_*`).
 fn is_catalog_metadata_table(parts: &[String]) -> bool {
     if parts.len() >= 2
         && parts[..parts.len() - 1]
@@ -3436,10 +3437,13 @@ fn is_catalog_metadata_table(parts: &[String]) -> bool {
         return true;
     }
     parts.last().is_some_and(|t| {
-        matches!(
-            t.as_str(),
-            "sqlite_master" | "sqlite_schema" | "sqlite_temp_master" | "sqlite_temp_schema"
-        )
+        t.starts_with("duckdb_")
+            || t.starts_with("pragma_")
+            || t.starts_with("pg_")
+            || matches!(
+                t.as_str(),
+                "sqlite_master" | "sqlite_schema" | "sqlite_temp_master" | "sqlite_temp_schema"
+            )
     })
 }
 
