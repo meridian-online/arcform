@@ -16,7 +16,9 @@ use crate::common;
 
 use serde_json::{Value, json};
 use std::net::TcpListener;
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::process::Command;
 
 /// The variables a test must not inherit from the shell that runs it: each would point a
