@@ -1369,7 +1369,7 @@ steps:
         let err = prelude(POSTGRES_WITH_CREDENTIALS, &vars, &strict())
             .expect_err("a declared credential that is unset fails fast")
             .to_string();
-        for needle in ["app_db", "password", "PG_PASSWORD"] {
+        for needle in ["app_db", "password", "PG_PASSWORD", "ambient auth"] {
             assert!(err.contains(needle), "names {needle}: {err}");
         }
 

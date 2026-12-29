@@ -397,22 +397,27 @@ fn open_attached_with(
             format!("arc could not open the database: {reason}"),
         )
     })?;
+    let remaining = remaining_attach_budget(seconds, tried)?;
+    attached
+        .first_deadline
+        .set(Some(Instant::now() + remaining));
+    attached.statement_timeout_ms.set(
+        u64::try_from(remaining.as_millis())
+            .unwrap_or(u64::MAX)
+            .max(1),
+    );
+    attached.attach()?;
+    Ok(attached)
+}
+
+/// Time left for the initial attach after the TCP reachability probe (`tried`). When a
+/// positive request timeout has already been exhausted, fails immediately with `time_limit`.
+fn remaining_attach_budget(seconds: u64, tried: Duration) -> Result<Duration, DatabaseError> {
     let remaining = Duration::from_secs(seconds).saturating_sub(tried);
     if seconds > 0 && remaining.is_zero() {
         return Err(time_limit());
     }
-    attached
-        .first_deadline
-        .set(Some(Instant::now() + remaining));
-    if !remaining.is_zero() {
-        attached.statement_timeout_ms.set(
-            u64::try_from(remaining.as_millis())
-                .unwrap_or(u64::MAX)
-                .max(1),
-        );
-    }
-    attached.attach()?;
-    Ok(attached)
+    Ok(remaining)
 }
 
 /// An opened one-shot target for `arc database`: the [`Attached`] connection plus the
@@ -1643,6 +1648,20 @@ mod tests {
         // What is no port is left to the client to report.
         assert_eq!(port_tried(Kind::Postgres, None, Some("five")), None);
         assert_eq!(port_tried(Kind::Postgres, None, Some("")), None);
+    }
+
+    #[test]
+    fn remaining_attach_budget_deducts_probe_time_and_refuses_expired_limit() {
+        assert_eq!(
+            remaining_attach_budget(5, Duration::from_secs(4)),
+            Ok(Duration::from_secs(1))
+        );
+        let expired = remaining_attach_budget(5, Duration::from_secs(5)).unwrap_err();
+        assert_eq!(expired.code, DatabaseErrorCode::TimeLimit);
+        assert_eq!(
+            remaining_attach_budget(0, Duration::from_millis(5)),
+            Ok(Duration::ZERO)
+        );
     }
 
     #[test]

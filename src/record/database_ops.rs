@@ -351,26 +351,18 @@ pub(super) fn check_query_in_database(
             // such a refusal.
             let mut any_ok = false;
             let mut first_err = None;
-            let mut semantic_err = None;
             for kind in ALL_PASSTHROUGH_DIALECTS {
                 match crate::connection::extract_passthrough_select_classified(
                     query, step_name, kind,
                 ) {
                     Ok(_) => any_ok = true,
                     Err(crate::connection::PassthroughRejection::Semantic(err)) => {
-                        if semantic_err.is_none() {
-                            semantic_err = Some(err);
-                        }
+                        return Err(err);
                     }
                     Err(crate::connection::PassthroughRejection::DialectSyntax(err)) => {
-                        if first_err.is_none() {
-                            first_err = Some(err);
-                        }
+                        first_err.get_or_insert(err);
                     }
                 }
-            }
-            if let Some(err) = semantic_err {
-                return Err(err);
             }
             if any_ok {
                 Ok(())

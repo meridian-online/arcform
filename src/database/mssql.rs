@@ -130,7 +130,7 @@ fn mssql_block_sample_percent(
     rows: u64,
 ) -> Option<f64> {
     estimated_rows
-        .filter(|estimate| block_sample && *estimate > rows)
+        .filter(|_| block_sample)
         .map(|estimate| rows as f64 * BLOCK_SAMPLE_MARGIN / estimate as f64 * 100.0)
         .filter(|percent| *percent < 100.0)
         .map(|percent| percent.max(0.000_001))
@@ -625,11 +625,12 @@ mod tests {
 
     #[test]
     fn mssql_block_sample_percent_selects_or_falls_back() {
-        // Views, missing estimates, and tables small enough that 3x rows >= 100% fall back.
+        // Views, missing estimates, zero rows, and tables where 3x rows >= 100% fall back.
         assert_eq!(mssql_block_sample_percent(Some(20_000), false, 1_000), None);
         assert_eq!(mssql_block_sample_percent(None, true, 1_000), None);
+        assert_eq!(mssql_block_sample_percent(Some(0), true, 1_000), None);
         assert_eq!(mssql_block_sample_percent(Some(1_000), true, 1_000), None);
-        assert_eq!(mssql_block_sample_percent(Some(2_500), true, 1_000), None);
+        assert_eq!(mssql_block_sample_percent(Some(3_000), true, 1_000), None);
         // Large table picks a bounded percentage below 100%.
         let pct = mssql_block_sample_percent(Some(20_000), true, 1_000).unwrap();
         assert!((pct - 15.0).abs() < 1e-9, "{pct}");

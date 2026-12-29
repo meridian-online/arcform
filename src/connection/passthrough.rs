@@ -1924,12 +1924,13 @@ mod tests {
         );
 
         // Unquoted T-SQL reserved statement keyword parsed as implicit alias must be refused,
-        // including inside set operations (`UNION ALL`).
+        // including inside set operations (`UNION ALL`) and `CREATE TABLE ... AS`.
         for bad in [
             "SELECT 1 SHUTDOWN",
             "SELECT id FROM dbo.orders SHUTDOWN",
             "SELECT 1 AS a UNION ALL SELECT 2 SHUTDOWN",
             "SELECT id FROM dbo.a UNION ALL SELECT id FROM dbo.b SHUTDOWN",
+            "CREATE TABLE out AS SELECT 1 SHUTDOWN",
         ] {
             assert!(
                 extract_single_select(bad, ConnectionType::Mssql).is_err(),
