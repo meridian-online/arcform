@@ -232,6 +232,7 @@ impl<'a> Naming<'a> {
         } else {
             lowered.last().cloned().unwrap_or_default()
         };
+        let is_scratch = !self.external_db && name.starts_with(SCRATCH_PREFIX);
         TableAsset {
             name,
             kind: AssetKind::Table,
@@ -239,22 +240,14 @@ impl<'a> Naming<'a> {
             through_key: None,
             ambiguous_through: false,
             parts: lowered,
-            external_db: self.external_db,
+            is_scratch,
         }
     }
 
     /// [`Naming::table`] for a name sqlparser-rs parsed.
     fn object(self, name: &ObjectName) -> TableAsset {
         if name.0.last().and_then(|part| part.as_ident()).is_none() {
-            return TableAsset {
-                name: String::new(),
-                kind: AssetKind::Table,
-                through: None,
-                through_key: None,
-                ambiguous_through: false,
-                parts: Vec::new(),
-                external_db: self.external_db,
-            };
+            return self.table(&[]);
         }
         let parts: Vec<&str> = name
             .0
@@ -317,15 +310,15 @@ struct TableAsset {
     ambiguous_through: bool,
     /// Unquoted lowercased identifier parts as written in SQL.
     parts: Vec<String>,
-    /// Whether this table lives in an external database rather than the Protocol's own
-    /// DuckDB database (disabling `SCRATCH_PREFIX` filtering).
-    external_db: bool,
+    /// Whether this is arc's own scratch table in the Protocol's DuckDB database (not an
+    /// asset). Always `false` for external databases and connection tables.
+    is_scratch: bool,
 }
 
 impl TableAsset {
     /// Whether this is arc's own scratch table, which is the step's own and no asset.
     fn is_scratch(&self) -> bool {
-        !self.external_db && self.kind == AssetKind::Table && self.name.starts_with(SCRATCH_PREFIX)
+        self.is_scratch
     }
 
     /// The table `qualified` (`<alias>.<name>`, lowercased) on a connection that is
@@ -346,7 +339,7 @@ impl TableAsset {
                 through_key: None,
                 ambiguous_through: false,
                 parts,
-                external_db: true,
+                is_scratch: false,
             },
             ConnectionAssetTarget::LocalFile(path) => TableAsset {
                 name: path.clone(),
@@ -355,7 +348,7 @@ impl TableAsset {
                 through_key,
                 ambiguous_through,
                 parts,
-                external_db: true,
+                is_scratch: false,
             },
         }
     }
@@ -2256,13 +2249,7 @@ fn duckdb_statement_named(statement: &duckdb_lineage::Statement, naming: Naming)
     // DuckDB's reading leaves a `WITH` name out of the reads of the statement it is in scope
     // in; it is the step's own, as sqlparser-rs's reading records it.
     assets.internal.extend(statement.with.iter().cloned());
-    if first_sql_keyword(&statement.text).is_some_and(|kw| {
-        matches!(
-            kw.as_str(),
-            "use" | "set" | "reset" | "attach" | "detach" | "pragma" | "show" | "describe" | "desc"
-        )
-    }) || is_schema_or_database_drop(&statement.text)
-    {
+    if is_session_or_catalog_statement(&statement.text) {
         assets.touches_session_or_catalog = true;
     }
     assets
@@ -3476,18 +3463,19 @@ fn next_sql_keyword(sql: &str) -> Option<(String, &str)> {
     (end > 0).then(|| (rest[..end].to_ascii_lowercase(), &rest[end..]))
 }
 
-/// First ASCII keyword of `sql`, lowercased, skipping leading whitespace and `--` / `/* */`
-/// SQL comments.
-fn first_sql_keyword(sql: &str) -> Option<String> {
-    next_sql_keyword(sql).map(|(kw, _)| kw)
-}
-
-/// Whether `sql` is a `DROP [IF EXISTS] SCHEMA|DATABASE` statement (which can cascade
-/// across tables not listed in `destroys`).
-fn is_schema_or_database_drop(sql: &str) -> bool {
+/// Whether `sql` starts with a DuckDB session/catalogue statement or `DROP [IF EXISTS]
+/// SCHEMA|DATABASE` (which can alter name resolution or cascade across tables not listed
+/// in `destroys`).
+fn is_session_or_catalog_statement(sql: &str) -> bool {
     let Some((kw1, rest1)) = next_sql_keyword(sql) else {
         return false;
     };
+    if matches!(
+        kw1.as_str(),
+        "use" | "set" | "reset" | "attach" | "detach" | "pragma" | "show" | "describe" | "desc"
+    ) {
+        return true;
+    }
     if kw1 != "drop" {
         return false;
     }
@@ -3497,14 +3485,12 @@ fn is_schema_or_database_drop(sql: &str) -> bool {
     if matches!(kw2.as_str(), "schema" | "database") {
         return true;
     }
-    if kw2 == "if"
-        && let Some((kw3, rest3)) = next_sql_keyword(rest2)
-        && kw3 == "exists"
-        && let Some((kw4, _)) = next_sql_keyword(rest3)
-    {
-        return matches!(kw4.as_str(), "schema" | "database");
-    }
-    false
+    kw2 == "if"
+        && next_sql_keyword(rest2).is_some_and(|(kw3, rest3)| {
+            kw3 == "exists"
+                && next_sql_keyword(rest3)
+                    .is_some_and(|(kw4, _)| matches!(kw4.as_str(), "schema" | "database"))
+        })
 }
 
 /// Whether a table-valued function's arguments hold a string literal or a quoted

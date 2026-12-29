@@ -961,6 +961,14 @@ fn arcs_scratch_table_is_no_asset() {
     assert_eq!(merged.destroys, set(&[]));
     assert_eq!(merged.internal, set(&["__arc_search_hits"]));
     assert!(!merged.kinds.contains_key("__arc_search_hits"));
+    assert_eq!(
+        read_sql_whole_table_reads(sql, &ConnectionCatalog::new()),
+        set(&["notes"])
+    );
+    assert_eq!(
+        read_sql_whole_table_creates(sql, &ConnectionCatalog::new()),
+        set(&["hits"])
+    );
 
     let table = |name: &str| duckdb_lineage::TableName {
         catalog: None,
@@ -3659,14 +3667,46 @@ fn read_view_relations_refuses_projection_fallback_and_collects_function_names()
             .merged()
             .touches_session_or_catalog
     );
-    assert!(is_schema_or_database_drop(
+    assert!(!is_session_or_catalog_statement(""));
+    assert!(!is_session_or_catalog_statement(
+        "-- just a comment\n/* block */"
+    ));
+    assert!(!is_session_or_catalog_statement("SELECT * FROM orders;"));
+    for stmt in [
+        "USE main;",
+        "SET search_path = 'main';",
+        "RESET search_path;",
+        "ATTACH 'other.duckdb' AS other;",
+        "DETACH other;",
+        "PRAGMA version;",
+        "SHOW TABLES;",
+        "DESCRIBE orders;",
+        "DESC orders;",
+    ] {
+        assert!(
+            is_session_or_catalog_statement(stmt),
+            "expected session/catalogue statement: {stmt}"
+        );
+    }
+    assert!(!is_session_or_catalog_statement("DROP"));
+    assert!(!is_session_or_catalog_statement(
+        "DROP TABLE app_db.sales.orders;"
+    ));
+    assert!(is_session_or_catalog_statement(
         "-- drop whole schema\nDROP SCHEMA app_db.sales CASCADE;"
     ));
-    assert!(is_schema_or_database_drop(
-        "DROP IF EXISTS DATABASE app_db;"
+    assert!(is_session_or_catalog_statement("DROP DATABASE app_db;"));
+    assert!(!is_session_or_catalog_statement("DROP IF"));
+    assert!(!is_session_or_catalog_statement(
+        "DROP IF NOT EXISTS SCHEMA s;"
     ));
-    assert!(!is_schema_or_database_drop(
-        "DROP TABLE app_db.sales.orders;"
+    assert!(!is_session_or_catalog_statement("DROP IF EXISTS"));
+    assert!(!is_session_or_catalog_statement("DROP IF EXISTS TABLE t;"));
+    assert!(is_session_or_catalog_statement(
+        "DROP IF EXISTS SCHEMA app_db.sales;"
+    ));
+    assert!(is_session_or_catalog_statement(
+        "DROP IF EXISTS DATABASE app_db;"
     ));
 
     // `SetExpr::Table` (`TABLE <rel>`, `UNION ALL TABLE <rel>`) and `TableFactor::UNNEST`
@@ -3678,6 +3718,38 @@ fn read_view_relations_refuses_projection_fallback_and_collects_function_names()
     assert_eq!(
         table_view.relations,
         BTreeSet::from([("main".to_string(), "history".to_string())])
+    );
+    let cte_table_view = read_view_relations(
+        "CREATE VIEW v AS WITH history AS (SELECT 1 AS id) TABLE history",
+        "duckdb",
+        "main",
+        &allowed,
+    )
+    .expect("CTE TABLE view should parse");
+    assert!(
+        cte_table_view.relations.is_empty(),
+        "bare TABLE naming an in-scope CTE must not record an external relation"
+    );
+    let qualified_table_view = read_view_relations(
+        "CREATE VIEW v AS WITH history AS (SELECT 1 AS id) TABLE main.history",
+        "duckdb",
+        "main",
+        &allowed,
+    )
+    .expect("schema-qualified TABLE view should parse");
+    assert_eq!(
+        qualified_table_view.relations,
+        BTreeSet::from([("main".to_string(), "history".to_string())])
+    );
+    assert!(
+        read_view_relations(
+            "CREATE VIEW v AS SELECT * FROM JSON_TABLE('{}', '$' COLUMNS (a INT PATH '$.a')) AS jt",
+            "duckdb",
+            "main",
+            &allowed,
+        )
+        .is_none(),
+        "unhandled TableFactor variants must fail closed in stored views"
     );
     let union_table_view = read_view_relations(
         "CREATE VIEW v AS SELECT * FROM orders UNION ALL TABLE history",

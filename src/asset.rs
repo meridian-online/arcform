@@ -5654,4 +5654,48 @@ steps:
             .validate_order(&graph.step_order)
             .expect("earlier SQL producer must satisfy send despite later operator output");
     }
+
+    #[test]
+    fn inline_query_marks_step_opaque_for_each_opacity_signal() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("models")).unwrap();
+        std::fs::write(
+            root.join("models/out.sql"),
+            "CREATE OR REPLACE TABLE out AS SELECT 1 AS n;\n",
+        )
+        .unwrap();
+        let build_with_only_if = |only_if: &str| {
+            let yaml = format!(
+                "name: shop\nengine: duckdb\ndb: build/shop.duckdb\n\n\
+                connections:\n  app_db:\n    type: duckdb\n    path: data/app.duckdb\n\n\
+                steps:\n  - name: gate_block\n    only_if: \"{only_if}\"\n    steps:\n      \
+                - name: gated\n        sql: models/out.sql\n"
+            );
+            let manifest = crate::manifest::Manifest::from_yaml_str(&yaml).unwrap();
+            AssetGraph::build(&manifest, root)
+        };
+
+        assert!(
+            !build_with_only_if("SELECT 1 FROM app_db.main.orders").steps["gate_block"]
+                .has_opaque_sql,
+            "clean local-connection inline query must stay non-opaque"
+        );
+        assert!(
+            build_with_only_if("SELECT 1 FROM app_db.a.b.c").steps["gate_block"].has_opaque_sql,
+            "4-part local-connection table in inline query must mark step opaque"
+        );
+        assert!(
+            build_with_only_if("SELECT 1 FROM duckdb_tables()").steps["gate_block"].has_opaque_sql,
+            "catalogue metadata query in inline query must mark step opaque"
+        );
+        assert!(
+            build_with_only_if(
+                "SELECT 1 FROM JSON_TABLE('{}', '$' COLUMNS (a INT PATH '$.a')) AS jt"
+            )
+            .steps["gate_block"]
+                .has_opaque_sql,
+            "unhandled query node in inline query must mark step opaque"
+        );
+    }
 }
