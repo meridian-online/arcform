@@ -3731,8 +3731,14 @@ fn read_view_relations_refuses_projection_fallback_and_collects_function_names()
         "CREATE OR REPLACE TABLE t AS SELECT 1;"
     ));
     assert!(!is_session_or_catalog_statement(
+        "CREATE TABLE macro AS SELECT 1;"
+    ));
+    assert!(!is_session_or_catalog_statement(
         "CREATE PERSISTENT TABLE t AS SELECT 1;"
     ));
+    let create_schema = sqlparser_step("CREATE SCHEMA sales;").merged();
+    assert_eq!(create_schema.form, StatementForm::Create);
+    assert!(!create_schema.touches_session_or_catalog);
     for macro_stmt in [
         "CREATE MACRO total() AS (SELECT 1);",
         "CREATE TEMP MACRO total() AS (SELECT 1);",

@@ -2211,7 +2211,6 @@ fn use_statement_and_catalog_metadata_query_prevent_stale_rebaseline() {
 /// advance a reader whose own SQL was rewritten when it ran.
 #[test]
 fn mid_run_sql_rewrite_prevents_stale_rebaseline() {
-    let py = if cfg!(windows) { "python" } else { "python3" };
     let step_state = |log: &Value, name: &str| {
         log["steps"]
             .as_array()
@@ -2228,21 +2227,18 @@ fn mid_run_sql_rewrite_prevents_stale_rebaseline() {
     // command rewrites it to write `orders` before the writer executes.
     let shop1 = Shop::with_manifest(
         Kind::Duckdb,
-        &format!(
-            "name: shop\nengine: duckdb\ndb: build/shop.duckdb\n\n\
-             connections:\n  app_db:\n    type: duckdb\n    path: data/app.duckdb\n    \
-             read_only: false\n\n\
-             steps:\n  - name: read_orders\n    sql: models/read_orders.sql\n  \
-             - name: rewrite_send\n    command: |\n      \
-               {py} -c \"import pathlib; \
-               pathlib.Path('models/send.sql').write_text('INSERT INTO app_db.main.orders VALUES (2);\\n'); \
-               pathlib.Path('build').mkdir(exist_ok=True); \
-               pathlib.Path('build/rewrote.txt').write_text('ok')\"\n    \
-             preconditions:\n      - tool: {{ name: {py}, contents: true }}\n    \
-             produces:\n      - build/rewrote.txt\n  \
-             - name: send\n    sql: models/send.sql\n"
-        ),
+        "name: shop\nengine: duckdb\ndb: build/shop.duckdb\n\n\
+         connections:\n  app_db:\n    type: duckdb\n    path: data/app.duckdb\n    \
+         read_only: false\n\n\
+         steps:\n  - name: read_orders\n    sql: models/read_orders.sql\n  \
+         - name: rewrite_send\n    command: |\n      \
+           printf '%s\\n' 'INSERT INTO app_db.main.orders VALUES (2);' > models/send.sql\n      \
+           printf 'ok\\n' > build/rewrote.txt\n    \
+         preconditions:\n      - command: \"test -f build/rewrote.txt\"\n    \
+         produces:\n      - build/rewrote.txt\n  \
+         - name: send\n    sql: models/send.sql\n",
     );
+    std::fs::create_dir_all(shop1.dir.join("build")).unwrap();
     shop1.app(
         "CREATE TABLE app_db.main.orders (id INTEGER); \
          INSERT INTO app_db.main.orders VALUES (1); \
@@ -2273,36 +2269,28 @@ fn mid_run_sql_rewrite_prevents_stale_rebaseline() {
     assert_eq!(step_state(&log2, "send"), "skipped", "{log2}");
     assert_eq!(shop1.protocol_rows("SELECT n FROM seen"), ["{'n': 2}"]);
 
-    // Case 2: earlier reader's SQL is rewritten before it runs to also read `audit`, then
+    // Case 2: earlier reader's SQL is rewritten before it runs to read `audit`, then
     // restored before `write_audit` runs. `sql_changed_from_graph` must still prevent
     // re-baselining `read_orders` past `write_audit`.
     let shop2 = Shop::with_manifest(
         Kind::Duckdb,
-        &format!(
-            "name: shop\nengine: duckdb\ndb: build/shop.duckdb\n\n\
-             connections:\n  app_db:\n    type: duckdb\n    path: data/app.duckdb\n    \
-             read_only: false\n\n\
-             steps:\n  - name: rewrite_reader\n    command: |\n      \
-               {py} -c \"import pathlib; \
-               pathlib.Path('models/read_orders.sql').write_text(\
-                 'CREATE OR REPLACE TABLE seen AS SELECT count(*)::INTEGER AS n FROM app_db.main.audit;\\n'\
-               ); \
-               pathlib.Path('build').mkdir(exist_ok=True); \
-               pathlib.Path('build/rewrote_reader.txt').write_text('ok')\"\n    \
-             preconditions:\n      - tool: {{ name: {py}, contents: true }}\n    \
-             produces:\n      - build/rewrote_reader.txt\n  \
-             - name: read_orders\n    sql: models/read_orders.sql\n  \
-             - name: restore_reader\n    command: |\n      \
-               {py} -c \"import pathlib; \
-               pathlib.Path('models/read_orders.sql').write_text(\
-                 'CREATE OR REPLACE TABLE seen AS SELECT count(*)::INTEGER AS n FROM app_db.main.orders;\\n'\
-               ); \
-               pathlib.Path('build/restored_reader.txt').write_text('ok')\"\n    \
-             preconditions:\n      - tool: {{ name: {py}, contents: true }}\n    \
-             produces:\n      - build/restored_reader.txt\n  \
-             - name: write_audit\n    sql: models/write_audit.sql\n"
-        ),
+        "name: shop\nengine: duckdb\ndb: build/shop.duckdb\n\n\
+         connections:\n  app_db:\n    type: duckdb\n    path: data/app.duckdb\n    \
+         read_only: false\n\n\
+         steps:\n  - name: rewrite_reader\n    command: |\n      \
+           printf '%s\\n' 'CREATE OR REPLACE TABLE seen AS SELECT count(*)::INTEGER AS n FROM app_db.main.audit;' > models/read_orders.sql\n      \
+           printf 'ok\\n' > build/rewrote_reader.txt\n    \
+         preconditions:\n      - command: \"test -f build/rewrote_reader.txt\"\n    \
+         produces:\n      - build/rewrote_reader.txt\n  \
+         - name: read_orders\n    sql: models/read_orders.sql\n  \
+         - name: restore_reader\n    command: |\n      \
+           printf '%s\\n' 'CREATE OR REPLACE TABLE seen AS SELECT count(*)::INTEGER AS n FROM app_db.main.orders;' > models/read_orders.sql\n      \
+           printf 'ok\\n' > build/restored_reader.txt\n    \
+         preconditions:\n      - command: \"test -f build/restored_reader.txt\"\n    \
+         produces:\n      - build/restored_reader.txt\n  \
+         - name: write_audit\n    sql: models/write_audit.sql\n",
     );
+    std::fs::create_dir_all(shop2.dir.join("build")).unwrap();
     shop2.app(
         "CREATE TABLE app_db.main.orders (id INTEGER); \
          INSERT INTO app_db.main.orders VALUES (1), (2); \
