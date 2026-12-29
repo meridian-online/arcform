@@ -1630,7 +1630,8 @@ impl AssetGraph {
     ///
     /// Returns `Some(plans)` keyed by normalised file path. Callers must verify at runtime
     /// against the local database catalogue that `read_tables` (expanding stored views) are
-    /// disjoint from `writer_tables` and that no written table carries a SQLite trigger.
+    /// disjoint from `writer_tables`, no written table carries a trigger, and neither a read
+    /// view nor `earlier` calls a user macro stored in the database.
     ///
     /// Returns `None` if either step has opaque SQL, `earlier` reaches any alias for an
     /// affected file indirectly through a stored Protocol view or macro (`indirect_needs`),

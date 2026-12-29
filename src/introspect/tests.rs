@@ -3469,3 +3469,39 @@ fn guarded_parse_expression_subqueries_and_statement_forms_hold_under_sqlparser(
     };
     assert!(!duckdb_statement(&query_stmt).reads_whole_database);
 }
+
+#[test]
+fn read_view_relations_refuses_projection_fallback_and_collects_function_names() {
+    let allowed = BTreeSet::from(["app_db".to_string()]);
+
+    // Syntax that only parses under projection elision (`COLUMNS(o.* EXCLUDE (k))`) must
+    // fail closed (`None`) so subqueries or macro calls in the SELECT list are never lost.
+    let elided_sql = "CREATE VIEW v AS \
+        SELECT COLUMNS(o.* EXCLUDE (k)) AS 'o_\\0', (SELECT max(id) FROM history) AS last \
+        FROM orders o";
+    assert!(read_view_relations(elided_sql, "duckdb", "main", &allowed).is_none());
+
+    // Normal stored views return both their read relations and all called function names.
+    let view_sql = "CREATE VIEW v AS \
+        SELECT region, app_db.main.total() AS t FROM main.orders";
+    let reading = read_view_relations(view_sql, "duckdb", "main", &allowed)
+        .expect("standard stored view should parse");
+    assert_eq!(
+        reading.relations,
+        BTreeSet::from([("main".to_string(), "orders".to_string())])
+    );
+    assert_eq!(
+        reading.function_names,
+        BTreeSet::from(["total".to_string()])
+    );
+
+    // Direct SQL function extraction also fails closed on syntax needing projection elision.
+    assert!(read_sql_function_names(elided_sql, "duckdb").is_none());
+    assert_eq!(
+        read_sql_function_names(
+            "SELECT region, app_db.main.total() AS t, count(*) FROM app_db.main.orders",
+            "duckdb",
+        ),
+        Some(BTreeSet::from(["total".to_string(), "count".to_string()]))
+    );
+}

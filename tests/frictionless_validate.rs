@@ -8,8 +8,8 @@
 //!     on a non-zero exit.
 //!   - Real `uv` + `frictionless==5.19.0` tests (`#[ignore]`d): run a real
 //!     `arc run` against valid, known-bad, accounted-bad, stale-entry, and
-//!     version-mismatched inputs. CI runs these with `--include-ignored` in the
-//!     job that installs `uv`.
+//!     version-mismatched inputs. CI runs these with `--run-ignored all` in the
+//!     `test-uv-operators` job.
 
 use std::path::Path;
 use std::process::{Command, Output};
@@ -166,8 +166,8 @@ mod stub_uv {
 }
 
 #[test]
-#[ignore = "needs `uv` and resolves frictionless from the network: run under ci.yml's uv job, \
-            which passes --include-ignored"]
+#[ignore = "needs `uv` and resolves frictionless from the network: run under \
+            ci.yml's test-uv-operators job, which passes --run-ignored all"]
 fn valid_descriptor_passes_protocol_step() {
     require_uv();
     let tmp = tempfile::tempdir().unwrap();
@@ -186,8 +186,8 @@ fn valid_descriptor_passes_protocol_step() {
 }
 
 #[test]
-#[ignore = "needs `uv` and resolves frictionless from the network: run under ci.yml's uv job, \
-            which passes --include-ignored"]
+#[ignore = "needs `uv` and resolves frictionless from the network: run under \
+            ci.yml's test-uv-operators job, which passes --run-ignored all"]
 fn known_bad_descriptor_fails_naming_field_pointer_and_note() {
     require_uv();
     let tmp = tempfile::tempdir().unwrap();
@@ -212,8 +212,8 @@ fn known_bad_descriptor_fails_naming_field_pointer_and_note() {
 }
 
 #[test]
-#[ignore = "needs `uv` and resolves frictionless from the network: run under ci.yml's uv job, \
-            which passes --include-ignored"]
+#[ignore = "needs `uv` and resolves frictionless from the network: run under \
+            ci.yml's test-uv-operators job, which passes --run-ignored all"]
 fn rejections_list_measured_against_another_version_is_refused() {
     require_uv();
     let tmp = tempfile::tempdir().unwrap();
@@ -237,8 +237,8 @@ fn rejections_list_measured_against_another_version_is_refused() {
 }
 
 #[test]
-#[ignore = "needs `uv` and resolves frictionless from the network: run under ci.yml's uv job, \
-            which passes --include-ignored"]
+#[ignore = "needs `uv` and resolves frictionless from the network: run under \
+            ci.yml's test-uv-operators job, which passes --run-ignored all"]
 fn accounted_rejection_passes_and_stale_entry_fails_when_fixed() {
     require_uv();
     let tmp = tempfile::tempdir().unwrap();

@@ -25,18 +25,18 @@ env:
   # env vars that libduckdb-sys and the test runtime read.
   DUCKDB_VERSION: v2.0.1
   # Development builds here carry no debug information. Each test executable links every
-  # dependency's copy of it, once for each set of features the build job tests, and the
+  # dependency's copy of it, once for each set of features the test jobs run, and the
   # data-frame crates behind `file-readers` and `file-writers` hold the most. A failed
   # assertion still prints its file and line; only a backtrace loses its lines.
   CARGO_PROFILE_DEV_DEBUG: "0"
-  # The finetype CLI release the build job installs, and the SHA-256 of its
+  # The finetype CLI release the test jobs install, and the SHA-256 of its
   # x86_64-unknown-linux-gnu archive (the `.sha256` asset beside it on the release).
   # A new finetype release reaches CI only when these move, so a flag it drops fails
   # the pull request that bumps them rather than an agent's call. At or above the
   # floor in src/finetype_cli.rs.
   FINETYPE_VERSION: v0.6.62
   FINETYPE_SHA256: a9acb535d29372c337b018d8112cabc1649fcfbeba827a11d86a95aeb5e69507
-  # The finetype DuckDB extension the build, bundled and mutation-coverage jobs
+  # The finetype DuckDB extension the test, bundled and mutation-coverage jobs
   # stage, and the SHA-256 of its x86_64-unknown-linux-gnu asset on that finetype
   # release. Pinned for the same reason as the CLI: the community registry serves
   # only its newest build for a DuckDB version, so staging from it let a finetype
@@ -77,7 +77,7 @@ jobs:
       - uses: actions/checkout@v4
       # umap_project.py runs under `uv` with umap-learn, numpy and DuckDB — none of
       # which this runner has; the end-to-end tests that exercise it run only in the
-      # build job, which installs `uv`. So the script imports those three INSIDE
+      # test-uv-operators job, which installs `uv`. So the script imports those three INSIDE
       # `main()`, and the half above them that decides things — which column types can
       # be placed on a map, how many features each contributes, the SQL quoting — is
       # importable and tested with the standard library alone, here, in seconds.
@@ -182,8 +182,9 @@ jobs:
         run: python3 -I scripts/check_duckdb_version_selftest.py
 
   # Wiring a review should never have to catch, read from the source without a build:
-  # every #[ignore]d test is selected by some `cargo test ... --include-ignored` in
-  # these workflows (or its reason starts `not run by CI:`), every file the crate
+  # every #[ignore]d test is selected by some `cargo test ... -- --include-ignored`
+  # (or `--ignored`) or `cargo nextest run ... --run-ignored all|only` in these
+  # workflows (or its reason starts `not run by CI:`), every file the crate
   # embeds outside test code is in Cargo.toml's `include` list (the `package` job
   # finds the same fault by building the packaged crate, much later), and
   # .roborev.toml's review guidelines still carry REVIEW.md, which they replace.
@@ -248,27 +249,25 @@ jobs:
       - name: Acceptance tests
         run: runner/tests/run.sh arc-runner
 
-  # Clippy and the test suite both compile the crate against system DuckDB, so
-  # they share a job that provisions the library once.
-  build:
+  # Clippy across default features and every optional feature (except bundled-duckdb),
+  # plus the `opendal` and `--no-default-features` test subsets. Grouped here so
+  # `test (opendal)` reuses the opendal dependency graph clippy has already built.
+  lint-and-features:
     runs-on: ubuntu-latest
-    # About 40 minutes with every dependency cached; a pull request that adds one compiles
-    # it again for each set of features below.
-    timeout-minutes: 60
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: "1.94"
           components: clippy
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: lint-and-features
 
-      # Fetch the official DuckDB C library (libduckdb.so + duckdb.h) and
-      # point the linker, the bindings build script, and the test runtime at it.
-      # AND the `duckdb` CLI: arc's engine shells out to the `duckdb` binary to
-      # execute a protocol's steps, so the init_from_descriptor integration test
-      # (which does a real `arc run`) needs the executable on PATH — the library
-      # alone links the bindings but cannot run a protocol.
       - name: Install DuckDB (C library + CLI)
         run: |
           set -euo pipefail
@@ -287,20 +286,6 @@ jobs:
           } >> "$GITHUB_ENV"
           echo "$HOME/duckdb" >> "$GITHUB_PATH"
 
-      # Stage finetype's DuckDB extension at FINETYPE_EXT_VERSION. Without it the
-      # `finetype_validate` tests, the ones that drive a real refusal and read the
-      # message it hands the operator, return early and report as `ok`, which is
-      # indistinguishable from having run. This is one ~14 MB release asset, so
-      # it belongs on the routine gate.
-      #
-      # The checksum makes a moved or missing asset a red step here, the LOAD makes
-      # one built for another DuckDB a red step rather than a test failure, and
-      # `ARCFORM_REQUIRE_FINETYPE_EXT` makes the tests themselves refuse to skip:
-      # delete this step and they PANIC instead of quietly reporting `ok`.
-      #
-      # The three tests that read the community build from DuckDB's own cache
-      # (`FINETYPE_DUCKDB_EXT` unset) are #[ignore]d and run in release.yml's
-      # `finetype-community` job, against what the community registry serves today.
       - name: Stage the finetype DuckDB extension
         run: |
           set -euo pipefail
@@ -315,62 +300,6 @@ jobs:
             echo "FINETYPE_DUCKDB_EXT=$ext"
             echo "ARCFORM_REQUIRE_FINETYPE_EXT=1"
           } >> "$GITHUB_ENV"
-
-      # Install the finetype CLI at FINETYPE_VERSION. arc's `infer`, `profile`,
-      # `taxonomy`, `validate` and `generate` MCP tools shell it, as does `arc table
-      # profile`; without it, tests/finetype_mcp.rs, the CLI tests in
-      # tests/table_profile.rs and the `needs=finetype` skill examples skip.
-      # `ARCFORM_REQUIRE_FINETYPE_CLI` makes those tests fail instead of skipping, so
-      # deleting this step turns them red rather than quietly back to `ok`.
-      - name: Install the finetype CLI
-        run: |
-          set -euo pipefail
-          archive="finetype-${FINETYPE_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
-          curl -fsSL -o "/tmp/$archive" \
-            "https://github.com/meridian-online/finetype/releases/download/${FINETYPE_VERSION}/$archive"
-          echo "${FINETYPE_SHA256}  /tmp/$archive" | sha256sum -c -
-          mkdir -p "$HOME/finetype"
-          tar -xzf "/tmp/$archive" -C "$HOME/finetype"
-          "$HOME/finetype/finetype" --version | grep -x "finetype ${FINETYPE_VERSION#v}"
-          echo "$HOME/finetype" >> "$GITHUB_PATH"
-          echo "ARCFORM_REQUIRE_FINETYPE_CLI=1" >> "$GITHUB_ENV"
-
-      # `ducklake_publish` runs `INSTALL ducklake` itself, and its credential tests
-      # create an `s3` secret, which autoloads `httpfs`. Staging both here is not what
-      # makes those tests pass: it turns a registry that serves nothing into a red step
-      # rather than a failure inside the suite, and it keeps the suite's concurrent
-      # tests from each downloading the same extension at once on a cold runner.
-      - name: Stage the ducklake and httpfs DuckDB extensions
-        run: |
-          set -euo pipefail
-          "$HOME/duckdb/duckdb" -c "INSTALL ducklake; INSTALL httpfs;"
-          dir="$HOME/.duckdb/extensions/${DUCKDB_VERSION}/linux_amd64"
-          test -f "$dir/ducklake.duckdb_extension"
-          test -f "$dir/httpfs.duckdb_extension"
-
-      # `arc test`'s round trips of an `.xlsx` fixture (src/protocol_test/fixture.rs) read
-      # and write the workbook with DuckDB's `excel` extension. Staged for the same reason
-      # as the two above: a registry that serves nothing is a red step here.
-      - name: Stage the excel DuckDB extension
-        run: |
-          set -euo pipefail
-          "$HOME/duckdb/duckdb" -c "INSTALL excel;"
-          test -f "$HOME/.duckdb/extensions/${DUCKDB_VERSION}/linux_amd64/excel.duckdb_extension"
-
-      # The read-only inspection tests in src/inspect.rs that attach a real SQLite file
-      # load DuckDB's `sqlite` extension and never install it, as `arc sql query` and
-      # `arc table describe` never do, and the SQLite tests in tests/connections.rs make
-      # their files with it; they are #[ignore]d and run in the DuckDB step below.
-      # tests/database.rs opens a SQLite file through `arc database`, and one of its
-      # tests connects to a listener that hangs up, to see a password scrubbed from the
-      # PostgreSQL client's error: DuckDB tries that attach only with the `postgres`
-      # extension installed.
-      - name: Stage the sqlite and postgres DuckDB extensions
-        run: |
-          set -euo pipefail
-          "$HOME/duckdb/duckdb" -c "INSTALL sqlite; INSTALL postgres;"
-          test -f "$HOME/.duckdb/extensions/${DUCKDB_VERSION}/linux_amd64/sqlite_scanner.duckdb_extension"
-          test -f "$HOME/.duckdb/extensions/${DUCKDB_VERSION}/linux_amd64/postgres_scanner.duckdb_extension"
 
       # `--all-targets` so the test modules are linted too, not just the binary.
       - name: clippy
@@ -400,69 +329,405 @@ jobs:
           echo "Linting with --features $features"
           cargo clippy --workspace --all-targets --features "$features" -- -D warnings
 
-      # This includes tests/plugin_manifests.rs, which runs scripts/generate-plugins.py
-      # with the runner's python3 and fails when a committed agent plugin manifest is not
-      # what plugin/plugin.meta.json generates, naming that file and the command to run.
-      - name: test
-        run: cargo test --workspace
+      # `opendal` is off by default, so run the OpenDAL S3 remote freshness tests,
+      # `arc storage ls` tests, and the opendal_* operator tests here (the opendal
+      # dependency graph is already built by the clippy step above). `--test cli`
+      # runs first so the `arc` binary is built before `--lib` tests run.
+      - name: test (opendal)
+        run: |
+          set -euo pipefail
+          cargo nextest run --workspace --features opendal --no-fail-fast --test cli -- remote_reads:: operator_secrets:: storage_ls::
+          cargo nextest run --workspace --features opendal --no-fail-fast --lib -- remote_freshness storage:: opendal sftp::
 
-      # The reader in src/duckdb_lineage.rs asks a DuckDB 2.0 command line for its parse of
-      # a step, and the refusals in src/engine.rs read each SQL file's tokens from one
-      # (src/duckdb_tokens.rs). Their tests that start a named DuckDB, the reader gate in
-      # tests/reader_parity.rs, which holds that DuckDB's parse reads every SQL file in the repo,
-      # the token-cache test in tests/vetted_extensions.rs, `arc test`'s fixture round
-      # trips in src/protocol_test/fixture.rs and its .xlsx table fixture in
-      # tests/arc_test.rs (both need the excel extension), and the inspection tests in
-      # src/inspect.rs and the tests in tests/connections.rs that open a SQLite file, are
-      # #[ignore]d so the step above reports them as ignored; run them here on the v2.0.1
-      # release command line the install step put in $HOME/duckdb. Every job runs 2.0.1, so this is
-      # unconditional. The tests that read from captured answers ran above; with
-      # ARC_DUCKDB_RECORD_BIN set, the refusal tests here read live tokens instead, and one
-      # compares the captured tokens with them. The `arc run` tests in
-      # tests/duckdb_reader_switch.rs ran above on the duckdb on PATH, and run again here on
-      # the one ARC_DUCKDB_RECORD_BIN names, alongside tests/protocol_reading.rs's explicit
-      # ReadOptions::duckdb check.
-      - name: test (DuckDB lineage reader and tokens, on the DuckDB 2.0 command line)
+      # A library user links arc with `default-features = false` and no transport, and
+      # still reads Protocols naming the fetch and lake operators: they are in the
+      # catalogue in every build, and only running them needs a feature. Every other
+      # test here runs with the transports on, so run the operator tests, and a
+      # Protocol read through the published surface, once with them off.
+      - name: test (no default features)
+        run: |
+          set -euo pipefail
+          cargo nextest run --no-default-features --no-fail-fast --lib -- operator:: shell::
+          cargo nextest run --no-default-features --no-fail-fast --test library -- transport_free_reading::
+
+      - name: Disk space left
+        if: always()
+        run: df -h /
+
+  # Full workspace suite with default features, sharded across two Ubuntu runners
+  # under cargo-nextest (doctests run via `cargo test --doc` on shard 1).
+  # Includes tests/plugin_manifests.rs, which runs scripts/generate-plugins.py with
+  # the runner's python3 and fails when a committed agent plugin manifest is stale.
+  test-default:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.94"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: build-default
+
+      # Fetch the official DuckDB C library (libduckdb.so + duckdb.h) and
+      # point the linker, the bindings build script, and the test runtime at it.
+      # AND the `duckdb` CLI: arc's engine shells out to the `duckdb` binary to
+      # execute a protocol's steps, so the init_from_descriptor integration test
+      # (which does a real `arc run`) needs the executable on PATH — the library
+      # alone links the bindings but cannot run a protocol.
+      - name: Install DuckDB (C library + CLI)
+        run: |
+          set -euo pipefail
+          base="https://github.com/duckdb/duckdb/releases/download/${DUCKDB_VERSION}"
+          mkdir -p "$HOME/duckdb"
+          curl -fsSL -o /tmp/duckdb-shared-libs.tar.gz "$base/duckdb-shared-libs-linux-amd64.tar.gz"
+          tar -xzf /tmp/duckdb-shared-libs.tar.gz -C "$HOME/duckdb"
+          curl -fsSL -o /tmp/duckdb-cli.tar.gz "$base/duckdb-cli-linux-amd64.tar.gz"
+          tar -xzf /tmp/duckdb-cli.tar.gz -C "$HOME/duckdb"
+          chmod +x "$HOME/duckdb/duckdb"
+          "$HOME/duckdb/duckdb" --version
+          {
+            echo "DUCKDB_LIB_DIR=$HOME/duckdb"
+            echo "DUCKDB_INCLUDE_DIR=$HOME/duckdb"
+            echo "LD_LIBRARY_PATH=$HOME/duckdb${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          } >> "$GITHUB_ENV"
+          echo "$HOME/duckdb" >> "$GITHUB_PATH"
+
+      # Stage finetype's DuckDB extension at FINETYPE_EXT_VERSION. Without it the
+      # `finetype_validate` tests, the ones that drive a real refusal and read the
+      # message it hands the operator, return early and report as `ok`, which is
+      # indistinguishable from having run.
+      #
+      # The checksum makes a moved or missing asset a red step here, the LOAD makes
+      # one built for another DuckDB a red step rather than a test failure, and
+      # `ARCFORM_REQUIRE_FINETYPE_EXT` makes the tests themselves refuse to skip.
+      #
+      # The three tests that read the community build from DuckDB's own cache
+      # (`FINETYPE_DUCKDB_EXT` unset) are #[ignore]d and run in release.yml's
+      # `finetype-community` job, against what the community registry serves today.
+      - name: Stage the finetype DuckDB extension
+        run: |
+          set -euo pipefail
+          archive="finetype-${FINETYPE_EXT_VERSION}-x86_64-unknown-linux-gnu.duckdb_extension"
+          ext="$HOME/finetype-ext/finetype.duckdb_extension"
+          mkdir -p "$HOME/finetype-ext"
+          curl -fsSL -o "$ext" \
+            "https://github.com/meridian-online/finetype/releases/download/${FINETYPE_EXT_VERSION}/$archive"
+          echo "${FINETYPE_EXT_SHA256}  $ext" | sha256sum -c -
+          "$HOME/duckdb/duckdb" -unsigned -c "LOAD '$ext';"
+          {
+            echo "FINETYPE_DUCKDB_EXT=$ext"
+            echo "ARCFORM_REQUIRE_FINETYPE_EXT=1"
+          } >> "$GITHUB_ENV"
+
+      # Install the finetype CLI at FINETYPE_VERSION. arc's `infer`, `profile`,
+      # `taxonomy`, `validate` and `generate` MCP tools shell it, as does `arc table
+      # profile`; `ARCFORM_REQUIRE_FINETYPE_CLI` makes those tests fail instead of skipping.
+      - name: Install the finetype CLI
+        run: |
+          set -euo pipefail
+          archive="finetype-${FINETYPE_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+          curl -fsSL -o "/tmp/$archive" \
+            "https://github.com/meridian-online/finetype/releases/download/${FINETYPE_VERSION}/$archive"
+          echo "${FINETYPE_SHA256}  /tmp/$archive" | sha256sum -c -
+          mkdir -p "$HOME/finetype"
+          tar -xzf "/tmp/$archive" -C "$HOME/finetype"
+          "$HOME/finetype/finetype" --version | grep -x "finetype ${FINETYPE_VERSION#v}"
+          echo "$HOME/finetype" >> "$GITHUB_PATH"
+          echo "ARCFORM_REQUIRE_FINETYPE_CLI=1" >> "$GITHUB_ENV"
+
+      - name: Stage the ducklake and httpfs DuckDB extensions
+        run: |
+          set -euo pipefail
+          "$HOME/duckdb/duckdb" -c "INSTALL ducklake; INSTALL httpfs;"
+          dir="$HOME/.duckdb/extensions/${DUCKDB_VERSION}/linux_amd64"
+          test -f "$dir/ducklake.duckdb_extension"
+          test -f "$dir/httpfs.duckdb_extension"
+
+      - name: Stage the excel DuckDB extension
+        run: |
+          set -euo pipefail
+          "$HOME/duckdb/duckdb" -c "INSTALL excel;"
+          test -f "$HOME/.duckdb/extensions/${DUCKDB_VERSION}/linux_amd64/excel.duckdb_extension"
+
+      - name: Stage the sqlite and postgres DuckDB extensions
+        run: |
+          set -euo pipefail
+          "$HOME/duckdb/duckdb" -c "INSTALL sqlite; INSTALL postgres;"
+          test -f "$HOME/.duckdb/extensions/${DUCKDB_VERSION}/linux_amd64/sqlite_scanner.duckdb_extension"
+          test -f "$HOME/.duckdb/extensions/${DUCKDB_VERSION}/linux_amd64/postgres_scanner.duckdb_extension"
+
+      - name: test (shard ${{ matrix.shard }}/2)
+        run: |
+          cargo nextest run --workspace --no-fail-fast --partition "hash:${{ matrix.shard }}/2"
+
+      - name: doctests
+        if: matrix.shard == 1
+        run: cargo test --workspace --doc
+
+  # `mcp` is off by default, so `test-default` compiles none of the MCP module —
+  # including the tests that pin the finetype min-version gate. Run the full suite
+  # with `--features mcp` in parallel across two shards under cargo-nextest.
+  # `mcp` adds no external dependencies over `cli`, so it shares `build-default`.
+  test-mcp:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.94"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: build-default
+
+      - name: Install DuckDB (C library + CLI)
+        run: |
+          set -euo pipefail
+          base="https://github.com/duckdb/duckdb/releases/download/${DUCKDB_VERSION}"
+          mkdir -p "$HOME/duckdb"
+          curl -fsSL -o /tmp/duckdb-shared-libs.tar.gz "$base/duckdb-shared-libs-linux-amd64.tar.gz"
+          tar -xzf /tmp/duckdb-shared-libs.tar.gz -C "$HOME/duckdb"
+          curl -fsSL -o /tmp/duckdb-cli.tar.gz "$base/duckdb-cli-linux-amd64.tar.gz"
+          tar -xzf /tmp/duckdb-cli.tar.gz -C "$HOME/duckdb"
+          chmod +x "$HOME/duckdb/duckdb"
+          "$HOME/duckdb/duckdb" --version
+          {
+            echo "DUCKDB_LIB_DIR=$HOME/duckdb"
+            echo "DUCKDB_INCLUDE_DIR=$HOME/duckdb"
+            echo "LD_LIBRARY_PATH=$HOME/duckdb${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          } >> "$GITHUB_ENV"
+          echo "$HOME/duckdb" >> "$GITHUB_PATH"
+
+      - name: Stage the finetype DuckDB extension
+        run: |
+          set -euo pipefail
+          archive="finetype-${FINETYPE_EXT_VERSION}-x86_64-unknown-linux-gnu.duckdb_extension"
+          ext="$HOME/finetype-ext/finetype.duckdb_extension"
+          mkdir -p "$HOME/finetype-ext"
+          curl -fsSL -o "$ext" \
+            "https://github.com/meridian-online/finetype/releases/download/${FINETYPE_EXT_VERSION}/$archive"
+          echo "${FINETYPE_EXT_SHA256}  $ext" | sha256sum -c -
+          "$HOME/duckdb/duckdb" -unsigned -c "LOAD '$ext';"
+          {
+            echo "FINETYPE_DUCKDB_EXT=$ext"
+            echo "ARCFORM_REQUIRE_FINETYPE_EXT=1"
+          } >> "$GITHUB_ENV"
+
+      - name: Install the finetype CLI
+        run: |
+          set -euo pipefail
+          archive="finetype-${FINETYPE_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+          curl -fsSL -o "/tmp/$archive" \
+            "https://github.com/meridian-online/finetype/releases/download/${FINETYPE_VERSION}/$archive"
+          echo "${FINETYPE_SHA256}  /tmp/$archive" | sha256sum -c -
+          mkdir -p "$HOME/finetype"
+          tar -xzf "/tmp/$archive" -C "$HOME/finetype"
+          "$HOME/finetype/finetype" --version | grep -x "finetype ${FINETYPE_VERSION#v}"
+          echo "$HOME/finetype" >> "$GITHUB_PATH"
+          echo "ARCFORM_REQUIRE_FINETYPE_CLI=1" >> "$GITHUB_ENV"
+
+      - name: Stage the ducklake and httpfs DuckDB extensions
+        run: |
+          set -euo pipefail
+          "$HOME/duckdb/duckdb" -c "INSTALL ducklake; INSTALL httpfs;"
+          dir="$HOME/.duckdb/extensions/${DUCKDB_VERSION}/linux_amd64"
+          test -f "$dir/ducklake.duckdb_extension"
+          test -f "$dir/httpfs.duckdb_extension"
+
+      - name: Stage the excel DuckDB extension
+        run: |
+          set -euo pipefail
+          "$HOME/duckdb/duckdb" -c "INSTALL excel;"
+          test -f "$HOME/.duckdb/extensions/${DUCKDB_VERSION}/linux_amd64/excel.duckdb_extension"
+
+      - name: Stage the sqlite and postgres DuckDB extensions
+        run: |
+          set -euo pipefail
+          "$HOME/duckdb/duckdb" -c "INSTALL sqlite; INSTALL postgres;"
+          test -f "$HOME/.duckdb/extensions/${DUCKDB_VERSION}/linux_amd64/sqlite_scanner.duckdb_extension"
+          test -f "$HOME/.duckdb/extensions/${DUCKDB_VERSION}/linux_amd64/postgres_scanner.duckdb_extension"
+
+      - name: test (mcp feature, shard ${{ matrix.shard }}/2)
+        run: |
+          cargo nextest run --workspace --features mcp --no-fail-fast --partition "hash:${{ matrix.shard }}/2"
+
+      - name: doctests (mcp feature)
+        if: matrix.shard == 1
+        run: cargo test --workspace --features mcp --doc
+
+  # The reader in src/duckdb_lineage.rs asks a DuckDB 2.0 command line for its parse of
+  # a step, and the refusals in src/engine.rs read each SQL file's tokens from one
+  # (src/duckdb_tokens.rs). Their tests that start a named DuckDB, the reader gate in
+  # tests/reader_parity.rs, the token-cache test in tests/vetted_extensions.rs,
+  # `arc test`'s .xlsx fixture round trips, and the extension/SQLite/database tests
+  # are #[ignore]d and run here on the v2.0.1 release command line under cargo-nextest.
+  test-duckdb-lineage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.94"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: build-default
+
+      - name: Install DuckDB (C library + CLI)
+        run: |
+          set -euo pipefail
+          base="https://github.com/duckdb/duckdb/releases/download/${DUCKDB_VERSION}"
+          mkdir -p "$HOME/duckdb"
+          curl -fsSL -o /tmp/duckdb-shared-libs.tar.gz "$base/duckdb-shared-libs-linux-amd64.tar.gz"
+          tar -xzf /tmp/duckdb-shared-libs.tar.gz -C "$HOME/duckdb"
+          curl -fsSL -o /tmp/duckdb-cli.tar.gz "$base/duckdb-cli-linux-amd64.tar.gz"
+          tar -xzf /tmp/duckdb-cli.tar.gz -C "$HOME/duckdb"
+          chmod +x "$HOME/duckdb/duckdb"
+          "$HOME/duckdb/duckdb" --version
+          {
+            echo "DUCKDB_LIB_DIR=$HOME/duckdb"
+            echo "DUCKDB_INCLUDE_DIR=$HOME/duckdb"
+            echo "LD_LIBRARY_PATH=$HOME/duckdb${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          } >> "$GITHUB_ENV"
+          echo "$HOME/duckdb" >> "$GITHUB_PATH"
+
+      - name: Stage the finetype DuckDB extension
+        run: |
+          set -euo pipefail
+          archive="finetype-${FINETYPE_EXT_VERSION}-x86_64-unknown-linux-gnu.duckdb_extension"
+          ext="$HOME/finetype-ext/finetype.duckdb_extension"
+          mkdir -p "$HOME/finetype-ext"
+          curl -fsSL -o "$ext" \
+            "https://github.com/meridian-online/finetype/releases/download/${FINETYPE_EXT_VERSION}/$archive"
+          echo "${FINETYPE_EXT_SHA256}  $ext" | sha256sum -c -
+          "$HOME/duckdb/duckdb" -unsigned -c "LOAD '$ext';"
+          {
+            echo "FINETYPE_DUCKDB_EXT=$ext"
+            echo "ARCFORM_REQUIRE_FINETYPE_EXT=1"
+          } >> "$GITHUB_ENV"
+
+      - name: Stage the ducklake and httpfs DuckDB extensions
+        run: |
+          set -euo pipefail
+          "$HOME/duckdb/duckdb" -c "INSTALL ducklake; INSTALL httpfs;"
+          dir="$HOME/.duckdb/extensions/${DUCKDB_VERSION}/linux_amd64"
+          test -f "$dir/ducklake.duckdb_extension"
+          test -f "$dir/httpfs.duckdb_extension"
+
+      - name: Stage the excel DuckDB extension
+        run: |
+          set -euo pipefail
+          "$HOME/duckdb/duckdb" -c "INSTALL excel;"
+          test -f "$HOME/.duckdb/extensions/${DUCKDB_VERSION}/linux_amd64/excel.duckdb_extension"
+
+      - name: Stage the sqlite and postgres DuckDB extensions
+        run: |
+          set -euo pipefail
+          "$HOME/duckdb/duckdb" -c "INSTALL sqlite; INSTALL postgres;"
+          test -f "$HOME/.duckdb/extensions/${DUCKDB_VERSION}/linux_amd64/sqlite_scanner.duckdb_extension"
+          test -f "$HOME/.duckdb/extensions/${DUCKDB_VERSION}/linux_amd64/postgres_scanner.duckdb_extension"
+
+      # Pre-stage every DuckDB extension that the extension, sink, file-reader,
+      # spatial and ML integration suites install via `arc extensions ensure`.
+      # Under cargo-nextest each test runs in its own process, so a per-process
+      # `OnceLock` no longer serialises downloads across concurrent tests; installing
+      # them once here avoids parallel download races and repeated network fetches.
+      - name: Stage DuckDB extensions for live operator suites
+        run: |
+          set -euo pipefail
+          cargo build --bin arc
+          ARC_DUCKDB_BIN="$HOME/duckdb/duckdb" ./target/debug/arc extensions ensure \
+            --ext avro --ext delta --ext excel --ext fts --ext h3 --ext httpfs \
+            --ext iceberg --ext nanoarrow --ext onager --ext orc --ext rusty_sheet \
+            --ext spatial --ext stats_duck --ext subtoken --ext us_address_standardizer \
+            --ext webbed --ext yaml
+
+      - name: test (DuckDB lineage reader, tokens, and extension/database suites)
         run: |
           set -euo pipefail
           "$HOME/duckdb/duckdb" --version
           export ARC_DUCKDB_RECORD_BIN="$HOME/duckdb/duckdb"
-          cargo test --workspace --lib duckdb_lineage -- --include-ignored --nocapture
-          cargo test --workspace --lib -- --include-ignored duckdb_tokens engine::extension_tests
-          cargo test --workspace --test cli duckdb_reader_switch:: -- --include-ignored
-          cargo test --workspace --test cli protocol_reading::
-          cargo test --workspace --test tools reader_parity:: -- --include-ignored
-          cargo test --workspace --test tools -- --include-ignored vetted_extensions::a_file_read_again_unchanged_is_not_asked_again
-          cargo test --workspace --lib protocol_test -- --include-ignored
-          cargo test --workspace --test tools -- --include-ignored arc_test::a_table_fixture_in_an_xlsx_file
-          cargo test --workspace --test tools extension_operations:: -- --include-ignored
-          cargo test --workspace --test tools sink_operations:: -- --include-ignored
-          cargo test --workspace --test tools ml_operations:: -- --include-ignored
-          cargo test --workspace --test tools file_readers:: -- --include-ignored
-          cargo test --workspace --test tools spatial_operations:: -- --include-ignored
-          cargo test --workspace --lib inspect::tests -- --include-ignored
-          cargo test --workspace --test tools connections:: -- --include-ignored
-          cargo test --workspace --test tools database:: -- --include-ignored
-          cargo test --workspace --test tools database_operations:: -- --include-ignored
-          cargo test --workspace --test tools database_serve:: -- --include-ignored
-          cargo test --workspace --test tools database_write:: -- --include-ignored
+          cargo nextest run --workspace --test cli --run-ignored all --no-fail-fast -- duckdb_reader_switch::
+          cargo nextest run --workspace --test cli --no-fail-fast -- protocol_reading::
+          cargo nextest run --workspace --lib --run-ignored all --no-fail-fast -- \
+            duckdb_lineage \
+            duckdb_tokens \
+            engine::extension_tests \
+            protocol_test \
+            inspect::tests
+          cargo nextest run --workspace --test tools --run-ignored all --no-fail-fast -- \
+            reader_parity:: \
+            vetted_extensions::a_file_read_again_unchanged_is_not_asked_again \
+            arc_test::a_table_fixture_in_an_xlsx_file \
+            extension_operations:: \
+            sink_operations:: \
+            ml_operations:: \
+            file_readers:: \
+            spatial_operations:: \
+            connections:: \
+            database:: \
+            database_operations:: \
+            database_serve:: \
+            database_write::
 
-      # `tests/uv_operator.rs` proves three of the `uv` operator's four properties with
-      # no `uv` at all (the two load-time refusals and the digest pin refuse before
-      # anything is spawned, and the asset-graph edge runs against a stub); the fourth is
-      # the operator's whole reason to exist — that a Protocol's Python step gets the
-      # packages it declares whether or not the machine has them — and that one cannot be
-      # stubbed. It resolves a single pure-Python wheel, so it costs seconds.
+  # End-to-end tests for Python (`uv`), JavaScript (`bun`), R (`uvr`) and
+  # downloaded-model (`image_embed`) operators, both standalone under `uv` and
+  # driven through `arc run`.
+  test-uv-operators:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.94"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: build-default
+
+      - name: Install DuckDB (C library + CLI)
+        run: |
+          set -euo pipefail
+          base="https://github.com/duckdb/duckdb/releases/download/${DUCKDB_VERSION}"
+          mkdir -p "$HOME/duckdb"
+          curl -fsSL -o /tmp/duckdb-shared-libs.tar.gz "$base/duckdb-shared-libs-linux-amd64.tar.gz"
+          tar -xzf /tmp/duckdb-shared-libs.tar.gz -C "$HOME/duckdb"
+          curl -fsSL -o /tmp/duckdb-cli.tar.gz "$base/duckdb-cli-linux-amd64.tar.gz"
+          tar -xzf /tmp/duckdb-cli.tar.gz -C "$HOME/duckdb"
+          chmod +x "$HOME/duckdb/duckdb"
+          "$HOME/duckdb/duckdb" --version
+          {
+            echo "DUCKDB_LIB_DIR=$HOME/duckdb"
+            echo "DUCKDB_INCLUDE_DIR=$HOME/duckdb"
+            echo "LD_LIBRARY_PATH=$HOME/duckdb${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          } >> "$GITHUB_ENV"
+          echo "$HOME/duckdb" >> "$GITHUB_PATH"
+
       - name: Install uv
         uses: astral-sh/setup-uv@v5
 
-      - name: test (uv operator, including the test that needs a real uv)
-        run: |
-          cargo test --workspace --test tools uv_operator:: -- --include-ignored
-
-      # `bun@1` and `uvr@1`, the same operator for JavaScript and R. Their tests that need
-      # the real programs show what only those can: that the pinned packages, and for uvr
-      # the pinned R, are the ones the script gets. uvr downloads R once.
       - name: Install Bun
         uses: oven-sh/setup-bun@v2
         with:
@@ -483,193 +748,115 @@ jobs:
           "$HOME/uvr/uvr" --version
           echo "$HOME/uvr" >> "$GITHUB_PATH"
 
-      - name: test (bun and uvr operators, on the real programs)
-        run: |
-          cargo test --workspace --test tools script_operators:: -- --include-ignored
-
       # `umap_project --fit` end to end, and it has to be here rather than in the
       # `operators` job because it runs a real projection: UMAP, numpy and DuckDB under
-      # `uv`, which that job deliberately has none of. What it pins is the one thing the
-      # stdlib suite cannot reach — that a row already on the map comes back with the
-      # SAME float after rows are appended — and a bookkeeping test is green whether or
-      # not the stored coordinates were ever used. Eight invocations share one process
-      # so numba JIT-compiles UMAP once: ~200s locally, against roughly a quarter of an
-      # hour spawning each. The step above has already resolved this dependency set.
+      # `uv`, which that job deliberately has none of. Runs before `umap_project_knobs`
+      # and `umap_project::` so the wheel cache is warm.
       - name: umap_project persisted-fit end to end
         run: uv run operators/umap_project/test_umap_project_fit.py
 
-      # The knobs' direction: a larger `min_dist` spreads neighbouring points further
-      # apart, and `metric: cosine` places rows by direction rather than magnitude. Six
-      # real fits in one process, about 20s. tests/umap_project.rs only checks that a
-      # knob changes the output's bytes, which a value sent to the wrong UMAP keyword
-      # also does; this reddens on that misrouting.
       - name: umap_project knobs move the map the way their names say
         run: uv run operators/umap_project/test_umap_project_knobs.py
 
-      # `splink@1` end to end: a real Splink scoring run under `uv`, which the
-      # `operators` job has none of. It pins what the stdlib suite cannot reach, that the
-      # predictions come out sorted and byte-identical across two runs.
       - name: splink end to end
         run: uv run operators/splink/test_splink_e2e.py
 
-      # `ydf@1` end to end: real training under `uv`, which the `operators` job has none
-      # of. It pins what the stdlib suite cannot reach: that the predictions are
-      # byte-identical across two runs, keep the scored file's row order and come back
-      # as the label's type, and that a saved model is replaced in place.
       - name: ydf end to end
         run: uv run operators/ydf/test_ydf_e2e.py
 
-      # `ydf_apply@1` end to end: a model `ydf@1` saved, loaded in another process,
-      # gives the predictions the step that trained it gave.
       - name: ydf_apply end to end
         run: uv run operators/ydf_apply/test_ydf_apply_e2e.py
 
-      # `statsforecast@1` and `surprise@1` end to end, on public data that needs no download
-      # (statsforecast ships the airline passengers; the restaurant ratings are in
-      # operators/surprise/testdata). They pin what the stdlib suites cannot reach: that
-      # each beats a naive baseline on data held back, and that two runs write the same
-      # bytes whatever order the rows are in.
       - name: statsforecast end to end
         run: uv run operators/statsforecast/test_statsforecast_e2e.py
+
       - name: surprise end to end
         run: uv run operators/surprise/test_surprise_e2e.py
 
-      # `hmmlearn@1` end to end. It pins that the fit matches a published one and hmmlearn's
-      # own, that the written parameters alone give each sequence's log-likelihood, and
-      # that two runs write the same bytes whatever order the rows are in.
       - name: hmmlearn end to end
         run: uv run operators/hmmlearn/test_hmmlearn_e2e.py
 
-      # `highs@1` end to end: a linear, a mixed-integer and two quadratic problems
-      # against their published answers, an infeasible and an unbounded problem of each
-      # kind, and that the order of the rows does not change a byte.
       - name: highs end to end
         run: uv run operators/highs/test_highs_e2e.py
 
-      # `sklearn_mlp@1` and `rules@1` end to end, on tables scikit-learn ships. They pin
-      # what the stdlib suites cannot reach: that each gives the answer its library gives
-      # on the same data, that two runs with one seed agree, that a saved network loads
-      # back, and that DuckDB counts the rows each rule's condition says it covers.
       - name: sklearn_mlp end to end
         run: uv run operators/sklearn_mlp/test_sklearn_mlp_e2e.py
+
       - name: rules end to end
         run: uv run operators/rules/test_rules_e2e.py
 
-      # `find_topics@1` end to end: real scikit-learn LDA under `uv`, pinning that a
-      # two-theme corpus separates cleanly and two runs write the same bytes.
       - name: find_topics end to end
         run: uv run operators/find_topics/test_find_topics_e2e.py
-      # `sklearn_linear@1` through `arc run`: a softmax regression and a linear SVM trained by
-      # scikit-learn under `uv`, scored by `apply-model` and compared with scikit-learn's
-      # own answers on the iris data.
-      - name: sklearn_linear through arc
-        run: |
-          cargo test --workspace --test tools sklearn_linear:: -- --include-ignored
 
-      # `dlt@1` end to end: the script pages a local three-page API through dlt under
-      # `uv`, which the `operators` job has none of. It pins what the stdlib suite cannot
-      # reach: that bracketed query keys reach the request unchanged, that following
-      # `links.next` does not re-add the first request's parameters, and that a short or
-      # failed fetch leaves an earlier file as it was.
       - name: dlt end to end
         run: uv run operators/dlt/test_rest_fetch_e2e.py
 
-      # The same operator driven through `arc run`: the script is materialised into the
-      # temp directory and run by `uv`, which is where a script named for its package
-      # once imported itself.
-      - name: splink through arc
-        run: |
-          cargo test --workspace --test tools splink:: -- --include-ignored
-
-      # `ydf@1`, then `ydf_apply@1` on the model it saved, driven through `arc run`, from the script materialised in the temp
-      # directory, where a script named for its package would import itself.
-      - name: ydf through arc
-        run: |
-          cargo test --workspace --test tools ydf:: -- --include-ignored
-
-      # `statsforecast@1` and `surprise@1` driven through `arc run`, for the same reason.
-      - name: statsforecast and surprise through arc
-        run: |
-          cargo test --workspace --test tools statsforecast_surprise:: -- --include-ignored
-
-      # `hmmlearn@1` driven through `arc run`, for the same reason.
-      - name: hmmlearn through arc
-        run: |
-          cargo test --workspace --test tools hmmlearn:: -- --include-ignored
-
-      # `highs@1` driven through `arc run`, for the same reason.
-      - name: highs through arc
-        run: |
-          cargo test --workspace --test tools highs:: -- --include-ignored
-
-      # `sklearn_mlp@1` and `rules@1` driven through `arc run`, for the same reason.
-      - name: sklearn_mlp and rules through arc
-        run: |
-          cargo test --workspace --test tools sklearn_mlp_rules:: -- --include-ignored
-
-      # `find_topics@1` driven through `arc run`, on a real corpus under `uv`.
-      - name: find_topics through arc
-        run: |
-          cargo test --workspace --test tools text_extract:: -- --include-ignored
-
-      # `frictionless_validate@1` end to end: real Frictionless validation under `uv`
-      # (both standalone and driven through `arc run`).
       - name: frictionless_validate end to end
         run: uv run operators/frictionless_validate/test_frictionless_validate_e2e.py
 
-      - name: frictionless_validate through arc
+      # All external-runtime and downloaded-model operators driven through `arc run`,
+      # run concurrently across one cargo-nextest invocation.
+      - name: test (uv, bun, uvr, Python operators and image_embed through arc)
         run: |
-          cargo test --workspace --test tools frictionless_validate:: -- --include-ignored
+          cargo nextest run --workspace --test tools --run-ignored all --no-fail-fast -- \
+            uv_operator:: \
+            script_operators:: \
+            sklearn_linear:: \
+            splink:: \
+            ydf:: \
+            statsforecast_surprise:: \
+            hmmlearn:: \
+            highs:: \
+            sklearn_mlp_rules:: \
+            text_extract:: \
+            frictionless_validate:: \
+            umap_project:: \
+            image_embed::
 
-      # `umap_project` driven through `arc run`: real projections under `uv`, whose
-      # umap-learn set the persisted-fit step above has already resolved. Its tests
-      # are #[ignore]d so a machine without `uv` reports them as ignored rather than
-      # as passes; this step is where they run.
-      - name: umap_project through arc
+  # Windows file-identity checks (`database_write@1` hard-link and staged-input
+  # protection): compiles the crate and runs the `database_write` unit and end-to-end
+  # tests on a real Windows runner against DuckDB's official Windows release.
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.94"
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: windows
+
+      - name: Install DuckDB (C library + CLI)
+        shell: bash
         run: |
-          cargo test --workspace --test tools umap_project:: -- --include-ignored
+          set -euo pipefail
+          base="https://github.com/duckdb/duckdb/releases/download/${DUCKDB_VERSION}"
+          tmp="$(cygpath -u "$RUNNER_TEMP")"
+          mkdir -p "$HOME/duckdb"
+          curl -fsSL -o "$tmp/duckdb-shared-libs.tar.gz" "$base/duckdb-shared-libs-windows-amd64.tar.gz"
+          tar -xzf "$tmp/duckdb-shared-libs.tar.gz" -C "$HOME/duckdb"
+          curl -fsSL -o "$tmp/duckdb-cli.tar.gz" "$base/duckdb-cli-windows-amd64.tar.gz"
+          tar -xzf "$tmp/duckdb-cli.tar.gz" -C "$HOME/duckdb"
+          "$HOME/duckdb/duckdb.exe" --version
+          win_dir="$(cygpath -w "$HOME/duckdb")"
+          {
+            echo "DUCKDB_LIB_DIR=$win_dir"
+            echo "DUCKDB_INCLUDE_DIR=$win_dir"
+          } >> "$GITHUB_ENV"
+          echo "$win_dir" >> "$GITHUB_PATH"
 
-      # The routine tests run a model of a few hundred bytes; this one downloads the
-      # 350 MB model `image_embed` ships with and embeds real pictures offline with it.
-      - name: image_embed with its own model
+      - name: clippy (Windows)
+        shell: bash
+        run: cargo clippy --workspace --lib --bins --test tools -- -D warnings
+
+      - name: test (database_write on Windows)
+        shell: bash
         run: |
-          cargo test --workspace --test tools image_embed:: -- --include-ignored
-
-      # `mcp` is off by default, so the run above compiles none of the MCP module —
-      # including the tests that pin the finetype min-version gate. A gate whose test
-      # never executes is not a gate, so run the suite once more with the feature on.
-      # It is `cli` plus a stdio JSON-RPC loop and adds no dependencies, so this
-      # recompiles one module rather than resolving a second dependency graph.
-      - name: test (mcp feature)
-        run: cargo test --workspace --features mcp
-
-      # `opendal` is off by default, so run the OpenDAL S3 remote freshness tests,
-      # `arc storage ls` tests, and the opendal_* operator tests here (the opendal
-      # dependency graph is already built by the clippy step above).
-      - name: test (opendal)
-        run: |
-          cargo test --workspace --features opendal --lib remote_freshness
-          cargo test --workspace --features opendal --lib storage::
-          cargo test --workspace --features opendal --lib opendal
-          cargo test --workspace --features opendal --lib sftp::
-          cargo test --workspace --features opendal --test cli -- remote_reads:: operator_secrets:: storage_ls::
-
-      # A library user links arc with `default-features = false` and no transport, and
-      # still reads Protocols naming the fetch and lake operators: they are in the
-      # catalogue in every build, and only running them needs a feature. Every other
-      # test here runs with the transports on, so run the operator tests, and a
-      # Protocol read through the published surface, once with them off.
-      - name: test (no default features)
-        run: |
-          cargo test --no-default-features --lib operator::
-          cargo test --no-default-features --lib shell::
-          cargo test --no-default-features --test library transport_free_reading::
-
-      # This job builds the suite for several sets of features, and a runner out of disk
-      # stops with no test named, so say how close it came.
-      - name: Disk space left
-        if: always()
-        run: df -h /
+          cargo test --workspace --lib operator::database_write::tests::
+          cargo test --workspace --test tools database_write::
 
   # tests/live_services.rs: Protocols run against a real PostgreSQL, MySQL, MongoDB,
   # S3-compatible store, FTP server, SFTP server and HTTP echo server, which
@@ -783,7 +970,7 @@ jobs:
           key: package
 
       # `cargo check` links nothing, but libduckdb-sys's build script still looks for
-      # the library, so it gets the same one the `build` job uses.
+      # the library, so it gets the same one the test jobs use.
       - name: Install the DuckDB C library
         run: |
           set -euo pipefail
@@ -837,11 +1024,18 @@ jobs:
   bundled:
     runs-on: ubuntu-22.04
     timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: "1.94"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
       # Keyed on the feature set, so this job's compiled DuckDB never shares a cache
       # entry with the dynamic build's target directory.
       - uses: Swatinem/rust-cache@v2
@@ -861,7 +1055,7 @@ jobs:
           "$HOME/duckdb/duckdb" --version
           echo "$HOME/duckdb" >> "$GITHUB_PATH"
 
-      # As in the build job: the finetype tests load the pinned extension into the
+      # As in the test jobs: the finetype tests load the pinned extension into the
       # linked library in-process, which here is the bundled one, so they prove the
       # bundled DuckDB loads the extension. ARCFORM_REQUIRE_FINETYPE_EXT makes them
       # panic rather than skip if the staging goes missing.
@@ -886,15 +1080,24 @@ jobs:
 
       # --locked, as release.yml builds: a version bump whose Cargo.lock was not
       # updated fails here, on the pull request, rather than on every leg of the tag.
-      - name: test (release, mcp + opendal + bundled-duckdb)
+      - name: test (release, mcp + opendal + bundled-duckdb, shard ${{ matrix.shard }}/2)
         run: |
           set -euo pipefail
           test -z "${DUCKDB_LIB_DIR:-}"
-          cargo test --release --locked --features mcp,bundled-duckdb,opendal,libpostal
+          cargo nextest run --release --locked --features mcp,bundled-duckdb,opendal,libpostal --no-fail-fast --partition "hash:${{ matrix.shard }}/2"
+
+      - name: doctests (release, mcp + opendal + bundled-duckdb)
+        if: matrix.shard == 1
+        run: |
+          set -euo pipefail
+          test -z "${DUCKDB_LIB_DIR:-}"
+          cargo test --release --locked --features mcp,bundled-duckdb,opendal,libpostal --doc
 
       # The binary itself, not just the test harness: it starts, and it names no
-      # libduckdb among the shared libraries it needs.
+      # libduckdb among the shared libraries it needs. Runs on shard 2 alongside
+      # shard 1's doctests so both shards finish together.
       - name: the release binary carries DuckDB
+        if: matrix.shard == 2
         run: |
           set -euo pipefail
           cargo build --release --locked --features mcp,bundled-duckdb,opendal,libpostal
@@ -966,12 +1169,13 @@ jobs:
   # skipped required check is indistinguishable from a passing one.
   #
   # BOUNDED, and the bound is stated rather than hoped for. MUTATION_BUDGET_SECONDS
-  # caps the mutation loop at ten minutes of wall clock; whatever it did not reach
-  # is printed as NOT CHECKED rather than dropped in silence, and a green that
+  # caps each shard's mutation loop at five minutes of wall clock (fifteen minutes
+  # of mutation compute across the three parallel shards); whatever a shard did not
+  # reach is printed as NOT CHECKED rather than dropped in silence, and a green that
   # left any is labelled PASS (PARTIAL) with a warning. Candidates run newest
   # change first, so a review-round fix is checked before the branch's older
-  # lines. With the baseline build and run in front of it the ceiling is the
-  # timeout below.
+  # lines. With the partitioned baseline build and run in front of it the ceiling
+  # is the timeout below.
   #
   # BLOCKING, and the line it draws is about evidence. A mutation the tests
   # DEMONSTRABLY execute — proved by a second run with a `panic!` at the same
@@ -990,10 +1194,18 @@ jobs:
   # evidence of safety.
   mutation-coverage:
     runs-on: ubuntu-latest
-    # The most the gate can take is 110 minutes: the baseline's limit (25), the mutation
-    # budget (10), and a mutant and its probe still running when the budget ends, each
-    # given 1.5 times the baseline (37.5). The rest is for the steps before it.
+    # Sharded across three parallel Linux runners with cargo-nextest: each shard
+    # runs 1/3 of the baseline (covering 100% across active shards) plus a 5-minute
+    # mutation budget (15 minutes of total mutation compute, stopping on first
+    # failing test per mutant via nextest's --fail-fast). The worst case is 105
+    # minutes: the baseline limit (25), the per-shard budget (5), and a mutant and
+    # its probe already running when the budget ends, each capped at 1.5 times the
+    # baseline limit (37.5); the remaining 15 minutes cover setup and the self-test.
     timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
     steps:
       # Full history: the gate diffs against the merge base with the target
       # branch, and a shallow clone has no merge base to find.
@@ -1004,17 +1216,22 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: "1.94"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: mutation-coverage
 
-      # The gate's own regression test runs FIRST: a checker that cannot fail is
-      # green against working code and green against broken code, and the two
-      # runs look identical. "This branch is clean" means nothing until "the checker
-      # still bites" has been established. It builds a small crate of its own and
-      # needs no DuckDB, so it reports before the download below.
+      # The gate's own regression test runs FIRST on shard 1: a checker that cannot
+      # fail is green against working code and green against broken code, and the
+      # two runs look identical. It builds a small crate of its own and needs no
+      # DuckDB, so it reports before the download below.
       - name: mutation gate self-test
+        if: matrix.shard == 1
         run: python3 scripts/check-mutation-coverage-selftest.py
 
-      # The same system DuckDB the build job provisions: the gate runs the real
+      # The same system DuckDB the test jobs provision: the gate runs the real
       # test suite once per mutation, and the suite links libduckdb.
       - name: Install DuckDB (C library + CLI)
         run: |
@@ -1033,7 +1250,7 @@ jobs:
           } >> "$GITHUB_ENV"
           echo "$HOME/duckdb" >> "$GITHUB_PATH"
 
-      # The same staging as the build job, for a different reason. This gate runs the
+      # The same staging as the test jobs, for a different reason. This gate runs the
       # suite once per mutation; a test that skips here cannot notice a mutated line,
       # so every mutation of the drift-refusal path would be reported as a survivor
       # whose line no test executes — true, and only because the extension was absent.
@@ -1071,9 +1288,9 @@ jobs:
       # Swatinem/rust-cache sets CARGO_INCREMENTAL=0 to keep the saved cache
       # small; this step recompiles the same crate dozens of times with one-line
       # edits, so incremental reuse between mutants dominates per-mutant cost.
-      - name: mutation coverage
+      - name: mutation coverage (shard ${{ matrix.shard }}/3)
         env:
-          MUTATION_BUDGET_SECONDS: 600
+          MUTATION_BUDGET_SECONDS: 300
           CARGO_INCREMENTAL: 1
         run: |
           set -euo pipefail
@@ -1082,5 +1299,5 @@ jobs:
           else
             base="HEAD^"
           fi
-          echo "diffing against $base"
-          python3 scripts/check-mutation-coverage.py --base "$base"
+          echo "diffing against $base (shard ${{ matrix.shard }}/3)"
+          python3 scripts/check-mutation-coverage.py --base "$base" --runner nextest --shard "${{ matrix.shard }}/3"

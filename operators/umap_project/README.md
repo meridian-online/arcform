@@ -105,7 +105,7 @@ manifest's `min_dist:` silently controlling `set_op_mix_ratio`, a real UMAP keyw
 also takes a float in `[0, 1)`) still moves the bytes, and that test stays green.
 
 `test_umap_project_knobs.py` asserts the direction each knob moves the layout, and CI's
-`build` job runs it under `uv` on every pull request:
+`test-uv-operators` job runs it under `uv` on every pull request:
 
 - **`min_dist:`** Over four clusters, the mean nearest-neighbour distance on the map,
   divided by the mean pairwise distance, has to rise at each step of `min_dist` 0.0, 0.1,

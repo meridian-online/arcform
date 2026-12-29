@@ -786,7 +786,7 @@ fn ensure_extensions() {
 }
 
 #[test]
-#[ignore = "needs a DuckDB 2.0.1 CLI with network access; ci.yml's build job runs it"]
+#[ignore = "needs a DuckDB 2.0.1 CLI with network access; ci.yml's test-duckdb-lineage job runs it"]
 fn live_write_columnar_writes_avro_and_orc_files_that_read_back() {
     ensure_extensions();
     let protocol = Protocol::new();
@@ -827,7 +827,7 @@ fn live_write_columnar_writes_avro_and_orc_files_that_read_back() {
 }
 
 #[test]
-#[ignore = "needs a DuckDB 2.0.1 CLI with network access; ci.yml's build job runs it"]
+#[ignore = "needs a DuckDB 2.0.1 CLI with network access; ci.yml's test-duckdb-lineage job runs it"]
 fn live_write_columnar_replaces_its_iceberg_and_delta_tables() {
     ensure_extensions();
     let protocol = Protocol::new();
@@ -889,7 +889,7 @@ fn preview(protocol: &Protocol, extension: &str, operation: &str, arguments: &Va
 }
 
 #[test]
-#[ignore = "needs a DuckDB 2.0.1 CLI with network access; ci.yml's build job runs it"]
+#[ignore = "needs a DuckDB 2.0.1 CLI with network access; ci.yml's test-duckdb-lineage job runs it"]
 fn live_write_xlsx_writes_a_workbook_that_reads_back() {
     ensure_extensions();
     let protocol = Protocol::new();
@@ -929,7 +929,7 @@ fn live_write_xlsx_writes_a_workbook_that_reads_back() {
 }
 
 #[test]
-#[ignore = "needs a DuckDB 2.0.1 CLI with network access; ci.yml's build job runs it"]
+#[ignore = "needs a DuckDB 2.0.1 CLI with network access; ci.yml's test-duckdb-lineage job runs it"]
 fn live_write_xml_writes_rows_that_read_back() {
     ensure_extensions();
     let protocol = Protocol::new();
@@ -971,7 +971,7 @@ fn live_write_xml_writes_rows_that_read_back() {
 }
 
 #[test]
-#[ignore = "needs a DuckDB 2.0.1 CLI with network access; ci.yml's build job runs it"]
+#[ignore = "needs a DuckDB 2.0.1 CLI with network access; ci.yml's test-duckdb-lineage job runs it"]
 fn live_write_html_table_writes_a_table_that_reads_back() {
     ensure_extensions();
     let protocol = Protocol::new();
@@ -1018,7 +1018,7 @@ fn live_write_html_table_writes_a_table_that_reads_back() {
 }
 
 #[test]
-#[ignore = "needs a DuckDB 2.0.1 CLI with network access; ci.yml's build job runs it"]
+#[ignore = "needs a DuckDB 2.0.1 CLI with network access; ci.yml's test-duckdb-lineage job runs it"]
 fn live_write_feed_writes_rss_and_atom_items_that_read_back() {
     ensure_extensions();
     let protocol = Protocol::new();
@@ -1111,7 +1111,7 @@ const PLACES: &str = "LOAD spatial;\nCREATE OR REPLACE TABLE orders AS \
     UNION ALL SELECT 2, NULL, NULL, ST_Point(0, 51.5);\n";
 
 #[test]
-#[ignore = "needs a DuckDB 2.0.1 CLI with network access; ci.yml's build job runs it"]
+#[ignore = "needs a DuckDB 2.0.1 CLI with network access; ci.yml's test-duckdb-lineage job runs it"]
 fn live_write_map_writes_each_format_that_reads_back() {
     ensure_extensions();
     let protocol = Protocol::new();
@@ -1180,7 +1180,7 @@ fn live_write_map_writes_each_format_that_reads_back() {
 }
 
 #[test]
-#[ignore = "needs a DuckDB 2.0.1 CLI with network access; ci.yml's build job runs it"]
+#[ignore = "needs a DuckDB 2.0.1 CLI with network access; ci.yml's test-duckdb-lineage job runs it"]
 fn live_write_map_refuses_a_column_that_is_not_a_geometry() {
     ensure_extensions();
     let protocol = Protocol::new();

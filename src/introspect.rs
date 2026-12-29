@@ -794,58 +794,155 @@ pub(crate) fn read_sql_on_connection(
     step
 }
 
-/// Parse a stored `CREATE VIEW ... AS <query>` definition from a local DuckDB or SQLite
-/// database file and return every lowercased `(schema, relation)` it reads inside that
-/// database, resolving unqualified names against `default_schema`.
+/// Parsed dependencies of a stored `CREATE VIEW ... AS <query>` definition.
+pub(crate) struct ViewReading {
+    /// Every lowercased `(schema, relation)` read inside the view's database.
+    pub(crate) relations: BTreeSet<(String, String)>,
+    /// Lowercased final identifiers of every function or macro called anywhere in the view.
+    pub(crate) function_names: BTreeSet<String>,
+}
+
+/// Collect the lowercased final identifier of every function or macro call in `statements`.
+/// Returns `None` if any call uses a non-identifier name part (fail closed).
+fn collect_function_names(statements: &[Statement]) -> Option<BTreeSet<String>> {
+    struct FunctionNameVisitor {
+        names: BTreeSet<String>,
+        opaque: bool,
+    }
+
+    impl FunctionNameVisitor {
+        fn record(&mut self, name: &ObjectName) -> ControlFlow<()> {
+            match name.0.last().and_then(|part| part.as_ident()) {
+                Some(ident) => {
+                    self.names.insert(ident.value.to_lowercase());
+                    ControlFlow::Continue(())
+                }
+                None => {
+                    self.opaque = true;
+                    ControlFlow::Break(())
+                }
+            }
+        }
+    }
+
+    impl sqlparser::ast::Visitor for FunctionNameVisitor {
+        type Break = ();
+
+        fn pre_visit_statement(&mut self, stmt: &Statement) -> ControlFlow<Self::Break> {
+            if let Statement::Call(func) = stmt {
+                return self.record(&func.name);
+            }
+            ControlFlow::Continue(())
+        }
+
+        fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
+            if let Expr::Function(func) = expr {
+                return self.record(&func.name);
+            }
+            ControlFlow::Continue(())
+        }
+
+        fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<Self::Break> {
+            match factor {
+                TableFactor::Table {
+                    name,
+                    args: Some(_),
+                    ..
+                }
+                | TableFactor::Function { name, .. } => self.record(name),
+                _ => ControlFlow::Continue(()),
+            }
+        }
+    }
+
+    let mut visitor = FunctionNameVisitor {
+        names: BTreeSet::new(),
+        opaque: false,
+    };
+    for stmt in statements {
+        let _ = sqlparser::ast::Visit::visit(stmt, &mut visitor);
+        if visitor.opaque {
+            return None;
+        }
+    }
+    Some(visitor.names)
+}
+
+/// Strictly parse `sql` in `dialect` without the projection-elision fallback and return the
+/// lowercased final identifier of every function or macro called anywhere in it.
 ///
-/// Fails closed (`None`) if any statement could not be parsed, calls an unread table
-/// function or dynamic SQL function, reads the whole database, reads a non-table asset
+/// Fails closed (`None`) if `sql` cannot be parsed completely, contains no statements, or
+/// has a non-identifier function call name.
+pub(crate) fn read_sql_function_names(sql: &str, dialect: &str) -> Option<BTreeSet<String>> {
+    let parse_sql = sql.strip_prefix('\u{feff}').unwrap_or(sql);
+    let dialect = dialect_for_engine(dialect);
+    let statements = parse_sql_guarded(dialect.as_ref(), parse_sql).ok()?;
+    if statements.is_empty() {
+        return None;
+    }
+    collect_function_names(&statements)
+}
+
+/// Strictly parse a stored `CREATE VIEW ... AS <query>` definition from a local DuckDB or
+/// SQLite database file (without the projection-elision fallback) and return every
+/// lowercased `(schema, relation)` it reads inside that database (resolving unqualified
+/// names against `default_schema`) alongside every function or macro name it calls.
+///
+/// Fails closed (`None`) if any statement could not be parsed completely, calls an unread
+/// table function or dynamic SQL function, reads the whole database, reads a non-table asset
 /// (file, directory, glob, or remote URL), or names a catalogue outside `allowed_catalogs`.
 pub(crate) fn read_view_relations(
     sql: &str,
     dialect: &str,
     default_schema: &str,
     allowed_catalogs: &BTreeSet<String>,
-) -> Option<BTreeSet<(String, String)>> {
+) -> Option<ViewReading> {
+    let parse_sql = sql.strip_prefix('\u{feff}').unwrap_or(sql);
+    let dialect = dialect_for_engine(dialect);
+    let statements = parse_sql_guarded(dialect.as_ref(), parse_sql).ok()?;
+    if statements.is_empty() {
+        return None;
+    }
+    let function_names = collect_function_names(&statements)?;
     let naming = Naming {
         connections: &NO_CONNECTIONS,
         whole_names: true,
     };
-    let step =
-        sqlparser_step_with_dialect(sql, dialect_for_engine(dialect).as_ref(), false, naming);
-    if !step.unread.is_empty() || step.statements.is_empty() {
-        return None;
-    }
     let default_schema = default_schema.to_lowercase();
-    let mut out = BTreeSet::new();
-    for stmt in &step.statements {
-        if !stmt.unread_table_functions.is_empty()
-            || stmt.dynamic_table_calls
-            || stmt.reads_whole_database
+    let mut relations = BTreeSet::new();
+    for stmt in &statements {
+        let mut assets = SqlAssets::default();
+        extract_from_statement(stmt, &mut assets, naming);
+        if !assets.unread_table_functions.is_empty()
+            || assets.dynamic_table_calls
+            || assets.reads_whole_database
         {
             return None;
         }
-        for name in &stmt.inputs {
-            if stmt.kinds.get(name).copied().unwrap_or(AssetKind::Table) != AssetKind::Table {
+        for name in &assets.inputs {
+            if assets.kinds.get(name).copied().unwrap_or(AssetKind::Table) != AssetKind::Table {
                 return None;
             }
             let lowered = name.to_lowercase();
             let parts: Vec<&str> = lowered.split('.').collect();
             match parts.as_slice() {
                 [table] => {
-                    out.insert((default_schema.clone(), (*table).to_string()));
+                    relations.insert((default_schema.clone(), (*table).to_string()));
                 }
                 [schema, table] => {
-                    out.insert(((*schema).to_string(), (*table).to_string()));
+                    relations.insert(((*schema).to_string(), (*table).to_string()));
                 }
                 [catalog, schema, table] if allowed_catalogs.contains(*catalog) => {
-                    out.insert(((*schema).to_string(), (*table).to_string()));
+                    relations.insert(((*schema).to_string(), (*table).to_string()));
                 }
                 _ => return None,
             }
         }
     }
-    Some(out)
+    Some(ViewReading {
+        relations,
+        function_names,
+    })
 }
 
 /// [`read_sql_for_engine`] for a DuckDB step, for the tests that read SQL with no manifest.

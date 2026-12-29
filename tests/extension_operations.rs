@@ -1814,7 +1814,7 @@ SELECT * FROM (VALUES
 // ============================================================ Live DuckDB v2.0.1 tests
 
 #[test]
-#[ignore = "needs a DuckDB 2.0.1 CLI with network access; ci.yml's build job runs it"]
+#[ignore = "needs a DuckDB 2.0.1 CLI with network access; ci.yml's test-duckdb-lineage job runs it"]
 fn live_read_columnar_avro_orc_and_arrow() {
     let p = Protocol::live();
     let avro_path = p.dir.join("data/items.avro");
@@ -1975,7 +1975,7 @@ fn live_read_columnar_avro_orc_and_arrow() {
 }
 
 #[test]
-#[ignore = "needs a DuckDB 2.0.1 CLI with network access; ci.yml's build job runs it"]
+#[ignore = "needs a DuckDB 2.0.1 CLI with network access; ci.yml's test-duckdb-lineage job runs it"]
 fn live_read_columnar_delta_time_travel_and_incremental_skip() {
     let p = Protocol::live();
     let delta_dir = p.dir.join("data/delta_tbl");
@@ -2140,7 +2140,7 @@ fn live_read_columnar_delta_time_travel_and_incremental_skip() {
 }
 
 #[test]
-#[ignore = "needs a DuckDB 2.0.1 CLI with network access; ci.yml's build job runs it"]
+#[ignore = "needs a DuckDB 2.0.1 CLI with network access; ci.yml's test-duckdb-lineage job runs it"]
 fn live_read_columnar_iceberg_moved_paths_and_snapshot_time_travel() {
     let p = Protocol::live();
     let stage = tempfile::tempdir().unwrap();
@@ -2295,7 +2295,7 @@ fn copy_dir_recursive(src: &Path, dst: &Path) {
 /// `read-elements` over a page a browser would mend, over namespaced XML whose declaration
 /// names an encoding, and over a file that is not XML, which must fail.
 #[test]
-#[ignore = "needs a DuckDB 2.0.1 CLI with network access; ci.yml's build job runs it"]
+#[ignore = "needs a DuckDB 2.0.1 CLI with network access; ci.yml's test-duckdb-lineage job runs it"]
 fn live_read_elements_reads_pages_and_documents_in_order() {
     let p = Protocol::live();
     p.write_file(
@@ -2405,7 +2405,7 @@ fn live_read_elements_reads_pages_and_documents_in_order() {
 }
 
 #[test]
-#[ignore = "needs a DuckDB 2.0.1 CLI with network access; ci.yml's build job runs it"]
+#[ignore = "needs a DuckDB 2.0.1 CLI with network access; ci.yml's test-duckdb-lineage job runs it"]
 fn live_parse_xml_all_six_modes_namespaces_nulls_and_clash_rollback() {
     let p = Protocol::live();
     p.add_sql_step(
@@ -2734,7 +2734,7 @@ SELECT * FROM (VALUES
 }
 
 #[test]
-#[ignore = "needs a DuckDB 2.0.1 CLI with network access; ci.yml's build job runs it"]
+#[ignore = "needs a DuckDB 2.0.1 CLI with network access; ci.yml's test-duckdb-lineage job runs it"]
 fn live_tokenise_text_fts_tokens_stem_ngrams_and_tfidf() {
     let p = Protocol::live();
     p.add_sql_step(
@@ -3059,7 +3059,7 @@ impl Protocol {
 }
 
 #[test]
-#[ignore = "needs a DuckDB 2.0.1 CLI with network access; ci.yml's build job runs it"]
+#[ignore = "needs a DuckDB 2.0.1 CLI with network access; ci.yml's test-duckdb-lineage job runs it"]
 fn live_embed_text_places_texts_by_meaning_and_keeps_every_row() {
     let p = Protocol::live();
     p.add_sql_step("seed", "models/00_seed.sql", HEADLINES);
@@ -3107,7 +3107,7 @@ fn live_embed_text_places_texts_by_meaning_and_keeps_every_row() {
 }
 
 #[test]
-#[ignore = "needs a DuckDB 2.0.1 CLI with network access; ci.yml's build job runs it"]
+#[ignore = "needs a DuckDB 2.0.1 CLI with network access; ci.yml's test-duckdb-lineage job runs it"]
 fn live_classify_text_learns_from_labels_and_from_typed_categories() {
     let p = Protocol::live();
     p.add_sql_step("seed", "models/00_seed.sql", HEADLINES);
@@ -3186,7 +3186,7 @@ fn live_classify_text_learns_from_labels_and_from_typed_categories() {
 /// no vector stands for each stop the step, and leave no table behind, whether or
 /// not there is a text to classify.
 #[test]
-#[ignore = "needs a DuckDB 2.0.1 CLI with network access; ci.yml's build job runs it"]
+#[ignore = "needs a DuckDB 2.0.1 CLI with network access; ci.yml's test-duckdb-lineage job runs it"]
 fn live_classify_text_refuses_a_model_it_cannot_compare_with() {
     for (model, categories, said) in [
         (
@@ -3236,7 +3236,7 @@ fn live_classify_text_refuses_a_model_it_cannot_compare_with() {
 }
 
 #[test]
-#[ignore = "needs a DuckDB 2.0.1 CLI with network access; ci.yml's build job runs it"]
+#[ignore = "needs a DuckDB 2.0.1 CLI with network access; ci.yml's test-duckdb-lineage job runs it"]
 fn live_text_operations_refuse_a_table_holding_a_column_they_use_themselves() {
     for (operation, args, column) in [
         ("embed-text", vec!["column=body"], "__arc_vector"),
@@ -3282,7 +3282,7 @@ fn live_text_operations_refuse_a_table_holding_a_column_they_use_themselves() {
 }
 
 #[test]
-#[ignore = "needs a DuckDB 2.0.1 CLI with network access; ci.yml's build job runs it"]
+#[ignore = "needs a DuckDB 2.0.1 CLI with network access; ci.yml's test-duckdb-lineage job runs it"]
 fn live_search_text_ranks_matches_and_leaves_no_index() {
     let p = Protocol::live();
     p.add_sql_step(
@@ -3425,7 +3425,7 @@ SELECT * FROM (VALUES
 }
 
 #[test]
-#[ignore = "needs a DuckDB 2.0.1 CLI with network access; ci.yml's build job runs it"]
+#[ignore = "needs a DuckDB 2.0.1 CLI with network access; ci.yml's test-duckdb-lineage job runs it"]
 fn live_parse_address_splits_us_addresses_and_survives_nulls() {
     let p = Protocol::live();
     p.add_sql_step(

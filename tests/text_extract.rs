@@ -3,8 +3,8 @@
 //!
 //! `analyse_text@1` runs inside `arc` with no network or external runtime, so its test
 //! runs in every `cargo test`. `find_topics@1` runs Python under `uv` and resolves its
-//! packages on first use, so its test is `#[ignore]`d and run by CI's `build` job with
-//! `--include-ignored`.
+//! packages on first use, so its test is `#[ignore]`d and run by CI's `test-uv-operators` job with
+//! `--run-ignored all`.
 
 use std::process::Command;
 
@@ -191,7 +191,7 @@ steps:
 
 #[test]
 #[ignore = "needs `uv` and resolves scikit-learn from the network: run under \
-            ci.yml's build job, which passes --include-ignored"]
+            ci.yml's test-uv-operators job, which passes --run-ignored all"]
 fn find_topics_discovers_known_themes_through_arc_run() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();

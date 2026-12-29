@@ -1622,10 +1622,10 @@ pub(super) struct RebaselineCandidate<'a> {
 /// [`rebaselined_input_hash`]).
 ///
 /// Only steps whose reads of each mutated local SQLite or DuckDB database file resolve
-/// (after expanding stored views) to base tables disjoint from the written tables, with no
-/// SQLite trigger on any written table, and that do not reach the connection indirectly
-/// through stored Protocol views or macros (or that only mutated the file without reading
-/// it) are included.
+/// (after expanding stored views) to relations disjoint from the written tables, with no
+/// trigger on any written table, no call to a user macro stored in the database, and no
+/// indirect reach through stored Protocol views or macros (or that only mutated the file
+/// without reading it) are included.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn earlier_steps_to_rebaseline<'a>(
     writer: &crate::manifest::Step,
@@ -1712,15 +1712,14 @@ pub(super) fn earlier_steps_to_rebaseline<'a>(
             None
         };
 
-        // Verify against each mutated database file's read-only catalogue that `earlier`'s
-        // read relations (expanding stored views recursively) resolve to base tables
-        // disjoint from `writer_tables`, and that no written table carries a SQLite
-        // trigger. Fail closed on any read error, cycle, or dynamic view.
+        // Verify against each mutated database file's read-only catalogue that no written
+        // table carries a trigger, neither `earlier` nor any read view calls a user macro
+        // stored in the file, and `earlier`'s read relations (including every view passed
+        // through and its underlying base tables) are disjoint from `writer_tables`. Fail
+        // closed on any read error, cycle, unparseable SQL, or dynamic view.
         let mut all_disjoint = true;
+        let mut earlier_funcs: Option<Option<std::collections::BTreeSet<String>>> = None;
         for (file_norm, plan) in &file_plans {
-            if plan.read_tables.is_empty() {
-                continue;
-            }
             let catalogue = catalogue_cache
                 .entry(file_norm.clone())
                 .or_insert_with(|| load_local_db_catalogue(manifest, dir, file_norm));
@@ -1728,6 +1727,21 @@ pub(super) fn earlier_steps_to_rebaseline<'a>(
                 all_disjoint = false;
                 break;
             };
+            if !cat.macro_names.is_empty() {
+                let funcs = earlier_funcs.get_or_insert_with(|| {
+                    let sql_file = earlier.sql_file()?;
+                    let sql = std::fs::read_to_string(dir.join(sql_file)).ok()?;
+                    crate::introspect::read_sql_function_names(&sql, cat.dialect)
+                });
+                let Some(called) = funcs.as_ref() else {
+                    all_disjoint = false;
+                    break;
+                };
+                if called.iter().any(|name| cat.macro_names.contains(name)) {
+                    all_disjoint = false;
+                    break;
+                }
+            }
             if !cat.verify_disjoint(&plan.read_tables, &plan.writer_tables) {
                 all_disjoint = false;
                 break;
@@ -1823,20 +1837,23 @@ fn local_connection_for_file<'a>(
 }
 
 /// Read-only catalogue snapshot of a local DuckDB or SQLite database file used to expand
-/// stored views to their underlying base tables and detect SQLite triggers on written
-/// tables.
+/// stored views to every relation they depend on and detect triggers on written tables or
+/// user macros stored in the database.
 struct LocalDbCatalogue {
     dialect: &'static str,
     base_tables: std::collections::BTreeSet<(String, String)>,
     views: std::collections::BTreeMap<(String, String), String>,
     triggered_tables: std::collections::BTreeSet<(String, String)>,
+    macro_names: std::collections::BTreeSet<String>,
     allowed_catalogs: std::collections::BTreeSet<String>,
 }
 
 impl LocalDbCatalogue {
-    /// Whether every relation in `read_tables` resolves (recursively through stored views)
-    /// to base tables disjoint from `writer_tables`, and no table in `writer_tables` has a
-    /// trigger. Fails closed on unknown relations, cycles, or unparseable/dynamic views.
+    /// Whether no table in `writer_tables` has a trigger and every relation in
+    /// `read_tables` resolves (recursively through stored views, recording every view
+    /// passed through as well as base tables) to relations disjoint from `writer_tables`
+    /// without calling any user macro in `macro_names`. Fails closed on unknown relations,
+    /// cycles, or unparseable/dynamic views.
     fn verify_disjoint(
         &self,
         read_tables: &std::collections::BTreeSet<(String, String)>,
@@ -1848,15 +1865,15 @@ impl LocalDbCatalogue {
         {
             return false;
         }
-        let mut resolved_base = std::collections::BTreeSet::new();
+        let mut resolved = std::collections::BTreeSet::new();
         let mut visiting = std::collections::BTreeSet::new();
         let mut visited = std::collections::BTreeSet::new();
         for rel in read_tables {
-            if !self.expand_relation(rel, &mut visiting, &mut visited, &mut resolved_base) {
+            if !self.expand_relation(rel, &mut visiting, &mut visited, &mut resolved) {
                 return false;
             }
         }
-        resolved_base.is_disjoint(writer_tables)
+        resolved.is_disjoint(writer_tables)
     }
 
     fn expand_relation(
@@ -1864,10 +1881,10 @@ impl LocalDbCatalogue {
         rel: &(String, String),
         visiting: &mut std::collections::BTreeSet<(String, String)>,
         visited: &mut std::collections::BTreeSet<(String, String)>,
-        resolved_base: &mut std::collections::BTreeSet<(String, String)>,
+        resolved: &mut std::collections::BTreeSet<(String, String)>,
     ) -> bool {
         if self.base_tables.contains(rel) {
-            resolved_base.insert(rel.clone());
+            resolved.insert(rel.clone());
             return true;
         }
         if visited.contains(rel) {
@@ -1879,7 +1896,8 @@ impl LocalDbCatalogue {
         if !visiting.insert(rel.clone()) {
             return false;
         }
-        let Some(children) = crate::introspect::read_view_relations(
+        resolved.insert(rel.clone());
+        let Some(reading) = crate::introspect::read_view_relations(
             view_sql,
             self.dialect,
             &rel.0,
@@ -1887,8 +1905,15 @@ impl LocalDbCatalogue {
         ) else {
             return false;
         };
-        for child in children {
-            if !self.expand_relation(&child, visiting, visited, resolved_base) {
+        if reading
+            .function_names
+            .iter()
+            .any(|name| self.macro_names.contains(name))
+        {
+            return false;
+        }
+        for child in reading.relations {
+            if !self.expand_relation(&child, visiting, visited, resolved) {
                 return false;
             }
         }
@@ -1898,10 +1923,10 @@ impl LocalDbCatalogue {
     }
 }
 
-/// Read base tables, stored view definitions, and (for SQLite) trigger target tables from
-/// a local DuckDB or SQLite database file using an in-memory read-only DuckDB attach,
-/// dropping the handle before returning. Fails closed (`None`) on unsupported types or
-/// read errors.
+/// Read base tables, stored view definitions, trigger target tables, and (for DuckDB) user
+/// macro names from a local DuckDB or SQLite database file using an in-memory read-only
+/// DuckDB attach, dropping the handle before returning. Fails closed (`None`) on
+/// unsupported types or read errors.
 fn load_local_db_catalogue(
     manifest: &Manifest,
     dir: &Path,
@@ -1923,6 +1948,7 @@ fn load_local_db_catalogue(
     let mut base_tables = std::collections::BTreeSet::new();
     let mut views = std::collections::BTreeMap::new();
     let mut triggered_tables = std::collections::BTreeSet::new();
+    let mut macro_names = std::collections::BTreeSet::new();
     let dialect = match kind {
         ConnectionType::Duckdb => {
             conn.execute_batch(&format!("ATTACH '{escaped}' AS __arc_chk (READ_ONLY);"))
@@ -1976,6 +2002,20 @@ fn load_local_db_catalogue(
                 .ok()?;
             for row in trig_rows {
                 triggered_tables.insert(row.ok()?);
+            }
+            let mut macro_stmt = conn
+                .prepare(
+                    "SELECT lower(function_name) \
+                     FROM duckdb_functions() \
+                     WHERE database_name = '__arc_chk' AND NOT internal \
+                       AND macro_definition IS NOT NULL",
+                )
+                .ok()?;
+            let macro_rows = macro_stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .ok()?;
+            for row in macro_rows {
+                macro_names.insert(row.ok()?);
             }
             "duckdb"
         }
@@ -2032,6 +2072,7 @@ fn load_local_db_catalogue(
         base_tables,
         views,
         triggered_tables,
+        macro_names,
         allowed_catalogs,
     })
 }

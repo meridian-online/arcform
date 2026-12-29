@@ -190,7 +190,7 @@ fn test_produced_file_deleted_forces_rerun() {
 // default macOS temp dir does not (case-preserving but case-INsensitive), so both
 // the broken and fixed code resolve the same bytes there regardless of which name
 // is queried. They are unfiltered — no `#[ignore]` — so they execute as part of
-// `cargo test --workspace` in `ci.yml`'s `build` job on `ubuntu-latest`, and that
+// `cargo nextest run --workspace` in `ci.yml`'s `test-default` job on `ubuntu-latest`, and that
 // job on PR #54 at `a9a81d1` (which added them, fixed) is SUCCESS — confirming
 // they run there, not that a red run was ever observed. The actual redden-on-
 // reverted-code proof below was measured locally against a
@@ -408,7 +408,7 @@ fn test_produces_case_collision_is_refused_when_one_reader_matches_one_spelling(
 // This scenario is only representable on a case-sensitive filesystem — the default
 // macOS temp dir folds the two writes into one file, so it self-skips there with an
 // explanation rather than failing for a reason unconnected to the code under test.
-// `ubuntu-latest` (`ci.yml`'s `build` job and the publish runner) is case-sensitive,
+// `ubuntu-latest` (`ci.yml`'s `test-default` job and the publish runner) is case-sensitive,
 // so this executes for real there.
 #[test]
 fn test_declared_artifact_deletion_is_caught_even_with_a_surviving_decoy() {

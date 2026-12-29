@@ -8,6 +8,11 @@
 #   "pyarrow==26.0.1",
 #   "scikit-learn==1.7.2",
 #   "scipy==1.18.1",
+#   "joblib==1.6.0",
+#   "cloudpickle==3.1.3",
+#   "python-dateutil==4.0.0",
+#   "threadpoolctl==3.8.0",
+#   "tzdata==2026.6",
 #   "duckdb==2.0.1",
 # ]
 # ///
