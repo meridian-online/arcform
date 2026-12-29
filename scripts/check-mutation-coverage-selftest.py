@@ -3366,6 +3366,50 @@ def _() -> None:
     finally:
         mc.run_baseline = real_run_baseline
 
+    # Padded counters and x/y fail-fast summaries (as nextest prints in real
+    # multi-hundred-test runs) must parse cleanly for both FAIL and TIMEOUT.
+    padded_fail = (
+        "        FAIL [   0.916s] ( 29/181) arcform::cli padded::case\n"
+        "  stderr ───\n\n"
+        "    padded panic\n\n"
+        "────────────\n"
+        "     Summary [  12.345s] 29/181 tests run: 28 passed, 1 failed, 3 skipped\n"
+        "        FAIL [   0.916s] ( 29/181) arcform::cli padded::case\n"
+        "error: test run failed\n"
+    )
+    prun = mc.run_suite(
+        Path.cwd(),
+        [sys.executable, "-c", f"import sys; sys.stdout.write({padded_fail!r}); sys.exit(100)"],
+        30,
+    )
+    check("padded fail-fast passed count", prun.passed == 28, prun.passed)
+    check("padded fail-fast failed count", prun.failed == 1, prun.failed)
+    check("padded fail-fast skipped count", prun.ignored == 3, prun.ignored)
+    check("padded fail-fast name", prun.failing_tests == ["padded::case"], prun.failing_tests)
+    check("padded fail-fast target", prun.failing_target == ("test-name", "cli"), prun.failing_target)
+    check("padded fail-fast stderr", "padded panic" in prun.failure_output.get("padded::case", ""), prun.failure_output)
+
+    padded_timeout = (
+        "     TIMEOUT [ 600.001s] (  1/181) arcform hung::padded_loop\n"
+        "────────────\n"
+        "     Summary [ 600.002s] 1/181 tests run: 0 passed, 1 timed out, 0 skipped\n"
+        "     TIMEOUT [ 600.001s] (  1/181) arcform hung::padded_loop\n"
+        "error: test run failed\n"
+    )
+    ptrun = mc.run_suite(
+        Path.cwd(),
+        [sys.executable, "-c", f"import sys; sys.stdout.write({padded_timeout!r}); sys.exit(100)"],
+        30,
+    )
+    check("padded timeout sets test_timed_out", ptrun.test_timed_out and not ptrun.timed_out, ptrun)
+    check("padded timeout kill_cause is timeout", mc.kill_cause(ptrun) == "timeout", mc.kill_cause(ptrun))
+    check("padded timeout name preserved", ptrun.failing_tests == ["hung::padded_loop"], ptrun.failing_tests)
+    check(
+        "partitioned baseline labels skipped apart from ignored",
+        "skipped (ignored or in another shard)" in mc.baseline_line(prun, partitioned=True),
+        mc.baseline_line(prun, partitioned=True),
+    )
+
     # A mixed run with an ordinary FAIL plus a TIMEOUT still counts as killed by a test.
     mixed_out = (
         "        FAIL [   0.010s] (1/2) arcform alpha::broken\n"

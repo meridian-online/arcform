@@ -1960,7 +1960,7 @@ FAILURE_SECTION_END = re.compile(r"^(?:---- \S+ stdout ----|failures:)$", re.M)
 # Nextest output patterns (cargo-nextest 0.9.x, invoked with --color never and
 # --failure-output immediate --status-level fail).
 NEXTEST_SUMMARY = re.compile(
-    r"^\s*Summary\s+\[[^\]]+\]\s+(\d+)\s+tests?\s+run:\s+(.+)$", re.M
+    r"^\s*Summary\s+\[[^\]]+\]\s+(\d+)(?:/\d+)?\s+tests?\s+run:\s+(.+)$", re.M
 )
 NEXTEST_NON_FAIL_STATUS = {
     "PASS",
@@ -1982,7 +1982,7 @@ NEXTEST_NON_FAIL_STATUS = {
 NEXTEST_STATUS_LINE = re.compile(
     r"^\s*([A-Z][A-Z0-9_+ -]*?|Summary)\s+\[\s*\d+(?:\.\d+)?s\]\s*(.*)$"
 )
-NEXTEST_TEST_REST = re.compile(r"^(?:\(\d+/\d+\)\s+)?(\S+)\s+(\S+)\s*$")
+NEXTEST_TEST_REST = re.compile(r"^(?:\(\s*\d+/\d+\)\s+)?(\S+)\s+(\S+)\s*$")
 NEXTEST_STREAM_HEADER = re.compile(
     r"^(?:\s*(?:stdout|stderr)\s+─+\s*|--- (?:STDOUT|STDERR):\s+\S+\s+\S+\s+---)$"
 )
@@ -3799,7 +3799,12 @@ def environment(command: list[str]) -> list[tuple[str, str]]:
     ]
 
 
-def baseline_line(baseline: SuiteRun) -> str:
+def baseline_line(baseline: SuiteRun, partitioned: bool = False) -> str:
+    if partitioned:
+        return (
+            f"{baseline.passed} passed, {baseline.failed} failed, "
+            f"{baseline.ignored} skipped (ignored or in another shard)"
+        )
     return f"{baseline.passed} passed, {baseline.failed} failed, {baseline.ignored} ignored"
 
 
@@ -3814,6 +3819,7 @@ def report(
     deleted: int = 0,
     shard: tuple[int, int] | None = None,
     total_candidates: int | None = None,
+    partitioned_baseline: bool = False,
 ) -> int:
     unpinned: list[Mutant] = []
     unreached: list[Mutant] = []
@@ -3847,8 +3853,8 @@ def report(
     print(f"test command      {' '.join(command)}")
     for label, state in environment(command):
         print(f"{label:<18}{state}")
-    print(f"baseline          {baseline_line(baseline)}")
-    if baseline.ignored:
+    print(f"baseline          {baseline_line(baseline, partitioned=partitioned_baseline)}")
+    if baseline.ignored and not partitioned_baseline:
         print("                  (an ignored test holds nothing below; `cargo test -- --list --ignored` names them)")
     if shard is not None:
         total = total_candidates if total_candidates is not None else len(mutants) + len(skipped)
@@ -4289,7 +4295,10 @@ def main(argv: list[str] | None = None) -> int:
             print("       A runner with nothing to run prints the same green as one")
             print("       that ran everything, so this is a harness fault, not a pass.")
             return 3
-        print(f"baseline          {baseline_line(baseline)} in {baseline.seconds:.0f}s")
+        print(
+            f"baseline          {baseline_line(baseline, partitioned=partition is not None)} "
+            f"in {baseline.seconds:.0f}s"
+        )
 
         layout = discover_workspace_layout(
             root,
@@ -4344,6 +4353,7 @@ def main(argv: list[str] | None = None) -> int:
             deleted,
             shard=shard,
             total_candidates=total_candidates,
+            partitioned_baseline=partition is not None,
         )
     except Harness as exc:
         print(f"SETUP: {exc}", file=sys.stderr)

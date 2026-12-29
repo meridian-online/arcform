@@ -3,7 +3,7 @@
 //! The routine tests use a model of a few hundred bytes, written here as ONNX and
 //! served as the pack: it averages each colour channel, so the vector of a plain
 //! colour is worked out by hand. The test of the real model downloads 350 MB, so it is
-//! `#[ignore]`d and has a step of its own in ci.yml's test-uv-operators job.
+//! `#[ignore]`d and runs in the shared operator step of ci.yml's test-uv-operators job.
 #![cfg(feature = "image-embed")]
 
 use std::io::{Read, Write};

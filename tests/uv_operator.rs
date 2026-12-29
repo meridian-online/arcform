@@ -420,7 +420,7 @@ json.dump({"chars": len(open(src).read()), "marker": "second version"}, open(des
 /// wrong.
 #[test]
 #[ignore = "needs `uv` — run under ci.yml's test-uv-operators job, which installs it and passes \
-            --include-ignored"]
+            --run-ignored all"]
 fn a_uv_step_imports_a_package_the_host_python_does_not_have() {
     require_uv();
     let tmp = tempfile::tempdir().unwrap();

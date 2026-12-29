@@ -3,7 +3,7 @@
 //! the answers with scikit-learn's own, which `tests/fixtures/ml/reference.py` writes.
 //!
 //! It needs `uv`, which resolves scikit-learn on first use, so each test is `#[ignore]`d
-//! and CI runs them with `--include-ignored` in the job that installs `uv`.
+//! and CI runs them with `--run-ignored all` in `test-uv-operators`.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -88,8 +88,8 @@ fn train(name: &str, table: &str, target: &str, features: &str, algorithm: &str)
 const FEATURES: &str = "sepal_length, sepal_width, petal_length, petal_width";
 
 #[test]
-#[ignore = "needs `uv` and resolves scikit-learn from the network: run under ci.yml's uv \
-            job, which passes --include-ignored"]
+#[ignore = "needs `uv` and resolves scikit-learn from the network: run under ci.yml's \
+            test-uv-operators job, which passes --run-ignored all"]
 fn both_models_predict_iris_as_scikit_learn_does() {
     let p = Protocol::new(
         "CREATE OR REPLACE TABLE iris AS FROM 'iris.csv' ORDER BY id;\n",
@@ -164,8 +164,8 @@ fn both_models_predict_iris_as_scikit_learn_does() {
 /// Two classes, whose model scikit-learn holds as one row, on more rows than one DuckDB
 /// vector, with a feature that never varies, one far from zero, and names that need quoting.
 #[test]
-#[ignore = "needs `uv` and resolves scikit-learn from the network: run under ci.yml's uv \
-            job, which passes --include-ignored"]
+#[ignore = "needs `uv` and resolves scikit-learn from the network: run under ci.yml's \
+            test-uv-operators job, which passes --run-ignored all"]
 fn two_classes_train_on_a_table_of_awkward_columns() {
     let columns = "'the size', year, same";
     let p = Protocol::new(
@@ -215,8 +215,8 @@ fn two_classes_train_on_a_table_of_awkward_columns() {
 /// What only the script can find stops the step with the script's own message, and an
 /// earlier model stays.
 #[test]
-#[ignore = "needs `uv` and resolves scikit-learn from the network: run under ci.yml's uv \
-            job, which passes --include-ignored"]
+#[ignore = "needs `uv` and resolves scikit-learn from the network: run under ci.yml's \
+            test-uv-operators job, which passes --run-ignored all"]
 fn a_feature_too_large_to_scale_fails_the_step_and_keeps_the_earlier_model() {
     let p = Protocol::new(
         "CREATE OR REPLACE TABLE t AS SELECT 1e200 * (i % 2) AS x, i % 2 AS y FROM range(50) r(i);\n\
