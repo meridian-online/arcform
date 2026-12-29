@@ -53,6 +53,7 @@ mod html_link_discover;
 mod http_fetch;
 mod image_embed;
 mod lake_descriptor;
+pub(crate) use lake_descriptor::is_url as is_lake_descriptor_url;
 mod model_store;
 pub(crate) mod mongodb_read;
 mod opendal_fetch;

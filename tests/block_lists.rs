@@ -2649,4 +2649,68 @@ steps:
             .trim(),
         "ACME"
     );
+
+    // 5. Whole-value `protocol: "{{proto}}"` runs valid in-folder Protocols and refuses
+    //    escaping paths before item 1 runs.
+    let parent_whole_ok = root.path().join("parent_whole_ok");
+    let sub_a = parent_whole_ok.join("children/a");
+    std::fs::create_dir_all(&sub_a).unwrap();
+    std::fs::write(
+        sub_a.join("arcform.yaml"),
+        r#"name: sub_a
+db: build/sub_a.duckdb
+outputs:
+  - build/out.txt
+steps:
+  - name: make
+    command: 'echo ok_a > build/out.txt'
+    produces: ["build/out.txt"]
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        parent_whole_ok.join("arcform.yaml"),
+        r#"name: parent_whole_ok
+db: build/parent_whole_ok.duckdb
+steps:
+  - name: run_whole
+    for_each: { values: ["./children/a"], key: proto }
+    steps:
+      - name: child
+        op: run_protocol@1
+        with:
+          protocol: "{{proto}}"
+          outputs:
+            build/out.txt: "build/{{proto}}.txt"
+"#,
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run(&parent_whole_ok);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+
+    let parent_whole_escape = root.path().join("parent_whole_escape");
+    std::fs::create_dir_all(&parent_whole_escape).unwrap();
+    std::fs::write(
+        parent_whole_escape.join("arcform.yaml"),
+        r#"name: parent_whole_escape
+db: build/parent_whole_escape.duckdb
+steps:
+  - name: run_whole
+    for_each: { values: ["../outside"], key: proto }
+    steps:
+      - name: child
+        op: run_protocol@1
+        with:
+          protocol: "{{proto}}"
+"#,
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run(&parent_whole_escape);
+    assert_ne!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let combined = format!("{stdout}\n{stderr}");
+    assert!(
+        combined.contains("leaves the Protocol's folder"),
+        "{combined}"
+    );
+    assert!(!sentinel.exists(), "must refuse before item 1 runs");
 }

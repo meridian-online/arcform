@@ -766,21 +766,18 @@ enum WithPathCtx<'a> {
 /// Top-level `with:` settings that resolve local filesystem paths outside `OpAssets`
 /// (child Protocols, carried scripts, DuckDB extensions, or local lake catalogues).
 fn is_non_asset_local_path_setting(op: &str, key: &str, template: &str) -> bool {
+    let is_whole = |s: &str| {
+        matches!(
+            placeholders(s).as_slice(),
+            [(range, _)] if *range == (0..s.len())
+        )
+    };
     match (op, key) {
-        ("run_protocol", "protocol")
-        | ("uv" | "bun" | "uvr", "script")
-        | ("finetype_validate", "extension") => true,
+        ("run_protocol", "protocol") => !is_whole(template),
+        ("uv" | "bun" | "uvr", "script") | ("finetype_validate", "extension") => true,
         ("lake_descriptor", "catalog") => {
             let bare = template.strip_prefix("ducklake:").unwrap_or(template);
-            let is_whole = matches!(
-                placeholders(bare).as_slice(),
-                [(range, _)] if *range == (0..bare.len())
-            );
-            !is_whole
-                && !matches!(
-                    crate::record::path_place(bare),
-                    crate::record::PathPlace::Remote(_)
-                )
+            !is_whole(bare) && !crate::operator::is_lake_descriptor_url(bare)
         }
         _ => false,
     }
@@ -822,10 +819,7 @@ pub(crate) fn filled_non_asset_local_paths(template: &Step, filled: &Step) -> Ve
         }
         "lake_descriptor" => {
             let bare = val.strip_prefix("ducklake:").unwrap_or(val);
-            if matches!(
-                crate::record::path_place(bare),
-                crate::record::PathPlace::Remote(_)
-            ) {
+            if crate::operator::is_lake_descriptor_url(bare) {
                 return Vec::new();
             }
             vec![bare.to_string()]
@@ -3193,7 +3187,9 @@ with:
             vec!["./children/%2E.%2F..%2Foutside".to_string()]
         );
 
-        // run_protocol: whole-value `{{name}}` also gets path_safe.
+        // run_protocol: whole-value `{{name}}` preserves valid in-folder and registry refs
+        // while escaping paths are reported by filled_non_asset_local_paths and caught by
+        // leaves_the_folder.
         let rp_whole: Step = serde_yaml::from_str(
             r#"name: sub
 op: run_protocol@1
@@ -3202,11 +3198,28 @@ with:
 "#,
         )
         .unwrap();
-        let filled_whole = fill(&rp_whole, &traversal).unwrap();
+        let in_folder_ref = make_item("name", "./children/child");
+        let filled_in_folder = fill(&rp_whole, &in_folder_ref).unwrap();
         assert_eq!(
-            filled_whole.with.as_ref().unwrap()["protocol"].as_str(),
-            Some("%2E.%2F..%2Foutside")
+            filled_in_folder.with.as_ref().unwrap()["protocol"].as_str(),
+            Some("./children/child")
         );
+        assert_eq!(
+            filled_non_asset_local_paths(&rp_whole, &filled_in_folder),
+            vec!["./children/child".to_string()]
+        );
+        assert!(!leaves_the_folder("./children/child"));
+
+        let filled_whole_escape = fill(&rp_whole, &traversal).unwrap();
+        assert_eq!(
+            filled_whole_escape.with.as_ref().unwrap()["protocol"].as_str(),
+            Some("../../outside")
+        );
+        assert_eq!(
+            filled_non_asset_local_paths(&rp_whole, &filled_whole_escape),
+            vec!["../../outside".to_string()]
+        );
+        assert!(leaves_the_folder("../../outside"));
 
         // run_protocol: static `../child` (no placeholder) is preserved; registry ref is skipped.
         let rp_static: Step = serde_yaml::from_str(
@@ -3326,6 +3339,43 @@ with:
         );
         assert!(filled_non_asset_local_paths(&ld_url, &filled_ld_url).is_empty());
 
+        let ld_http: Step = serde_yaml::from_str(
+            r#"name: desc
+op: lake_descriptor@1
+with:
+  catalog: "http://example.com/{{name}}/c.ducklake"
+  all: "build/{{name}}.json"
+"#,
+        )
+        .unwrap();
+        let filled_ld_http = fill(&ld_http, &slash_item).unwrap();
+        assert_eq!(
+            filled_ld_http.with.as_ref().unwrap()["catalog"].as_str(),
+            Some("http://example.com/a/b/c.ducklake")
+        );
+        assert!(filled_non_asset_local_paths(&ld_http, &filled_ld_http).is_empty());
+
+        // Non-HTTP schemes and uppercase HTTPS:// are resolved locally by lake_descriptor,
+        // so they must be path_safe-encoded in partial templates and checked in whole templates.
+        let ld_s3_partial: Step = serde_yaml::from_str(
+            r#"name: desc
+op: lake_descriptor@1
+with:
+  catalog: "s3://a/{{name}}"
+  all: "build/out.json"
+"#,
+        )
+        .unwrap();
+        let filled_ld_s3 = fill(&ld_s3_partial, &traversal).unwrap();
+        assert_eq!(
+            filled_ld_s3.with.as_ref().unwrap()["catalog"].as_str(),
+            Some("s3://a/%2E.%2F..%2Foutside")
+        );
+        assert_eq!(
+            filled_non_asset_local_paths(&ld_s3_partial, &filled_ld_s3),
+            vec!["s3://a/%2E.%2F..%2Foutside".to_string()]
+        );
+
         let ld_whole: Step = serde_yaml::from_str(
             r#"name: desc
 op: lake_descriptor@1
@@ -3343,10 +3393,19 @@ with:
         );
         assert!(filled_non_asset_local_paths(&ld_whole, &filled_ld_whole_url).is_empty());
 
-        let filled_ld_whole_escape = fill(&ld_whole, &traversal).unwrap();
-        assert_eq!(
-            filled_non_asset_local_paths(&ld_whole, &filled_ld_whole_escape),
-            vec!["../../outside".to_string()]
-        );
+        for non_http_escape in [
+            "../../outside",
+            "s3://a/../../outside.ducklake",
+            "HTTPS://a/../../outside.ducklake",
+        ] {
+            let item = make_item("name", non_http_escape);
+            let filled = fill(&ld_whole, &item).unwrap();
+            assert_eq!(
+                filled_non_asset_local_paths(&ld_whole, &filled),
+                vec![non_http_escape.to_string()],
+                "{non_http_escape}"
+            );
+            assert!(leaves_the_folder(non_http_escape), "{non_http_escape}");
+        }
     }
 }

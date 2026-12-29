@@ -72,7 +72,7 @@ fn lake_failed(e: Error) -> Error {
     failed(text.strip_prefix("lake descriptor: ").unwrap_or(&text))
 }
 
-fn is_url(s: &str) -> bool {
+pub(crate) fn is_url(s: &str) -> bool {
     s.starts_with("https://") || s.starts_with("http://")
 }
 
