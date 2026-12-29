@@ -3598,4 +3598,47 @@ fn read_view_relations_refuses_projection_fallback_and_collects_function_names()
     )
     .expect("pure row-generating view should remain allowed");
     assert!(generated.relations.is_empty());
+
+    // `read_sql_on_connection` keeps every fallback table input not in `table_input_parts`
+    // (such as bare catalogue table functions alongside a regular table or another
+    // function) and marks them ambiguous/catalog-touching instead of dropping them.
+    let local_target = ConnectionAssetTarget::LocalFile("data/app.duckdb".to_string());
+    let mixed = read_sql_on_connection(
+        "SELECT * FROM orders JOIN pragma_database_list() ON true;",
+        "duckdb",
+        "app_db",
+        &local_target,
+        Some("seen"),
+    )
+    .merged();
+    assert!(mixed.has_ambiguous_through_table);
+    assert!(mixed.touches_session_or_catalog);
+    assert_eq!(
+        mixed.through_reads.get("data/app.duckdb"),
+        Some(&BTreeSet::from([
+            "app_db.orders".to_string(),
+            "app_db.pragma_database_list".to_string(),
+        ]))
+    );
+    let two_pragmas = read_sql_on_connection(
+        "SELECT * FROM pragma_database_list() JOIN pragma_collations() ON true;",
+        "duckdb",
+        "app_db",
+        &local_target,
+        Some("seen"),
+    )
+    .merged();
+    assert_eq!(
+        two_pragmas.through_reads.get("data/app.duckdb"),
+        Some(&BTreeSet::from([
+            "app_db.pragma_database_list".to_string(),
+            "app_db.pragma_collations".to_string(),
+        ]))
+    );
+
+    // `DESCRIBE <query>` flags `touches_session_or_catalog` under sqlparser just as
+    // `duckdb_statement_named` and `Statement::ExplainTable` do.
+    let described = sqlparser_step("DESCRIBE SELECT * FROM orders;").merged();
+    assert!(described.touches_session_or_catalog);
+    assert_eq!(described.form, StatementForm::Query);
 }

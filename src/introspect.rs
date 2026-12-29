@@ -856,8 +856,11 @@ pub(crate) fn read_sql_on_connection(
     for statement in &mut step.statements {
         let read = std::mem::take(statement);
         let mut reads_a_table = false;
+        let mut covered_tables = BTreeSet::new();
         for parts in &read.table_input_parts {
             reads_a_table = true;
+            let joined = parts.join(".");
+            covered_tables.insert(joined.clone());
             let (through_key, ambiguous) = match parts.as_slice() {
                 [table] => (
                     Some((alias_lower.clone(), "main".to_string(), table.clone())),
@@ -871,7 +874,7 @@ pub(crate) fn read_sql_on_connection(
             };
             statement.record_table_input(TableAsset::on_connection_structured(
                 target,
-                format!("{alias}.{}", parts.join(".")),
+                format!("{alias}.{joined}"),
                 through_key,
                 ambiguous,
                 parts.clone(),
@@ -881,8 +884,8 @@ pub(crate) fn read_sql_on_connection(
             match read.kinds.get(name).copied().unwrap_or(AssetKind::Table) {
                 AssetKind::Table => {
                     // Already recorded via `read.table_input_parts` unless it came from a
-                    // bare table-function fallback without `parts`.
-                    if !reads_a_table {
+                    // bare table-function or non-identifier fallback without `parts`.
+                    if !covered_tables.contains(name) {
                         reads_a_table = true;
                         statement.record_table_input(TableAsset::on_connection_structured(
                             target,
@@ -1054,8 +1057,15 @@ pub(crate) fn read_view_relations(
         {
             return None;
         }
+        let covered: BTreeSet<String> = assets
+            .table_input_parts
+            .iter()
+            .map(|parts| parts.join("."))
+            .collect();
         if assets.inputs.iter().any(|name| {
             assets.kinds.get(name).copied().unwrap_or(AssetKind::Table) != AssetKind::Table
+                || name.is_empty()
+                || !covered.contains(name)
         }) {
             return None;
         }
@@ -2593,6 +2603,7 @@ fn extract_from_statement_in_scope(
             DescribeAlias::Describe | DescribeAlias::Desc
         ) {
             assets.form = StatementForm::Query;
+            assets.touches_session_or_catalog = true;
             if let Statement::Query(query) = statement.as_ref() {
                 extract_inputs_from_query(query, assets, naming, scope);
             }
