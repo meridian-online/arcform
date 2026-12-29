@@ -1612,6 +1612,8 @@ pub(super) struct InputHashRebaseline {
 /// local-database writer commits.
 pub(super) struct RebaselineCandidate<'a> {
     pub(super) step: &'a crate::manifest::Step,
+    pub(super) mutated_files_norm: std::collections::BTreeSet<String>,
+    pub(super) pre_artifact_entries: std::collections::BTreeMap<String, String>,
     pub(super) input_hash: Option<InputHashRebaseline>,
 }
 
@@ -1661,14 +1663,16 @@ pub(super) fn earlier_steps_to_rebaseline<'a>(
         {
             continue;
         }
-        let pre_artifact = produced_artifact_hash(
+        let Some(pre_artifact_entries) = produced_artifact_entries(
             earlier,
             dir,
             asset_graph,
             all_produced,
             Unreadable::for_step(earlier),
-        );
-        if pre_artifact.as_deref() != Some(prior.artifact_hash.as_str()) {
+        ) else {
+            continue;
+        };
+        if hash_artifact_entries(&pre_artifact_entries) != prior.artifact_hash {
             continue;
         }
 
@@ -1753,10 +1757,44 @@ pub(super) fn earlier_steps_to_rebaseline<'a>(
 
         eligible.push(RebaselineCandidate {
             step: earlier,
+            mutated_files_norm: file_plans.keys().cloned().collect(),
+            pre_artifact_entries,
             input_hash,
         });
     }
     Ok(eligible)
+}
+
+/// Recompute `cand`'s `artifact_hash` after the disjoint local-database writer succeeds,
+/// failing closed (`None`) if any hashed entry other than the eligible mutated database
+/// files in `cand.mutated_files_norm` changed, disappeared, or appeared on disk.
+pub(super) fn rebaselined_artifact_hash(
+    cand: &RebaselineCandidate<'_>,
+    dir: &Path,
+    record_graph: &AssetGraph,
+    all_produced: &std::collections::HashSet<String>,
+) -> Option<String> {
+    let post_entries = produced_artifact_entries(
+        cand.step,
+        dir,
+        record_graph,
+        all_produced,
+        Unreadable::for_step(cand.step),
+    )?;
+    if post_entries.len() != cand.pre_artifact_entries.len() {
+        return None;
+    }
+    for (name, pre_digest) in &cand.pre_artifact_entries {
+        let post_digest = post_entries.get(name)?;
+        if !cand
+            .mutated_files_norm
+            .contains(&crate::asset::normalize_fs_key(name))
+            && post_digest != pre_digest
+        {
+            return None;
+        }
+    }
+    Some(hash_artifact_entries(&post_entries))
 }
 
 /// Build the updated `input_hash` row for `cand` after `writer` succeeds, refreshing only
@@ -2692,13 +2730,14 @@ pub(super) fn glob_match(p: &[char], n: &[char]) -> bool {
 /// A step with no file, directory or pattern among those assets hashes the
 /// empty input deterministically — stable across runs, so it never falsely reads as
 /// changed.
-pub(super) fn produced_artifact_hash(
+/// Compute the ordered `(asset_name, digest)` pairs hashed by [`produced_artifact_hash`].
+fn produced_artifact_entries(
     step: &crate::manifest::Step,
     dir: &Path,
     asset_graph: &AssetGraph,
     all_produced: &std::collections::HashSet<String>,
     unreadable: Unreadable,
-) -> Option<String> {
+) -> Option<std::collections::BTreeMap<String, String>> {
     let step_assets = asset_graph.steps.get(&step.name);
     let mut names: Vec<&String> = Vec::new();
     if let Some(assets) = step_assets {
@@ -2725,7 +2764,7 @@ pub(super) fn produced_artifact_hash(
     let home = process_home_dir();
     let expand_tilde = step_expands_tilde(step);
 
-    let mut buf = String::new();
+    let mut entries = std::collections::BTreeMap::new();
     for name in names {
         // The declared, case-preserved spelling — never the lowercased graph node,
         // which is identity, not a path. `raws.len() > 1` is the ambiguous-spelling
@@ -2752,12 +2791,31 @@ pub(super) fn produced_artifact_hash(
                 Unreadable::LeavesTheNameOut => continue,
             }
         };
+        entries.insert(name.clone(), digest);
+    }
+    Some(entries)
+}
+
+fn hash_artifact_entries(entries: &std::collections::BTreeMap<String, String>) -> String {
+    let mut buf = String::new();
+    for (name, digest) in entries {
         buf.push_str(name);
         buf.push('\u{1f}'); // unit separator — cheap guard against name/hash collision
-        buf.push_str(&digest);
+        buf.push_str(digest);
         buf.push('\n');
     }
-    Some(state::content_hash(buf.as_bytes()))
+    state::content_hash(buf.as_bytes())
+}
+
+pub(super) fn produced_artifact_hash(
+    step: &crate::manifest::Step,
+    dir: &Path,
+    asset_graph: &AssetGraph,
+    all_produced: &std::collections::HashSet<String>,
+    unreadable: Unreadable,
+) -> Option<String> {
+    produced_artifact_entries(step, dir, asset_graph, all_produced, unreadable)
+        .map(|entries| hash_artifact_entries(&entries))
 }
 
 /// What an [`upstream_inputs`] starts with, naming the entries it is made of. Change
@@ -3685,5 +3743,87 @@ mod tests {
             runs: BTreeMap::new(),
         };
         assert!(rebaselined_input_hash(writer, reader, &snap, post_missing, &graph).is_none());
+    }
+
+    #[test]
+    fn rebaselined_artifact_hash_rejects_changes_to_non_mutated_files() {
+        use std::collections::{BTreeSet, HashSet};
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("data")).unwrap();
+        std::fs::write(dir.path().join("data/app.duckdb"), b"db-v1").unwrap();
+        std::fs::write(dir.path().join("data/extra.csv"), b"x\n1\n").unwrap();
+        std::fs::write(
+            dir.path().join("read.sql"),
+            "CREATE TABLE seen AS SELECT 1;\n",
+        )
+        .unwrap();
+        let manifest: Manifest = serde_yaml::from_str(
+            "\
+name: test
+engine: duckdb
+connections:
+  app_db:
+    type: duckdb
+    path: data/app.duckdb
+    read_only: false
+steps:
+  - name: reader
+    sql: read.sql
+    depends_on: [data/app.duckdb, data/extra.csv]
+",
+        )
+        .unwrap();
+        let graph = AssetGraph::build(&manifest, dir.path());
+        let all_produced: HashSet<String> = HashSet::new();
+        let leaves = manifest.leaves();
+        let reader = leaves[0];
+        let pre_entries = produced_artifact_entries(
+            reader,
+            dir.path(),
+            &graph,
+            &all_produced,
+            Unreadable::for_step(reader),
+        )
+        .unwrap();
+        let cand = RebaselineCandidate {
+            step: reader,
+            mutated_files_norm: BTreeSet::from(["data/app.duckdb".to_string()]),
+            pre_artifact_entries: pre_entries.clone(),
+            input_hash: None,
+        };
+
+        // Changing only the eligible mutated DB file advances `artifact_hash`.
+        std::fs::write(dir.path().join("data/app.duckdb"), b"db-v2").unwrap();
+        let expected_after_db = produced_artifact_hash(
+            reader,
+            dir.path(),
+            &graph,
+            &all_produced,
+            Unreadable::for_step(reader),
+        )
+        .unwrap();
+        assert_eq!(
+            rebaselined_artifact_hash(&cand, dir.path(), &graph, &all_produced),
+            Some(expected_after_db)
+        );
+
+        // Changing an unrelated file in `reader`'s artifact hash fails closed (`None`).
+        std::fs::write(dir.path().join("data/extra.csv"), b"x\n1\n2\n").unwrap();
+        assert!(rebaselined_artifact_hash(&cand, dir.path(), &graph, &all_produced).is_none());
+
+        // Removing a pre-write entry (different entry count) also fails closed.
+        let mut extra_pre = pre_entries;
+        extra_pre.insert("data/ghost.csv".to_string(), "h".to_string());
+        let cand_extra = RebaselineCandidate {
+            step: reader,
+            mutated_files_norm: BTreeSet::from(["data/app.duckdb".to_string()]),
+            pre_artifact_entries: extra_pre,
+            input_hash: None,
+        };
+        std::fs::write(dir.path().join("data/extra.csv"), b"x\n1\n").unwrap();
+        assert!(
+            rebaselined_artifact_hash(&cand_extra, dir.path(), &graph, &all_produced).is_none()
+        );
     }
 }

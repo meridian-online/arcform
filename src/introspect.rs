@@ -121,6 +121,9 @@ pub struct SqlAssets {
     /// (`duckdb_*()`, `pragma_*()`, `information_schema.*`, `pg_catalog.*`,
     /// `sqlite_master`, `SHOW`), so table-level re-baselining fails closed.
     pub(crate) touches_session_or_catalog: bool,
+    /// Whether sqlparser encountered an unhandled `SetExpr` or `TableFactor` variant whose
+    /// table inputs could not be enumerated, so view expansion and re-baselining fail closed.
+    pub(crate) has_unhandled_query_node: bool,
     /// Whether this statement reads the whole local Protocol database without naming
     /// individual tables (for example `EXPORT DATABASE 'dir'`), preventing incremental
     /// staleness checks from skipping it when earlier tables change.
@@ -158,6 +161,7 @@ impl Default for SqlAssets {
             dynamic_table_calls: false,
             has_unread_table_functions: false,
             touches_session_or_catalog: false,
+            has_unhandled_query_node: false,
             reads_whole_database: false,
             has_unresolved_file_write: false,
         }
@@ -753,6 +757,7 @@ fn merge(into: &mut SqlAssets, from: SqlAssets) {
     into.dynamic_table_calls |= from.dynamic_table_calls;
     into.has_unread_table_functions |= from.has_unread_table_functions;
     into.touches_session_or_catalog |= from.touches_session_or_catalog;
+    into.has_unhandled_query_node |= from.has_unhandled_query_node;
     into.reads_whole_database |= from.reads_whole_database;
     into.has_unresolved_file_write |= from.has_unresolved_file_write;
 }
@@ -923,6 +928,7 @@ pub(crate) fn read_sql_on_connection(
             read.has_unread_table_functions || !read.unread_table_functions.is_empty();
         statement.has_ambiguous_through_table |= read.has_ambiguous_through_table;
         statement.touches_session_or_catalog |= read.touches_session_or_catalog;
+        statement.has_unhandled_query_node |= read.has_unhandled_query_node;
     }
     step
 }
@@ -1054,6 +1060,7 @@ pub(crate) fn read_view_relations(
             || assets.dynamic_table_calls
             || assets.reads_whole_database
             || assets.touches_session_or_catalog
+            || assets.has_unhandled_query_node
         {
             return None;
         }
@@ -3114,8 +3121,21 @@ fn extract_inputs_from_set_expr(
         sqlparser::ast::SetExpr::Values(values) => {
             extract_inputs_from_visit(values, assets, naming, scope);
         }
-        // Table — no nested query references to extract.
-        _ => {}
+        sqlparser::ast::SetExpr::Table(table) => {
+            if let Some(table_name) = &table.table_name {
+                if table.schema_name.is_none() && scope.contains(&table_name.value.to_lowercase()) {
+                    // Resolves to an in-scope CTE, not an external table.
+                } else if let Some(schema_name) = &table.schema_name {
+                    assets.record_table_input(
+                        naming.table(&[schema_name.value.as_str(), table_name.value.as_str()]),
+                    );
+                } else {
+                    assets.record_table_input(naming.table(&[table_name.value.as_str()]));
+                }
+            } else {
+                assets.has_unhandled_query_node = true;
+            }
+        }
     }
 }
 
@@ -3258,8 +3278,19 @@ fn extract_inputs_from_table_factor(
         TableFactor::Unpivot { table, .. } => {
             extract_inputs_from_table_factor(table, assets, naming, scope);
         }
-        // TableFunction, MatchRecognize, etc. — skip
-        _ => {}
+        TableFactor::UNNEST { array_exprs, .. } => {
+            for expr in array_exprs {
+                extract_inputs_from_expr(expr, assets, naming, scope);
+            }
+        }
+        TableFactor::Function { name, args, .. } => {
+            record_sqlparser_function_call(name, args, true, assets, naming, scope);
+        }
+        // Unhandled table factor variants (TableFunction, MatchRecognize, etc.): fail
+        // closed for stored-view expansion and re-baselining rather than silently skipping.
+        _ => {
+            assets.has_unhandled_query_node = true;
+        }
     }
 }
 

@@ -3641,4 +3641,40 @@ fn read_view_relations_refuses_projection_fallback_and_collects_function_names()
     let described = sqlparser_step("DESCRIBE SELECT * FROM orders;").merged();
     assert!(described.touches_session_or_catalog);
     assert_eq!(described.form, StatementForm::Query);
+
+    // `SetExpr::Table` (`TABLE <rel>`, `UNION ALL TABLE <rel>`) and `TableFactor::UNNEST`
+    // subqueries are extracted rather than silently skipped in stored views and
+    // passthrough queries.
+    let table_view =
+        read_view_relations("CREATE VIEW v AS TABLE history", "duckdb", "main", &allowed)
+            .expect("TABLE view should parse");
+    assert_eq!(
+        table_view.relations,
+        BTreeSet::from([("main".to_string(), "history".to_string())])
+    );
+    let union_table_view = read_view_relations(
+        "CREATE VIEW v AS SELECT * FROM orders UNION ALL TABLE history",
+        "duckdb",
+        "main",
+        &allowed,
+    )
+    .expect("UNION ALL TABLE view should parse");
+    assert_eq!(
+        union_table_view.relations,
+        BTreeSet::from([
+            ("main".to_string(), "orders".to_string()),
+            ("main".to_string(), "history".to_string()),
+        ])
+    );
+    let unnest_view = read_view_relations(
+        "CREATE VIEW v AS SELECT x FROM UNNEST((SELECT list(id) FROM history)) AS t(x)",
+        "duckdb",
+        "main",
+        &allowed,
+    )
+    .expect("UNNEST subquery view should parse");
+    assert_eq!(
+        unnest_view.relations,
+        BTreeSet::from([("main".to_string(), "history".to_string())])
+    );
 }

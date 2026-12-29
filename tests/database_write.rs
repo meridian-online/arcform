@@ -2167,6 +2167,90 @@ fn dropped_protocol_view_still_prevents_rebaseline_of_earlier_reader() {
     );
 }
 
+/// When an earlier step reads both a local database table (`app_db.main.orders`) and a
+/// file glob (`build/notes/*.csv`), and a later step mutates a disjoint table in the same
+/// database while also writing a file matching the glob (`build/notes/b.csv`), post-write
+/// re-baselining must not absorb the glob's changed digest into the earlier step's
+/// `artifact_hash`: the earlier step must re-run on the next run and see `b.csv`.
+#[test]
+fn writer_file_side_effect_matching_earlier_glob_is_not_absorbed_by_rebaseline() {
+    let shop = Shop::with_manifest(
+        Kind::Duckdb,
+        "name: shop\nengine: duckdb\ndb: build/shop.duckdb\n\n\
+         connections:\n  app_db:\n    type: duckdb\n    path: data/app.duckdb\n    \
+         read_only: false\n\n\
+         steps:\n  - name: read_orders_and_notes\n    sql: models/read_orders_and_notes.sql\n  \
+         - name: write_audit_and_note\n    sql: models/write_audit_and_note.sql\n",
+    );
+    shop.app(
+        "CREATE TABLE app_db.main.orders (id INTEGER); \
+         INSERT INTO app_db.main.orders VALUES (1); \
+         CREATE TABLE app_db.main.audit (id INTEGER);",
+    );
+    std::fs::create_dir_all(shop.dir.join("build/notes")).unwrap();
+    std::fs::write(shop.dir.join("build/notes/a.csv"), "id\n1\n").unwrap();
+    std::fs::write(
+        shop.dir.join("models/read_orders_and_notes.sql"),
+        "CREATE OR REPLACE TABLE seen AS \
+         SELECT (SELECT count(*)::INTEGER FROM app_db.main.orders) AS orders_n, \
+                (SELECT count(*)::INTEGER FROM read_csv('build/notes/*.csv')) AS notes_n;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        shop.dir.join("models/write_audit_and_note.sql"),
+        "INSERT INTO app_db.main.audit VALUES (1);\n\
+         COPY (SELECT 2 AS id) TO 'build/notes/b.csv' (HEADER, FORMAT CSV);\n",
+    )
+    .unwrap();
+
+    let step_state = |log: &Value, name: &str| {
+        log["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == name)
+            .unwrap_or_else(|| panic!("no step {name} in {log}"))["status"]["state"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+
+    let (log1, _) = shop.run_log();
+    assert_eq!(
+        step_state(&log1, "read_orders_and_notes"),
+        "success",
+        "{log1}"
+    );
+    assert_eq!(
+        step_state(&log1, "write_audit_and_note"),
+        "success",
+        "{log1}"
+    );
+    assert_eq!(
+        shop.protocol_rows("SELECT orders_n, notes_n FROM seen"),
+        ["{'orders_n': 1, 'notes_n': 1}"]
+    );
+
+    // Run 2: `write_audit_and_note` created `build/notes/b.csv` matching the earlier
+    // step's glob, so `read_orders_and_notes` was not re-baselined and re-runs to see
+    // both CSV files (`notes_n = 2`), while `write_audit_and_note` stays skipped.
+    let (log2, _) = shop.run_log();
+    assert_eq!(
+        step_state(&log2, "read_orders_and_notes"),
+        "success",
+        "{log2}"
+    );
+    assert_eq!(
+        step_state(&log2, "write_audit_and_note"),
+        "skipped",
+        "{log2}"
+    );
+    assert_eq!(
+        shop.protocol_rows("SELECT orders_n, notes_n FROM seen"),
+        ["{'orders_n': 1, 'notes_n': 2}"]
+    );
+}
+
 /// A Protocol may read one table of a database file and write another table of the
 /// same file.
 #[test]

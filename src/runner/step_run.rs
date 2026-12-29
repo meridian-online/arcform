@@ -1,7 +1,9 @@
 //! Running one step of a Protocol: whether it is due, its attempts, and what the run records
 //! of it.
 
-use super::staleness::{Staleness, earlier_steps_to_rebaseline, rebaselined_input_hash};
+use super::staleness::{
+    Staleness, earlier_steps_to_rebaseline, rebaselined_artifact_hash, rebaselined_input_hash,
+};
 use super::*;
 
 /// What a run holds for each step.
@@ -1090,12 +1092,11 @@ impl StepRun<'_> {
                         {
                             continue;
                         }
-                        let Some(post_artifact) = produced_artifact_hash(
-                            cand.step,
+                        let Some(post_artifact) = rebaselined_artifact_hash(
+                            cand,
                             self.dir,
                             record_graph,
                             self.all_produced,
-                            Unreadable::for_step(cand.step),
                         ) else {
                             continue;
                         };

@@ -437,8 +437,9 @@ fn read_inline_query(
             .or_default()
             .extend(keys.iter().cloned());
     }
-    step_assets.has_opaque_sql |=
-        assets.has_ambiguous_through_table || assets.touches_session_or_catalog;
+    step_assets.has_opaque_sql |= assets.has_ambiguous_through_table
+        || assets.touches_session_or_catalog
+        || assets.has_unhandled_query_node;
     reading
 }
 
@@ -876,6 +877,7 @@ impl AssetGraph {
                             || sql_assets.has_unread_table_functions
                             || sql_assets.has_ambiguous_through_table
                             || sql_assets.touches_session_or_catalog
+                            || sql_assets.has_unhandled_query_node
                             || step_sql
                                 .statements
                                 .iter()
@@ -1709,7 +1711,7 @@ impl AssetGraph {
         else {
             return None;
         };
-        if wa.has_opaque_sql || ea.has_opaque_sql {
+        if wa.has_opaque_sql || ea.has_opaque_sql || wa.has_unresolved_file_write {
             return None;
         }
         let mutated_files_norm: BTreeSet<String> = wa
@@ -1720,6 +1722,46 @@ impl AssetGraph {
             .collect();
         if mutated_files_norm.is_empty() {
             return None;
+        }
+
+        // Refuse re-baselining if `writer` writes any filesystem asset (other than the
+        // eligible in-place local database files checked table-by-table below) that
+        // overlaps an earlier step's hashed filesystem reads or produces (for example a
+        // glob, directory, or differently spelled file), so post-write re-baselining can
+        // never silently absorb another file change into `earlier`'s `artifact_hash`.
+        let is_fs_kind = |kind: AssetKind| {
+            matches!(
+                kind,
+                AssetKind::File | AssetKind::Directory | AssetKind::Pattern
+            )
+        };
+        let writer_has_non_db_fs_write = wa.produces.iter().any(|prod| {
+            let kind = wa
+                .declared_kind
+                .get(prod)
+                .copied()
+                .unwrap_or(AssetKind::Table);
+            is_fs_kind(kind) && !self.mutates_existing_file(wa, prod)
+        });
+        if writer_has_non_db_fs_write {
+            let overlaps_non_db = |asset: &String| {
+                let kind = ea
+                    .declared_kind
+                    .get(asset)
+                    .copied()
+                    .unwrap_or(AssetKind::Table);
+                if !is_fs_kind(kind) {
+                    return false;
+                }
+                if kind == AssetKind::File && mutated_files_norm.contains(&normalize_fs_key(asset))
+                {
+                    return false;
+                }
+                wa.feeds_read(asset, kind)
+            };
+            if ea.reads.iter().any(&overlaps_non_db) || ea.produces.iter().any(&overlaps_non_db) {
+                return None;
+            }
         }
 
         // Map each normalised local SQLite/DuckDB connection file path to every alias
@@ -1879,7 +1921,7 @@ fn check_written_path_against_inputs(
     Ok(())
 }
 
-fn normalize_fs_key(name: &str) -> String {
+pub(crate) fn normalize_fs_key(name: &str) -> String {
     crate::manifest::normalize_declared_path(name).to_lowercase()
 }
 
