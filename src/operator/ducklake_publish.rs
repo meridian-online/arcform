@@ -154,9 +154,9 @@ fn has_scheme(s: &str) -> bool {
 /// case-insensitive `ducklake:` prefix.
 fn split_catalog(catalog: &str) -> (Option<&'static str>, &str) {
     fn strip_ascii_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-        let head = s.get(..prefix.len())?;
-        head.eq_ignore_ascii_case(prefix)
-            .then(|| &s[prefix.len()..])
+        s.get(..prefix.len())
+            .filter(|head| head.eq_ignore_ascii_case(prefix))
+            .map(|_| &s[prefix.len()..])
     }
     let after_ducklake = strip_ascii_ci(catalog, "ducklake:").unwrap_or(catalog);
     if let Some(rest) = strip_ascii_ci(after_ducklake, "sqlite:") {
