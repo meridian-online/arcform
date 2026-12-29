@@ -91,13 +91,67 @@ def _check_no_write_stages(node: Any) -> None:
             _check_no_write_stages(item)
 
 
-def decode_extended_json_pipeline(pipeline: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Decode MongoDB Extended JSON wrappers (`$date`, `$oid`, `$numberDecimal`, etc.)
-    in a validated read-only pipeline so BSON literals match natively in `$match`.
-    """
-    from bson import json_util
+# MongoDB Extended JSON literal wrapper keys decoded by `bson.json_util`.
+# Deliberately excludes legacy `$regex` so query-operator dicts like
+# `{"$regex": "^A", "$options": "i", "$ne": "Archived"}` never lose sibling
+# operators when decoded.
+_EXTENDED_JSON_SINGLE_KEYS = frozenset(
+    {
+        "$oid",
+        "$date",
+        "$numberDecimal",
+        "$numberLong",
+        "$numberInt",
+        "$numberDouble",
+        "$binary",
+        "$uuid",
+        "$regularExpression",
+        "$timestamp",
+        "$minKey",
+        "$maxKey",
+        "$symbol",
+        "$undefined",
+        "$code",
+    }
+)
 
-    return json_util.loads(json.dumps(pipeline, ensure_ascii=False, allow_nan=False))
+
+def _is_extended_json_wrapper(node: dict[str, Any]) -> bool:
+    keys = set(node.keys())
+    if len(keys) == 1:
+        return next(iter(keys)) in _EXTENDED_JSON_SINGLE_KEYS
+    if keys == {"$binary", "$type"} or keys == {"$code", "$scope"}:
+        return True
+    if "$ref" in keys and "$id" in keys and keys <= {"$ref", "$id", "$db"}:
+        return True
+    return False
+
+
+def _decode_extended_json_node(node: Any, json_util: Any) -> Any:
+    if isinstance(node, list):
+        return [_decode_extended_json_node(item, json_util) for item in node]
+    if isinstance(node, dict):
+        if _is_extended_json_wrapper(node):
+            return json_util.loads(
+                json.dumps(node, ensure_ascii=False, allow_nan=False)
+            )
+        return {k: _decode_extended_json_node(v, json_util) for k, v in node.items()}
+    return node
+
+
+def decode_extended_json_pipeline(
+    pipeline: list[dict[str, Any]],
+    json_util: Any = None,
+) -> list[dict[str, Any]]:
+    """Decode MongoDB Extended JSON literal wrappers (`$date`, `$oid`, `$numberDecimal`,
+    `$regularExpression`, etc.) in a validated read-only pipeline while leaving query
+    operator objects (including `$regex` beside `$ne`/`$nin`/`$exists`) untouched.
+    """
+    if json_util is None:
+        from bson import json_util as _json_util
+
+        json_util = _json_util
+    return _decode_extended_json_node(pipeline, json_util)
 
 
 def bson_to_json(value: Any) -> Any:
@@ -583,6 +637,9 @@ def _write_jsonl_atomic_core(
 ) -> tuple[int, list[list[str]]]:
     """Stream documents as JSON Lines to `<out_path>.part`, inferring exact recursive
     DuckDB column types from the real BSON values in one pass, then rename atomically.
+    Top-level keys that differ only by letter case are assigned distinct suffixed column
+    names (`Email`, `email_1`) and rewritten in the emitted JSON Lines so no values are
+    dropped by DuckDB's case-insensitive column binding.
     Returns `(row_count, [[col_name, duckdb_type], ...])` preserving first-seen order.
     """
     parent = os.path.dirname(os.path.abspath(out_path))
@@ -591,24 +648,45 @@ def _write_jsonl_atomic_core(
     part_path = f"{out_path}.part"
     count = 0
     nodes: dict[str, _BsonTypeNode] = {}
-    lower_to_name: dict[str, str] = {}
+    exact_to_col: dict[str, str] = {}
+    used_lower: set[str] = set()
+
+    def _column_for(exact_name: str) -> str:
+        existing = exact_to_col.get(exact_name)
+        if existing is not None:
+            return existing
+        if exact_name.lower() not in used_lower:
+            col = exact_name
+        else:
+            suffix = 1
+            while True:
+                candidate = f"{exact_name}_{suffix}"
+                if candidate.lower() not in used_lower:
+                    col = candidate
+                    break
+                suffix += 1
+        exact_to_col[exact_name] = col
+        used_lower.add(col.lower())
+        nodes[col] = _BsonTypeNode()
+        return col
+
     try:
         with open(part_path, "w", encoding="utf-8") as fh:
             for doc in docs_iter:
                 if isinstance(doc, dict):
+                    remapped: dict[str, Any] = {}
                     for key, val in doc.items():
                         name = str(key)
                         if not name:
                             continue
-                        low = name.lower()
-                        canonical_name = lower_to_name.get(low)
-                        if canonical_name is None:
-                            lower_to_name[low] = name
-                            canonical_name = name
-                            nodes[canonical_name] = _BsonTypeNode()
-                        nodes[canonical_name].observe(val, depth=0)
+                        col = _column_for(name)
+                        nodes[col].observe(val, depth=0)
+                        remapped[col] = bson_to_json(val)
+                    out_obj: Any = remapped
+                else:
+                    out_obj = bson_to_json(doc)
                 line = json.dumps(
-                    bson_to_json(doc),
+                    out_obj,
                     ensure_ascii=False,
                     allow_nan=False,
                 )

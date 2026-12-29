@@ -6,11 +6,12 @@ Reads documents from a MongoDB collection into a table in the Protocol's DuckDB 
 
 `mongodb_read@1` runs arc's embedded `operators/mongodb/mongodb.py` script (`pymongo==4.20.3`) under `uv run --script`. Credentials travel over stdin and never appear in command-line arguments. Documents are streamed to a `.part` JSON Lines file, renamed when complete, and loaded into DuckDB in one transaction:
 
-- Embedded documents arrive as DuckDB `STRUCT` columns.
+- Embedded documents arrive as DuckDB `STRUCT` columns, falling back to `JSON` when every document's value is empty (`{}`), when the field accumulates more than 100 distinct keys across the collection, when keys within the object differ only by letter case, or past the nesting depth limit of 8 levels.
 - Arrays arrive as DuckDB `LIST` columns.
 - Fields whose BSON type varies across documents (for example an integer in one document and text in another) arrive as DuckDB `JSON` columns.
+- Top-level fields that differ only by letter case are kept in separate columns with a numeric suffix (for example `Email` and `email_1`) so no values are dropped.
 - A top-level field holding only BSON dates arrives as `TIMESTAMP WITH TIME ZONE`; dates inside embedded documents and arrays arrive as ISO 8601 UTC text.
-- BSON strings (including date-like, time-like, or UUID-like text) stay `VARCHAR` verbatim, and `ObjectId`, `Decimal128`, `Binary` (base64), and `UUID` values arrive as text.
+- BSON strings (including date-like, time-like, or UUID-like text) stay `VARCHAR` verbatim, `ObjectId`, `Decimal128`, `Binary` (base64), and `UUID` values arrive as text, and `NaN` and infinite floating-point numbers load as `NULL`.
 
 ## Reading options
 

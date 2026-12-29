@@ -775,10 +775,22 @@ impl Remote for MongoDb {
     fn sample(
         &self,
         table: &TableRef,
-        _also: &[TableRef],
+        also: &[TableRef],
         into: &Path,
         limits: &Limits,
     ) -> Result<Sample, DatabaseError> {
+        if !also.is_empty() {
+            let names: Vec<String> = also.iter().map(ToString::to_string).collect();
+            return Err(DatabaseError::new(
+                DatabaseErrorCode::Refused,
+                format!(
+                    "--with ({}) is not supported on MongoDB connections: MongoDB has no foreign \
+                     keys, so arc cannot follow related collections when sampling; sample each \
+                     collection on its own",
+                    names.join(", ")
+                ),
+            ));
+        }
         let collection = collection_name(&self.connection, table)?;
         let into = sample::prepare(into)?;
         let scratch = crate::inspect::ScratchDir::new()

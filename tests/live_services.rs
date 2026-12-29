@@ -2804,6 +2804,56 @@ fn mongodb_is_browsed_and_read_with_nesting_kept() {
             .contains("writes to the database"),
         "{r5:#}"
     );
+
+    // `$regex` beside `$ne` must keep `$ne` intact (not drop it via legacy regex decoding).
+    let serve_q_regex = tempfile::tempdir().unwrap();
+    let regex_pipe_sql = json!({
+        "collection": coll,
+        "pipeline": [
+            { "$match": { "sku": { "$regex": "^[AB]$", "$options": "i", "$ne": "A" } } },
+            { "$project": { "_id": 0, "sku": 1 } }
+        ]
+    })
+    .to_string();
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "id": 6,
+            "do": "query",
+            "on": "docs",
+            "in": "database",
+            "sql": regex_pipe_sql,
+            "into": serve_q_regex.path().to_str().unwrap()
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let r6 = next_line();
+    assert_eq!(r6["ok"]["files"][0]["rows"], 1, "{r6:#}");
+
+    // `sample` with `with` (related tables) is refused on MongoDB.
+    let serve_sample_with = tempfile::tempdir().unwrap();
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "id": 7,
+            "do": "sample",
+            "on": "docs",
+            "table": coll,
+            "with": ["other_coll"],
+            "into": serve_sample_with.path().to_str().unwrap()
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let r7 = next_line();
+    assert_eq!(r7["error"]["code"], "refused", "{r7:#}");
+    assert!(
+        r7["error"]["message"].as_str().unwrap().contains("--with"),
+        "{r7:#}"
+    );
     drop(stdin);
     assert!(serve.wait().unwrap().success());
 

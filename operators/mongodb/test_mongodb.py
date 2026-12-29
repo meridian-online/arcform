@@ -588,6 +588,68 @@ class PipelineOrderAndSignalTests(unittest.TestCase):
                 ],
             )
 
+    def test_case_variant_top_level_fields_keep_all_values_in_distinct_columns(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = os.path.join(tmp, "case_variants.jsonl")
+            docs = [
+                {"Email": "a@example.com"},
+                {"email": "b@example.com"},
+                {"Email": "c1@example.com", "email": "c2@example.com"},
+            ]
+            count, col_types = mongodb._write_jsonl_atomic_core(docs, out)
+            self.assertEqual(count, 3)
+            self.assertEqual(col_types, [["Email", "VARCHAR"], ["email_1", "VARCHAR"]])
+            with open(out, encoding="utf-8") as fh:
+                lines = [json.loads(line) for line in fh]
+            self.assertEqual(
+                lines,
+                [
+                    {"Email": "a@example.com"},
+                    {"email_1": "b@example.com"},
+                    {"Email": "c1@example.com", "email_1": "c2@example.com"},
+                ],
+            )
+
+    def test_decode_extended_json_preserves_siblings_beside_regex(self) -> None:
+        class FakeJsonUtil:
+            def loads(self, raw: str) -> object:
+                obj = json.loads(raw)
+                if "$regex" in obj:
+                    # Mimic pymongo's legacy regex parser dropping sibling operators!
+                    return f"LEGACY_REGEX({obj['$regex']})"
+                if "$oid" in obj:
+                    return FakeObjectId(obj["$oid"])
+                if "$date" in obj:
+                    return f"DECODED_DATE({obj['$date']})"
+                if "$regularExpression" in obj:
+                    return f"DECODED_RE({obj['$regularExpression']['pattern']})"
+                return obj
+
+        pipe = [
+            {
+                "$match": {
+                    "name": {"$regex": "^A", "$options": "i", "$ne": "Archived"},
+                    "owner": {"$regex": "^X", "$ne": {"$oid": "507f1f77bcf86cd799439011"}},
+                    "created": {"$gte": {"$date": "2026-05-01T00:00:00Z"}},
+                    "pattern": {"$regularExpression": {"pattern": "^B", "options": "i"}},
+                }
+            }
+        ]
+        decoded = mongodb.decode_extended_json_pipeline(pipe, json_util=FakeJsonUtil())
+        match = decoded[0]["$match"]
+        # All three keys beside `$regex` stay intact.
+        self.assertEqual(
+            match["name"],
+            {"$regex": "^A", "$options": "i", "$ne": "Archived"},
+        )
+        # Extended JSON inside a sibling operator beside `$regex` still decodes.
+        self.assertEqual(match["owner"]["$regex"], "^X")
+        self.assertIsInstance(match["owner"]["$ne"], FakeObjectId)
+        self.assertEqual(str(match["owner"]["$ne"]), "507f1f77bcf86cd799439011")
+        # Canonical Extended JSON wrappers decode normally.
+        self.assertEqual(match["created"]["$gte"], "DECODED_DATE(2026-05-01T00:00:00Z)")
+        self.assertEqual(match["pattern"], "DECODED_RE(^B)")
+
 
 class FakeOperationFailure(Exception):
     def __init__(self, message: str, code: int) -> None:
