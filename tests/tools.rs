@@ -32,6 +32,7 @@ mod sklearn_linear;
 mod sklearn_mlp_rules;
 mod spatial_operations;
 mod splink;
+mod stats_operations;
 mod statsforecast_surprise;
 mod table_profile;
 mod text_extract;

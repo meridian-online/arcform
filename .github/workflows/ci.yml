@@ -658,7 +658,7 @@ jobs:
           ARC_DUCKDB_BIN="$HOME/duckdb/duckdb" ./target/debug/arc extensions ensure \
             --ext avro --ext delta --ext excel --ext fts --ext h3 --ext httpfs \
             --ext iceberg --ext nanoarrow --ext onager --ext orc --ext rusty_sheet \
-            --ext spatial --ext stats_duck --ext subtoken --ext us_address_standardizer \
+            --ext spatial --ext stats_duck --ext stochastic --ext subtoken --ext us_address_standardizer \
             --ext webbed --ext yaml
 
       - name: test (DuckDB lineage reader, tokens, and extension/database suites)
@@ -681,6 +681,7 @@ jobs:
             extension_operations:: \
             sink_operations:: \
             ml_operations:: \
+            stats_operations:: \
             file_readers:: \
             spatial_operations:: \
             connections:: \

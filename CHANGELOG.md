@@ -11,6 +11,10 @@ Rationale for each change is recorded in the project's design notes and commit h
 
 ### Added
 
+- **Three survival, distribution and density operations join arc's operation catalogue (`fit-survival`, `evaluate-distribution` and `estimate-density`).** Each is checked against `lifelines`, SciPy, scikit-learn or a reference density tree on the same data.
+  - **`fit-survival`** fits a Kaplan-Meier survival curve (one row per event time, optionally grouped, with Greenwood log-log intervals) or a Cox proportional hazards regression (Newton-Raphson with Efron or Breslow ties), in plain DuckDB SQL.
+  - **`evaluate-distribution`** adds a column from a named probability distribution's density, cumulative probability, quantile or sample through the vetted `stochastic` extension.
+  - **`estimate-density`** fits a density to a sample by Gaussian kernels (explicit bandwidth, Scott or Silverman rule) or a density estimation tree, evaluated at a query table, on a grid or at the sample's own rows, in plain DuckDB SQL.
 - **SQL Server (`mssql`) connections join `connections:`, `arc database`, passthrough queries and `database_write@1`, and DuckDB's `mssql` extension joins the vetted list for DuckDB v2.0.1.**
   - **`connections:` (`type: mssql`)** supports `user` and `password` credentials, `encrypt` and `trust_server_certificate` options, `schema:` filtering (`DEFAULT_SCHEMA` and `SCHEMA_FILTER`), and T-SQL passthrough via `mssql_scan` parsed with `MsSqlDialect`. On macOS, `mssql` requires Apple silicon (exported via `arcform::spec::needs_apple_silicon`) and refuses Intel Macs before step 1.
   - **`arc database`** lists tables and estimates from `sys.objects`, `sys.partitions` and `sys.allocation_units`, describes keys and triggers from `sys.indexes`, `sys.foreign_keys` and `sys.triggers`, samples tables with `TABLESAMPLE`, and enforces per-request time limits with `mssql_query_timeout`.

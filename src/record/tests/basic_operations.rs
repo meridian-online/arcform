@@ -260,7 +260,7 @@ fn every_column_argument_says_whether_it_names_a_column_of_a_read_or_a_new_one()
         }
     }
     assert_eq!(
-        seen, 198,
+        seen, 207,
         "the column arguments the catalogue holds changed"
     );
     let new_ones = |op: &str| -> Vec<String> {
@@ -310,6 +310,9 @@ fn every_column_argument_says_whether_it_names_a_column_of_a_read_or_a_new_one()
     assert!(new_ones(extension_ops::READ_COLUMNAR).is_empty());
     assert!(new_ones(reader_ops::READ_XML).is_empty());
     assert!(new_ones(simulate_ops::SIMULATE_ROWS).is_empty());
+    assert!(new_ones(stats_ops::FIT_SURVIVAL).is_empty());
+    assert_eq!(new_ones(stats_ops::EVALUATE_DISTRIBUTION), ["into"]);
+    assert_eq!(new_ones(stats_ops::ESTIMATE_DENSITY), ["density_column"]);
     assert!(new_ones(extension_ops::READ_ELEMENTS).is_empty());
     assert_eq!(new_ones(extension_ops::PARSE_XML), ["into"]);
     assert_eq!(
