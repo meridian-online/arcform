@@ -2803,3 +2803,67 @@ steps:
         [["v2"]]
     );
 }
+
+#[test]
+fn precondition_gated_list_command_with_bare_table_depends_on_reruns_on_sql_update() {
+    let yaml = r#"name: p
+db: build/p.duckdb
+steps:
+  - name: make_raw
+    sql: make_raw.sql
+  - name: work
+    for_each: { values: [a], key: part }
+    steps:
+      - name: bare_dep
+        command: 'echo ran >> "build/$ARC_ITEM_PART_FILE.bare"'
+        depends_on: [raw]
+        produces: ["build/{{part}}.bare"]
+        preconditions:
+          - command: 'test -f "build/$ARC_ITEM_PART_FILE.bare"'
+      - name: path_dep
+        command: 'echo ran >> "build/$ARC_ITEM_PART_FILE.path"'
+        depends_on: ["./raw"]
+        produces: ["build/{{part}}.path"]
+        preconditions:
+          - command: 'test -f "build/$ARC_ITEM_PART_FILE.path"'
+"#;
+    let dir = folder(&[
+        ("arcform.yaml", yaml),
+        (
+            "make_raw.sql",
+            "CREATE OR REPLACE TABLE raw AS SELECT 1 AS n;",
+        ),
+    ]);
+
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+
+    // Unchanged SQL: both steps skip via precondition.
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let run2 = log(dir.path());
+    assert_eq!(entry(&run2, "bare_dep")["status"]["state"], "skipped");
+    assert_eq!(entry(&run2, "path_dep")["status"]["state"], "skipped");
+
+    // Updating make_raw.sql invalidates bare `depends_on: [raw]` but NOT path-shaped
+    // `depends_on: ["./raw"]`.
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    std::fs::write(
+        dir.path().join("make_raw.sql"),
+        "CREATE OR REPLACE TABLE raw AS SELECT 2 AS n;",
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let run3 = log(dir.path());
+    assert_eq!(
+        entry(&run3, "bare_dep")["status"]["state"],
+        "success",
+        "bare depends_on:[raw] must re-run when SQL updates table raw"
+    );
+    assert_eq!(
+        entry(&run3, "path_dep")["status"]["state"],
+        "skipped",
+        "path-shaped depends_on:[\"./raw\"] must stay a file read and skip"
+    );
+}

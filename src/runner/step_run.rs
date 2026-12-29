@@ -2082,7 +2082,7 @@ fn collect_item_read_fingerprint(
         lower.strip_prefix("main.").unwrap_or(&lower).to_string()
     };
 
-    let mut reads: std::collections::BTreeMap<String, AssetKind> =
+    let mut reads: std::collections::BTreeMap<String, (AssetKind, bool)> =
         std::collections::BTreeMap::new();
     if let Some(op_ref) = &step.op
         && let Ok(assets) = operator::assets_for(op_ref, step.with.as_ref())
@@ -2093,33 +2093,101 @@ fn collect_item_read_fingerprint(
                 .get(&path)
                 .copied()
                 .unwrap_or_else(|| default_kind_for_declared_name(&path));
+            let has_sep = path.contains(['/', '\\']);
             let key = match kind {
                 AssetKind::File | AssetKind::Directory | AssetKind::Pattern => {
                     crate::manifest::normalize_declared_path(&path)
                 }
                 _ => path,
             };
-            reads.entry(key).or_insert(kind);
+            reads.entry(key).or_insert((kind, has_sep));
         }
     }
     for path in &step.depends_on {
         let kind = default_kind_for_declared_name(path);
+        let has_sep = path.contains(['/', '\\']);
         let key = match kind {
             AssetKind::File | AssetKind::Directory | AssetKind::Pattern => {
                 crate::manifest::normalize_declared_path(path)
             }
             _ => path.clone(),
         };
-        reads.entry(key).or_insert(kind);
+        reads.entry(key).or_insert((kind, has_sep));
     }
 
+    let table_producer_stamps = |table_name: &str| -> Option<String> {
+        let read_key = strip_main(table_name);
+        let mut stamps: Vec<String> = asset_graph
+            .steps
+            .iter()
+            .filter_map(|(producer, sa)| {
+                if producer == &step.name {
+                    return None;
+                }
+                let mut matched_exact = false;
+                let mut matched_pattern = false;
+                for p in &sa.produces {
+                    let prod_kind =
+                        sa.declared_kind.get(p).copied().unwrap_or_else(|| {
+                            crate::asset_kind::default_kind_for_declared_name(p)
+                        });
+                    let prod_key = if prod_kind == AssetKind::Table {
+                        strip_main(p)
+                    } else {
+                        p.clone()
+                    };
+                    if crate::asset::assets_match(&prod_key, prod_kind, &read_key, AssetKind::Table)
+                    {
+                        matched_exact = true;
+                    } else if prod_kind == AssetKind::Table
+                        && p.contains('*')
+                        && crate::asset_kind::component_patterns_meet(&prod_key, &read_key)
+                    {
+                        matched_pattern = true;
+                    }
+                }
+                if !matched_exact && !matched_pattern {
+                    return None;
+                }
+                // A per-item table producer in the SAME list writes its per-item
+                // state row immediately as each item runs (its plain summary row is
+                // written only after the whole list finishes), so read its per-item
+                // stamp. A per-item table producer in an EARLIER list has already
+                // written its plain summary row (and may use completely different
+                // item keys), so read its plain summary stamp.
+                let same_block = manifest.block_of(producer).map(|b| b.name.as_str())
+                    == manifest.block_of(&step.name).map(|b| b.name.as_str());
+                let lookup_key = if matched_pattern && !matched_exact && same_block {
+                    item_state_key(producer, item_key, scrubber)
+                } else {
+                    producer.clone()
+                };
+                let ts = state
+                    .get_step_state(&lookup_key)
+                    .ok()
+                    .flatten()
+                    .map(|s| s.last_run_at)
+                    .unwrap_or_else(|| "<none>".to_string());
+                Some(format!("{lookup_key}@{ts}"))
+            })
+            .collect();
+        if stamps.is_empty() {
+            return None;
+        }
+        stamps.sort();
+        Some(stamps.join(","))
+    };
+
     let mut out = Vec::with_capacity(reads.len());
-    for (asset, kind) in reads {
+    for (asset, (kind, has_sep)) in reads {
         let fp = match kind {
-            AssetKind::File => std::fs::read(dir.join(&asset))
-                .ok()
-                .map(|b| crate::state::content_hash(&b))
-                .unwrap_or_else(|| "<missing>".to_string()),
+            AssetKind::File => match std::fs::read(dir.join(&asset)) {
+                Ok(b) => crate::state::content_hash(&b),
+                Err(_) if !has_sep => {
+                    table_producer_stamps(&asset).unwrap_or_else(|| "<missing>".to_string())
+                }
+                Err(_) => "<missing>".to_string(),
+            },
             AssetKind::Directory => crate::state::hash_directory_contents(&dir.join(&asset))
                 .unwrap_or_else(|| "<missing>".to_string()),
             AssetKind::Pattern => {
@@ -2127,70 +2195,7 @@ fn collect_item_read_fingerprint(
                     .unwrap_or_else(|| "<unreadable>".to_string())
             }
             AssetKind::Table => {
-                let read_key = strip_main(&asset);
-                let mut stamps: Vec<String> = asset_graph
-                    .steps
-                    .iter()
-                    .filter_map(|(producer, sa)| {
-                        if producer == &step.name {
-                            return None;
-                        }
-                        let mut matched_exact = false;
-                        let mut matched_pattern = false;
-                        for p in &sa.produces {
-                            let prod_kind = sa.declared_kind.get(p).copied().unwrap_or_else(|| {
-                                crate::asset_kind::default_kind_for_declared_name(p)
-                            });
-                            let prod_key = if prod_kind == AssetKind::Table {
-                                strip_main(p)
-                            } else {
-                                p.clone()
-                            };
-                            if crate::asset::assets_match(
-                                &prod_key,
-                                prod_kind,
-                                &read_key,
-                                AssetKind::Table,
-                            ) {
-                                matched_exact = true;
-                            } else if prod_kind == AssetKind::Table
-                                && p.contains('*')
-                                && crate::asset_kind::component_patterns_meet(&prod_key, &read_key)
-                            {
-                                matched_pattern = true;
-                            }
-                        }
-                        if !matched_exact && !matched_pattern {
-                            return None;
-                        }
-                        // A per-item table producer in the SAME list writes its per-item
-                        // state row immediately as each item runs (its plain summary row is
-                        // written only after the whole list finishes), so read its per-item
-                        // stamp. A per-item table producer in an EARLIER list has already
-                        // written its plain summary row (and may use completely different
-                        // item keys), so read its plain summary stamp.
-                        let same_block = manifest.block_of(producer).map(|b| b.name.as_str())
-                            == manifest.block_of(&step.name).map(|b| b.name.as_str());
-                        let lookup_key = if matched_pattern && !matched_exact && same_block {
-                            item_state_key(producer, item_key, scrubber)
-                        } else {
-                            producer.clone()
-                        };
-                        let ts = state
-                            .get_step_state(&lookup_key)
-                            .ok()
-                            .flatten()
-                            .map(|s| s.last_run_at)
-                            .unwrap_or_else(|| "<none>".to_string());
-                        Some(format!("{lookup_key}@{ts}"))
-                    })
-                    .collect();
-                stamps.sort();
-                if stamps.is_empty() {
-                    "<external>".to_string()
-                } else {
-                    stamps.join(",")
-                }
+                table_producer_stamps(&asset).unwrap_or_else(|| "<external>".to_string())
             }
             AssetKind::Remote => "<remote>".to_string(),
         };

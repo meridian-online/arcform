@@ -1155,6 +1155,13 @@ impl AssetGraph {
             let lower = name.to_lowercase();
             lower.strip_prefix("main.").unwrap_or(&lower).to_string()
         };
+        let is_bare_file = |assets: &StepAssets, name: &str| {
+            assets.declared_kind.get(name) == Some(&AssetKind::File)
+                && assets
+                    .declared_case
+                    .get(name)
+                    .is_some_and(|raws| raws.iter().any(|r| !r.contains(['/', '\\'])))
+        };
         let made_by_name: BTreeSet<String> = self
             .steps
             .values()
@@ -1171,7 +1178,10 @@ impl AssetGraph {
                 assets
                     .produces
                     .iter()
-                    .filter(|name| assets.declared_kind.get(*name) == Some(&AssetKind::Table))
+                    .filter(|name| {
+                        assets.declared_kind.get(*name) == Some(&AssetKind::Table)
+                            || is_bare_file(assets, name)
+                    })
                     .map(|name| strip_main(name))
             })
             .collect();
@@ -1184,6 +1194,14 @@ impl AssetGraph {
                     .map(|block| (step.name.as_str(), block.name.as_str()))
             })
             .collect();
+        let dw_steps: BTreeSet<&str> = manifest
+            .leaves()
+            .into_iter()
+            .filter(|step| {
+                step.op.as_deref().and_then(|op| op.split('@').next()) == Some("database_write")
+            })
+            .map(|step| step.name.as_str())
+            .collect();
 
         let step_pos: BTreeMap<&str, usize> = self
             .step_order
@@ -1191,6 +1209,19 @@ impl AssetGraph {
             .enumerate()
             .map(|(idx, name)| (name.as_str(), idx))
             .collect();
+        let mut earliest_bare_table_pos: BTreeMap<String, usize> = BTreeMap::new();
+        for (idx, step_name) in self.step_order.iter().enumerate() {
+            if let Some(sa) = self.steps.get(step_name) {
+                for p in &sa.produces {
+                    if sa.declared_kind.get(p) == Some(&AssetKind::Table) {
+                        let key = strip_main(p);
+                        if !key.contains('.') {
+                            earliest_bare_table_pos.entry(key).or_insert(idx);
+                        }
+                    }
+                }
+            }
+        }
 
         struct LinkedRead {
             read: String,
@@ -1200,6 +1231,51 @@ impl AssetGraph {
         for (reader, assets) in self.steps.iter_mut() {
             let reader_block = reader_blocks.get(reader.as_str()).copied();
             let reader_pos = step_pos.get(reader.as_str()).copied();
+            let is_dw = dw_steps.contains(reader.as_str());
+            let match_table_patterns = |read_key: &str| -> Vec<(String, AssetKind)> {
+                let dw_has_earlier_bare = is_dw
+                    && read_key.split_once('.').is_some_and(|(_, bare)| {
+                        earliest_bare_table_pos
+                            .get(bare)
+                            .zip(reader_pos)
+                            .is_some_and(|(&bare_pos, rp)| bare_pos < rp)
+                    });
+                list_made_tables
+                    .iter()
+                    .filter(|(made, (writer, read_table, block_name))| {
+                        let made_key = strip_main(made);
+                        // Keep unqualified/main table patterns (no schema dot) from
+                        // matching non-main schema-qualified reads (e.g. `staging.foo`).
+                        let same_schema_scope = made_key.contains('.') || !read_key.contains('.');
+                        // Any table pattern whose table-name segment is solely `*`
+                        // (such as `*`, `**`, `staging.*`, or `*.*`) matches every
+                        // table in scope, so only link it to readers after the writer
+                        // rather than rejecting earlier reads of pre-existing tables.
+                        let unbounded_table = made_key
+                            .rsplit('.')
+                            .next()
+                            .is_some_and(|seg| seg.bytes().all(|b| b == b'*'));
+                        let writer_pos = step_pos.get(writer.as_str()).copied();
+                        let allowed_order = !unbounded_table
+                            || reader_pos.zip(writer_pos).is_some_and(|(r, w)| r > w);
+                        // Preserve `database_write` bare-SQL fallback when an earlier
+                        // step already produces the bare table name: skip later patterns
+                        // and earlier unbounded patterns so normalization resolves to
+                        // the earlier SQL producer instead.
+                        let defer_to_earlier_bare = dw_has_earlier_bare
+                            && (unbounded_table
+                                || writer_pos.zip(reader_pos).is_some_and(|(w, r)| w > r));
+                        writer != reader
+                            && reader != block_name
+                            && read_table.as_deref() != Some(read_key)
+                            && same_schema_scope
+                            && allowed_order
+                            && !defer_to_earlier_bare
+                            && crate::asset_kind::component_patterns_meet(&made_key, read_key)
+                    })
+                    .map(|(made, _)| (made.clone(), AssetKind::Table))
+                    .collect()
+            };
             let found: Vec<LinkedRead> = assets
                 .reads
                 .iter()
@@ -1210,37 +1286,7 @@ impl AssetGraph {
                         if made_tables_lower.contains(&read_key) {
                             return None;
                         }
-                        let matched: Vec<(String, AssetKind)> = list_made_tables
-                            .iter()
-                            .filter(|(made, (writer, read_table, block_name))| {
-                                let made_key = strip_main(made);
-                                // Keep unqualified/main table patterns (no schema dot) from
-                                // matching non-main schema-qualified reads (e.g. `staging.foo`).
-                                let same_schema_scope =
-                                    made_key.contains('.') || !read_key.contains('.');
-                                // Any table pattern whose table-name segment is solely `*`
-                                // (such as `*`, `**`, `staging.*`, or `*.*`) matches every
-                                // table in scope, so only link it to readers after the writer
-                                // rather than rejecting earlier reads of pre-existing tables.
-                                let unbounded_table = made_key
-                                    .rsplit('.')
-                                    .next()
-                                    .is_some_and(|seg| seg.bytes().all(|b| b == b'*'));
-                                let allowed_order = !unbounded_table
-                                    || reader_pos
-                                        .zip(step_pos.get(writer.as_str()).copied())
-                                        .is_some_and(|(r, w)| r > w);
-                                writer != reader
-                                    && reader != block_name
-                                    && read_table.as_deref() != Some(read_key.as_str())
-                                    && same_schema_scope
-                                    && allowed_order
-                                    && crate::asset_kind::component_patterns_meet(
-                                        &made_key, &read_key,
-                                    )
-                            })
-                            .map(|(made, _)| (made.clone(), AssetKind::Table))
-                            .collect();
+                        let matched = match_table_patterns(&read_key);
                         if matched.is_empty() {
                             return None;
                         }
@@ -1253,6 +1299,23 @@ impl AssetGraph {
                     let norm = crate::manifest::normalize_declared_path(read).to_lowercase();
                     if made_by_name.contains(read) || made_by_name.contains(&norm) {
                         return None;
+                    }
+                    // Bare separator-free `AssetKind::File` reads (e.g. `command:`
+                    // `depends_on: [clean_a]` or `uv@1` `reads: [clean_a]`) can name a
+                    // per-item table; link them to matching `list_made_tables` patterns
+                    // before falling through to file-pattern linking.
+                    if is_bare_file(assets, read) {
+                        let read_key = strip_main(read);
+                        if !made_tables_lower.contains(&read_key) {
+                            let matched = match_table_patterns(&read_key);
+                            if !matched.is_empty() {
+                                return Some(LinkedRead {
+                                    read: read.clone(),
+                                    replace: true,
+                                    patterns: matched,
+                                });
+                            }
+                        }
                     }
                     // A path that leaves the folder is never one of a list's files, and
                     // keeps its name so the checks on such paths still see it.
@@ -5023,6 +5086,179 @@ steps:
                 .contains(&"send".to_string()),
             "database_write reading staging.clean_a must not link to unqualified clean_*"
         );
+
+        // 9. `database_write` bare-SQL fallback: when an earlier SQL step creates
+        //    `staging.customers` (recorded bare as `customers`), an earlier unbounded
+        //    `staging.{{tbl}}` list must not sever `send`'s link to `make_sql`, and a
+        //    later `staging.cust{{suffix}}` list must not falsely trigger DependencyOrder.
+        let graph_dw_earlier_unbounded = build_graph(
+            r#"name: p
+connections:
+  app_db:
+    type: duckdb
+    path: data/app.duckdb
+    read_only: false
+steps:
+  - name: make_sql
+    sql: make_sql.sql
+  - name: run_other
+    for_each: { values: [other], key: tbl }
+    steps:
+      - name: make_other
+        op: convert_charset@1
+        with:
+          input: raw
+          output: "staging.{{tbl}}"
+          column: txt
+  - name: send
+    op: database_write@1
+    with:
+      table: staging.customers
+      connection: app_db
+      into: customers
+      mode: replace
+"#,
+            &[(
+                "make_sql.sql",
+                "CREATE OR REPLACE TABLE staging.customers AS SELECT 'a' AS name;",
+            )],
+        );
+        graph_dw_earlier_unbounded
+            .validate_order(&graph_dw_earlier_unbounded.step_order)
+            .unwrap();
+        assert!(
+            graph_dw_earlier_unbounded
+                .downstream_steps(&["make_sql".to_string()])
+                .contains(&"send".to_string()),
+            "earlier unbounded staging.* list must not sever send from make_sql"
+        );
+
+        let graph_dw_later_bounded = build_graph(
+            r#"name: p
+connections:
+  app_db:
+    type: duckdb
+    path: data/app.duckdb
+    read_only: false
+steps:
+  - name: make_sql
+    sql: make_sql.sql
+  - name: send
+    op: database_write@1
+    with:
+      table: staging.customers
+      connection: app_db
+      into: customers
+      mode: replace
+  - name: run_later
+    for_each: { values: [omers], key: suffix }
+    steps:
+      - name: make_later
+        op: convert_charset@1
+        with:
+          input: raw
+          output: "staging.cust{{suffix}}"
+          column: txt
+"#,
+            &[(
+                "make_sql.sql",
+                "CREATE OR REPLACE TABLE staging.customers AS SELECT 'a' AS name;",
+            )],
+        );
+        graph_dw_later_bounded
+            .validate_order(&graph_dw_later_bounded.step_order)
+            .expect("earlier SQL producer must satisfy send despite later staging.cust* list");
+        assert!(
+            graph_dw_later_bounded.steps["send"]
+                .reads
+                .contains("customers")
+        );
+
+        // 10. Bare `command:` `depends_on:`/`produces:` integrate with `list_made_tables`:
+        //     - `depends_on: [clean_a]` links before (refused) and after (downstream),
+        //       while path-shaped `depends_on: ["./clean_a"]` stays a file read;
+        //     - earlier `command:` `produces: [clean_a]` prevents a later `clean_{{part}}`
+        //       list from hijacking an intermediate SQL read of `clean_a`.
+        let graph_cmd_before = build_graph(
+            r#"name: p
+steps:
+  - name: early_cmd
+    command: "true"
+    depends_on: [clean_a]
+  - name: run_parts
+    for_each: { values: [a], key: part }
+    steps:
+      - name: clean
+        op: convert_charset@1
+        with:
+          input: raw
+          output: "clean_{{part}}"
+          column: txt
+"#,
+            &[],
+        );
+        assert!(matches!(
+            graph_cmd_before.validate_order(&graph_cmd_before.step_order),
+            Err(crate::error::Error::DependencyOrder { .. })
+        ));
+
+        let graph_cmd_after_and_path = build_graph(
+            r#"name: p
+steps:
+  - name: early_file_cmd
+    command: "true"
+    depends_on: ["./clean_a"]
+  - name: run_parts
+    for_each: { values: [a], key: part }
+    steps:
+      - name: clean
+        op: convert_charset@1
+        with:
+          input: raw
+          output: "clean_{{part}}"
+          column: txt
+  - name: late_cmd
+    command: "true"
+    depends_on: [clean_a]
+"#,
+            &[],
+        );
+        graph_cmd_after_and_path
+            .validate_order(&graph_cmd_after_and_path.step_order)
+            .expect("path-shaped ./clean_a must not link to table pattern clean_*");
+        assert!(
+            graph_cmd_after_and_path
+                .downstream_steps(&["clean".to_string()])
+                .contains(&"late_cmd".to_string()),
+            "bare command depends_on:[clean_a] must link downstream of clean_*"
+        );
+
+        let graph_cmd_produces = build_graph(
+            r#"name: p
+steps:
+  - name: seed_cmd
+    command: "true"
+    produces: [clean_a]
+  - name: read_clean_a
+    sql: read_clean_a.sql
+  - name: run_parts
+    for_each: { values: [b], key: part }
+    steps:
+      - name: clean
+        op: convert_charset@1
+        with:
+          input: raw
+          output: "clean_{{part}}"
+          column: txt
+"#,
+            &[(
+                "read_clean_a.sql",
+                "CREATE OR REPLACE TABLE out AS SELECT * FROM clean_a;",
+            )],
+        );
+        graph_cmd_produces
+            .validate_order(&graph_cmd_produces.step_order)
+            .expect("earlier command produces:[clean_a] must protect SQL read from later list");
     }
 
     #[test]
