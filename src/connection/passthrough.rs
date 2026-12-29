@@ -131,6 +131,11 @@ fn extract_passthrough_inner(
                     "holds a query whose ends arc could not place in the file",
                 ));
             };
+            if conn_type == ConnectionType::Mssql
+                && let Err(found) = check_mssql_tokens(sql, all_code)
+            {
+                return Err(refuse_here(&found));
+            }
             let (code, leading_semi_end, trailing_semi_start) = trim_semicolons(all_code);
             let (Some(first), Some(last)) = (code.first(), code.last()) else {
                 return Err(refuse_here("holds no statement"));
@@ -194,16 +199,27 @@ fn extract_passthrough_inner(
                     "is a CREATE TABLE ... AS whose table name arc cannot read",
                 ));
             };
-            let slice = placed.as_deref().and_then(|all_code| {
+            let Some(all_code) = placed.as_deref() else {
+                return Err(refuse(
+                    step_name,
+                    "is a CREATE TABLE ... AS whose query arc could not find in the file",
+                ));
+            };
+            if conn_type == ConnectionType::Mssql
+                && let Err(found) = check_mssql_tokens(sql, all_code)
+            {
+                return Err(refuse(step_name, &found));
+            }
+            let slice = {
                 let (code, _, trailing_semi_start) = trim_semicolons(all_code);
-                let end = code.last()?.end;
-                if trailing_semi_start.is_some_and(|semi| end > semi) {
-                    return None;
-                }
-                let start = query_start(code)?;
-                sql.get(start..end)
-                    .filter(|slice| cut_matches(slice, query))
-            });
+                let end = code.last().map(|t| t.end);
+                end.filter(|end| trailing_semi_start.is_none_or(|semi| *end <= semi))
+                    .and_then(|end| {
+                        let start = query_start(code)?;
+                        sql.get(start..end)
+                            .filter(|slice| cut_matches(slice, query))
+                    })
+            };
             let Some(slice) = slice else {
                 return Err(refuse(
                     step_name,
@@ -265,6 +281,11 @@ pub(crate) fn extract_single_select(
             let Some(all_code) = placed_tokens(sql, dialect.as_ref()) else {
                 return Err("query ends could not be placed in the SQL text".to_string());
             };
+            if conn_type == ConnectionType::Mssql
+                && let Err(found) = check_mssql_tokens(sql, &all_code)
+            {
+                return Err(format!("query {found}; only a read-only SELECT is allowed"));
+            }
             let (code, leading_semi_end, trailing_semi_start) = trim_semicolons(&all_code);
             let (Some(first), Some(last)) = (code.first(), code.last()) else {
                 return Err("query holds no SQL statement".to_string());
@@ -333,6 +354,41 @@ impl Visitor for FindWrite {
             with_article(&statement_kind(statement))
         ))
     }
+}
+
+/// Refuse tokens that `sqlparser` lexes as a single literal across delimiters T-SQL does
+/// not have (such as `x'...'` hex literals, `$tag$...$tag$` dollar-quoted strings, or
+/// escaped/raw/byte/triple-quoted string literals). On SQL Server those delimiters can
+/// close early and let a second T-SQL statement run in the batch.
+fn check_mssql_tokens(sql: &str, tokens: &[PlacedToken]) -> std::result::Result<(), String> {
+    for placed in tokens {
+        let forbidden = match &placed.token {
+            Token::HexStringLiteral(_) => {
+                let raw = sql.get(placed.start..placed.end).unwrap_or_default();
+                (!(raw.starts_with("0x") || raw.starts_with("0X")))
+                    .then_some("hex string literal (x'...')")
+            }
+            Token::DollarQuotedString(_) => Some("dollar-quoted string literal ($...$)"),
+            Token::EscapedStringLiteral(_) => Some("escaped string literal (E'...')"),
+            Token::UnicodeStringLiteral(_) => Some("unicode string literal (U&'...')"),
+            Token::SingleQuotedByteStringLiteral(_)
+            | Token::DoubleQuotedByteStringLiteral(_)
+            | Token::TripleSingleQuotedByteStringLiteral(_)
+            | Token::TripleDoubleQuotedByteStringLiteral(_) => Some("byte string literal"),
+            Token::SingleQuotedRawStringLiteral(_)
+            | Token::DoubleQuotedRawStringLiteral(_)
+            | Token::TripleSingleQuotedRawStringLiteral(_)
+            | Token::TripleDoubleQuotedRawStringLiteral(_) => Some("raw string literal"),
+            Token::TripleSingleQuotedString(_) | Token::TripleDoubleQuotedString(_) => {
+                Some("triple-quoted string literal")
+            }
+            _ => None,
+        };
+        if let Some(kind) = forbidden {
+            return Err(format!("uses a {kind}, which T-SQL does not support"));
+        }
+    }
+    Ok(())
 }
 
 /// Visits every query inside a SQL Server `SELECT` and refuses unquoted aliases whose
@@ -1617,6 +1673,34 @@ mod tests {
             )
             .expect("UNION ALL with normal and bracketed aliases must pass"),
             "SELECT 1 AS a UNION ALL SELECT 2 AS [SHUTDOWN]"
+        );
+
+        // Non-T-SQL literal tokens that sqlparser lexes differently from SQL Server must be refused.
+        for bad in [
+            r"SELECT x'\' FROM (SELECT 1 AS x) q; DELETE FROM dbo.orders; --'",
+            "SELECT $1a$; DELETE FROM dbo.orders; SELECT $1a$",
+            r"CREATE TABLE out AS SELECT x'\' FROM (SELECT 1 AS x) q; DELETE FROM dbo.orders; --'",
+        ] {
+            assert!(
+                extract_single_select(bad, ConnectionType::Mssql).is_err(),
+                "{bad} must be refused in extract_single_select"
+            );
+            assert!(
+                extract_passthrough_query(bad, "recent_orders", ConnectionType::Mssql).is_err(),
+                "{bad} must be refused in extract_passthrough_query"
+            );
+        }
+
+        // Valid T-SQL binary (`0x...`), money (`$1.50`), and backslash-bearing `N'...'` literals pass.
+        let valid_tsql = r"SELECT 0x0A, $1.50, N'C:\' AS p";
+        assert_eq!(
+            extract_single_select(valid_tsql, ConnectionType::Mssql)
+                .expect("valid T-SQL literals must pass extract_single_select"),
+            valid_tsql
+        );
+        assert_eq!(
+            extract(valid_tsql, ConnectionType::Mssql).remote_sql,
+            valid_tsql
         );
     }
 }

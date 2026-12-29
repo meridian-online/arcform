@@ -405,7 +405,7 @@ impl Attached {
     ) -> Result<bool, DatabaseError> {
         let rows = self.remote_rows(
             clock,
-            "SELECT CAST(HAS_PERMS_BY_NAME(DB_NAME(), 'DATABASE', 'VIEW DEFINITION') AS INT) AS ok",
+            "SELECT CAST(HAS_PERMS_BY_NAME(QUOTENAME(DB_NAME()), 'DATABASE', 'VIEW DEFINITION') AS INT) AS ok",
         )?;
         Ok(rows.first().is_some_and(|row| text(row, 0) == "1"))
     }
