@@ -3586,7 +3586,7 @@ mod tests {
                 $(
                     #[test]
                     #[ignore = "starts the DuckDB 2.0 build ARC_DUCKDB_RECORD_BIN names; \
-                                ci.yml's build job runs it on the v2.0.1 release CLI and passes \
+                                ci.yml's test-duckdb-lineage job runs it on the v2.0.1 release CLI and passes \
                                 --include-ignored"]
                     fn $check() {
                         super::$check(&mut super::live());
@@ -3702,7 +3702,7 @@ mod tests {
     /// `ARC_DUCKDB_RECORD_BIN` names reads it back: a quote, a `;`, a backslash, a comment, a `\r` before a `\n` and a
     /// line that would be a command to the DuckDB shell come back as the text sent.
     #[test]
-    #[ignore = "starts the DuckDB 2.0 build ARC_DUCKDB_RECORD_BIN names; ci.yml's build job \
+    #[ignore = "starts the DuckDB 2.0 build ARC_DUCKDB_RECORD_BIN names; ci.yml's test-duckdb-lineage job \
                 runs it on the v2.0.1 release CLI with --include-ignored"]
     fn duckdb_reads_the_step_back_as_the_text_sent() {
         let text = "it's; a \\ b\r\n-- not a comment\r\n.quit\n''";
@@ -3721,7 +3721,7 @@ mod tests {
     /// which then could not be read. This checks that the reader asks the DuckDB
     /// `ARC_DUCKDB_RECORD_BIN` names with logging off; the checks against a real DuckDB show what that buys.
     #[test]
-    #[ignore = "starts the DuckDB 2.0 build ARC_DUCKDB_RECORD_BIN names; ci.yml's build job \
+    #[ignore = "starts the DuckDB 2.0 build ARC_DUCKDB_RECORD_BIN names; ci.yml's test-duckdb-lineage job \
                 runs it on the v2.0.1 release CLI with --include-ignored"]
     fn duckdb_is_asked_with_logging_off() {
         let duckdb = live().0;
@@ -3740,7 +3740,7 @@ mod tests {
     /// text arc holds: the string after the `\r\n` inside the first statement's literal
     /// is still read as a file, and the second statement starts on line 3.
     #[test]
-    #[ignore = "starts the DuckDB 2.0 build ARC_DUCKDB_RECORD_BIN names; ci.yml's build job \
+    #[ignore = "starts the DuckDB 2.0 build ARC_DUCKDB_RECORD_BIN names; ci.yml's test-duckdb-lineage job \
                 runs it on the v2.0.1 release CLI with --include-ignored"]
     fn a_crlf_step_is_read_at_the_places_duckdb_gives() {
         let sql = "SELECT 'a\r\nb' AS s FROM 'data.csv';\r\nCREATE TABLE r AS SELECT * FROM t;\r\n";

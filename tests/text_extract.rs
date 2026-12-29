@@ -191,7 +191,7 @@ steps:
 
 #[test]
 #[ignore = "needs `uv` and resolves scikit-learn from the network: run under \
-            ci.yml's build job, which passes --include-ignored"]
+            ci.yml's test-uv-operators job, which passes --include-ignored"]
 fn find_topics_discovers_known_themes_through_arc_run() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();

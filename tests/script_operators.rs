@@ -198,7 +198,7 @@ fn runs_then_skips_then_refuses_an_edit(dir: &Path, file: &str, wrote: &str) {
 /// The Protocol's folder holds what Bun would pick up by itself: a `.env`, and a
 /// `bunfig.toml` that runs a file first.
 #[test]
-#[ignore = "needs `bun` and npm — run by ci.yml's build job, which installs it"]
+#[ignore = "needs `bun` and npm — run by ci.yml's test-uv-operators job, which installs it"]
 fn a_bun_step_runs_a_pinned_script_with_its_pinned_packages() {
     require("bun");
     let tmp = tempfile::tempdir().unwrap();
@@ -229,7 +229,7 @@ await Bun.write(dest, [text, isOdd(3), version.version, process.env.FROM_DOTENV,
 
 /// Bun fetches the newest version of an undeclared import unless told not to.
 #[test]
-#[ignore = "needs `bun` — run by ci.yml's build job, which installs it"]
+#[ignore = "needs `bun` — run by ci.yml's test-uv-operators job, which installs it"]
 fn a_bun_step_does_not_fetch_a_package_it_does_not_declare() {
     require("bun");
     let tmp = tempfile::tempdir().unwrap();
@@ -246,7 +246,7 @@ fn a_bun_step_does_not_fetch_a_package_it_does_not_declare() {
 /// R6 is small and pure R, and is pinned behind its newest release to show that the pin
 /// decides.
 #[test]
-#[ignore = "needs `uvr`, and downloads R — run by ci.yml's build job, which installs it"]
+#[ignore = "needs `uvr`, and downloads R — run by ci.yml's test-uv-operators job, which installs it"]
 fn a_uvr_step_runs_a_pinned_script_with_its_pinned_r_and_packages() {
     require("uvr");
     let tmp = tempfile::tempdir().unwrap();

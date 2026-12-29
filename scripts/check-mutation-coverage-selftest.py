@@ -3186,7 +3186,9 @@ mod tests {
 def _() -> None:
     lib = CRATE_LIB + (
         "\n#[cfg(test)]\nmod broken {\n    #[test]\n"
-        "    fn this_test_fails_on_purpose() {\n        assert_eq!(1, 2);\n    }\n}\n"
+        "    fn this_test_fails_on_purpose() {\n        assert_eq!(1, 2);\n    }\n"
+        "    #[test]\n"
+        "    fn second_test_also_fails() {\n        assert_eq!(3, 4);\n    }\n}\n"
     )
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -3194,8 +3196,10 @@ def _() -> None:
         code, out = run_gate(root, "--quiet")
         check("exit 3", code == 3, f"exit {code}\n{out[-2000:]}")
         check("says why", "not green before any mutation" in out, out[-1500:])
-        check("names the test", "failing: broken::this_test_fails_on_purpose" in out, out[-1500:])
-        check("repeats its panic", "assertion `left == right` failed" in out, out[-1500:])
+        check("names first test", "failing: broken::this_test_fails_on_purpose" in out, out[-1500:])
+        check("names second test", "failing: broken::second_test_also_fails" in out, out[-1500:])
+        check("repeats first panic", "left: 1" in out and "right: 2" in out, out[-1500:])
+        check("repeats second panic", "left: 3" in out and "right: 4" in out, out[-1500:])
 
 
 @case("END TO END: a baseline stopped at its limit says so, and does not blame a test")
@@ -3266,19 +3270,31 @@ def _() -> None:
         mc.run_suite = real
 
 
-@case("nextest output parsing reads counts, failing targets, and stdout/stderr")
+@case("nextest output parsing reads 0.9.152 headers, ignores embedded libtest counts, and attributes TIMEOUT kills")
 def _() -> None:
+    # Real cargo-nextest 0.9.152 layout: embedded libtest `failures:` and
+    # `test result: FAILED.` appear inside stdout and must not shadow or double-count
+    # nextest's own Summary and FAIL lines.
     out = (
         "        FAIL [   0.012s] (1/2) arcform::cli alpha::first\n"
-        "--- STDOUT:              arcform::cli alpha::first ---\n"
-        "stdout line\n"
-        "--- STDERR:              arcform::cli alpha::first ---\n"
-        "thread 'alpha::first' panicked at tests/cli.rs:10:5:\n"
-        f"{mc.PROBE_MESSAGE}\n"
-        "        FAIL [   0.008s] arcform beta::second\n"
-        "--- STDERR:              arcform beta::second ---\n"
-        "assertion failed\n"
+        "  stdout ───\n\n"
+        "    running 1 test\n"
+        "    test alpha::first ... FAILED\n\n"
+        "    failures:\n"
+        "        alpha::first\n\n"
+        "    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured\n\n"
+        "  stderr ───\n\n"
+        "    thread 'alpha::first' panicked at tests/cli.rs:10:5:\n"
+        f"    {mc.PROBE_MESSAGE}\n\n"
+        "        FAIL [   0.008s] (2/2) arcform beta::second\n"
+        "  stderr ───\n\n"
+        "    thread 'beta::second' panicked at src/lib.rs:9:1:\n"
+        "    assertion `left == right` failed\n\n"
+        "────────────\n"
         "     Summary [   0.045s] 10 tests run: 8 passed, 2 failed, 3 skipped\n"
+        "        FAIL [   0.012s] (1/2) arcform::cli alpha::first\n"
+        "        FAIL [   0.008s] (2/2) arcform beta::second\n"
+        "error: test run failed\n"
     )
     run = mc.run_suite(
         Path.cwd(),
@@ -3287,14 +3303,46 @@ def _() -> None:
     )
     check("exit code", run.exit_code == 100, run.exit_code)
     check("passed", run.passed == 8, run.passed)
-    check("failed", run.failed == 2, run.failed)
+    check("failed not double-counted", run.failed == 2, run.failed)
     check("skipped mapped to ignored", run.ignored == 3, run.ignored)
-    check("failing names", run.failing_tests == ["alpha::first", "beta::second"], run.failing_tests)
+    check("both failing names collected", run.failing_tests == ["alpha::first", "beta::second"], run.failing_tests)
     check("failing target", run.failing_target == ("test-name", "cli"), run.failing_target)
     check("probe detected", run.probe_fired, run.probe_fired)
-    check("stdout+stderr joined", "stdout line" in run.failure_output.get("alpha::first", ""), run.failure_output)
-    check("panic in stderr", mc.PROBE_MESSAGE in run.failure_output.get("alpha::first", ""), run.failure_output)
-    check("second test captured", "assertion failed" in run.failure_output.get("beta::second", ""), run.failure_output)
+    check("first panic captured", mc.PROBE_MESSAGE in run.failure_output.get("alpha::first", ""), run.failure_output)
+    check("second panic captured", "assertion `left == right` failed" in run.failure_output.get("beta::second", ""), run.failure_output)
+    check("ordinary fail is killed by test", not run.timed_out and mc.kill_cause(run) == "test", (run.timed_out, mc.kill_cause(run)))
+
+    # A nextest slow-timeout kill (TIMEOUT with no ordinary FAIL) must report as timeout.
+    timeout_out = (
+        "     TIMEOUT [ 600.001s] (1/1) arcform hung::infinite_loop\n"
+        "────────────\n"
+        "     Summary [ 600.002s] 1 test run: 0 passed, 1 timed out, 0 skipped\n"
+        "     TIMEOUT [ 600.001s] (1/1) arcform hung::infinite_loop\n"
+        "error: test run failed\n"
+    )
+    trun = mc.run_suite(
+        Path.cwd(),
+        [sys.executable, "-c", f"import sys; sys.stdout.write({timeout_out!r}); sys.exit(100)"],
+        30,
+    )
+    check("timeout-only nextest run sets timed_out", trun.timed_out, trun)
+    check("timeout-only kill_cause is timeout", mc.kill_cause(trun) == "timeout", mc.kill_cause(trun))
+    check("timeout-only classify says timed out", mc.classify(trun) == ("KILLED", "the suite timed out"), mc.classify(trun))
+
+    # A mixed run with an ordinary FAIL plus a TIMEOUT still counts as killed by a test.
+    mixed_out = (
+        "        FAIL [   0.010s] (1/2) arcform alpha::broken\n"
+        "     TIMEOUT [ 600.001s] (2/2) arcform hung::infinite_loop\n"
+        "────────────\n"
+        "     Summary [ 600.002s] 2 tests run: 0 passed, 1 failed, 1 timed out, 0 skipped\n"
+        "error: test run failed\n"
+    )
+    mrun = mc.run_suite(
+        Path.cwd(),
+        [sys.executable, "-c", f"import sys; sys.stdout.write({mixed_out!r}); sys.exit(100)"],
+        30,
+    )
+    check("mixed fail+timeout stays killed by test", not mrun.timed_out and mc.kill_cause(mrun) == "test", (mrun.timed_out, mc.kill_cause(mrun)))
 
 
 @case("sharding splits candidates round-robin with no gaps or duplicates")

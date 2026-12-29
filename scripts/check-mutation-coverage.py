@@ -1958,20 +1958,31 @@ FAILURE_LIST = re.compile(r"^failures:\n((?:    \S+\n)+)", re.M)
 # list of names libtest prints after every captured output.
 FAILURE_SECTION_END = re.compile(r"^(?:---- \S+ stdout ----|failures:)$", re.M)
 # Nextest output patterns (cargo-nextest 0.9.x, invoked with --color never and
-# --no-output-indent --failure-output immediate --status-level fail).
+# --failure-output immediate --status-level fail).
 NEXTEST_SUMMARY = re.compile(
     r"^\s*Summary\s+\[[^\]]+\]\s+(\d+)\s+tests?\s+run:\s+(.+)$", re.M
 )
-NEXTEST_FAIL = re.compile(
-    r"^\s*(?:FAIL|TIMEOUT|LEAK)\s+\[[^\]]+\]\s+(?:\(\d+/\d+\)\s+)?(\S+)\s+(\S+)\s*$",
-    re.M,
+NEXTEST_NON_FAIL_STATUS = {
+    "PASS",
+    "SKIP",
+    "SLOW",
+    "START",
+    "RETRY",
+    "LEAK-PASS",
+    "FLAKY",
+    "Summary",
+    "Cancelling",
+    "Starting",
+    "Running",
+    "Compiling",
+    "Finished",
+}
+NEXTEST_STATUS_LINE = re.compile(
+    r"^\s*([A-Z][A-Z0-9_-]*|Summary)\s+\[\s*\d+(?:\.\d+)?s\]\s*(.*)$"
 )
-NEXTEST_OUTPUT_HEADER = re.compile(
-    r"^--- (?:STDOUT|STDERR):\s+\S+\s+(\S+)\s+---$", re.M
-)
-NEXTEST_OUTPUT_END = re.compile(
-    r"^(?:--- (?:STDOUT|STDERR):|\s*(?:PASS|FAIL|SKIP|TIMEOUT|LEAK|SLOW|RETRY|Cancelling|Summary)\s+\[|\s*error:)",
-    re.M,
+NEXTEST_TEST_REST = re.compile(r"^(?:\(\d+/\d+\)\s+)?(\S+)\s+(\S+)\s*$")
+NEXTEST_STREAM_HEADER = re.compile(
+    r"^(?:\s*(?:stdout|stderr)\s+─+\s*|--- (?:STDOUT|STDERR):\s+\S+\s+\S+\s+---)$"
 )
 NEXTEST_FLAGS = [
     "--color",
@@ -1985,7 +1996,6 @@ NEXTEST_FLAGS = [
     "none",
     "--failure-output",
     "immediate",
-    "--no-output-indent",
 ]
 # The most lines of one failing test's output the baseline report repeats.
 FAILURE_OUTPUT_LINES = 60
@@ -2011,44 +2021,6 @@ GENERIC_PATH_TOKENS = {
 }
 
 
-def failure_output(out: str) -> dict[str, str]:
-    """Each failing test's captured output (its panic message and anything it
-    printed), by name, from libtest (`---- <name> stdout ----`) or cargo-nextest
-    (`--- STDOUT/STDERR: <binary> <name> ---`)."""
-    sections: dict[str, str] = {}
-    for header in FAILED_TEST.finditer(out):
-        rest = out[header.end():]
-        end = FAILURE_SECTION_END.search(rest)
-        sections[header.group(1)] = (rest[: end.start()] if end else rest).strip("\n")
-    if sections:
-        return sections
-    for header in NEXTEST_OUTPUT_HEADER.finditer(out):
-        name = header.group(1)
-        rest = out[header.end():]
-        end = NEXTEST_OUTPUT_END.search(rest)
-        body = (rest[: end.start()] if end else rest).strip("\n")
-        if not body:
-            continue
-        sections[name] = f"{sections[name]}\n{body}" if name in sections else body
-    return sections
-
-
-def _parse_nextest_counts(out: str) -> tuple[int, int, int]:
-    """Parse `(passed, failed, ignored)` totals from cargo-nextest Summary lines."""
-    passed = failed = ignored = 0
-    for m in NEXTEST_SUMMARY.finditer(out):
-        tail = m.group(2)
-        if pm := re.search(r"(\d+)\s+passed\b", tail):
-            passed += int(pm.group(1))
-        if fm := re.search(r"(\d+)\s+failed\b", tail):
-            failed += int(fm.group(1))
-        if tm := re.search(r"(\d+)\s+timed out\b", tail):
-            failed += int(tm.group(1))
-        if sm := re.search(r"(\d+)\s+skipped\b", tail):
-            ignored += int(sm.group(1))
-    return passed, failed, ignored
-
-
 def _parse_nextest_target(binary_id: str) -> tuple[str, str]:
     """Classify a cargo-nextest binary id (`pkg`, `pkg::bin/name`, `pkg::test`)."""
     if "::" not in binary_id:
@@ -2059,6 +2031,112 @@ def _parse_nextest_target(binary_id: str) -> tuple[str, str]:
     return ("test-name", suffix)
 
 
+def _parse_nextest_output(
+    out: str,
+) -> tuple[bool, int, int, int, int, list[str], tuple[str, str] | None, dict[str, str], bool]:
+    """Parse cargo-nextest 0.9.x output apart from any embedded libtest text.
+
+    Returns `(is_nextest, passed, failed, timed_out_count, ignored, failing_tests,
+    failing_target, sections, all_timed_out)`.
+    """
+    clean = ANSI_ESCAPE.sub("", out)
+    passed = failed = timed_out_count = ignored = 0
+    seen_summary = False
+    fail_events: list[tuple[str, str, str]] = []
+    captured: dict[str, list[str]] = {}
+    current_test: str | None = None
+    in_stream = False
+
+    for line in clean.splitlines():
+        if sm := NEXTEST_SUMMARY.match(line):
+            seen_summary = True
+            current_test = None
+            in_stream = False
+            tail = sm.group(2)
+            if pm := re.search(r"(\d+)\s+passed\b", tail):
+                passed += int(pm.group(1))
+            if fm := re.search(r"(\d+)\s+failed\b", tail):
+                failed += int(fm.group(1))
+            if tm := re.search(r"(\d+)\s+timed out\b", tail):
+                timed_out_count += int(tm.group(1))
+            if sk := re.search(r"(\d+)\s+skipped\b", tail):
+                ignored += int(sk.group(1))
+            continue
+
+        stripped = line.strip()
+        if (
+            (stripped and set(stripped) <= {"─", "-"} and len(stripped) >= 6)
+            or line.startswith(("error:", "Cancelling"))
+        ):
+            current_test = None
+            in_stream = False
+            continue
+
+        if m := NEXTEST_STATUS_LINE.match(line):
+            status, rest = m.group(1), m.group(2)
+            current_test = None
+            in_stream = False
+            if status not in NEXTEST_NON_FAIL_STATUS:
+                if tm := NEXTEST_TEST_REST.match(rest):
+                    binary_id, test_name = tm.group(1), tm.group(2)
+                    fail_events.append((status, binary_id, test_name))
+                    current_test = test_name
+            continue
+
+        if current_test is not None:
+            if NEXTEST_STREAM_HEADER.match(line):
+                in_stream = True
+                continue
+            if in_stream:
+                text = line[4:] if line.startswith("    ") else line
+                captured.setdefault(current_test, []).append(text)
+
+    is_nextest = seen_summary or bool(fail_events)
+    if not is_nextest:
+        return False, 0, 0, 0, 0, [], None, {}, False
+
+    names: list[str] = []
+    for _, _, name in fail_events:
+        if name not in names:
+            names.append(name)
+    failing_target = _parse_nextest_target(fail_events[0][1]) if fail_events else None
+    sections: dict[str, str] = {}
+    for name, buf in captured.items():
+        body = "\n".join(buf).strip("\n")
+        if body:
+            sections[name] = body
+    all_timed_out = (
+        (timed_out_count > 0 and failed == 0)
+        or (bool(fail_events) and all(s == "TIMEOUT" for s, _, _ in fail_events))
+    )
+    return (
+        True,
+        passed,
+        failed + timed_out_count,
+        timed_out_count,
+        ignored,
+        names,
+        failing_target,
+        sections,
+        all_timed_out,
+    )
+
+
+def failure_output(out: str) -> dict[str, str]:
+    """Each failing test's captured output (its panic message and anything it
+    printed), by name, from cargo-nextest (`stdout ───` / `stderr ───`) or
+    libtest (`---- <name> stdout ----`)."""
+    is_nextest, _, _, _, _, _, _, nextest_sections, _ = _parse_nextest_output(out)
+    if is_nextest:
+        return nextest_sections
+    sections: dict[str, str] = {}
+    for header in FAILED_TEST.finditer(out):
+        rest = out[header.end():]
+        end = FAILURE_SECTION_END.search(rest)
+        sections[header.group(1)] = (rest[: end.start()] if end else rest).strip("\n")
+    return sections
+
+
 def parse_target_summary(out: str) -> tuple[tuple[str, str] | None, int, int]:
     """Parse Cargo's test target banners (or cargo-nextest FAIL lines) from `out`.
 
@@ -2066,6 +2144,9 @@ def parse_target_summary(out: str) -> tuple[tuple[str, str] | None, int, int]:
     is `(kind, src_path_or_name)` for the first target that failed, where `kind`
     is `"lib"`, `"bin"`, `"test"`, `"test-name"` or `"doc"`.
     """
+    is_nextest, _, _, _, _, _, nextest_target, _, _ = _parse_nextest_output(out)
+    if is_nextest:
+        return nextest_target, 0, 0
     current: tuple[str, str] | None = None
     failed_in: tuple[str, str] | None = None
     doctests = 0
@@ -2094,9 +2175,6 @@ def parse_target_summary(out: str) -> tuple[tuple[str, str] | None, int, int]:
             continue
         if line.startswith("test result: FAILED.") and failed_in is None:
             failed_in = current
-    if failed_in is None:
-        if nm := NEXTEST_FAIL.search(ANSI_ESCAPE.sub("", out)):
-            failed_in = _parse_nextest_target(nm.group(1))
     return failed_in, doctests, bin_tests
 
 
@@ -2308,35 +2386,46 @@ def run_suite(root: Path, command: list[str], timeout: int | float) -> SuiteRun:
     finally:
         remove_scratch_home(home)
     seconds = time.monotonic() - started
-    passed = sum(int(m.group(1)) for m in TEST_RESULT.finditer(out))
-    failed = sum(int(m.group(2)) for m in TEST_RESULT.finditer(out))
-    ignored = sum(int(m.group(3) or 0) for m in TEST_RESULT.finditer(out))
-    np, nf, ni = _parse_nextest_counts(out)
-    passed += np
-    failed += nf
-    ignored += ni
-    names = FAILED_TEST.findall(out)
-    if not names:
-        m = FAILURE_LIST.search(out)
-        if m:
-            names = [n.strip() for n in m.group(1).splitlines()]
-    if not names:
-        seen_names: list[str] = []
-        for nm in NEXTEST_FAIL.finditer(out):
-            if nm.group(2) not in seen_names:
-                seen_names.append(nm.group(2))
-        names = seen_names
-    failed_target, doctests, bin_tests = parse_target_summary(out)
+    compile_error = "could not compile" in out
+    (
+        is_nextest,
+        n_passed,
+        n_failed,
+        _n_timed_out,
+        n_ignored,
+        n_names,
+        n_target,
+        n_sections,
+        all_timed_out,
+    ) = _parse_nextest_output(out)
+    if is_nextest:
+        passed, failed, ignored = n_passed, n_failed, n_ignored
+        names = n_names
+        failed_target, doctests, bin_tests = n_target, 0, 0
+        sections = n_sections
+        if not compile_error and code != 0 and all_timed_out:
+            timed_out = True
+    else:
+        passed = sum(int(m.group(1)) for m in TEST_RESULT.finditer(out))
+        failed = sum(int(m.group(2)) for m in TEST_RESULT.finditer(out))
+        ignored = sum(int(m.group(3) or 0) for m in TEST_RESULT.finditer(out))
+        names = FAILED_TEST.findall(out)
+        if not names:
+            m = FAILURE_LIST.search(out)
+            if m:
+                names = [n.strip() for n in m.group(1).splitlines()]
+        failed_target, doctests, bin_tests = parse_target_summary(out)
+        sections = failure_output(out)
     return SuiteRun(
         exit_code=code,
         passed=passed,
         failed=failed,
         failing_tests=names,
-        compile_error="could not compile" in out,
+        compile_error=compile_error,
         timed_out=timed_out,
         seconds=seconds,
         probe_fired=PROBE_MESSAGE in out,
-        failure_output=failure_output(out),
+        failure_output=sections,
         ignored=ignored,
         failing_target=failed_target,
         doctests=doctests,

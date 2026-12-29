@@ -419,7 +419,7 @@ json.dump({"chars": len(open(src).read()), "marker": "second version"}, open(des
 /// import it is checked here rather than assumed, and the test says so if it is
 /// wrong.
 #[test]
-#[ignore = "needs `uv` — run under ci.yml's build job, which installs it and passes \
+#[ignore = "needs `uv` — run under ci.yml's test-uv-operators job, which installs it and passes \
             --include-ignored"]
 fn a_uv_step_imports_a_package_the_host_python_does_not_have() {
     require_uv();

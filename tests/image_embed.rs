@@ -3,7 +3,7 @@
 //! The routine tests use a model of a few hundred bytes, written here as ONNX and
 //! served as the pack: it averages each colour channel, so the vector of a plain
 //! colour is worked out by hand. The test of the real model downloads 350 MB, so it is
-//! `#[ignore]`d and has a step of its own in ci.yml's build job.
+//! `#[ignore]`d and has a step of its own in ci.yml's test-uv-operators job.
 #![cfg(feature = "image-embed")]
 
 use std::io::{Read, Write};
@@ -270,7 +270,7 @@ fn an_image_that_cannot_be_read_stops_the_step_or_is_skipped_and_counted() {
 /// blue-and-white checks, each pair drawn at its own size. The model is downloaded
 /// once, and the run after it is offline.
 #[test]
-#[ignore = "downloads the 350 MB model; ci.yml's build job runs it"]
+#[ignore = "downloads the 350 MB model; ci.yml's test-uv-operators job runs it"]
 fn the_shipped_model_places_like_pictures_together_offline() {
     const REV: &str = "2024-10";
     const PACK: &str = "bd47c04fd099228725cc6de90e40f0a1a9e574cd1917f98eb6181eb19fa1ae02";
