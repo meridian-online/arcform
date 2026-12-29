@@ -1594,13 +1594,13 @@ pub(super) fn is_produced_before_step(
     }
 }
 
-/// Pre-write snapshot of `input_hash` when an earlier step tracks a mutated database file
-/// in `input_hash` (rather than `artifact_hash`).
+/// Pre-write snapshot of `input_hash` when an earlier step tracks one or more mutated
+/// database files by content digest (`read\x1f<file>`) in `UpstreamInputs::before`.
 pub(super) struct InputHashRebaseline {
-    /// Files mutated by the writer that this earlier step tracks in `input_hash`.
-    pub(super) mutated_files: std::collections::BTreeSet<String>,
+    /// `read\x1f<file>` keys in `recorded_before` for files mutated by the writer.
+    pub(super) tracked_keys: std::collections::BTreeSet<String>,
     /// The step's recorded `UpstreamInputs::before` map before the writer ran.
-    pub(super) pre_before: std::collections::BTreeMap<String, String>,
+    pub(super) recorded_before: std::collections::BTreeMap<String, String>,
     /// The step's recorded `UpstreamInputs::all` hash before the writer ran.
     pub(super) recorded_all: String,
     /// Whether `now.all == recorded.all` held right before the writer ran.
@@ -1670,35 +1670,43 @@ pub(super) fn earlier_steps_to_rebaseline<'a>(
             continue;
         }
 
-        // Only inspect and update `input_hash` when at least one mutated file is tracked
-        // there (an earlier reader sitting after an earlier writer of that file). Decide
-        // eligibility on `before` so an unrelated later step that mutated another local
-        // table never blocks re-baselining and never gets silently absorbed into `all`.
-        let input_tracked_files: std::collections::BTreeSet<String> = required_base_tables
-            .keys()
-            .filter(|file| is_produced_before_step(asset_graph, all_produced, &earlier.name, file))
-            .cloned()
-            .collect();
-        let input_hash = if input_tracked_files.is_empty() {
-            None
-        } else {
-            let Some(recorded) = UpstreamInputs::recorded(&prior.input_hash) else {
-                continue;
-            };
-            let Some(pre_inputs) =
-                upstream_inputs(earlier, leaves, dir, state, asset_graph, all_produced)?
-            else {
-                continue;
-            };
-            if pre_inputs.before != recorded.before {
-                continue;
+        // Inspect and update `input_hash` only when a mutated file read by `earlier` has
+        // an actual `read\x1f<file>` content-digest entry in `recorded.before`. Write-only
+        // mutators and steps without such an entry advance `artifact_hash` alone and leave
+        // `input_hash` untouched.
+        let input_hash = if let Some(recorded) = UpstreamInputs::recorded(&prior.input_hash) {
+            let tracked_keys: std::collections::BTreeSet<String> = required_base_tables
+                .iter()
+                .filter(|(file, tables)| {
+                    !tables.is_empty()
+                        && is_produced_before_step(asset_graph, all_produced, &earlier.name, file)
+                })
+                .map(|(file, _)| format!("read\u{1f}{file}"))
+                .filter(|key| recorded.before.contains_key(key))
+                .collect();
+            if tracked_keys.is_empty() {
+                None
+            } else {
+                let Some(pre_inputs) =
+                    upstream_inputs(earlier, leaves, dir, state, asset_graph, all_produced)?
+                else {
+                    continue;
+                };
+                if !tracked_keys
+                    .iter()
+                    .all(|key| pre_inputs.before.get(key) == recorded.before.get(key))
+                {
+                    continue;
+                }
+                Some(InputHashRebaseline {
+                    tracked_keys,
+                    recorded_before: recorded.before,
+                    all_matched_before_write: pre_inputs.all == recorded.all,
+                    recorded_all: recorded.all,
+                })
             }
-            Some(InputHashRebaseline {
-                mutated_files: input_tracked_files,
-                pre_before: recorded.before,
-                all_matched_before_write: pre_inputs.all == recorded.all,
-                recorded_all: recorded.all,
-            })
+        } else {
+            None
         };
 
         // Verify every relation `earlier` reads in each mutated database file is a base
@@ -1733,10 +1741,10 @@ pub(super) fn earlier_steps_to_rebaseline<'a>(
 }
 
 /// Build the updated `input_hash` row for `cand` after `writer` succeeds, refreshing only
-/// the mutated-file `read\x1f<file>` entries in `before` and preserving `recorded_all`
-/// whenever `all` already differed before the write or `writer` also wrote another asset
-/// `cand.step` reads (such as a local table). Returns `None` if any non-mutated entry in
-/// `before` also changed.
+/// the tracked `read\x1f<file>` entries in `recorded_before` (leaving any unrelated entries
+/// as recorded) and preserving `recorded_all` whenever `all` already differed before the
+/// write, any unrelated entry in `before` differed, or `writer` also wrote another asset
+/// `cand_step` reads.
 pub(super) fn rebaselined_input_hash(
     writer: &crate::manifest::Step,
     cand_step: &crate::manifest::Step,
@@ -1744,19 +1752,10 @@ pub(super) fn rebaselined_input_hash(
     post_inputs: UpstreamInputs,
     record_graph: &AssetGraph,
 ) -> Option<String> {
-    if post_inputs.before.len() != snap.pre_before.len() {
-        return None;
-    }
-    let allowed_keys: std::collections::BTreeSet<String> = snap
-        .mutated_files
-        .iter()
-        .map(|file| format!("read\u{1f}{file}"))
-        .collect();
-    for (key, pre_val) in &snap.pre_before {
+    let mut updated_before = snap.recorded_before.clone();
+    for key in &snap.tracked_keys {
         let post_val = post_inputs.before.get(key)?;
-        if post_val != pre_val && !allowed_keys.contains(key) {
-            return None;
-        }
+        updated_before.insert(key.clone(), post_val.clone());
     }
     let writer_touched_other_read = record_graph
         .steps
@@ -1767,14 +1766,17 @@ pub(super) fn rebaselined_input_hash(
                 .iter()
                 .any(|p| ea.reads.contains(p) && !wa.mutates_existing_file(p))
         });
-    let all = if snap.all_matched_before_write && !writer_touched_other_read {
+    let all = if snap.all_matched_before_write
+        && !writer_touched_other_read
+        && post_inputs.before == updated_before
+    {
         post_inputs.all
     } else {
         snap.recorded_all.clone()
     };
     Some(
         UpstreamInputs {
-            before: post_inputs.before,
+            before: updated_before,
             all,
             runs: std::collections::BTreeMap::new(),
         }
@@ -3382,8 +3384,8 @@ mod tests {
         graph.steps.insert("send2".to_string(), wa);
 
         let snap = InputHashRebaseline {
-            mutated_files: BTreeSet::from(["data/app.duckdb".to_string()]),
-            pre_before: BTreeMap::from([
+            tracked_keys: BTreeSet::from(["read\u{1f}data/app.duckdb".to_string()]),
+            recorded_before: BTreeMap::from([
                 ("read\u{1f}data/app.duckdb".to_string(), "h1".to_string()),
                 ("ran\u{1f}make_t".to_string(), "t1".to_string()),
             ]),
@@ -3409,8 +3411,8 @@ mod tests {
         // `upstream_unchanged` still detects the earlier later-step write.
         let snap_mismatch = InputHashRebaseline {
             all_matched_before_write: false,
-            mutated_files: snap.mutated_files.clone(),
-            pre_before: snap.pre_before.clone(),
+            tracked_keys: snap.tracked_keys.clone(),
+            recorded_before: snap.recorded_before.clone(),
             recorded_all: snap.recorded_all.clone(),
         };
         let post2 = UpstreamInputs {
@@ -3425,6 +3427,24 @@ mod tests {
         let parsed2 = UpstreamInputs::recorded(&row2).unwrap();
         assert_eq!(parsed2.before["read\u{1f}data/app.duckdb"], "h2");
         assert_eq!(parsed2.all, "all_recorded");
+
+        // When an unrelated entry in `before` changed (or a removed step dropped out of
+        // `post.before`), refresh only the mutated-file key in `recorded_before` without
+        // absorbing the unrelated change, and preserve `recorded_all`.
+        let post_unrelated = UpstreamInputs {
+            before: BTreeMap::from([
+                ("read\u{1f}data/app.duckdb".to_string(), "h2".to_string()),
+                ("ran\u{1f}make_t".to_string(), "t2".to_string()),
+            ]),
+            all: "all_post".to_string(),
+            runs: BTreeMap::new(),
+        };
+        let row_unrelated =
+            rebaselined_input_hash(writer, reader, &snap, post_unrelated, &graph).unwrap();
+        let parsed_unrelated = UpstreamInputs::recorded(&row_unrelated).unwrap();
+        assert_eq!(parsed_unrelated.before["read\u{1f}data/app.duckdb"], "h2");
+        assert_eq!(parsed_unrelated.before["ran\u{1f}make_t"], "t1");
+        assert_eq!(parsed_unrelated.all, "all_recorded");
 
         // When `writer` also writes another table `reader` reads (`t`), keep `recorded_all`.
         graph
@@ -3452,15 +3472,12 @@ mod tests {
         assert_eq!(parsed3.before["read\u{1f}data/app.duckdb"], "h2");
         assert_eq!(parsed3.all, "all_recorded");
 
-        // When an unrelated entry in `before` changed, fail closed (`None`).
-        let post_unexpected = UpstreamInputs {
-            before: BTreeMap::from([
-                ("read\u{1f}data/app.duckdb".to_string(), "h2".to_string()),
-                ("ran\u{1f}make_t".to_string(), "t2".to_string()),
-            ]),
+        // When the tracked file key is absent from `post_inputs.before`, fail closed.
+        let post_missing = UpstreamInputs {
+            before: BTreeMap::from([("ran\u{1f}make_t".to_string(), "t1".to_string())]),
             all: "all_post".to_string(),
             runs: BTreeMap::new(),
         };
-        assert!(rebaselined_input_hash(writer, reader, &snap, post_unexpected, &graph).is_none());
+        assert!(rebaselined_input_hash(writer, reader, &snap, post_missing, &graph).is_none());
     }
 }

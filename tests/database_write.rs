@@ -1192,6 +1192,136 @@ fn later_local_table_update_does_not_block_rebaseline_or_repeat_insert() {
     );
 }
 
+/// Deleting an earlier upstream mutator (`fix`) and editing a later writer (`send2`) in a
+/// multi-writer Protocol (`summary` -> `fix` -> `send0` -> `send` -> `send2`) must not
+/// block `send`'s `artifact_hash` from advancing past `send2` when `send` does not track
+/// the file in `input_hash`, so a following unchanged run skips `send` and keeps the
+/// `history` row count intact.
+#[test]
+fn deleted_upstream_mutator_does_not_block_rebaseline_or_repeat_insert() {
+    let manifest_with_fix = "\
+name: shop
+engine: duckdb
+db: build/shop.duckdb
+
+connections:
+  app_db:
+    type: duckdb
+    path: data/app.duckdb
+    read_only: false
+
+steps:
+  - name: summary
+    sql: models/summary.sql
+  - name: fix
+    sql: models/fix.sql
+  - name: send0
+    sql: models/send0.sql
+  - name: send
+    sql: models/send.sql
+  - name: send2
+    sql: models/send2.sql
+";
+    let shop = Shop::with_manifest(Kind::Duckdb, manifest_with_fix);
+    shop.app(
+        "CREATE TABLE app_db.main.log0 (region VARCHAR, amount INTEGER); \
+         CREATE TABLE app_db.main.history (region VARCHAR, amount INTEGER); \
+         CREATE TABLE app_db.main.audit (region VARCHAR, amount INTEGER);",
+    );
+    shop.rows(TWO);
+    std::fs::write(
+        shop.dir.join("models/fix.sql"),
+        "UPDATE region_summary SET amount = amount + 1;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        shop.dir.join("models/send0.sql"),
+        "INSERT INTO app_db.main.log0 SELECT region, amount FROM region_summary;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        shop.dir.join("models/send.sql"),
+        "INSERT INTO app_db.main.history SELECT region, amount FROM region_summary;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        shop.dir.join("models/send2.sql"),
+        "INSERT INTO app_db.main.audit SELECT region, amount FROM region_summary;\n",
+    )
+    .unwrap();
+
+    let step_state = |log: &Value, name: &str| {
+        log["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == name)
+            .unwrap_or_else(|| panic!("no step {name} in {log}"))["status"]["state"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+
+    let (log1, _) = shop.run_log();
+    for s in ["summary", "fix", "send0", "send", "send2"] {
+        assert_eq!(step_state(&log1, s), "success", "{s}: {log1}");
+    }
+    assert_eq!(
+        shop.read("SELECT count(*)::INTEGER AS n FROM app_db.main.history"),
+        ["{'n': 2}"]
+    );
+
+    // Delete `fix` from the manifest and edit `send2`'s SQL.
+    let manifest_without_fix = "\
+name: shop
+engine: duckdb
+db: build/shop.duckdb
+
+connections:
+  app_db:
+    type: duckdb
+    path: data/app.duckdb
+    read_only: false
+
+steps:
+  - name: summary
+    sql: models/summary.sql
+  - name: send0
+    sql: models/send0.sql
+  - name: send
+    sql: models/send.sql
+  - name: send2
+    sql: models/send2.sql
+";
+    std::fs::write(shop.dir.join("arcform.yaml"), manifest_without_fix).unwrap();
+    std::fs::write(
+        shop.dir.join("models/send2.sql"),
+        "-- edited\nINSERT INTO app_db.main.audit SELECT region, amount FROM region_summary;\n",
+    )
+    .unwrap();
+
+    // Run 2: `send0` and `send` skip; `send2` runs and advances `send0`/`send`'s baselines.
+    let (log2, _) = shop.run_log();
+    assert_eq!(step_state(&log2, "summary"), "skipped", "{log2}");
+    assert_eq!(step_state(&log2, "send0"), "skipped", "{log2}");
+    assert_eq!(step_state(&log2, "send"), "skipped", "{log2}");
+    assert_eq!(step_state(&log2, "send2"), "success", "{log2}");
+    assert_eq!(
+        shop.read("SELECT count(*)::INTEGER AS n FROM app_db.main.history"),
+        ["{'n': 2}"]
+    );
+
+    // Run 3 unchanged: every step skips and `history` still has 2 rows (no duplication).
+    let (log3, _) = shop.run_log();
+    for s in ["summary", "send0", "send", "send2"] {
+        assert_eq!(step_state(&log3, s), "skipped", "{s}: {log3}");
+    }
+    assert_eq!(
+        shop.read("SELECT count(*)::INTEGER AS n FROM app_db.main.history"),
+        ["{'n': 2}"]
+    );
+}
+
 /// A step reading a view stored in the local database file over a table that a later step
 /// mutates is not re-baselined, so it re-runs on the next run to pick up the new rows.
 #[test]
