@@ -1217,8 +1217,12 @@ fn check_bigquery_scope_clash(
         }
         let other_low = other_project.to_ascii_lowercase();
         let same_project = incoming_low == other_low;
-        let prefix_overlap = (incoming_low.starts_with(&other_low) && other_cred.is_some())
-            || (other_low.starts_with(&incoming_low) && cred.is_some());
+        // DuckDB selects the longest matching secret scope, so two different projects
+        // that each carry their own secret do not cross; a prefix clash only leaks when
+        // the longer project has no secret of its own and would inherit the shorter one's.
+        let prefix_overlap =
+            (incoming_low.starts_with(&other_low) && other_cred.is_some() && cred.is_none())
+                || (other_low.starts_with(&incoming_low) && cred.is_some() && other_cred.is_none());
         if same_project || prefix_overlap {
             return Err(format!(
                 "connection '{name}' targets BigQuery project '{project}' whose DuckDB secret \
@@ -1730,6 +1734,31 @@ steps:
             .expect_err("reverse prefix-overlapping BigQuery scopes must fail")
             .to_string();
         assert!(err.contains("acme") && err.contains("bq_long"), "{err}");
+
+        // Prefix-overlapping projects that EACH carry their own key attach together,
+        // since DuckDB selects the longest matching secret scope.
+        let prefix_both_keyed = "name: shop
+connections:
+  bq_short:
+    type: bigquery
+    database: acme
+    credentials:
+      service_account_path: KEY_A
+  bq_long:
+    type: bigquery
+    database: acme-prod
+    credentials:
+      service_account_path: KEY_B
+steps:
+  - name: a
+    sql: a.sql
+";
+        prelude(
+            prefix_both_keyed,
+            &[("KEY_A", "/keys/a.json"), ("KEY_B", "/keys/b.json")],
+            &strict(),
+        )
+        .expect("prefix projects with distinct keys attach together");
 
         // Cross-prelude check catches the same clash between separately built preludes
         // (such as database_write@1's source and destination preludes).

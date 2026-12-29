@@ -2434,24 +2434,24 @@ impl Write<'_> {
             })
             .map_err(|e| e.to_string())?;
 
-        // 1. Create the empty staging table with DuckDB's type mapping, set its 1-day
-        //    expiry before loading rows, then stream the step's rows into it.
-        self.in_time()?;
-        conn.execute(
-            &format!("CREATE TABLE {stage_duckdb} AS SELECT {select_duckdb} FROM {rows} s LIMIT 0"),
-            [],
-        )
-        .map_err(|e| {
-            Stop::Failed(format!(
-                "the write to {} failed before touching it: {e}",
-                plan.into
-            ))
-        })?;
-
         let cleanup_stage = || {
             self.settling.store(true, Ordering::SeqCst);
             let _ = bq_exec(&format!("DROP TABLE IF EXISTS {stage_bq}"), true, false);
         };
+
+        // 1. Create the empty staging table with DuckDB's type mapping, set its 1-day
+        //    expiry before loading rows, then stream the step's rows into it.
+        self.in_time()?;
+        if let Err(e) = conn.execute(
+            &format!("CREATE TABLE {stage_duckdb} AS SELECT {select_duckdb} FROM {rows} s LIMIT 0"),
+            [],
+        ) {
+            cleanup_stage();
+            return Err(Stop::Failed(format!(
+                "the write to {} failed before touching it: {e}",
+                plan.into
+            )));
+        }
 
         let mut altered_columns: Vec<(String, String)> = Vec::new();
         let outcome = (|| -> std::result::Result<(usize, usize), String> {
@@ -2513,14 +2513,46 @@ impl Write<'_> {
                                  '{column}'"
                         )
                     })?;
-                    bq_exec(
+                    if let Err(msg) = bq_exec(
                         &format!(
                             "ALTER TABLE {dest_bq} ADD COLUMN {} {bq_type}",
                             bq_ident(column)
                         ),
                         false,
                         false,
-                    )?;
+                    ) {
+                        if !is_confirmed_bq_rejection(&msg) {
+                            // BigQuery DDL commits outside a transaction; probe whether
+                            // this column landed on the server before classifying.
+                            self.settling.store(true, Ordering::SeqCst);
+                            let check_sql = format!(
+                                "SELECT COUNT(*) AS n FROM {info_cols} \
+                                 WHERE table_name = {} AND LOWER(column_name) = {}",
+                                bq_literal(&plan.into.name),
+                                bq_literal(&column.to_lowercase())
+                            );
+                            let probe: std::result::Result<i64, _> = conn.query_row(
+                                &format!(
+                                    "SELECT n::BIGINT FROM bigquery_query({}, {})",
+                                    sql_lit(alias),
+                                    sql_lit(&check_sql)
+                                ),
+                                [],
+                                |row| row.get(0),
+                            );
+                            match probe {
+                                Ok(n) if n > 0 => {
+                                    altered_columns.push((column.clone(), ty.clone()));
+                                }
+                                Ok(_) => {}
+                                Err(_) => {
+                                    applying_destination.set(true);
+                                    return Err(format!("while adding column '{column}': {msg}"));
+                                }
+                            }
+                        }
+                        return Err(msg);
+                    }
                     altered_columns.push((column.clone(), ty.clone()));
                 }
             }
@@ -2668,13 +2700,20 @@ fn is_confirmed_bq_rejection(message: &str) -> bool {
     let ambiguous = [
         "interrupted",
         "timed out",
-        "timeout",
+        "timeout_ms",
+        "timeout expired",
+        "request timeout",
+        "operation timeout",
         "deadline exceeded",
         "connection reset",
         "broken pipe",
-        "eof",
+        "unexpected eof",
+        "eof detected",
+        "premature eof",
         "could not connect",
-        "network",
+        "network is unreachable",
+        "network error",
+        "transport error",
         "out of time",
         "time limit ran out",
     ];
@@ -3205,6 +3244,12 @@ mod tests {
     fn bigquery_rejection_classification_separates_confirmed_and_unconfirmed_errors() {
         assert!(is_confirmed_bq_rejection(
             "Binder Error: Query execution failed: Query error: Required field label cannot be null"
+        ));
+        assert!(is_confirmed_bq_rejection(
+            "Binder Error: Query execution failed: Query error: Required field network_id cannot be null"
+        ));
+        assert!(is_confirmed_bq_rejection(
+            "Query error: Table geofence: Access Denied"
         ));
         assert!(is_confirmed_bq_rejection(
             "Access Denied: Table proj:ds.tbl: Permission denied"

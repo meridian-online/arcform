@@ -321,6 +321,7 @@ fn attach_connections(
     let env = inspection_env(env);
     let mut skipped: Vec<SkippedConnection> = Vec::new();
     let mut attached_secrets: Vec<String> = Vec::new();
+    let mut attached_preludes: Vec<crate::connection::ConnectionPrelude> = Vec::new();
     let mut skip = |name: &str, reason: String| {
         skipped.push(SkippedConnection {
             name: name.to_string(),
@@ -391,6 +392,12 @@ fn attach_connections(
             );
             continue;
         }
+        if let Some(reason) = attached_preludes.iter().find_map(|prev| {
+            crate::connection::check_bigquery_prelude_overlap(prev, &prelude).err()
+        }) {
+            skip(&name, reason);
+            continue;
+        }
         let lookup = env.clone();
         let secrets = crate::runner::connection_scrub_list(&one, &lookup, &prelude);
         let failed = prelude
@@ -398,7 +405,10 @@ fn attach_connections(
             .iter()
             .find_map(|statement| conn.execute_batch(statement).err());
         match failed {
-            None => attached_secrets.extend(secrets),
+            None => {
+                attached_secrets.extend(secrets);
+                attached_preludes.push(prelude);
+            }
             Some(e) => {
                 // A secret made before the ATTACH failed is dropped, so nothing of this
                 // connection is left in the session.

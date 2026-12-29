@@ -1120,32 +1120,15 @@ impl Attached {
         };
         if self.kind == Kind::Bigquery {
             let bq_conns = BTreeMap::from([(self.alias.clone(), &self.connection)]);
-            let refs = bigquery::find_bigquery_refs(&stmt, &bq_conns);
-            if !refs.is_empty() {
-                let project = self.bq_project()?;
-                let mut total_bytes = 0u64;
-                for r in &refs {
-                    let dry_sql = format!(
-                        "SELECT * FROM {}",
-                        bigquery::bq_table(project, &r.dataset, &r.table)
-                    );
-                    let estimated = self.bq_dry_run(&clock, &dry_sql)?;
-                    total_bytes = total_bytes.saturating_add(estimated);
-                    if total_bytes > limits.bytes {
-                        return Err(bigquery::byte_limit_error(total_bytes, limits.bytes));
-                    }
-                }
-            } else if bigquery::sql_mentions_alias(&stmt, &self.alias) {
-                return Err(DatabaseError::new(
-                    DatabaseErrorCode::Refused,
-                    format!(
-                        "arc cannot estimate BigQuery bytes for this DuckDB query over '{}'; \
-                         name each BigQuery table directly (as {}.<dataset>.<table>) or use \
-                         --in database",
-                        self.alias, self.alias
-                    ),
-                ));
-            }
+            bigquery::enforce_duckdb_bigquery_bytes(
+                &self.conn,
+                &bq_conns,
+                &stmt,
+                protocol.is_some(),
+                &clock,
+                limits.bytes,
+                &self.secrets.borrow(),
+            )?;
         }
         let into = sample::prepare(into)?;
         let path = into.join("query.parquet");
@@ -1313,6 +1296,39 @@ pub(super) fn query_duckdb_many(
         stopped_by: Some(Limit::Time),
     };
     let env = req.secrets.connection_env_map();
+    // Check BigQuery secret-scope clashes across all BigQuery connections in this
+    // multi-connection DuckDB session before attaching any of them.
+    {
+        let bq_only: indexmap::IndexMap<String, Connection> = req
+            .connections
+            .iter()
+            .filter(|(_, c)| c.r#type == ConnectionType::Bigquery)
+            .map(|(n, c)| (n.clone(), c.clone()))
+            .collect();
+        if bq_only.len() > 1 {
+            let mut bq_manifest = crate::manifest::Manifest::new_project("arc_database");
+            bq_manifest.connections = bq_only;
+            let opts = crate::connection::PreludeOptions {
+                mode: crate::connection::PreludeMode::Strict,
+                force_read_only: true,
+                include_install: false,
+                statically_linked: std::collections::BTreeSet::new(),
+                installed_extensions: None,
+            };
+            if let Err(e) = crate::connection::connection_prelude_within(
+                &bq_manifest,
+                req.dir,
+                &env,
+                &opts,
+                crate::connection::PostgresSession::default(),
+            ) {
+                return Err(DatabaseError::new(
+                    DatabaseErrorCode::Refused,
+                    e.to_string(),
+                ));
+            }
+        }
+    }
     let mut all_secrets = Vec::new();
     let mut has_mssql = false;
     let no_pins = crate::engine::ExtensionPins::new();
@@ -1428,87 +1444,19 @@ pub(super) fn query_duckdb_many(
         .filter(|(_, c)| c.r#type == ConnectionType::Bigquery)
         .map(|(name, c)| (name.clone(), c))
         .collect();
-    if !bq_conns.is_empty() {
-        let refs = bigquery::find_bigquery_refs(&stmt, &bq_conns);
-        if !refs.is_empty() {
-            let mut total_bytes = 0u64;
-            for r in &refs {
-                let Some(bq_conn) = bq_conns.get(&r.alias) else {
-                    continue;
-                };
-                let Some(project) = bq_conn.database.as_deref() else {
-                    continue;
-                };
-                if clock.is_cancelled() {
-                    return Err(cancelled_error());
-                }
-                let Some(left) = clock.left() else {
-                    return Ok(time_stopped());
-                };
-                let timeout_ms = u64::try_from(left.as_millis()).unwrap_or(u64::MAX).max(1);
-                let dry_sql = format!(
-                    "SELECT * FROM {}",
-                    bigquery::bq_table(project, &r.dataset, &r.table)
-                );
-                let call = format!(
-                    "SELECT total_bytes_processed::VARCHAR FROM bigquery_query({}, {}, \
-                     dry_run := true, timeout_ms := {timeout_ms})",
-                    literal(&r.alias),
-                    literal(&dry_sql)
-                );
-                let handle = conn.interrupt_handle();
-                let fired = Arc::new(AtomicBool::new(false));
-                let (done, wait) = mpsc::channel::<()>();
-                let watcher = {
-                    let fired = Arc::clone(&fired);
-                    std::thread::spawn(move || {
-                        if wait.recv_timeout(left) == Err(mpsc::RecvTimeoutError::Timeout) {
-                            fired.store(true, Ordering::SeqCst);
-                            handle.interrupt();
-                        }
-                    })
-                };
-                let raw = crate::sql_tree::on_deep_stack(|| {
-                    conn.query_row(&call, [], |row| row.get::<_, Option<String>>(0))
-                });
-                drop(done);
-                let _ = watcher.join();
-                let raw = match raw {
-                    Ok(v) => v,
-                    Err(e) => {
-                        let msg = e.to_string();
-                        if clock.is_cancelled() {
-                            return Err(cancelled_error());
-                        }
-                        if fired.load(Ordering::SeqCst) || says_timed_out(&msg) {
-                            return Ok(time_stopped());
-                        }
-                        return Err(failed(&msg, &all_secrets));
-                    }
-                };
-                let bytes = raw
-                    .as_deref()
-                    .and_then(|s| s.parse::<i64>().ok())
-                    .unwrap_or(0);
-                let estimated = u64::try_from(bytes.max(0)).unwrap_or(0);
-                total_bytes = total_bytes.saturating_add(estimated);
-                if total_bytes > req.limits.bytes {
-                    return Err(bigquery::byte_limit_error(total_bytes, req.limits.bytes));
-                }
-            }
-        } else if let Some(alias) = bq_conns
-            .keys()
-            .find(|alias| bigquery::sql_mentions_alias(&stmt, alias))
-        {
-            return Err(DatabaseError::new(
-                DatabaseErrorCode::Refused,
-                format!(
-                    "arc cannot estimate BigQuery bytes for this DuckDB query over '{alias}'; \
-                     name each BigQuery table directly (as {alias}.<dataset>.<table>) or use \
-                     --in database"
-                ),
-            ));
+    if let Err(err) = bigquery::enforce_duckdb_bigquery_bytes(
+        &conn,
+        &bq_conns,
+        &stmt,
+        req.protocol.is_some(),
+        &clock,
+        req.limits.bytes,
+        &all_secrets,
+    ) {
+        if err.code == DatabaseErrorCode::TimeLimit {
+            return Ok(time_stopped());
         }
+        return Err(err);
     }
 
     let into = sample::prepare(req.into)?;

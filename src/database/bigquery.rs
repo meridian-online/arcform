@@ -144,6 +144,227 @@ pub(super) fn byte_limit_error(estimated: u64, limit: u64) -> DatabaseError {
     )
 }
 
+/// Parse BigQuery's `total_bytes_processed` from `bigquery_query(..., dry_run := true)`.
+/// Fails closed if the dry run returned no row, NULL, a negative value, or non-integer text.
+pub(super) fn parse_bq_dry_run_bytes(raw: Option<&str>) -> Result<u64, DatabaseError> {
+    let text = raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            DatabaseError::new(
+                DatabaseErrorCode::Failed,
+                "BigQuery dry run returned no total_bytes_processed estimate",
+            )
+        })?;
+    text.parse::<u64>().map_err(|_| {
+        DatabaseError::new(
+            DatabaseErrorCode::Failed,
+            format!("BigQuery dry run returned an unreadable byte estimate: {text}"),
+        )
+    })
+}
+
+/// Estimate the bytes `sql` would process in BigQuery using `dry_run := true`, which
+/// runs no query job and bills zero bytes.
+pub(super) fn bq_dry_run_on(
+    conn: &duckdb::Connection,
+    alias: &str,
+    sql: &str,
+    clock: &Clock,
+    secrets: &[String],
+) -> Result<u64, DatabaseError> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    };
+
+    if clock.is_cancelled() {
+        return Err(cancelled_error());
+    }
+    let Some(left) = clock.left() else {
+        return Err(time_limit());
+    };
+    let timeout_ms = u64::try_from(left.as_millis()).unwrap_or(u64::MAX).max(1);
+    let call = format!(
+        "SELECT total_bytes_processed::VARCHAR FROM bigquery_query({}, {}, \
+         dry_run := true, timeout_ms := {timeout_ms})",
+        literal(alias),
+        literal(sql)
+    );
+    let handle = conn.interrupt_handle();
+    let fired = Arc::new(AtomicBool::new(false));
+    let (done, wait) = mpsc::channel::<()>();
+    let watcher = {
+        let fired = Arc::clone(&fired);
+        std::thread::spawn(move || {
+            if wait.recv_timeout(left) == Err(mpsc::RecvTimeoutError::Timeout) {
+                fired.store(true, Ordering::SeqCst);
+                handle.interrupt();
+            }
+        })
+    };
+    let raw = crate::sql_tree::on_deep_stack(|| {
+        conn.query_row(&call, [], |row| row.get::<_, Option<String>>(0))
+    });
+    drop(done);
+    let _ = watcher.join();
+    let raw = raw.map_err(|e| {
+        let msg = e.to_string();
+        if clock.is_cancelled() {
+            cancelled_error()
+        } else if fired.load(Ordering::SeqCst) || super::says_timed_out(&msg) {
+            time_limit()
+        } else {
+            super::failed(&msg, secrets)
+        }
+    })?;
+    parse_bq_dry_run_bytes(raw.as_deref())
+}
+
+/// Enforce `bytes_limit` before running a DuckDB-mode `SELECT` (`stmt`) against a DuckDB
+/// session that has one or more BigQuery connections attached (and optionally the
+/// Protocol's database attached as `__arc_protocol`).
+///
+/// Fails closed:
+/// - Refuses if `stmt` references a Protocol view or macro whose definition transitively
+///   mentions a BigQuery connection alias (so indirect scans cannot bypass the cap).
+/// - Refuses if any BigQuery reference in `stmt` cannot be resolved to a named table.
+/// - Sums `dry_run := true` estimates for every occurrence (not deduplicated) of a named
+///   BigQuery table and returns `DatabaseErrorCode::ByteLimit` when the total exceeds
+///   `bytes_limit`.
+pub(super) fn enforce_duckdb_bigquery_bytes(
+    conn: &duckdb::Connection,
+    bq_conns: &BTreeMap<String, &Connection>,
+    stmt: &str,
+    protocol_attached: bool,
+    clock: &Clock,
+    bytes_limit: u64,
+    secrets: &[String],
+) -> Result<(), DatabaseError> {
+    if bq_conns.is_empty() {
+        return Ok(());
+    }
+    if protocol_attached {
+        check_protocol_objects_over_bigquery(conn, stmt, bq_conns)?;
+    }
+    let (matches, unresolved) = find_matched_refs_detailed(stmt, bq_conns);
+    if let Some(alias) = unresolved.first() {
+        return Err(DatabaseError::new(
+            DatabaseErrorCode::Refused,
+            format!(
+                "arc cannot estimate BigQuery bytes for this DuckDB query over '{alias}'; \
+                 name each BigQuery table directly (as {alias}.<dataset>.<table>) or use \
+                 --in database"
+            ),
+        ));
+    }
+    if matches.is_empty() {
+        if let Some(alias) = bq_conns
+            .keys()
+            .find(|alias| sql_mentions_alias(stmt, alias))
+        {
+            return Err(DatabaseError::new(
+                DatabaseErrorCode::Refused,
+                format!(
+                    "arc cannot estimate BigQuery bytes for this DuckDB query over '{alias}'; \
+                     name each BigQuery table directly (as {alias}.<dataset>.<table>) or use \
+                     --in database"
+                ),
+            ));
+        }
+        return Ok(());
+    }
+    let mut total_bytes = 0u64;
+    for m in &matches {
+        let dry_sql = format!(
+            "SELECT * FROM {}",
+            bq_table(&m.project, &m.dataset, &m.table)
+        );
+        let estimated = bq_dry_run_on(conn, &m.alias, &dry_sql, clock, secrets)?;
+        total_bytes = total_bytes.saturating_add(estimated);
+        if total_bytes > bytes_limit {
+            return Err(byte_limit_error(total_bytes, bytes_limit));
+        }
+    }
+    Ok(())
+}
+
+/// Refuse if `stmt` references any view or macro in `__arc_protocol` whose definition
+/// transitively references one of `bq_conns`.
+fn check_protocol_objects_over_bigquery(
+    conn: &duckdb::Connection,
+    stmt: &str,
+    bq_conns: &BTreeMap<String, &Connection>,
+) -> Result<(), DatabaseError> {
+    let mut defs: Vec<(String, String)> = Vec::new();
+    if let Ok(mut q) = conn.prepare(
+        "SELECT view_name::VARCHAR, sql::VARCHAR FROM duckdb_views() \
+         WHERE database_name = '__arc_protocol' AND NOT internal AND sql IS NOT NULL",
+    ) && let Ok(rows) = q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+    {
+        for row in rows.flatten() {
+            defs.push(row);
+        }
+    }
+    if let Ok(mut q) = conn.prepare(
+        "SELECT function_name::VARCHAR, macro_definition::VARCHAR FROM duckdb_functions() \
+         WHERE database_name = '__arc_protocol' \
+           AND function_type IN ('macro', 'table_macro') \
+           AND macro_definition IS NOT NULL",
+    ) && let Ok(rows) = q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+    {
+        for row in rows.flatten() {
+            defs.push(row);
+        }
+    }
+    if defs.is_empty() {
+        return Ok(());
+    }
+    // Fixed-point closure: mark every Protocol view/macro that directly or transitively
+    // mentions any BigQuery connection alias.
+    let mut touches_bq: BTreeMap<String, String> = BTreeMap::new();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (obj_name, sql) in &defs {
+            let key = obj_name.to_ascii_lowercase();
+            if touches_bq.contains_key(&key) {
+                continue;
+            }
+            if let Some(alias) = bq_conns.keys().find(|alias| sql_mentions_alias(sql, alias)) {
+                touches_bq.insert(key, alias.clone());
+                changed = true;
+                continue;
+            }
+            let transitive = touches_bq
+                .iter()
+                .find(|(dep, _)| sql_mentions_alias(sql, dep))
+                .map(|(_, alias)| alias.clone());
+            if let Some(alias) = transitive {
+                touches_bq.insert(key, alias);
+                changed = true;
+            }
+        }
+    }
+    for (obj_name, _) in &defs {
+        let key = obj_name.to_ascii_lowercase();
+        if let Some(alias) = touches_bq.get(&key)
+            && sql_mentions_alias(stmt, obj_name)
+        {
+            return Err(DatabaseError::new(
+                DatabaseErrorCode::Refused,
+                format!(
+                    "arc cannot estimate BigQuery bytes through Protocol view or macro \
+                     '{obj_name}' (which reads BigQuery connection '{alias}'); name the \
+                     BigQuery tables directly or use --in database"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Whether `data_type` from BigQuery's `INFORMATION_SCHEMA.COLUMNS` is a whole number.
 fn is_bq_whole_number(data_type: &str) -> bool {
     matches!(
@@ -203,12 +424,8 @@ impl Attached {
                 literal(sql)
             ),
         )?;
-        let bytes = rows
-            .first()
-            .and_then(|row| opt(row, 0))
-            .and_then(|raw| raw.parse::<i64>().ok())
-            .unwrap_or(0);
-        Ok(u64::try_from(bytes.max(0)).unwrap_or(0))
+        let raw = rows.first().and_then(|row| opt(row, 0));
+        parse_bq_dry_run_bytes(raw.as_deref())
     }
 
     /// Check `sql` against the remaining byte budget (`limits.bytes - *bytes_used`) via
@@ -745,10 +962,13 @@ const DDL_BEFORE_TABLE: &[&str] = &[
     "INTO",
 ];
 
-/// Keywords that end a `FROM` clause at the same parenthesis level.
+/// Keywords that end a `FROM` clause (or start a join predicate expression where `(`
+/// and `,` are not table-factor openers) at the same parenthesis level.
 const ENDS_FROM_CLAUSE: &[&str] = &[
     "SELECT",
     "WHERE",
+    "ON",
+    "USING",
     "GROUP",
     "HAVING",
     "ORDER",
@@ -777,7 +997,7 @@ enum RefOpener {
 
 fn opens_table_ref(tokens: &[SpanToken<'_>], prev_idx: usize, in_from: bool) -> RefOpener {
     let prev = &tokens[prev_idx];
-    if prev.raw == "," {
+    if prev.raw == "," || prev.raw == "(" {
         return if in_from {
             RefOpener::FromOrJoin
         } else {
@@ -798,10 +1018,18 @@ fn opens_table_ref(tokens: &[SpanToken<'_>], prev_idx: usize, in_from: bool) -> 
     RefOpener::None
 }
 
-/// Advance the per-parenthesis `FROM`-clause stack for `tok`.
-fn update_from_stack(from_stack: &mut Vec<bool>, tok: &SpanToken<'_>) {
+/// Advance the per-parenthesis `FROM`-clause stack for `tokens[idx]`.
+fn update_from_stack(from_stack: &mut Vec<bool>, tokens: &[SpanToken<'_>], idx: usize) {
+    let tok = &tokens[idx];
     if tok.raw == "(" {
-        from_stack.push(false);
+        // Parenthesised joins such as `FROM (a JOIN b ON ...)` inherit `in_from` when
+        // opened right after FROM, JOIN, `,`, or `(`; subqueries reset it on `SELECT`.
+        let inherit = *from_stack.last().unwrap_or(&false)
+            && idx > 0
+            && (tokens[idx - 1].raw == ","
+                || tokens[idx - 1].raw == "("
+                || is_keyword(&tokens[idx - 1], &["FROM", "JOIN"]));
+        from_stack.push(inherit);
     } else if tok.raw == ")" {
         if from_stack.len() > 1 {
             from_stack.pop();
@@ -810,7 +1038,7 @@ fn update_from_stack(from_stack: &mut Vec<bool>, tok: &SpanToken<'_>) {
         if let Some(top) = from_stack.last_mut() {
             *top = false;
         }
-    } else if is_keyword(tok, &["FROM"]) {
+    } else if is_keyword(tok, &["FROM", "JOIN"]) {
         if let Some(top) = from_stack.last_mut() {
             *top = true;
         }
@@ -995,19 +1223,27 @@ struct MatchedRef {
 }
 
 fn find_matched_refs(sql: &str, connections: &BTreeMap<String, &Connection>) -> Vec<MatchedRef> {
+    find_matched_refs_detailed(sql, connections).0
+}
+
+fn find_matched_refs_detailed(
+    sql: &str,
+    connections: &BTreeMap<String, &Connection>,
+) -> (Vec<MatchedRef>, Vec<String>) {
     let bq_conns: BTreeMap<String, (&str, &Connection)> = connections
         .iter()
         .filter(|(_, c)| c.r#type == ConnectionType::Bigquery && c.database.is_some())
         .map(|(name, c)| (name.to_ascii_lowercase(), (name.as_str(), *c)))
         .collect();
     if bq_conns.is_empty() {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
 
     // Respect DuckDB CLI dot commands and `#` lines by scanning only SQL batch ranges,
     // mapping token offsets back through `batch.origin` so CRLF files stay byte-exact.
     let (batches, _) = cli_batches_and_commands(sql.as_bytes());
     let mut matches = Vec::new();
+    let mut unresolved = Vec::new();
     for batch in batches {
         let Ok(batch_str) = std::str::from_utf8(&batch.text) else {
             continue;
@@ -1026,24 +1262,24 @@ fn find_matched_refs(sql: &str, connections: &BTreeMap<String, &Connection>) -> 
                 RefOpener::None
             };
             if opener == RefOpener::None {
-                update_from_stack(&mut from_stack, &tokens[i]);
+                update_from_stack(&mut from_stack, &tokens, i);
                 i += 1;
                 continue;
             }
             let from_table_keyword = opener == RefOpener::StandaloneTable;
             let span_start_token = if from_table_keyword { i - 1 } else { i };
             let Some(first_name) = tokens[i].unquoted.as_deref() else {
-                update_from_stack(&mut from_stack, &tokens[i]);
+                update_from_stack(&mut from_stack, &tokens, i);
                 i += 1;
                 continue;
             };
             let Some(&(orig_alias, conn)) = bq_conns.get(&first_name.to_ascii_lowercase()) else {
-                update_from_stack(&mut from_stack, &tokens[i]);
+                update_from_stack(&mut from_stack, &tokens, i);
                 i += 1;
                 continue;
             };
             let Some(project) = conn.database.as_deref() else {
-                update_from_stack(&mut from_stack, &tokens[i]);
+                update_from_stack(&mut from_stack, &tokens, i);
                 i += 1;
                 continue;
             };
@@ -1113,11 +1349,15 @@ fn find_matched_refs(sql: &str, connections: &BTreeMap<String, &Connection>) -> 
                     continue;
                 }
             }
-            update_from_stack(&mut from_stack, &tokens[i]);
+            // A BigQuery alias appeared in table-factor position without resolving to a
+            // named table (e.g. missing dataset on an unscoped connection, or a table
+            // function call): record it so callers can fail closed.
+            unresolved.push(orig_alias.to_string());
+            update_from_stack(&mut from_stack, &tokens, i);
             i += 1;
         }
     }
-    matches
+    (matches, unresolved)
 }
 
 /// Find every unique BigQuery table or view reference named in `sql` for `connections`.
@@ -1423,6 +1663,103 @@ mod tests {
         // `sql_mentions_alias` detects bare aliases in SQL and ignores comments and strings.
         assert!(sql_mentions_alias("SELECT * FROM bq.sales.t", "bq"));
         assert!(!sql_mentions_alias("-- bq\nSELECT 'bq' FROM local_t", "bq"));
+
+        // Parenthesised joins find and rewrite both sides, and self-joins keep both
+        // occurrences for per-scan byte estimation.
+        let sql =
+            "SELECT * FROM (bq.sales.active_orders a JOIN bq.sales.ext_events b ON a.id = b.id);";
+        let (matched, unresolved) = find_matched_refs_detailed(sql, &connections);
+        assert_eq!(matched.len(), 2);
+        assert!(unresolved.is_empty());
+        let (rewritten, notes) = rewrite_bigquery_views(sql, &connections, &non_tables);
+        assert_eq!(
+            rewritten,
+            "SELECT * FROM (bigquery_query('bq', 'SELECT * FROM `my-proj`.`sales`.`active_orders`') a JOIN bigquery_query('bq', 'SELECT * FROM `my-proj`.`sales`.`ext_events`') b ON a.id = b.id);"
+        );
+        assert_eq!(notes.len(), 2);
+
+        let self_join =
+            "SELECT * FROM bq.sales.active_orders a JOIN bq.sales.active_orders b ON a.id = b.id;";
+        let (matched, unresolved) = find_matched_refs_detailed(self_join, &connections);
+        assert_eq!(matched.len(), 2);
+        assert!(unresolved.is_empty());
+
+        // An unscoped connection seeing a 2-part ref marks it unresolved so byte-cap
+        // enforcement fails closed rather than silently skipping it.
+        let unscoped = bq_conn("my-proj", None);
+        let unscoped_conns = BTreeMap::from([("bq".to_string(), &unscoped)]);
+        let (matched, unresolved) = find_matched_refs_detailed(
+            "SELECT * FROM bq.missing_ds JOIN bq.sales.small ON true",
+            &unscoped_conns,
+        );
+        assert_eq!(matched.len(), 1);
+        assert_eq!(unresolved, vec!["bq"]);
+    }
+
+    #[test]
+    fn dry_run_byte_parser_fails_closed_and_protocol_views_over_bigquery_are_refused() {
+        assert_eq!(parse_bq_dry_run_bytes(Some("0")).unwrap(), 0);
+        assert_eq!(parse_bq_dry_run_bytes(Some(" 4096 ")).unwrap(), 4096);
+        for bad in [None, Some(""), Some("-1"), Some("not_a_number")] {
+            assert_eq!(
+                parse_bq_dry_run_bytes(bad).unwrap_err().code,
+                DatabaseErrorCode::Failed,
+                "expected failure for {bad:?}"
+            );
+        }
+
+        // A Protocol view reading a BigQuery connection (directly or transitively) is
+        // refused by `check_protocol_objects_over_bigquery`, while an ordinary local
+        // table passes.
+        let dir = tempfile::tempdir().unwrap();
+        let proto = dir.path().join("proto.duckdb");
+        let bq_stub = dir.path().join("bq_stub.duckdb");
+        {
+            let bq_db = duckdb::Connection::open(&bq_stub).unwrap();
+            bq_db
+                .execute_batch("CREATE SCHEMA sales; CREATE TABLE sales.big (id INTEGER);")
+                .unwrap();
+        }
+        {
+            let pconn = duckdb::Connection::open(&proto).unwrap();
+            pconn
+                .execute_batch(&format!(
+                    "ATTACH '{}' AS bq (READ_ONLY); \
+                     CREATE TABLE local_only (id INTEGER); \
+                     CREATE VIEW local_view AS SELECT * FROM local_only; \
+                     CREATE VIEW bq_view AS SELECT * FROM bq.sales.big; \
+                     CREATE VIEW nested_view AS SELECT * FROM bq_view; \
+                     CREATE MACRO bq_macro() AS TABLE SELECT * FROM bq.sales.big;",
+                    bq_stub.display().to_string().replace('\'', "''")
+                ))
+                .unwrap();
+        }
+        let duck = crate::scratch_duckdb::open_in_memory().unwrap();
+        duck.execute_batch(&format!(
+            "ATTACH '{}' AS __arc_protocol (READ_ONLY); USE __arc_protocol;",
+            proto.display().to_string().replace('\'', "''")
+        ))
+        .unwrap();
+        let conn = bq_conn("my-proj", Some("sales"));
+        let bq_conns = BTreeMap::from([("bq".to_string(), &conn)]);
+        check_protocol_objects_over_bigquery(&duck, "SELECT * FROM local_only", &bq_conns)
+            .expect("local table passes");
+        check_protocol_objects_over_bigquery(&duck, "SELECT * FROM local_view", &bq_conns)
+            .expect("local view not referencing bq passes");
+        let err = check_protocol_objects_over_bigquery(&duck, "SELECT * FROM bq_view", &bq_conns)
+            .unwrap_err();
+        assert_eq!(err.code, DatabaseErrorCode::Refused);
+        assert!(err.message.contains("bq_view"), "{}", err.message);
+        let err =
+            check_protocol_objects_over_bigquery(&duck, "SELECT * FROM nested_view", &bq_conns)
+                .unwrap_err();
+        assert_eq!(err.code, DatabaseErrorCode::Refused);
+        assert!(err.message.contains("nested_view"), "{}", err.message);
+        let err =
+            check_protocol_objects_over_bigquery(&duck, "SELECT * FROM bq_macro()", &bq_conns)
+                .unwrap_err();
+        assert_eq!(err.code, DatabaseErrorCode::Refused);
+        assert!(err.message.contains("bq_macro"), "{}", err.message);
     }
 
     #[test]
