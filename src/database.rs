@@ -1120,7 +1120,7 @@ impl Attached {
         };
         if self.kind == Kind::Bigquery {
             let bq_conns = BTreeMap::from([(self.alias.clone(), &self.connection)]);
-            bigquery::enforce_duckdb_bigquery_bytes(
+            if let Err(err) = bigquery::enforce_duckdb_bigquery_bytes(
                 &self.conn,
                 &bq_conns,
                 &stmt,
@@ -1128,7 +1128,16 @@ impl Attached {
                 &clock,
                 limits.bytes,
                 &self.secrets.borrow(),
-            )?;
+            ) {
+                if err.code == DatabaseErrorCode::TimeLimit {
+                    return Ok(Sample {
+                        files: Vec::new(),
+                        method: "duckdb".to_string(),
+                        stopped_by: Some(Limit::Time),
+                    });
+                }
+                return Err(err);
+            }
         }
         let into = sample::prepare(into)?;
         let path = into.join("query.parquet");

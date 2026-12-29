@@ -1694,10 +1694,14 @@ fn rewrite_bigquery_views_for_step(
         if let Ok(found) = attached.bq_table_types(dataset, &names, secs)
             && !found.is_empty()
         {
-            catalogue
-                .entry((alias.to_ascii_lowercase(), dataset.to_ascii_lowercase()))
-                .or_default()
-                .extend(found);
+            let entry = catalogue
+                .entry((alias.to_ascii_lowercase(), dataset.clone()))
+                .or_default();
+            for pair in found {
+                if !entry.contains(&pair) {
+                    entry.push(pair);
+                }
+            }
         }
     }
     if catalogue.is_empty() {

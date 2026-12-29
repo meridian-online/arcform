@@ -275,6 +275,21 @@ pub(super) fn enforce_duckdb_bigquery_bytes(
         }
         return Ok(());
     }
+    // Fail closed per BigQuery connection: if a query mentions a second BigQuery alias
+    // that produced zero resolved table references, refuse rather than silently skipping it.
+    if let Some(alias) = bq_conns.keys().find(|alias| {
+        !matches.iter().any(|m| m.alias.eq_ignore_ascii_case(alias))
+            && sql_mentions_alias(stmt, alias)
+    }) {
+        return Err(DatabaseError::new(
+            DatabaseErrorCode::Refused,
+            format!(
+                "arc cannot estimate BigQuery bytes for this DuckDB query over '{alias}'; \
+                 name each BigQuery table directly (as {alias}.<dataset>.<table>) or use \
+                 --in database"
+            ),
+        ));
+    }
     let mut total_bytes = 0u64;
     for m in &matches {
         let dry_sql = format!(
@@ -291,49 +306,85 @@ pub(super) fn enforce_duckdb_bigquery_bytes(
 }
 
 /// Refuse if `stmt` references any view or macro in `__arc_protocol` whose definition
-/// transitively references one of `bq_conns`.
+/// transitively references one of `bq_conns` (or calls a `bigquery_*` function such as
+/// `bigquery_query` or `bigquery_scan`). Fails closed if the Protocol's view/macro
+/// catalogue cannot be read.
 fn check_protocol_objects_over_bigquery(
     conn: &duckdb::Connection,
     stmt: &str,
     bq_conns: &BTreeMap<String, &Connection>,
 ) -> Result<(), DatabaseError> {
-    let mut defs: Vec<(String, String)> = Vec::new();
-    if let Ok(mut q) = conn.prepare(
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ObjKind {
+        View,
+        Macro,
+    }
+    let mut defs: Vec<(ObjKind, String, String)> = Vec::new();
+    let mut read_catalogue = |kind: ObjKind, query: &str| -> Result<(), DatabaseError> {
+        let mut q = conn.prepare(query).map_err(|e| {
+            DatabaseError::new(
+                DatabaseErrorCode::Failed,
+                format!(
+                    "could not read Protocol view/macro definitions for BigQuery byte cap: {e}"
+                ),
+            )
+        })?;
+        let rows = q
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .map_err(|e| {
+                DatabaseError::new(
+                    DatabaseErrorCode::Failed,
+                    format!(
+                        "could not read Protocol view/macro definitions for BigQuery byte cap: {e}"
+                    ),
+                )
+            })?;
+        for row in rows {
+            let (name, sql) = row.map_err(|e| {
+                DatabaseError::new(
+                    DatabaseErrorCode::Failed,
+                    format!(
+                        "could not read Protocol view/macro definitions for BigQuery byte cap: {e}"
+                    ),
+                )
+            })?;
+            defs.push((kind, name, sql));
+        }
+        Ok(())
+    };
+    read_catalogue(
+        ObjKind::View,
         "SELECT view_name::VARCHAR, sql::VARCHAR FROM duckdb_views() \
          WHERE database_name = '__arc_protocol' AND NOT internal AND sql IS NOT NULL",
-    ) && let Ok(rows) = q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-    {
-        for row in rows.flatten() {
-            defs.push(row);
-        }
-    }
-    if let Ok(mut q) = conn.prepare(
+    )?;
+    read_catalogue(
+        ObjKind::Macro,
         "SELECT function_name::VARCHAR, macro_definition::VARCHAR FROM duckdb_functions() \
          WHERE database_name = '__arc_protocol' \
            AND function_type IN ('macro', 'table_macro') \
            AND macro_definition IS NOT NULL",
-    ) && let Ok(rows) = q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-    {
-        for row in rows.flatten() {
-            defs.push(row);
-        }
-    }
+    )?;
     if defs.is_empty() {
         return Ok(());
     }
     // Fixed-point closure: mark every Protocol view/macro that directly or transitively
-    // mentions any BigQuery connection alias.
+    // mentions any BigQuery connection alias or calls a `bigquery_*` function.
     let mut touches_bq: BTreeMap<String, String> = BTreeMap::new();
     let mut changed = true;
     while changed {
         changed = false;
-        for (obj_name, sql) in &defs {
+        for (_, obj_name, sql) in &defs {
             let key = obj_name.to_ascii_lowercase();
             if touches_bq.contains_key(&key) {
                 continue;
             }
             if let Some(alias) = bq_conns.keys().find(|alias| sql_mentions_alias(sql, alias)) {
                 touches_bq.insert(key, alias.clone());
+                changed = true;
+                continue;
+            }
+            if let Some(fn_alias) = bigquery_function_connection(sql, bq_conns) {
+                touches_bq.insert(key, fn_alias);
                 changed = true;
                 continue;
             }
@@ -347,11 +398,16 @@ fn check_protocol_objects_over_bigquery(
             }
         }
     }
-    for (obj_name, _) in &defs {
+    for (kind, obj_name, _) in &defs {
         let key = obj_name.to_ascii_lowercase();
-        if let Some(alias) = touches_bq.get(&key)
-            && sql_mentions_alias(stmt, obj_name)
-        {
+        let Some(alias) = touches_bq.get(&key) else {
+            continue;
+        };
+        let used = match kind {
+            ObjKind::View => sql_uses_protocol_view(stmt, obj_name),
+            ObjKind::Macro => sql_calls_protocol_macro(stmt, obj_name),
+        };
+        if used {
             return Err(DatabaseError::new(
                 DatabaseErrorCode::Refused,
                 format!(
@@ -363,6 +419,154 @@ fn check_protocol_objects_over_bigquery(
         }
     }
     Ok(())
+}
+
+/// If `sql` calls any `bigquery_*` function (such as `bigquery_query('bq', ...)` or
+/// `bigquery_scan(...)`), return the matching BigQuery alias (or `"bigquery"` when no
+/// alias literal is identified).
+fn bigquery_function_connection(
+    sql: &str,
+    bq_conns: &BTreeMap<String, &Connection>,
+) -> Option<String> {
+    let (batches, _) = cli_batches_and_commands(sql.as_bytes());
+    for batch in batches {
+        let Ok(batch_str) = std::str::from_utf8(&batch.text) else {
+            continue;
+        };
+        let tokens = scan_sql_tokens(batch_str);
+        for (i, tok) in tokens.iter().enumerate() {
+            let Some(name) = tok.unquoted.as_deref() else {
+                continue;
+            };
+            if name.to_ascii_lowercase().starts_with("bigquery_")
+                && tokens.get(i + 1).is_some_and(|next| next.raw == "(")
+            {
+                if let Some(arg) = tokens.get(i + 2)
+                    && arg.raw.starts_with('\'')
+                    && arg.raw.ends_with('\'')
+                    && arg.raw.len() >= 2
+                {
+                    let inner = arg.raw[1..arg.raw.len() - 1].replace("''", "'");
+                    if let Some(found) = bq_conns.keys().find(|k| k.eq_ignore_ascii_case(&inner)) {
+                        return Some(found.clone());
+                    }
+                }
+                return Some(
+                    bq_conns
+                        .keys()
+                        .next()
+                        .cloned()
+                        .unwrap_or_else(|| "bigquery".to_string()),
+                );
+            }
+        }
+    }
+    None
+}
+
+/// Whether `stmt` references local Protocol view `view_name` in table-reference position
+/// (as `view_name`, `main.view_name`, `__arc_protocol.view_name`, or
+/// `__arc_protocol.main.view_name`), ignoring qualified references on other catalogues
+/// such as `bq.sales.<view_name>` as well as column names and aliases.
+fn sql_uses_protocol_view(stmt: &str, view_name: &str) -> bool {
+    let (batches, _) = cli_batches_and_commands(stmt.as_bytes());
+    for batch in batches {
+        let Ok(batch_str) = std::str::from_utf8(&batch.text) else {
+            continue;
+        };
+        let tokens = scan_sql_tokens(batch_str);
+        let mut from_stack = vec![false];
+        let mut i = 0;
+        while i < tokens.len() {
+            let in_from = *from_stack.last().unwrap_or(&false);
+            let opener = if i > 0 {
+                opens_table_ref(&tokens, i - 1, in_from)
+            } else {
+                RefOpener::None
+            };
+            if opener != RefOpener::None && tokens[i].is_ident {
+                let mut parts: Vec<&str> = Vec::new();
+                let mut j = i;
+                while j < tokens.len() && tokens[j].is_ident {
+                    if let Some(name) = tokens[j].unquoted.as_deref() {
+                        parts.push(name);
+                    }
+                    if tokens.get(j + 1).is_some_and(|t| t.raw == ".")
+                        && tokens.get(j + 2).is_some_and(|t| t.is_ident)
+                    {
+                        j += 2;
+                    } else {
+                        break;
+                    }
+                }
+                let followed_by_call = tokens.get(j + 1).is_some_and(|t| t.raw == "(");
+                if !followed_by_call {
+                    let is_protocol_view = match parts.as_slice() {
+                        [v] => v.eq_ignore_ascii_case(view_name),
+                        [s, v] => {
+                            (s.eq_ignore_ascii_case("main")
+                                || s.eq_ignore_ascii_case("__arc_protocol"))
+                                && v.eq_ignore_ascii_case(view_name)
+                        }
+                        [c, s, v] => {
+                            c.eq_ignore_ascii_case("__arc_protocol")
+                                && s.eq_ignore_ascii_case("main")
+                                && v.eq_ignore_ascii_case(view_name)
+                        }
+                        _ => false,
+                    };
+                    if is_protocol_view {
+                        return true;
+                    }
+                }
+                i = j + 1;
+                continue;
+            }
+            update_from_stack(&mut from_stack, &tokens, i);
+            i += 1;
+        }
+    }
+    false
+}
+
+/// Whether `stmt` invokes local Protocol macro `macro_name` as a function/table-function
+/// call (`macro_name(...)`, `main.macro_name(...)`, or `__arc_protocol.main.macro_name(...)`).
+fn sql_calls_protocol_macro(stmt: &str, macro_name: &str) -> bool {
+    let (batches, _) = cli_batches_and_commands(stmt.as_bytes());
+    for batch in batches {
+        let Ok(batch_str) = std::str::from_utf8(&batch.text) else {
+            continue;
+        };
+        let tokens = scan_sql_tokens(batch_str);
+        for (i, tok) in tokens.iter().enumerate() {
+            if !tok
+                .unquoted
+                .as_deref()
+                .is_some_and(|w| w.eq_ignore_ascii_case(macro_name))
+            {
+                continue;
+            }
+            if tokens.get(i + 1).is_none_or(|next| next.raw != "(") {
+                continue;
+            }
+            let valid_qual = if i >= 2 && tokens[i - 1].raw == "." {
+                let prev = tokens[i - 2].unquoted.as_deref().unwrap_or_default();
+                if i >= 4 && tokens[i - 3].raw == "." {
+                    let prev2 = tokens[i - 4].unquoted.as_deref().unwrap_or_default();
+                    prev2.eq_ignore_ascii_case("__arc_protocol")
+                        && prev.eq_ignore_ascii_case("main")
+                } else {
+                    prev.eq_ignore_ascii_case("main") || prev.eq_ignore_ascii_case("__arc_protocol")
+                }
+            } else {
+                true
+            };
+            if valid_qual {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Whether `data_type` from BigQuery's `INFORMATION_SCHEMA.COLUMNS` is a whole number.
@@ -962,13 +1166,13 @@ const DDL_BEFORE_TABLE: &[&str] = &[
     "INTO",
 ];
 
-/// Keywords that end a `FROM` clause (or start a join predicate expression where `(`
-/// and `,` are not table-factor openers) at the same parenthesis level.
+/// Keywords that end a `FROM` clause at the same parenthesis level. `ON` and `USING`
+/// stay inside the `FROM` clause so a comma join after `ON a.id = b.id, bq.ds.t` is
+/// still recognised; parentheses immediately after `ON` or `USING` push `false` onto
+/// `from_stack`, so commas inside `USING (a, b)` or `ON (a, b)` are ignored.
 const ENDS_FROM_CLAUSE: &[&str] = &[
     "SELECT",
     "WHERE",
-    "ON",
-    "USING",
     "GROUP",
     "HAVING",
     "ORDER",
@@ -1419,8 +1623,8 @@ fn resolve_catalogue_entry<'a>(
 /// Replace every BigQuery view or external table named in `sql` with `bigquery_query(...)`
 /// over the whole view/table, returning the rewritten SQL and deduplicated run-log notes.
 ///
-/// `catalogue` maps `(alias_lower, dataset_lower)` to `(exact_table_name, table_type)`
-/// pairs returned by BigQuery's `INFORMATION_SCHEMA.TABLES`.
+/// `catalogue` maps `(alias_lower, exact_dataset)` to deduplicated
+/// `(exact_table_name, table_type)` pairs returned by BigQuery's `INFORMATION_SCHEMA.TABLES`.
 pub(crate) fn rewrite_bigquery_views(
     sql: &str,
     connections: &BTreeMap<String, &Connection>,
@@ -1435,7 +1639,7 @@ pub(crate) fn rewrite_bigquery_views(
     let mut noted = BTreeSet::new();
 
     for m in matched {
-        let ds_key = (m.alias.to_ascii_lowercase(), m.dataset.to_ascii_lowercase());
+        let ds_key = (m.alias.to_ascii_lowercase(), m.dataset.clone());
         let Some(entries) = catalogue.get(&ds_key) else {
             continue;
         };
@@ -1465,7 +1669,7 @@ pub(crate) fn rewrite_bigquery_views(
         replacements.push((m.start, m.end, replacement));
         let note_key = (
             m.alias.to_ascii_lowercase(),
-            m.dataset.to_ascii_lowercase(),
+            m.dataset.clone(),
             exact_table.to_string(),
         );
         if noted.insert(note_key) {
@@ -1684,6 +1888,30 @@ mod tests {
         assert_eq!(matched.len(), 2);
         assert!(unresolved.is_empty());
 
+        // Comma join after a JOIN's ON/USING clause is still matched and rewritten.
+        let after_on = "SELECT * FROM bq.sales.active_orders x JOIN local_t y ON x.id = y.id, bq.sales.ext_events z;";
+        let (matched, unresolved) = find_matched_refs_detailed(after_on, &connections);
+        assert_eq!(matched.len(), 2);
+        assert!(unresolved.is_empty());
+        let (rewritten, notes) = rewrite_bigquery_views(after_on, &connections, &non_tables);
+        assert!(rewritten.contains("active_orders") && rewritten.contains("ext_events"));
+        assert_eq!(notes.len(), 2);
+
+        // Dataset casing is preserved so `Sales.orders` (base table) and `sales.orders` (view)
+        // stay distinct.
+        let mut cased = non_tables.clone();
+        cased.insert(
+            ("bq".into(), "Sales".into()),
+            vec![("orders".into(), "BASE TABLE".into())],
+        );
+        let sql = "SELECT * FROM bq.Sales.orders JOIN bq.sales.orders ON true;";
+        let (rewritten, notes) = rewrite_bigquery_views(sql, &connections, &cased);
+        assert_eq!(
+            rewritten,
+            "SELECT * FROM bq.Sales.orders JOIN bigquery_query('bq', 'SELECT * FROM `my-proj`.`sales`.`orders`') AS \"orders\" ON true;"
+        );
+        assert_eq!(notes.len(), 1);
+
         // An unscoped connection seeing a 2-part ref marks it unresolved so byte-cap
         // enforcement fails closed rather than silently skipping it.
         let unscoped = bq_conn("my-proj", None);
@@ -1727,9 +1955,11 @@ mod tests {
                     "ATTACH '{}' AS bq (READ_ONLY); \
                      CREATE TABLE local_only (id INTEGER); \
                      CREATE VIEW local_view AS SELECT * FROM local_only; \
-                     CREATE VIEW bq_view AS SELECT * FROM bq.sales.big; \
-                     CREATE VIEW nested_view AS SELECT * FROM bq_view; \
-                     CREATE MACRO bq_macro() AS TABLE SELECT * FROM bq.sales.big;",
+                     CREATE VIEW big AS SELECT * FROM bq.sales.big; \
+                     CREATE VIEW nested_view AS SELECT * FROM big; \
+                     CREATE MACRO bq_macro() AS TABLE SELECT * FROM bq.sales.big; \
+                     CREATE MACRO bigquery_query(alias, sql) AS TABLE SELECT 1 AS id; \
+                     CREATE VIEW rewritten_view AS SELECT * FROM bigquery_query('bq', 'SELECT * FROM `my-proj`.`sales`.`v`');",
                     bq_stub.display().to_string().replace('\'', "''")
                 ))
                 .unwrap();
@@ -1746,10 +1976,20 @@ mod tests {
             .expect("local table passes");
         check_protocol_objects_over_bigquery(&duck, "SELECT * FROM local_view", &bq_conns)
             .expect("local view not referencing bq passes");
-        let err = check_protocol_objects_over_bigquery(&duck, "SELECT * FROM bq_view", &bq_conns)
-            .unwrap_err();
-        assert_eq!(err.code, DatabaseErrorCode::Refused);
-        assert!(err.message.contains("bq_view"), "{}", err.message);
+        // Directly naming `bq.sales.big` is NOT falsely refused even though a Protocol
+        // view shares the name `big`.
+        check_protocol_objects_over_bigquery(&duck, "SELECT * FROM bq.sales.big", &bq_conns)
+            .expect("direct BigQuery table with same name as Protocol view passes");
+        // Referencing the local Protocol view (unqualified or protocol-qualified) IS refused.
+        for query in [
+            "SELECT * FROM big",
+            "SELECT * FROM main.big",
+            "SELECT * FROM __arc_protocol.main.big",
+        ] {
+            let err = check_protocol_objects_over_bigquery(&duck, query, &bq_conns).unwrap_err();
+            assert_eq!(err.code, DatabaseErrorCode::Refused, "{query}");
+            assert!(err.message.contains("big"), "{query}: {}", err.message);
+        }
         let err =
             check_protocol_objects_over_bigquery(&duck, "SELECT * FROM nested_view", &bq_conns)
                 .unwrap_err();
@@ -1760,6 +2000,12 @@ mod tests {
                 .unwrap_err();
         assert_eq!(err.code, DatabaseErrorCode::Refused);
         assert!(err.message.contains("bq_macro"), "{}", err.message);
+        // Views created via `bigquery_query('bq', ...)` (as view rewriting produces) are caught.
+        let err =
+            check_protocol_objects_over_bigquery(&duck, "SELECT * FROM rewritten_view", &bq_conns)
+                .unwrap_err();
+        assert_eq!(err.code, DatabaseErrorCode::Refused);
+        assert!(err.message.contains("rewritten_view"), "{}", err.message);
     }
 
     #[test]
