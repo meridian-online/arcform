@@ -3684,7 +3684,13 @@ steps:
     );
     assert!(dir.path().join("data/APEX.csv").exists());
 
-    // Run 2: drop both ACME (hand-placed, skipped) and APEX (written by arc), keeping GLOBEX.
+    // Run 1b: re-run unchanged so APEX skips against its recorded Success row
+    // (`owns_files == true`), while ACME still skips without a prior state row.
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+
+    // Run 2: drop both ACME (hand-placed, skipped) and APEX (written by arc, then skipped
+    // against its recorded Success row), keeping GLOBEX.
     std::fs::write(dir.path().join("arcform.yaml"), manifest_for("GLOBEX")).unwrap();
     let (code, stdout, stderr) = run(dir.path());
     assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
@@ -3933,4 +3939,81 @@ steps:
             "secret form '{forbidden}' leaked into run log"
         );
     }
+}
+
+#[test]
+fn moving_item_into_earlier_precondition_gated_list_block_preserves_its_output() {
+    let manifest_for = |us: &str, intl: &str| {
+        format!(
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: us
+    for_each: {{ values: [{us}], key: ticker }}
+    steps:
+      - name: fetch_us
+        command: 'mkdir -p data && echo "us-$ARC_ITEM_TICKER" > "data/$ARC_ITEM_TICKER_FILE.csv"'
+        produces: ["data/{{{{ticker}}}}.csv"]
+        preconditions:
+          - command: 'test -f "data/$ARC_ITEM_TICKER_FILE.csv"'
+  - name: intl
+    for_each: {{ values: [{intl}], key: symbol }}
+    steps:
+      - name: fetch_intl
+        command: 'mkdir -p data && echo "intl-$ARC_ITEM_SYMBOL" > "data/$ARC_ITEM_SYMBOL_FILE.csv"'
+        produces: ["data/{{{{symbol}}}}.csv"]
+"#
+        )
+    };
+    let dir = folder(&[("arcform.yaml", &manifest_for("APEX", "ACME, GLOBEX"))]);
+
+    // Run 1: APEX written by `us`; ACME and GLOBEX written by `intl`.
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(dir.path().join("data/ACME.csv").exists());
+
+    // Run 2: move ACME from `intl` to `us`. `us` skips regenerating `data/ACME.csv` via
+    // its precondition (with no prior `us` state row, so `owns_files == false`), and `intl`
+    // runs next and MUST NOT delete `data/ACME.csv` while `us` claimed it in the same run.
+    std::fs::write(
+        dir.path().join("arcform.yaml"),
+        manifest_for("APEX, ACME", "GLOBEX"),
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("data/ACME.csv"))
+            .unwrap()
+            .trim(),
+        "intl-ACME",
+        "file validated by an earlier precondition-gated list block must survive later list cleanup"
+    );
+}
+
+#[test]
+fn failed_command_item_records_last_stderr_line_as_message() {
+    let dir = folder(&[(
+        "arcform.yaml",
+        r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each: { values: [ACME], key: ticker }
+    steps:
+      - name: boom
+        command: 'echo "Traceback (most recent call last):" >&2; echo "ValueError: bad ticker ACME" >&2; exit 1'
+"#,
+    )]);
+
+    let (code, stdout, stderr) = run(dir.path());
+    assert_ne!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(
+        rows(
+            dir.path(),
+            "SELECT message FROM items_items WHERE ticker = 'ACME'"
+        ),
+        [["ValueError: bad ticker ACME"]],
+        "multi-line command stderr should record the final non-empty error line"
+    );
 }

@@ -920,6 +920,7 @@ fn list_source_label(list: &crate::block::ForEach) -> String {
 }
 
 fn concise_item_error(err: &Error, scrubber: &crate::secrets::SecretScrubber) -> String {
+    let take_last = matches!(err, Error::StepFailed { .. });
     let raw = match err {
         Error::SourceAnswered { message, .. } if !message.trim().is_empty() => message.clone(),
         Error::StepFailed { stderr, code, .. } => {
@@ -934,12 +935,13 @@ fn concise_item_error(err: &Error, scrubber: &crate::secrets::SecretScrubber) ->
         _ => step_error_text(err, scrubber),
     };
     let scrubbed = strip_ansi(&scrubber.scrub(&raw));
-    scrubbed
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .unwrap_or(scrubbed.trim())
-        .to_string()
+    let mut lines = scrubbed.lines().map(str::trim).filter(|l| !l.is_empty());
+    let picked = if take_last {
+        lines.next_back()
+    } else {
+        lines.next()
+    };
+    picked.unwrap_or(scrubbed.trim()).to_string()
 }
 
 /// Read a `for_each.table` list, attaching any planned connection prelude (for tables on a
@@ -1500,12 +1502,12 @@ fn run_list_block(
                 if step_res.entry.attempts > 0 {
                     agg.ran += 1;
                     agg.attempts = agg.attempts.saturating_add(step_res.entry.attempts);
-                    if step_res.files.is_empty() {
+                    if step_res.files.as_slice().is_empty() {
                         agg.has_non_file_outputs = true;
                     }
                 } else if step_res.entry.state == "skipped" {
                     agg.skipped += 1;
-                    if step_res.files.is_empty() {
+                    if step_res.files.as_slice().is_empty() {
                         agg.has_non_file_outputs = true;
                     }
                     this_item_skipped_keys.push((
@@ -1519,8 +1521,9 @@ fn run_list_block(
                 if let Some(dur) = step_res.entry.duration_sec {
                     agg.total_duration += dur;
                 }
-                if !step_res.files.is_empty() {
-                    this_item_file_hashes.push((filled.name.clone(), step_res.files.clone()));
+                if !step_res.files.as_slice().is_empty() {
+                    this_item_file_hashes
+                        .push((filled.name.clone(), step_res.files.as_slice().to_vec()));
                 }
                 for pack in step_res.packs {
                     if !agg.packs.iter().any(|p| p.pack_id == pack.pack_id) {
@@ -1566,10 +1569,8 @@ fn run_list_block(
                     }
                 }
             }
-            if step_res.owns_files {
-                owned_item_files.extend(step_res.files.iter().cloned());
-            }
-            item_files.extend(step_res.files);
+            owned_item_files.extend(step_res.files.owned_slice().iter().cloned());
+            item_files.extend(step_res.files.into_vec());
             this_item_steps.push(step_res.entry);
 
             if let Some(err) = step_res.error {
@@ -1826,7 +1827,8 @@ fn run_list_block(
                 }
             }
         }
-        protected_paths.extend(active_run_files);
+        protected_paths.extend(progress.list_active_files.iter().cloned());
+        protected_paths.extend(active_run_files.iter().cloned());
         let mut protected_hashes: std::collections::BTreeSet<String> =
             std::collections::BTreeSet::new();
         for rec in next_outputs.values() {
@@ -1921,6 +1923,7 @@ fn run_list_block(
         if let Err(err) = cleanup_res {
             inner_state_err = Some(run.scrubber.scrub_error(err));
         }
+        progress.list_active_files.extend(active_run_files);
     }
 
     // Record summary outcomes and state rows for each inner step.
@@ -2430,7 +2433,6 @@ struct RecordedItemOutputs {
     /// SHA-256 digests of normalised lowercase paths containing declared secrets (stored
     /// instead of raw paths so secrets never reach `_arcform_state`, while `not_found`
     /// can still verify arc wrote a declared write path before deleting it).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     file_hashes: Vec<String>,
     step_keys: Vec<String>,
 }
@@ -2443,13 +2445,12 @@ fn load_recorded_outputs(
 ) -> Result<std::collections::BTreeMap<String, RecordedItemOutputs>> {
     let key = format!("list_outputs:{block_name}");
     match state.get_step_state(&key)? {
-        Some(row) if !row.artifact_hash.is_empty() => serde_json::from_str(&row.artifact_hash)
-            .map_err(|e| {
-                Error::StateBackend(format!(
-                    "block '{block_name}': could not parse recorded item outputs: {e}"
-                ))
-            }),
-        _ => Ok(std::collections::BTreeMap::new()),
+        Some(row) => serde_json::from_str(&row.artifact_hash).map_err(|e| {
+            Error::StateBackend(format!(
+                "block '{block_name}': could not parse recorded item outputs: {e}"
+            ))
+        }),
+        None => Ok(std::collections::BTreeMap::new()),
     }
 }
 
@@ -2618,6 +2619,41 @@ mod tests {
         assert!(
             !is_upstream_skipped(insert_sales, &dir_vs_table, p, &dvt_graph, &dvt_outcomes)
                 .unwrap()
+        );
+    }
+
+    #[test]
+    fn remove_recorded_output_and_load_recorded_outputs_report_block_errors() {
+        let missing_dir = tempfile::tempdir().unwrap();
+        let gone = missing_dir.path().join("does-not-exist");
+        let err = remove_recorded_output(&gone, "fetch_all", "build/a.csv").unwrap_err();
+        let Error::BlockFailed { step, reason } = err else {
+            panic!("expected BlockFailed, got {err:?}");
+        };
+        assert_eq!(step, "fetch_all");
+        assert!(reason.contains("block 'fetch_all'"), "{reason}");
+
+        let state = crate::state::mock::MockStateBackend::new();
+        assert!(
+            load_recorded_outputs(&state, "fetch_all")
+                .unwrap()
+                .is_empty()
+        );
+        state
+            .record_step(
+                "list_outputs:fetch_all",
+                RanWith {
+                    sql_hash: "list:outputs",
+                    artifact_hash: "{not valid json",
+                    ..RanWith::default()
+                },
+                StepStatus::Success,
+            )
+            .unwrap();
+        let err = load_recorded_outputs(&state, "fetch_all").unwrap_err();
+        assert!(
+            matches!(err, Error::StateBackend(ref m) if m.contains("block 'fetch_all'")),
+            "corrupt list_outputs must fail closed: {err:?}"
         );
     }
 }

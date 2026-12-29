@@ -1519,4 +1519,31 @@ mod tests {
         let hash3 = content_hash(b"SELECT 2;");
         assert_ne!(hash1, hash3);
     }
+
+    #[test]
+    fn test_clear_step_state_reports_whether_row_was_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("test.duckdb");
+        let backend = DuckDbStateBackend::new(&db_path);
+        backend.init().unwrap();
+
+        assert!(!backend.clear_step_state("missing").unwrap());
+        backend
+            .record_step(
+                "fetch:ACME",
+                RanWith {
+                    sql_hash: "h1",
+                    ..RanWith::default()
+                },
+                StepStatus::Success,
+            )
+            .unwrap();
+        assert!(backend.clear_step_state("fetch:ACME").unwrap());
+        assert!(!backend.clear_step_state("fetch:ACME").unwrap());
+        assert!(backend.get_step_state("fetch:ACME").unwrap().is_none());
+
+        // Default trait implementation on read-only snapshot returns Ok(false).
+        let snap = backend.snapshot().unwrap();
+        assert!(!snap.clear_step_state("anything").unwrap());
+    }
 }

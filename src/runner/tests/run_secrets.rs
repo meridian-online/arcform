@@ -342,6 +342,7 @@ fn config_hashes_change_when_declared_secret_names_change() {
     );
 }
 
+#[cfg(feature = "http-fetch")]
 #[test]
 fn public_record_rejects_path_safe_encoded_secret_from_scrubber() {
     let secret = "super-secret/token+998877";

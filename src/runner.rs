@@ -2552,6 +2552,7 @@ pub(crate) fn run_with_request(
         run_written: Vec::new(),
         live_stale: std::collections::HashSet::new(),
         yes_blocks: Vec::new(),
+        list_active_files: Vec::new(),
         executed: 0,
         succeeded: 0,
         skipped: 0,

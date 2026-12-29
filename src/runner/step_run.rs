@@ -63,6 +63,10 @@ pub(super) struct Progress {
     /// connection-table targets their inner steps create, so a second block saying yes
     /// and sharing one is stopped before its steps start.
     pub(super) yes_blocks: Vec<YesBlock>,
+    /// Normalised lowercase paths claimed by surviving items of earlier `for_each` blocks
+    /// in this run (including files from precondition-gated skips that were not recorded
+    /// in `list_outputs`), so a later list block's stale-output cleanup never deletes them.
+    pub(super) list_active_files: Vec<String>,
     pub(super) executed: usize,
     pub(super) succeeded: usize,
     pub(super) skipped: usize,
@@ -1463,8 +1467,7 @@ impl StepRun<'_> {
                         duration_sec: None,
                         check: None,
                     },
-                    files: Vec::new(),
-                    owns_files: false,
+                    files: ItemFiles::None,
                     asked: false,
                     not_found: false,
                     packs: Vec::new(),
@@ -1524,8 +1527,7 @@ impl StepRun<'_> {
                                     duration_sec: None,
                                     check: None,
                                 },
-                                files: Vec::new(),
-                                owns_files: false,
+                                files: ItemFiles::None,
                                 asked: false,
                                 not_found: false,
                                 packs: Vec::new(),
@@ -1577,8 +1579,11 @@ impl StepRun<'_> {
                                 duration_sec: None,
                                 check: None,
                             },
-                            files: current_files,
-                            owns_files: prior.is_some(),
+                            files: if prior.is_some() {
+                                ItemFiles::Owned(current_files)
+                            } else {
+                                ItemFiles::Observed(current_files)
+                            },
                             asked: false,
                             not_found: false,
                             packs: Vec::new(),
@@ -1600,8 +1605,7 @@ impl StepRun<'_> {
                             duration_sec: None,
                             check: None,
                         },
-                        files: Vec::new(),
-                        owns_files: false,
+                        files: ItemFiles::None,
                         asked: false,
                         not_found: false,
                         packs: Vec::new(),
@@ -1760,8 +1764,7 @@ impl StepRun<'_> {
                                 duration_sec: Some(elapsed),
                                 check: None,
                             },
-                            files,
-                            owns_files: true,
+                            files: ItemFiles::Owned(files),
                             asked,
                             not_found: false,
                             packs: pack_usages,
@@ -1800,8 +1803,7 @@ impl StepRun<'_> {
                             duration_sec: Some(elapsed),
                             check: None,
                         },
-                        files,
-                        owns_files: true,
+                        files: ItemFiles::Owned(files),
                         asked,
                         not_found: false,
                         packs: pack_usages,
@@ -1841,8 +1843,7 @@ impl StepRun<'_> {
                                 duration_sec: Some(elapsed),
                                 check: None,
                             },
-                            files: Vec::new(),
-                            owns_files: false,
+                            files: ItemFiles::None,
                             asked,
                             not_found: true,
                             packs: Vec::new(),
@@ -1898,8 +1899,7 @@ impl StepRun<'_> {
                                 duration_sec: Some(elapsed),
                                 check: None,
                             },
-                            files: Vec::new(),
-                            owns_files: false,
+                            files: ItemFiles::None,
                             asked,
                             not_found: false,
                             packs: Vec::new(),
@@ -1931,8 +1931,7 @@ impl StepRun<'_> {
                             duration_sec: Some(elapsed),
                             check: None,
                         },
-                        files: Vec::new(),
-                        owns_files: false,
+                        files: ItemFiles::None,
                         asked,
                         not_found: false,
                         packs: Vec::new(),
@@ -1959,8 +1958,7 @@ impl StepRun<'_> {
                 duration_sec: Some(elapsed),
                 check: None,
             },
-            files: Vec::new(),
-            owns_files: false,
+            files: ItemFiles::None,
             asked,
             not_found: false,
             packs: Vec::new(),
@@ -1970,15 +1968,51 @@ impl StepRun<'_> {
     }
 }
 
+/// Files reported by one filled step of a `for_each` block, distinguishing files arc
+/// wrote (or verified against a prior `Success` state row) from pre-existing files that
+/// made a first-run precondition-gated `command:` step skip.
+#[derive(Default)]
+pub(super) enum ItemFiles {
+    /// No files produced by this step.
+    #[default]
+    None,
+    /// Files observed on disk during a first-run precondition skip with no prior state
+    /// row: counted toward summary staleness hashes and active-run protection, but not
+    /// recorded in `list_outputs` or removed on `not_found` / item removal.
+    Observed(Vec<(String, String)>),
+    /// Files written by arc (this step ran, or skipped against a prior `Success` row):
+    /// recorded in `list_outputs` and eligible for cleanup on `not_found`, move, or
+    /// item removal.
+    Owned(Vec<(String, String)>),
+}
+
+impl ItemFiles {
+    pub(super) fn as_slice(&self) -> &[(String, String)] {
+        match self {
+            Self::None => &[],
+            Self::Observed(f) | Self::Owned(f) => f,
+        }
+    }
+
+    pub(super) fn owned_slice(&self) -> &[(String, String)] {
+        match self {
+            Self::Owned(f) => f,
+            Self::None | Self::Observed(_) => &[],
+        }
+    }
+
+    pub(super) fn into_vec(self) -> Vec<(String, String)> {
+        match self {
+            Self::None => Vec::new(),
+            Self::Observed(f) | Self::Owned(f) => f,
+        }
+    }
+}
+
 /// Result of running one filled step for a single item of a `for_each` block.
 pub(super) struct ItemStepRun {
     pub(super) entry: contract::ItemStep,
-    pub(super) files: Vec<(String, String)>,
-    /// Whether `files` were written by arc (this step ran, or it skipped against a prior
-    /// `StepStatus::Success` state row). Files from a first-run precondition skip on a
-    /// `command:` step (`owns_files == false`) still contribute to summary staleness hashes,
-    /// but are not recorded in `list_outputs` or removed on `not_found` / item removal.
-    pub(super) owns_files: bool,
+    pub(super) files: ItemFiles,
     pub(super) asked: bool,
     pub(super) not_found: bool,
     pub(super) packs: Vec<contract::PackUsage>,
@@ -2361,7 +2395,7 @@ mod tests {
         dir: &Path,
         filled: &crate::manifest::Step,
         item: &crate::block::Item,
-        state: &MockStateBackend,
+        state: &dyn crate::state::StateBackend,
         pack_plan: &PackPlan,
     ) -> ItemStepRun {
         let engine = MockEngine::new();
@@ -2437,6 +2471,7 @@ mod tests {
             run_written: Vec::new(),
             live_stale: std::collections::HashSet::new(),
             yes_blocks: Vec::new(),
+            list_active_files: Vec::new(),
             executed: 0,
             succeeded: 0,
             skipped: 0,
@@ -2529,10 +2564,11 @@ steps:
             .unwrap();
 
         let packs = PackPlan::default();
-        // Unchanged item skips via precondition.
+        // Unchanged item skips via precondition against its recorded Success row.
         let skipped = run_one_item_step(&manifest, dir.path(), &filled_a, &item_a, &state, &packs);
         assert_eq!(skipped.entry.state, "skipped");
         assert_eq!(skipped.entry.attempts, 0);
+        assert!(!skipped.files.owned_slice().is_empty());
 
         // Changing only `url` (read via `ARC_ITEM_URL`) prevents skipping and attempts to run.
         let rerun = run_one_item_step(&manifest, dir.path(), &filled_b, &item_b, &state, &packs);
@@ -2577,15 +2613,17 @@ steps:
         assert_eq!(r1.entry.state, "success", "{:?}", r1.error);
         assert_eq!(r1.entry.attempts, 1);
 
-        // Run 2: same pack digest -> precondition passes and step skips.
+        // Run 2: same pack digest -> precondition passes and step skips against prior Success.
         let r2 = run_one_item_step(&manifest, dir.path(), &filled, &item, &state, &pack_v1);
         assert_eq!(r2.entry.state, "skipped", "{:?}", r2.error);
         assert_eq!(r2.entry.attempts, 0);
+        assert!(!r2.files.owned_slice().is_empty());
 
         // Run 3: updated pack digest -> pack staleness invalidates skip and step re-runs.
         let r3 = run_one_item_step(&manifest, dir.path(), &filled, &item, &state, &pack_v2);
         assert_eq!(r3.entry.state, "success", "{:?}", r3.error);
         assert_eq!(r3.entry.attempts, 1);
+        assert!(!r3.files.owned_slice().is_empty());
         assert_eq!(
             state
                 .get_step_state("pack_it:ACME")
@@ -2593,6 +2631,87 @@ steps:
                 .unwrap()
                 .pack_hash,
             "p@bbb"
+        );
+    }
+
+    #[test]
+    fn item_step_keeps_owns_files_when_record_step_fails() {
+        struct FailingRecordState(MockStateBackend);
+        impl crate::state::StateBackend for FailingRecordState {
+            fn init(&self) -> Result<()> {
+                self.0.init()
+            }
+            fn get_step_state(&self, step_name: &str) -> Result<Option<crate::state::StepState>> {
+                self.0.get_step_state(step_name)
+            }
+            fn record_step(&self, _: &str, _: RanWith<'_>, _: StepStatus) -> Result<()> {
+                Err(Error::StateBackend("disk full".to_string()))
+            }
+            fn clear_step_state(&self, step_name: &str) -> Result<bool> {
+                self.0.clear_step_state(step_name)
+            }
+            fn record_made_table(
+                &self,
+                step_name: &str,
+                made: &crate::state::MadeTable,
+            ) -> Result<()> {
+                self.0.record_made_table(step_name, made)
+            }
+            fn made_table(&self, step_name: &str) -> Result<Option<crate::state::MadeTable>> {
+                self.0.made_table(step_name)
+            }
+            fn start_run(&self) -> Result<String> {
+                self.0.start_run()
+            }
+            fn finish_run(
+                &self,
+                run_id: &str,
+                steps_run: usize,
+                status: &str,
+                retries: usize,
+            ) -> Result<()> {
+                self.0.finish_run(run_id, steps_run, status, retries)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("in.txt"), b"hello\n").unwrap();
+        let yaml = r#"name: p
+steps:
+  - name: items
+    for_each: { values: [ACME], key: ticker }
+    steps:
+      - name: pack_it
+        op: archive_create@1
+        with:
+          files: ["in.txt"]
+          dest: "build/{{ticker}}.zip"
+"#;
+        let manifest = Manifest::from_yaml_str(yaml).unwrap();
+        let inner = &manifest.top_level_steps()[0].steps.as_ref().unwrap()[0];
+        let mut vals = IndexMap::new();
+        vals.insert("ticker".to_string(), serde_json::json!("ACME"));
+        let item = crate::block::Item {
+            key: "ACME".to_string(),
+            values: vals,
+        };
+        let filled = crate::block::fill(inner, &item).unwrap();
+
+        let state = FailingRecordState(MockStateBackend::new());
+        let res = run_one_item_step(
+            &manifest,
+            dir.path(),
+            &filled,
+            &item,
+            &state,
+            &PackPlan::default(),
+        );
+        assert_eq!(res.entry.state, "failed");
+        assert!(res.error.is_some());
+        assert!(!res.files.as_slice().is_empty());
+        assert!(
+            !res.files.owned_slice().is_empty(),
+            "files actually produced before record_step failed must stay marked owned"
         );
     }
 }
