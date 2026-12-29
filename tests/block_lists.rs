@@ -946,7 +946,7 @@ steps:
     for_each:
       key: ticker
       values:
-        - {{ ticker: ACME, note: "{secret}" }}
+        - {{ ticker: "{secret}", note: "{secret}" }}
     steps:
       - name: fail_with_secret
         command: 'echo "leaked {secret}" >&2; exit 1'
@@ -985,4 +985,357 @@ steps:
             );
         }
     }
+    let state_rows = rows(dir.path(), "SELECT step_name FROM _arcform_state");
+    for row in &state_rows {
+        for cell in row {
+            assert!(
+                !cell.contains(secret),
+                "secret leaked into _arcform_state: {cell}"
+            );
+        }
+    }
+}
+
+#[test]
+fn downstream_reader_of_items_table_reruns_when_list_changes() {
+    let site = companies_site();
+    let manifest_for = |values: &str| {
+        format!(
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: company_files
+    for_each: {{ values: [{values}], key: ticker }}
+    steps:
+      - name: fetch_company
+        op: http_fetch@1
+        with: {{ url: "{site}/{{{{ticker}}}}.csv", out: "build/companies/{{{{ticker}}}}.csv" }}
+  - name: summary
+    sql: summary.sql
+"#,
+            site = site.url
+        )
+    };
+    let dir = folder(&[
+        ("arcform.yaml", &manifest_for("ACME, APEX")),
+        (
+            "summary.sql",
+            "CREATE OR REPLACE TABLE summary AS SELECT ticker, outcome FROM company_files_items",
+        ),
+    ]);
+
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "run 1: stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(
+        rows(dir.path(), "SELECT ticker FROM summary ORDER BY 1"),
+        [["ACME"], ["APEX"]]
+    );
+
+    // Run 2: add ZETA to the list. `summary` must re-run and include ZETA.
+    std::fs::write(
+        dir.path().join("arcform.yaml"),
+        manifest_for("ACME, APEX, ZETA"),
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "run 2: stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(
+        rows(dir.path(), "SELECT ticker FROM summary ORDER BY 1"),
+        [["ACME"], ["APEX"], ["ZETA"]]
+    );
+
+    // Run 3: list unchanged; `summary` skips with hash_clean.
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "run 3: stdout:\n{stdout}\nstderr:\n{stderr}");
+    let run3 = log(dir.path());
+    assert_eq!(entry(&run3, "summary")["status"]["state"], "skipped");
+    assert_eq!(
+        entry(&run3, "summary")["status"]["skip_reason"],
+        "hash_clean"
+    );
+}
+
+#[test]
+fn archive_extract_dest_encodes_traversal_and_slashes() {
+    use std::io::Write;
+
+    let manifest = r#"name: p
+db: build/p.duckdb
+steps:
+  - name: unpack_all
+    for_each: { values: ["BRK/B", "../../outside"], key: ticker }
+    steps:
+      - name: unpack
+        op: archive_extract@1
+        with:
+          archive: build/in.zip
+          members: [a.csv]
+          dest: "build/out/{{ticker}}"
+"#;
+    let dir = folder(&[("arcform.yaml", manifest)]);
+    let zip_path = dir.path().join("build/in.zip");
+    {
+        let file = std::fs::File::create(&zip_path).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        zip.start_file("a.csv", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(b"k\n1\n").unwrap();
+        zip.finish().unwrap();
+    }
+
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(dir.path().join("build/out/BRK%2FB/a.csv").is_file());
+    assert!(
+        dir.path()
+            .join("build/out/%2E.%2F..%2Foutside/a.csv")
+            .is_file()
+    );
+    assert!(!dir.path().join("outside/a.csv").exists());
+}
+
+#[test]
+fn a_not_found_item_is_recorded_and_not_retried() {
+    let site = companies_site();
+    site.page("/APEX.csv", 404, "not found");
+    let manifest = format!(
+        r#"name: p
+db: build/p.duckdb
+steps:
+  - name: company_files
+    for_each: {{ values: [ACME, APEX, ZETA], key: ticker, not_found: [404] }}
+    steps:
+      - name: fetch_company
+        op: http_fetch@1
+        with: {{ url: "{site}/{{{{ticker}}}}.csv", out: "build/companies/{{{{ticker}}}}.csv" }}
+        retry: {{ max_attempts: 3, backoff_sec: 0.01 }}
+  - name: all_companies
+    sql: all.sql
+"#,
+        site = site.url
+    );
+    let dir = folder(&[("arcform.yaml", &manifest), ("all.sql", ALL_COMPANIES_SQL)]);
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(site.asked(), ["/ACME.csv", "/APEX.csv", "/ZETA.csv"]);
+    assert_eq!(
+        rows(
+            dir.path(),
+            "SELECT ticker, outcome FROM company_files_items ORDER BY 1"
+        ),
+        [["ACME", "done"], ["APEX", "not_found"], ["ZETA", "done"]]
+    );
+    assert_eq!(
+        rows(
+            dir.path(),
+            "SELECT ticker, price FROM all_companies ORDER BY 1"
+        ),
+        [["ACME", "10"], ["ZETA", "30"]]
+    );
+    let run_log = log(dir.path());
+    assert_eq!(
+        entry(&run_log, "company_files")["block_info"]["counts"],
+        json!({"done": 2, "not_found": 1, "failed": 0, "not_run": 0})
+    );
+
+    site.page("/ACME.csv", 404, "not found");
+    site.page("/ZETA.csv", 404, "not found");
+    let dir_all = folder(&[("arcform.yaml", &manifest), ("all.sql", ALL_COMPANIES_SQL)]);
+    let (code, stdout, stderr) = run(dir_all.path());
+    assert_eq!(code, Some(1), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        stderr.contains("block 'company_files': none of the 3 items was found"),
+        "stderr:\n{stderr}"
+    );
+}
+
+#[test]
+fn csv_list_keeps_leading_zeros_and_distinct_keys() {
+    let site = Site::start();
+    site.page("/0000320193.csv", 200, "cik,v\n0000320193,1\n");
+    site.page("/007.csv", 200, "cik,v\n007,2\n");
+    site.page("/7.csv", 200, "cik,v\n7,3\n");
+    let manifest = format!(
+        r#"name: p
+db: build/p.duckdb
+steps:
+  - name: company_files
+    for_each: {{ file: "list.csv", key: cik }}
+    steps:
+      - name: fetch_company
+        op: http_fetch@1
+        with: {{ url: "{site}/{{{{cik}}}}.csv", out: "build/companies/{{{{cik}}}}.csv" }}
+"#,
+        site = site.url
+    );
+    let dir = folder(&[
+        ("arcform.yaml", &manifest),
+        ("list.csv", "cik\n0000320193\n007\n7\n"),
+    ]);
+
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(site.asked(), ["/0000320193.csv", "/007.csv", "/7.csv"]);
+    assert!(dir.path().join("build/companies/0000320193.csv").is_file());
+    assert!(dir.path().join("build/companies/007.csv").is_file());
+    assert!(dir.path().join("build/companies/7.csv").is_file());
+    assert_eq!(
+        rows(dir.path(), "SELECT cik, outcome FROM company_files_items"),
+        [["0000320193", "done"], ["007", "done"], ["7", "done"]]
+    );
+}
+
+#[test]
+fn table_list_with_decimal_key_sorts_numerically() {
+    let site = Site::start();
+    site.page("/1.csv", 200, "id\n1\n");
+    site.page("/2.csv", 200, "id\n2\n");
+    site.page("/10.csv", 200, "id\n10\n");
+    let manifest = format!(
+        r#"name: p
+db: build/p.duckdb
+steps:
+  - name: seed
+    sql: seed.sql
+  - name: nums
+    for_each: {{ table: listed, key: id }}
+    steps:
+      - name: fetch_num
+        op: http_fetch@1
+        with: {{ url: "{site}/{{{{id}}}}.csv", out: "build/nums/{{{{id}}}}.csv" }}
+"#,
+        site = site.url
+    );
+    let dir = folder(&[
+        ("arcform.yaml", &manifest),
+        (
+            "seed.sql",
+            "CREATE OR REPLACE TABLE listed AS SELECT CAST(k AS DECIMAL(10,0)) AS id FROM (VALUES (10), (2), (1)) AS t(k)",
+        ),
+    ]);
+
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(site.asked(), ["/1.csv", "/2.csv", "/10.csv"]);
+}
+
+#[test]
+fn child_run_warnings_inside_list_fold_into_run_checks_and_fail_on_warn() {
+    let child_yaml = r#"name: child
+db: build/child.duckdb
+params:
+  mode:
+    default: ok
+steps:
+  - name: seed
+    sql: seed.sql
+  - name: check_mode
+    check: check_mode.sql
+    severity: warn
+    risk: child warned on item
+"#;
+    let parent_yaml = r#"name: parent
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each:
+      key: name
+      values:
+        - { name: GOOD, mode: ok }
+        - { name: WARN_ONE, mode: warn }
+    steps:
+      - name: run_child
+        op: run_protocol@1
+        with:
+          protocol: ./child
+          params:
+            mode: "{{mode}}"
+"#;
+    let dir = folder(&[
+        ("arcform.yaml", parent_yaml),
+        ("child/arcform.yaml", child_yaml),
+        (
+            "child/seed.sql",
+            "CREATE OR REPLACE TABLE t AS SELECT getenv('ARC_PARAM_MODE') AS mode",
+        ),
+        (
+            "child/check_mode.sql",
+            "SELECT mode FROM t WHERE mode = 'warn'",
+        ),
+    ]);
+
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let run_log = log(dir.path());
+    assert_eq!(run_log["run"]["checks"]["passed"], 1);
+    assert_eq!(run_log["run"]["checks"]["warned"], 1);
+    let flagged = entry(&run_log, "run_child")["child_run"]["flagged_checks"]
+        .as_array()
+        .unwrap();
+    assert_eq!(flagged.len(), 1);
+    assert!(
+        flagged[0]["name"].as_str().unwrap().contains("WARN_ONE"),
+        "{flagged:?}"
+    );
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_arc"))
+        .current_dir(dir.path())
+        .env("ARCFORM_DB_DIR", std::env::temp_dir().join("arc-tests-db"))
+        .args(["run", "--fail-on-warn"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn preconditions_inside_list_are_evaluated() {
+    let missing_tool = r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each: { values: [ACME], key: ticker }
+    steps:
+      - name: work
+        command: "true"
+        preconditions:
+          - tool: { name: "arcform_definitely_missing_tool_xyz", version: "$ARC_TOOL --version" }
+"#;
+    let dir = folder(&[("arcform.yaml", missing_tool)]);
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(2), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(
+        rows(dir.path(), "SELECT ticker, outcome FROM items_items"),
+        [["ACME", "failed"]]
+    );
+
+    let gated = r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each: { values: [ACME, APEX], key: ticker }
+    steps:
+      - name: work
+        command: 'echo "$ARC_ITEM_TICKER" >> build/ran.txt && echo ok > "build/$ARC_ITEM_TICKER_FILE.done"'
+        produces: ["build/{{ticker}}.done"]
+        preconditions:
+          - command: 'test -f "build/$ARC_ITEM_TICKER_FILE.done"'
+"#;
+    let dir = folder(&[
+        ("arcform.yaml", gated),
+        ("build/ACME.done", "already here\n"),
+    ]);
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let ran = std::fs::read_to_string(dir.path().join("build/ran.txt")).unwrap();
+    assert_eq!(
+        ran.trim(),
+        "APEX",
+        "ACME should have been skipped by precondition"
+    );
 }

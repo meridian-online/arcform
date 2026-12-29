@@ -632,13 +632,33 @@ fn fill_string(step_name: &str, text: &str, item: &Item, safe_path: bool) -> Res
     Ok(out)
 }
 
+/// Whether `answer` matches an entry of a list block's `not_found:` list.
+pub(crate) fn is_not_found(not_found: &[NotFound], answer: &crate::error::Answer) -> bool {
+    match answer {
+        crate::error::Answer::Status { code, .. } => not_found.contains(&NotFound::Status(*code)),
+        crate::error::Answer::Missing => not_found.contains(&NotFound::Missing),
+    }
+}
+
 /// Fill `step`'s `with:`, `produces:`, `depends_on:`, and precondition paths with `item`'s
 /// values. Reads `step`'s operator assets through [`stand_in`] first: any string that names
-/// a file, folder, or pattern gets [`path_safe`] values; any other string gets the value as
-/// written; a `with:` value that is only `{{column}}` and does not name a path keeps its
-/// JSON type.
+/// a file, folder, prefix of a reported path asset, or whole-value path asset gets
+/// [`path_safe`] values; any other string gets the value as written; a `with:` value that
+/// is only `{{column}}` and does not name a path keeps its JSON type (or parses a CSV
+/// string when the operator's schema explicitly asks for a number or boolean).
 pub(crate) fn fill(step: &Step, item: &Item) -> Result<Step> {
     let mut path_assets: BTreeSet<String> = BTreeSet::new();
+    let op_schema = step
+        .op
+        .as_deref()
+        .map(|op_ref| {
+            let op_name = op_ref
+                .split_once('@')
+                .map_or(op_ref, |(name, _)| name)
+                .trim();
+            crate::operator::with_schema(op_name).unwrap_or(serde_json::Value::Null)
+        })
+        .unwrap_or(serde_json::Value::Null);
     if let Some(op_ref) = &step.op
         && let Ok(stood) = stand_in(step)
         && let Ok(assets) = crate::operator::assets_for(op_ref, stood.with.as_ref())
@@ -690,7 +710,13 @@ pub(crate) fn fill(step: &Step, item: &Item) -> Result<Step> {
     }
 
     if let Some(with) = &step.with {
-        filled.with = Some(fill_yaml_value(&step.name, with, item, &path_assets)?);
+        filled.with = Some(fill_yaml_value(
+            &step.name,
+            with,
+            &op_schema,
+            item,
+            &path_assets,
+        )?);
     }
 
     Ok(filled)
@@ -699,6 +725,7 @@ pub(crate) fn fill(step: &Step, item: &Item) -> Result<Step> {
 fn fill_yaml_value(
     step_name: &str,
     value: &serde_yaml::Value,
+    schema: &serde_json::Value,
     item: &Item,
     path_assets: &BTreeSet<String>,
 ) -> Result<serde_yaml::Value> {
@@ -708,13 +735,27 @@ fn fill_yaml_value(
             if found.is_empty() {
                 return Ok(value.clone());
             }
+            let is_whole =
+                found.len() == 1 && found[0].0.start == 0 && found[0].0.end == text.len();
             let tokened_norm =
                 crate::manifest::normalize_declared_path(&with_tokens(text)).to_lowercase();
-            let is_path = path_assets.contains(&tokened_norm);
-            // A whole `{{column}}` that does not name a local path keeps its value's type.
-            if !is_path && found.len() == 1 && found[0].0.start == 0 && found[0].0.end == text.len()
-            {
+            let prefix_slash = format!("{tokened_norm}/");
+            let whole_word = is_whole.then(|| token(found[0].1));
+            let is_path = path_assets.contains(&tokened_norm)
+                || path_assets
+                    .iter()
+                    .any(|asset| asset.starts_with(&prefix_slash))
+                || whole_word
+                    .as_deref()
+                    .is_some_and(|word| path_assets.iter().any(|asset| asset.contains(word)));
+            // A whole `{{column}}` that does not name a local path keeps its value's type
+            // (and coerces a CSV string when the operator's schema explicitly asks for a
+            // number or boolean).
+            if !is_path && is_whole {
                 let col_val = lookup_item_column(step_name, found[0].1, item)?;
+                if let Some(coerced) = coerce_for_schema(col_val, schema) {
+                    return Ok(coerced);
+                }
                 return serde_yaml::to_value(col_val).map_err(|e| Error::BlockFailed {
                     step: step_name.to_string(),
                     reason: format!("step '{step_name}': could not convert column value: {e}"),
@@ -726,17 +767,60 @@ fn fill_yaml_value(
         }
         serde_yaml::Value::Sequence(seq) => seq
             .iter()
-            .map(|v| fill_yaml_value(step_name, v, item, path_assets))
+            .map(|v| fill_yaml_value(step_name, v, &schema["items"], item, path_assets))
             .collect::<Result<Vec<_>>>()
             .map(serde_yaml::Value::Sequence),
         serde_yaml::Value::Mapping(map) => {
             let mut out = serde_yaml::Mapping::new();
             for (k, v) in map {
-                out.insert(k.clone(), fill_yaml_value(step_name, v, item, path_assets)?);
+                let child_schema = k
+                    .as_str()
+                    .map(|name| &schema["properties"][name])
+                    .filter(|found| !found.is_null())
+                    .unwrap_or(&schema["additionalProperties"]);
+                out.insert(
+                    k.clone(),
+                    fill_yaml_value(step_name, v, child_schema, item, path_assets)?,
+                );
             }
             Ok(serde_yaml::Value::Mapping(out))
         }
         other => Ok(other.clone()),
+    }
+}
+
+/// When a CSV cell arrives as a string (`all_varchar = true`) and a standalone `{{column}}`
+/// sits in a key whose JSON schema explicitly asks for an integer, number, or boolean,
+/// parse it only when the string is a valid value of that type.
+fn coerce_for_schema(
+    value: &serde_json::Value,
+    schema: &serde_json::Value,
+) -> Option<serde_yaml::Value> {
+    let text = value.as_str()?.trim();
+    let kind = match schema.get("type") {
+        Some(serde_json::Value::String(kind)) => Some(kind.as_str()),
+        Some(serde_json::Value::Array(kinds)) => kinds
+            .iter()
+            .filter_map(|k| k.as_str())
+            .find(|k| *k != "null"),
+        _ => None,
+    };
+    match kind {
+        Some("integer") => text
+            .parse::<i64>()
+            .ok()
+            .map(|n| serde_yaml::Value::Number(serde_yaml::Number::from(n))),
+        Some("number") => text
+            .parse::<f64>()
+            .ok()
+            .filter(|n| n.is_finite())
+            .map(|n| serde_yaml::Value::Number(serde_yaml::Number::from(n))),
+        Some("boolean") => match text {
+            "true" => Some(serde_yaml::Value::Bool(true)),
+            "false" => Some(serde_yaml::Value::Bool(false)),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -1073,7 +1157,7 @@ fn number_within(schema: &serde_json::Value, whole: bool) -> serde_yaml::Number 
 /// address, no climbing out), and with no `..` at all. A path padded with spaces, or
 /// with a `\`, a drive letter or a NUL, is not one either: trimmed, or read on another
 /// system, it could be a different path.
-fn leaves_the_folder(path: &str) -> bool {
+pub(crate) fn leaves_the_folder(path: &str) -> bool {
     path != path.trim()
         || path.contains(['\\', '\0'])
         || path.as_bytes().get(1) == Some(&b':')
@@ -2750,6 +2834,43 @@ with:
         assert_eq!(
             with.get("sha256").and_then(|v| v.as_str()),
             Some(sha.as_str())
+        );
+
+        // Prefix folder of a reported asset (`archive_extract` with explicit `members`)
+        // and whole-value path ending (`archive_create` `out: "{{out}}"`) both get path_safe.
+        let extract = list_step(
+            r#"name: unpack
+op: archive_extract@1
+with:
+  archive: build/in.zip
+  members: [a.csv]
+  dest: "build/out/{{ticker}}"
+"#,
+        );
+        let filled_extract = fill(&extract, &item).unwrap();
+        assert_eq!(
+            filled_extract.with.as_ref().unwrap()["dest"].as_str(),
+            Some("build/out/BRK%2FB")
+        );
+
+        let pack = list_step(
+            r#"name: pack
+op: archive_create@1
+with:
+  files: [build/in.csv]
+  dest: "{{dest}}"
+"#,
+        );
+        let mut pack_vals = IndexMap::new();
+        pack_vals.insert("dest".to_string(), serde_json::json!("a/b.zip"));
+        let pack_item = Item {
+            key: "a/b.zip".to_string(),
+            values: pack_vals,
+        };
+        let filled_pack = fill(&pack, &pack_item).unwrap();
+        assert_eq!(
+            filled_pack.with.as_ref().unwrap()["dest"].as_str(),
+            Some("a%2Fb.zip")
         );
     }
 }

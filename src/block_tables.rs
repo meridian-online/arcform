@@ -267,7 +267,7 @@ pub(crate) fn read_csv_items(
         ),
     })?;
     let escaped = path.display().to_string().replace('\'', "''");
-    let query = format!("SELECT * FROM read_csv('{escaped}', header = true)");
+    let query = format!("SELECT * FROM read_csv('{escaped}', header = true, all_varchar = true)");
     read_query_items(&conn, block, &query, display_name, key, false)
 }
 
@@ -371,7 +371,12 @@ fn read_query_items(
         })
         .collect();
     let order_clause = if order_by_key {
-        format!(" ORDER BY {} ASC NULLS FIRST", quote_ident(&key_col))
+        // Qualify with the subquery alias so DuckDB orders by the source column's real
+        // type (e.g. DECIMAL or HUGEINT) rather than the cast VARCHAR select alias.
+        format!(
+            " ORDER BY _arc_list.{} ASC NULLS FIRST",
+            quote_ident(&key_col)
+        )
     } else {
         String::new()
     };

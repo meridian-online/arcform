@@ -1419,17 +1419,27 @@ impl StepRun<'_> {
         )
     }
 
-    /// Run one filled step for a single item of a `for_each` block. Uses the step's own
-    /// retry policy and timeout, records per-item state under `<step>:<item_key>`, captures
-    /// `output:` into `progress.env_map` (which the caller resets after the item), and
-    /// returns the item-step record without emitting top-level stream lines or stdout verbs.
+    /// Run one filled step for a single item of a `for_each` block. Evaluates any filled
+    /// preconditions, uses the step's own retry policy and timeout, stops immediately
+    /// without retrying on a `not_found:` answer, records per-item state under a key that
+    /// never exposes a declared secret, captures `output:` into `progress.env_map` (which
+    /// the caller resets after the item), and returns the item-step record alongside any
+    /// child run and pack usage without emitting top-level stream lines or stdout verbs.
     pub(super) fn run_item_step(
         &mut self,
         step: &crate::manifest::Step,
         item_key: &str,
+        not_found: &[crate::block::NotFound],
         progress: &mut Progress,
     ) -> ItemStepRun {
-        let state_key = format!("{}:{item_key}", step.name);
+        // Never write a declared secret value into `_arcform_state` or `tools.json`: hash
+        // the key when scrubbing alters it so distinct secret keys still stay distinct.
+        let state_key = if self.scrubber.scrub(item_key) == item_key {
+            format!("{}:{item_key}", step.name)
+        } else {
+            let digest = crate::state::content_hash(item_key.as_bytes());
+            format!("{}:sha256:{}", step.name, &digest[..16])
+        };
         let asked = step
             .op
             .as_deref()
@@ -1454,6 +1464,9 @@ impl StepRun<'_> {
                     },
                     files: Vec::new(),
                     asked: false,
+                    not_found: false,
+                    packs: Vec::new(),
+                    child_run: None,
                     error: Some(err),
                 };
             }
@@ -1466,6 +1479,95 @@ impl StepRun<'_> {
         } else {
             String::new()
         };
+
+        // Evaluate filled preconditions before executing this item step.
+        if !step.preconditions.is_empty() && !self.force {
+            let eval_env_owned = step_uses_env_secrets(step).then(|| {
+                env_with_step_secrets(&progress.env_map, &step.secrets, self.secret_resolver)
+            });
+            let eval_env = eval_env_owned.as_ref().unwrap_or(&progress.env_map);
+            match precondition::evaluate_all(
+                &step.preconditions,
+                self.dir,
+                &state_key,
+                eval_env,
+                self.all_declared_secret_vars,
+            ) {
+                Ok(true) => {
+                    let current_files = collect_item_produced_files(step, self.dir);
+                    let current_artifact_hash = hash_item_files(&current_files);
+                    let prior = match self.state.get_step_state(&state_key) {
+                        Ok(prior) => prior,
+                        Err(err) => {
+                            let err = self.scrubber.scrub_error(err);
+                            return ItemStepRun {
+                                entry: contract::ItemStep {
+                                    step: step.name.clone(),
+                                    state: "failed".to_string(),
+                                    attempts: 0,
+                                    start_sec: None,
+                                    duration_sec: None,
+                                    check: None,
+                                },
+                                files: Vec::new(),
+                                asked: false,
+                                not_found: false,
+                                packs: Vec::new(),
+                                child_run: None,
+                                error: Some(err),
+                            };
+                        }
+                    };
+                    let can_skip = match prior {
+                        Some(ref prev) => {
+                            prev.status == StepStatus::Success
+                                && prev.sql_hash == sql_hash
+                                && prev.artifact_hash == current_artifact_hash
+                        }
+                        None => step.command.is_some(),
+                    };
+                    if can_skip {
+                        return ItemStepRun {
+                            entry: contract::ItemStep {
+                                step: step.name.clone(),
+                                state: "skipped".to_string(),
+                                attempts: 0,
+                                start_sec: None,
+                                duration_sec: None,
+                                check: None,
+                            },
+                            files: current_files,
+                            asked: false,
+                            not_found: false,
+                            packs: Vec::new(),
+                            child_run: None,
+                            error: None,
+                        };
+                    }
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    let err = self.scrubber.scrub_error(err);
+                    record_failed_step_state(self.state, &state_key, &sql_hash, self.scrubber);
+                    return ItemStepRun {
+                        entry: contract::ItemStep {
+                            step: step.name.clone(),
+                            state: "failed".to_string(),
+                            attempts: 0,
+                            start_sec: None,
+                            duration_sec: None,
+                            check: None,
+                        },
+                        files: Vec::new(),
+                        asked: false,
+                        not_found: false,
+                        packs: Vec::new(),
+                        child_run: None,
+                        error: Some(err),
+                    };
+                }
+            }
+        }
 
         let capture_stdout = step.output.is_some();
         let effective_retry = step.retry.as_ref().or_else(|| {
@@ -1541,21 +1643,35 @@ impl StepRun<'_> {
             }
 
             match result {
-                Ok(output) => {
+                Ok(mut output) => {
+                    if let Some(ref mut cr) = output.child_run {
+                        for check in &mut cr.flagged_checks {
+                            self.scrubber.scrub_check_section(check);
+                        }
+                    }
                     write_held_stderr(&self.scrubber.scrub(&output.stderr));
                     let files = collect_item_produced_files(step, self.dir);
                     let artifact_hash = hash_item_files(&files);
-                    let (_pack_usages, pack_hash) = self.pack_plan.usage_for_step(&step.name);
+                    let (pack_usages, pack_hash) = self.pack_plan.usage_for_step(&step.name);
                     if step.output.is_some() {
                         let value = output.stdout.as_deref().unwrap_or_default();
                         progress
                             .captured_hashes
                             .insert(step.name.clone(), captured_hash(value, self.scrubber));
                     }
+                    let recorded_sql_hash = if output
+                        .child_run
+                        .as_ref()
+                        .is_some_and(|c| c.checks.warned > 0 || c.checks.failed > 0)
+                    {
+                        ""
+                    } else {
+                        &sql_hash
+                    };
                     if let Err(err) = self.state.record_step(
                         &state_key,
                         RanWith {
-                            sql_hash: &sql_hash,
+                            sql_hash: recorded_sql_hash,
                             artifact_hash: &artifact_hash,
                             pack_hash: &pack_hash,
                             ..RanWith::default()
@@ -1575,6 +1691,9 @@ impl StepRun<'_> {
                             },
                             files,
                             asked,
+                            not_found: false,
+                            packs: pack_usages,
+                            child_run: output.child_run,
                             error: Some(err),
                         };
                     }
@@ -1611,6 +1730,9 @@ impl StepRun<'_> {
                         },
                         files,
                         asked,
+                        not_found: false,
+                        packs: pack_usages,
+                        child_run: output.child_run,
                         error: None,
                     };
                 }
@@ -1629,11 +1751,32 @@ impl StepRun<'_> {
                 Err(Error::SourceAnswered {
                     answer, message, ..
                 }) => {
-                    last_error = Some(Error::SourceAnswered {
+                    let scrubbed = self.scrubber.scrub(&message);
+                    let err = Error::SourceAnswered {
                         step: step.name.clone(),
                         answer,
-                        message: self.scrubber.scrub(&message),
-                    });
+                        message: scrubbed,
+                    };
+                    if crate::block::is_not_found(not_found, &answer) {
+                        let elapsed = step_start.elapsed().as_secs_f64();
+                        return ItemStepRun {
+                            entry: contract::ItemStep {
+                                step: step.name.clone(),
+                                state: "not_found".to_string(),
+                                attempts: attempt,
+                                start_sec: Some(start_sec),
+                                duration_sec: Some(elapsed),
+                                check: None,
+                            },
+                            files: Vec::new(),
+                            asked,
+                            not_found: true,
+                            packs: Vec::new(),
+                            child_run: None,
+                            error: Some(err),
+                        };
+                    }
+                    last_error = Some(err);
                     if !effective_retry.is_some_and(RetryPolicy::retries_answer) {
                         break;
                     }
@@ -1688,6 +1831,9 @@ impl StepRun<'_> {
                         },
                         files: Vec::new(),
                         asked,
+                        not_found: false,
+                        packs: Vec::new(),
+                        child_run: None,
                         error: Some(e),
                     };
                 }
@@ -1695,6 +1841,10 @@ impl StepRun<'_> {
         }
 
         let err = last_error.expect("retry loop ended without Ok or error");
+        let child_run = match &err {
+            Error::ChildRunFailed { child_run, .. } => child_run.as_deref().cloned(),
+            _ => None,
+        };
         record_failed_step_state(self.state, &state_key, &sql_hash, self.scrubber);
         let elapsed = step_start.elapsed().as_secs_f64();
         ItemStepRun {
@@ -1708,6 +1858,9 @@ impl StepRun<'_> {
             },
             files: Vec::new(),
             asked,
+            not_found: false,
+            packs: Vec::new(),
+            child_run,
             error: Some(err),
         }
     }
@@ -1718,6 +1871,9 @@ pub(super) struct ItemStepRun {
     pub(super) entry: contract::ItemStep,
     pub(super) files: Vec<(String, String)>,
     pub(super) asked: bool,
+    pub(super) not_found: bool,
+    pub(super) packs: Vec<contract::PackUsage>,
+    pub(super) child_run: Option<contract::ChildRunInfo>,
     pub(super) error: Option<Error>,
 }
 

@@ -1040,6 +1040,7 @@ fn run_list_block(
                 }
             };
             let mut step_writes: Vec<(String, AssetKind)> = Vec::new();
+            let mut step_local_paths: Vec<String> = Vec::new();
             if let Some(op_ref) = &filled.op {
                 let assets = match crate::operator::assets_for(op_ref, filled.with.as_ref()) {
                     Ok(assets) => assets,
@@ -1060,21 +1061,75 @@ fn run_list_block(
                         ));
                     }
                 };
+                for path in &assets.reads {
+                    let kind =
+                        assets.kinds.get(path).copied().unwrap_or_else(|| {
+                            crate::asset_kind::default_kind_for_declared_name(path)
+                        });
+                    if matches!(
+                        kind,
+                        AssetKind::File | AssetKind::Directory | AssetKind::Pattern
+                    ) {
+                        step_local_paths.push(path.clone());
+                    }
+                }
                 for path in assets.produces {
                     let kind = assets.kinds.get(&path).copied().unwrap_or_else(|| {
                         crate::asset_kind::default_kind_for_declared_name(&path)
                     });
+                    if matches!(
+                        kind,
+                        AssetKind::File | AssetKind::Directory | AssetKind::Pattern
+                    ) {
+                        step_local_paths.push(path.clone());
+                    }
                     if matches!(kind, AssetKind::File | AssetKind::Directory) {
                         step_writes.push((path, kind));
                     }
                 }
             }
+            for path in &filled.depends_on {
+                let kind = crate::asset_kind::default_kind_for_declared_name(path);
+                if matches!(
+                    kind,
+                    AssetKind::File | AssetKind::Directory | AssetKind::Pattern
+                ) {
+                    step_local_paths.push(path.clone());
+                }
+            }
             for path in &filled.produces {
                 let kind = crate::asset_kind::default_kind_for_declared_name(path);
+                if matches!(
+                    kind,
+                    AssetKind::File | AssetKind::Directory | AssetKind::Pattern
+                ) {
+                    step_local_paths.push(path.clone());
+                }
                 if matches!(kind, AssetKind::File | AssetKind::Directory)
                     && !step_writes.iter().any(|(existing, _)| existing == path)
                 {
                     step_writes.push((path.clone(), kind));
+                }
+            }
+            // Defense-in-depth: refuse any filled local read or write path that escapes
+            // the Protocol folder before item 1 starts.
+            for path in &step_local_paths {
+                if crate::block::leaves_the_folder(path) {
+                    let err = Error::BlockFailed {
+                        step: block.name.clone(),
+                        reason: format!(
+                            "block '{}': item '{}': step '{}' uses path '{path}', which leaves \
+                             the Protocol's folder",
+                            block.name, item.key, filled.name
+                        ),
+                    };
+                    return Err(fail_early(
+                        run,
+                        progress,
+                        err,
+                        Some(list_info),
+                        condition_info,
+                    ));
                 }
             }
             for (path, _kind) in &step_writes {
@@ -1139,6 +1194,9 @@ fn run_list_block(
         first_start: Option<f64>,
         total_duration: f64,
         first_error: Option<String>,
+        packs: Vec<contract::PackUsage>,
+        child_run: Option<contract::ChildRunInfo>,
+        item_file_hashes: Vec<(String, Vec<(String, String)>)>,
     }
     let mut inner_aggs: IndexMap<String, InnerAgg> = inner_steps
         .iter()
@@ -1205,19 +1263,19 @@ fn run_list_block(
         let mut this_item_steps: Vec<ItemStep> = Vec::with_capacity(filled_steps.len());
         let mut item_files: Vec<(String, String)> = Vec::new();
         let mut item_failed_step: Option<String> = None;
+        let mut item_not_found = false;
         let mut item_message: Option<String> = None;
         let mut item_asked_at: Option<String> = None;
         let mut item_ran_a_step = false;
 
         for filled in filled_steps {
-            let step_res = run.run_item_step(filled, &item.key, progress);
+            let step_res = run.run_item_step(filled, &item.key, &list.not_found, progress);
             if step_res.entry.attempts > 0 {
                 item_ran_a_step = true;
             }
             if step_res.asked {
                 item_asked_at = Some(contract::now_iso());
             }
-            item_files.extend(step_res.files);
             if let Some(agg) = inner_aggs.get_mut(&filled.name) {
                 if step_res.entry.attempts > 0 {
                     agg.ran += 1;
@@ -1229,17 +1287,50 @@ fn run_list_block(
                 if let Some(dur) = step_res.entry.duration_sec {
                     agg.total_duration += dur;
                 }
-                if let Some(ref err) = step_res.error {
+                if !step_res.files.is_empty() {
+                    agg.item_file_hashes
+                        .push((scrubbed_key.clone(), step_res.files.clone()));
+                }
+                for pack in step_res.packs {
+                    if !agg.packs.iter().any(|p| p.pack_id == pack.pack_id) {
+                        agg.packs.push(pack);
+                    }
+                }
+                if let Some(mut cr) = step_res.child_run {
+                    for check in &mut cr.flagged_checks {
+                        check.name = format!("[{scrubbed_key}] {}", check.name);
+                    }
+                    match agg.child_run.as_mut() {
+                        Some(existing) => {
+                            existing.checks.passed += cr.checks.passed;
+                            existing.checks.warned += cr.checks.warned;
+                            existing.checks.failed += cr.checks.failed;
+                            existing.checks.not_run += cr.checks.not_run;
+                            existing.flagged_checks.extend(cr.flagged_checks);
+                            if cr.outcome != "success" {
+                                existing.outcome = cr.outcome;
+                            }
+                        }
+                        None => agg.child_run = Some(cr),
+                    }
+                }
+                if let Some(ref err) = step_res.error
+                    && !step_res.not_found
+                {
                     agg.failed += 1;
                     if agg.first_error.is_none() {
                         agg.first_error = Some(step_error_text(err, run.scrubber));
                     }
                 }
             }
+            item_files.extend(step_res.files);
             this_item_steps.push(step_res.entry);
 
             if let Some(err) = step_res.error {
-                if matches!(err, Error::PipelineTimeout { .. }) {
+                if step_res.not_found {
+                    item_not_found = true;
+                    item_message = Some(concise_item_error(&err, run.scrubber));
+                } else if matches!(err, Error::PipelineTimeout { .. }) {
                     pipeline_timed_out = Some(err);
                 } else {
                     let msg = concise_item_error(&err, run.scrubber);
@@ -1264,16 +1355,20 @@ fn run_list_block(
         let scrubbed_key = run.scrubber.scrub(&item.key);
         let item_message = item_message.map(|m| run.scrubber.scrub(&m));
 
-        let (outcome, attempts) = if pipeline_timed_out.is_some() && item_failed_step.is_none() {
-            counts.not_run += 1;
-            ("not_run", 0)
-        } else if item_failed_step.is_some() {
-            counts.failed += 1;
-            ("failed", 1)
-        } else {
-            counts.done += 1;
-            ("done", 1)
-        };
+        let (outcome, attempts) =
+            if pipeline_timed_out.is_some() && item_failed_step.is_none() && !item_not_found {
+                counts.not_run += 1;
+                ("not_run", 0)
+            } else if item_not_found {
+                counts.not_found += 1;
+                ("not_found", 1)
+            } else if item_failed_step.is_some() {
+                counts.failed += 1;
+                ("failed", 1)
+            } else {
+                counts.done += 1;
+                ("done", 1)
+            };
 
         item_entries.push(ItemEntry {
             key: scrubbed_key.clone(),
@@ -1319,7 +1414,7 @@ fn run_list_block(
         }
     }
 
-    // Record summary outcomes for each inner step.
+    // Record summary outcomes and state rows for each inner step.
     let leaves = run.manifest.leaves();
     for inner in inner_steps {
         let agg = inner_aggs.get(&inner.name).expect("seeded for each inner");
@@ -1344,6 +1439,43 @@ fn run_list_block(
         } else {
             progress.skipped += 1;
         }
+        // Record a summary state row under the inner step's plain name whenever its
+        // per-item outputs changed, so downstream steps compared by `last_run_at` notice
+        // changes and skip when nothing changed.
+        if agg.failed == 0 && agg.ran > 0 {
+            let mut summary_buf = String::new();
+            for (k, files) in &agg.item_file_hashes {
+                summary_buf.push_str(k);
+                summary_buf.push(':');
+                for (p, h) in files {
+                    summary_buf.push_str(p);
+                    summary_buf.push('=');
+                    summary_buf.push_str(h);
+                    summary_buf.push(';');
+                }
+                summary_buf.push('\n');
+            }
+            let summary_hash = crate::state::content_hash(summary_buf.as_bytes());
+            let prior_same = run
+                .state
+                .get_step_state(&inner.name)
+                .ok()
+                .flatten()
+                .is_some_and(|prev| {
+                    prev.status == StepStatus::Success && prev.artifact_hash == summary_hash
+                });
+            if !prior_same || run.force {
+                let _ = run.state.record_step(
+                    &inner.name,
+                    RanWith {
+                        sql_hash: "list:inner",
+                        artifact_hash: &summary_hash,
+                        ..RanWith::default()
+                    },
+                    StepStatus::Success,
+                );
+            }
+        }
         run.stream.step(&inner.name, state_str);
         progress.step_outcomes.insert(
             inner.name.clone(),
@@ -1357,8 +1489,8 @@ fn run_list_block(
                 report: None,
                 check: None,
                 measure: None,
-                packs: Vec::new(),
-                child_run: None,
+                packs: agg.packs.clone(),
+                child_run: agg.child_run.clone(),
                 block_info: None,
             },
         );
@@ -1499,11 +1631,88 @@ fn run_list_block(
         return Err(err);
     }
 
-    if block.only_if.is_some()
+    if counts.done == 0 && counts.not_found == total {
+        let err = run.scrubber.scrub_error(Error::BlockFailed {
+            step: block.name.clone(),
+            reason: format!(
+                "block '{}': none of the {total} items was found",
+                block.name
+            ),
+        });
+        let elapsed = block_start.elapsed();
+        println!(
+            "{}",
+            terminal::format_verb_line(
+                run.stdout_style,
+                VerbTone::Fail,
+                "Failed",
+                &block.name,
+                None,
+                Some(elapsed),
+            )
+        );
+        run.stream.step(&block.name, "failed");
+        progress.step_outcomes.insert(
+            block.name.clone(),
+            StepOutcome {
+                state: "failed".to_string(),
+                attempts: 1,
+                skip_reason: None,
+                error: Some(step_error_text(&err, run.scrubber)),
+                start_sec: Some(start_sec),
+                duration_sec: Some(elapsed.as_secs_f64()),
+                report: None,
+                check: None,
+                measure: None,
+                packs: Vec::new(),
+                child_run: None,
+                block_info,
+            },
+        );
+        return Err(err);
+    }
+
+    // Record the block's state row (for every list block, conditional or plain) using a
+    // content hash over `<block>_items` without `attempts` or `asked_at`. Updating the
+    // row when that hash changes moves `last_run_at` so downstream readers of
+    // `<block>_items` re-run whenever the items table changed and skip when it did not.
+    let items_hash = {
+        let snapshot: Vec<_> = item_states
+            .iter()
+            .map(|it| {
+                serde_json::json!({
+                    "key": &it.key,
+                    "values": &it.values,
+                    "outcome": &it.outcome,
+                    "failed_step": &it.failed_step,
+                    "message": &it.message,
+                })
+            })
+            .collect();
+        let bytes = serde_json::to_vec(&snapshot).unwrap_or_default();
+        crate::state::content_hash(&bytes)
+    };
+    let block_sql_hash = if block.only_if.is_some() {
+        CONDITION_YES
+    } else {
+        "list:done"
+    };
+    let block_prior_same = run
+        .state
+        .get_step_state(&block.name)
+        .ok()
+        .flatten()
+        .is_some_and(|prev| {
+            prev.status == StepStatus::Success
+                && prev.sql_hash == block_sql_hash
+                && prev.artifact_hash == items_hash
+        });
+    if (!block_prior_same || run.force)
         && let Err(err) = run.state.record_step(
             &block.name,
             RanWith {
-                sql_hash: CONDITION_YES,
+                sql_hash: block_sql_hash,
+                artifact_hash: &items_hash,
                 ..RanWith::default()
             },
             StepStatus::Success,
