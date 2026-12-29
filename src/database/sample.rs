@@ -378,10 +378,29 @@ impl Attached {
                             {
                                 mssql_literal(&format_tsql_temporal(value, true))
                             } else if duck_ty.starts_with("TIMESTAMP") {
-                                format!(
+                                let base = facts
+                                    .description
+                                    .columns
+                                    .iter()
+                                    .find(|c| c.name == column)
+                                    .map(|c| {
+                                        c.r#type
+                                            .split(['(', ' '])
+                                            .next()
+                                            .unwrap_or_default()
+                                            .to_ascii_lowercase()
+                                    });
+                                let dt2 = format!(
                                     "CAST({} AS datetime2(7))",
                                     mssql_literal(&format_tsql_temporal(value, false))
-                                )
+                                );
+                                match base.as_deref() {
+                                    Some("datetime") => format!("CAST({dt2} AS datetime)"),
+                                    Some("smalldatetime") => {
+                                        format!("CAST({dt2} AS smalldatetime)")
+                                    }
+                                    _ => dt2,
+                                }
                             } else if facts.whole_numbers.contains(column) && whole(value) {
                                 value.to_string()
                             } else {

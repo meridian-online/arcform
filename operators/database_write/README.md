@@ -39,7 +39,7 @@ The record is kept on the computer that ran the step, and counts only for the sa
 
 ## What to know
 
-- **A key is compared as the table holds it.** A key value the table would store as another, such as 1.2 in a whole-number column, is compared as the value stored. Two rows of the step whose keys would be stored as one value are refused as one key twice. On SQL Server, when the key includes a text column, duplicate checks and matching against existing rows run on the server under the column's collation (or the database's default collation for a new table), so `North` and `north` (or trailing spaces) match as one key under a case-insensitive collation.
+- **A key is compared as the table holds it.** A key value the table would store as another, such as 1.2 in a whole-number column, is compared as the value stored. Two rows of the step whose keys would be stored as one value are refused as one key twice. On SQL Server, when the key includes a text or date/time column, duplicate checks and matching against existing rows run on the server under each column's type and collation (or the database's default collation for a new table), so `North` and `north` (or trailing spaces, or `datetime` rounding) match as the destination stores them.
 - **Someone changing the table at the same moment.** The table is checked just before the write. A foreign key another session adds between that check and the write is not seen.
 - **A write the database did not confirm** (the connection lost as the write was being kept) is never tried again by a `retry:`: look at the table first.
 - **A view that reads the same connection** the step writes to cannot be the step's table. Make a table of it with a SQL step first.
@@ -48,7 +48,7 @@ The record is kept on the computer that ran the step, and counts only for the sa
 - **MySQL creates and changes tables outside a transaction.** A column added to a MySQL table stays if the rows then fail to write. A table the failed run created stays too, empty, and arc remembers it as this step's, so the next run fills it.
 - **MySQL's `TINYINT(1)` columns** are written and compared as the numbers they hold, not as true and false. A `BIT(1)` column takes true and false, or 1 and 0.
 - **Times with a zone** are written as the same moment whichever computer runs the step. MySQL holds a time on a clock, and is given the UTC one.
-- **A large table.** The rows already in the table are deleted, and the keys of an `add_new` compared, through DuckDB, which reads the table's keys to do it (on SQL Server with a text key, the step's keys are sent to the server to compare under the column's collation).
+- **A large table.** The rows already in the table are deleted, and the keys of an `add_new` compared, through DuckDB, which reads the table's keys to do it (on SQL Server with a text or date/time key, the step's keys are sent to the server to compare under the column's type and collation).
 - **The report** in the run log holds the connection, the table, whether it was created, how many rows were deleted, inserted and already there, the columns added and how long it took. It holds no values.
 
 The step publishes: `arc run --no-publish` and `arc test` skip it, and a failing error check stops it. It runs on every run, since what the table holds may have changed since the last one.

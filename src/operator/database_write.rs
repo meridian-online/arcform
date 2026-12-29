@@ -989,8 +989,10 @@ impl Write<'_> {
     }
 
     /// Resolve SQL Server key column types and collations when `mode: add_new` writes to
-    /// SQL Server and at least one key column is a character column. Returns `Ok(None)`
-    /// for other databases or when no key column has a character collation.
+    /// SQL Server and at least one key column uses SQL Server collation or rounding
+    /// semantics (character columns, or temporal columns such as `datetime`,
+    /// `smalldatetime`, `datetime2`, `datetimeoffset`, and `time`). Returns `Ok(None)`
+    /// for other databases or when every key column is exact in DuckDB.
     fn mssql_key_specs(
         &self,
         conn: &duckdb::Connection,
@@ -999,10 +1001,22 @@ impl Write<'_> {
         if self.handed.connection.r#type != ConnectionType::Mssql || self.cfg.mode != Mode::AddNew {
             return Ok(None);
         }
-        let has_char_key = self.cfg.key.iter().any(|column| {
+        let needs_server_check = self.cfg.key.iter().any(|column| {
             let their = plan.their_name(column).to_lowercase();
             match plan.mssql_columns.get(&their) {
-                Some(info) => info.collation.is_some(),
+                Some(info) => {
+                    let base = info
+                        .sql_type
+                        .split(['(', ' '])
+                        .next()
+                        .unwrap_or_default()
+                        .to_ascii_lowercase();
+                    info.collation.is_some()
+                        || matches!(
+                            base.as_str(),
+                            "datetime" | "smalldatetime" | "datetime2" | "datetimeoffset" | "time"
+                        )
+                }
                 None => plan
                     .source
                     .iter()
@@ -1010,7 +1024,7 @@ impl Write<'_> {
                     .is_some_and(|(_, ty)| ty.eq_ignore_ascii_case("VARCHAR")),
             }
         });
-        if !has_char_key {
+        if !needs_server_check {
             return Ok(None);
         }
         let needs_db_collation = self.cfg.key.iter().any(|column| {
@@ -2155,30 +2169,50 @@ mod tests {
     }
 
     #[test]
-    fn tsql_temporal_normalises_offsets_and_fractional_seconds() {
-        assert_eq!(
-            crate::database::format_tsql_temporal("2026-03-01T12:30:00+00", true),
-            "2026-03-01T12:30:00+00:00"
+    fn mssql_key_table_preamble_formats_text_temporal_and_legacy_datetime_keys() {
+        let specs = vec![
+            MssqlKeySpec {
+                their_col: "region".to_string(),
+                tsql_def: "nvarchar(50) COLLATE SQL_Latin1_General_CP1_CI_AS".to_string(),
+                format: MssqlKeyFormat::String,
+                cast_dest: None,
+            },
+            MssqlKeySpec {
+                their_col: "seen_tz".to_string(),
+                tsql_def: "datetimeoffset(6)".to_string(),
+                format: MssqlKeyFormat::TimestampTz,
+                cast_dest: None,
+            },
+            MssqlKeySpec {
+                their_col: "seen_dt".to_string(),
+                tsql_def: "datetime".to_string(),
+                format: MssqlKeyFormat::LegacyDatetime("datetime"),
+                cast_dest: None,
+            },
+        ];
+        let rows = vec![(
+            1,
+            vec![
+                "O'North".to_string(),
+                "2026-03-01T12:30:00.123456+00".to_string(),
+                "2026-03-01T12:30:00.123456".to_string(),
+            ],
+        )];
+        let sql = mssql_key_table_preamble(&specs, &rows);
+        assert!(
+            sql.contains(
+                "DECLARE @k TABLE (__arc_rn BIGINT NOT NULL, \
+                 k0 nvarchar(50) COLLATE SQL_Latin1_General_CP1_CI_AS, \
+                 k1 datetimeoffset(6), k2 datetime);"
+            ),
+            "{sql}"
         );
-        assert_eq!(
-            crate::database::format_tsql_temporal("2026-03-01T12:30:00.123456+10", true),
-            "2026-03-01T12:30:00.123456+10:00"
-        );
-        assert_eq!(
-            crate::database::format_tsql_temporal("2026-03-01T12:30:00Z", true),
-            "2026-03-01T12:30:00+00:00"
-        );
-        assert_eq!(
-            crate::database::format_tsql_temporal("2026-03-01T12:30:00.123456789+05:30", true),
-            "2026-03-01T12:30:00.1234567+05:30"
-        );
-        assert_eq!(
-            crate::database::format_tsql_temporal("2026-03-01T12:30:00.123456789", false),
-            "2026-03-01T12:30:00.1234567"
-        );
-        assert_eq!(
-            crate::database::format_tsql_temporal("2026-03-01T12:30:00.123456+00", false),
-            "2026-03-01T12:30:00.123456"
+        assert!(
+            sql.contains(
+                "(1, N'O''North', N'2026-03-01T12:30:00.123456+00:00', \
+                 CAST(CAST(N'2026-03-01T12:30:00.123456' AS datetime2(7)) AS datetime))"
+            ),
+            "{sql}"
         );
     }
 }

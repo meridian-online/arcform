@@ -1924,6 +1924,23 @@ fn mssql_is_listed_described_and_sampled() {
              (1, '2026-03-01 12:30:00.123456+00:00')"
         ),
         &format!(
+            "CREATE TABLE [{schema}].legacy_events(\
+             seen DATETIME PRIMARY KEY, label NVARCHAR(30))"
+        ),
+        &format!(
+            "INSERT INTO [{schema}].legacy_events VALUES \
+             ('2026-03-01T12:30:00.123', N'tick')"
+        ),
+        &format!(
+            "CREATE TABLE [{schema}].legacy_notes(\
+             id INT PRIMARY KEY, \
+             event_seen DATETIME REFERENCES [{schema}].legacy_events(seen))"
+        ),
+        &format!(
+            "INSERT INTO [{schema}].legacy_notes VALUES \
+             (1, '2026-03-01T12:30:00.123')"
+        ),
+        &format!(
             "CREATE TABLE [dbo].[Parent {schema}](\
              id INT PRIMARY KEY, label NVARCHAR(30))"
         ),
@@ -2051,7 +2068,7 @@ fn mssql_is_listed_described_and_sampled() {
     let odd_parents = one(&notes_sample["files"], "table", &format!("{schema}.odd"));
     assert_eq!(odd_parents["rows"], 1, "{notes_sample:#}");
 
-    // DATETIMEOFFSET foreign key still finds its parent row.
+    // DATETIMEOFFSET and legacy DATETIME (.123 tick) foreign keys both find their parent row.
     let event_notes_sample =
         server.arc(&["sample", &format!("{schema}.event_notes"), "--into", dir]);
     let event_parents = one(
@@ -2060,6 +2077,15 @@ fn mssql_is_listed_described_and_sampled() {
         &format!("{schema}.events"),
     );
     assert_eq!(event_parents["rows"], 1, "{event_notes_sample:#}");
+
+    let legacy_notes_sample =
+        server.arc(&["sample", &format!("{schema}.legacy_notes"), "--into", dir]);
+    let legacy_parents = one(
+        &legacy_notes_sample["files"],
+        "table",
+        &format!("{schema}.legacy_events"),
+    );
+    assert_eq!(legacy_parents["rows"], 1, "{legacy_notes_sample:#}");
 
     // `query` in database mode supports T-SQL `ORDER BY` and `TOP`.
     let q = server.arc(&[
@@ -2222,6 +2248,8 @@ connections:
         &format!("DROP VIEW [{schema}].[Order Summary]"),
         &format!("DROP TABLE [{schema}].cross_child"),
         &format!("DROP TABLE [dbo].[Parent {schema}]"),
+        &format!("DROP TABLE [{schema}].legacy_notes"),
+        &format!("DROP TABLE [{schema}].legacy_events"),
         &format!("DROP TABLE [{schema}].event_notes"),
         &format!("DROP TABLE [{schema}].events"),
         &format!("DROP TABLE [{schema}].notes"),
@@ -2462,16 +2490,17 @@ fn mssql_is_replaced_added_to_and_refused() {
     assert_eq!(tz_report["already_present"], 2, "{tz_report}");
     server.execute(&[&format!("DROP TABLE dbo.{tz_tbl}")]);
 
-    // Existing table with a legacy `datetime` key paired with text, where the step holds
-    // microsecond timestamps: rounds through `datetime2` to match stored `datetime` ticks.
+    // Existing table with a legacy `datetime` key paired with an integer (no text column),
+    // where the step holds microsecond timestamps: rounds through `datetime2` to match
+    // stored `datetime` ticks on repeat runs.
     let dt_tbl = unique("dt_key");
     server.execute(&[&format!(
-        "CREATE TABLE dbo.{dt_tbl} (region NVARCHAR(50) NOT NULL, seen DATETIME NOT NULL, amount INT NOT NULL)"
+        "CREATE TABLE dbo.{dt_tbl} (id INT NOT NULL, seen DATETIME NOT NULL, amount INT NOT NULL)"
     )]);
     let dt_p = Protocol::new(&sends_to(
         &server,
         &format!("dbo.{dt_tbl}"),
-        "      mode: add_new\n      key: [region, seen]\n      existing: true\n",
+        "      mode: add_new\n      key: [id, seen]\n      existing: true\n",
     ))
     .env("ARC_LIVE_USER", setting("ARC_TEST_USER"))
     .env("ARC_LIVE_PASSWORD", setting("ARC_TEST_PASSWORD"));
@@ -2479,8 +2508,8 @@ fn mssql_is_replaced_added_to_and_refused() {
         "summary.sql",
         "CREATE OR REPLACE TABLE region_summary AS \
          SELECT * FROM (VALUES \
-           ('north', TIMESTAMP '2026-03-01 12:30:00.123456', 10)) \
-         AS t(region, seen, amount);\n",
+           (1, TIMESTAMP '2026-03-01 12:30:00.123456', 10)) \
+         AS t(id, seen, amount);\n",
     );
     dt_p.arc(&["run"]);
     dt_p.arc(&["run"]);
