@@ -804,6 +804,7 @@ fn nothing_in_a_block_escapes_scrubbing() {
                         start_sec: Some(0.01),
                         duration_sec: Some(0.02),
                         check: Some(make_check("item_check")),
+                        child_run: None,
                     }],
                 }],
                 tries: vec![TryEntry {

@@ -581,6 +581,8 @@ pub struct ItemStep {
     pub duration_sec: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check: Option<CheckSection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_run: Option<ChildRunInfo>,
 }
 
 /// One failed check that caused a block (or an item in a list) to try again.

@@ -1130,7 +1130,51 @@ fn run_list_block(
     let mut written_tables: HashMap<String, (String, String)> = HashMap::new();
     let mut steps_writing_tables: std::collections::HashSet<String> =
         std::collections::HashSet::new();
-    let items_table_lower = format!("{}_items", block.name).to_lowercase();
+    let strip_main_lower = |name: &str| {
+        let lower = name.trim().to_lowercase();
+        lower.strip_prefix("main.").unwrap_or(&lower).to_string()
+    };
+    let all_items_tables: Vec<(String, String)> = run
+        .manifest
+        .blocks()
+        .into_iter()
+        .filter(|b| b.for_each.is_some())
+        .map(|b| (b.name.clone(), format!("{}_items", b.name).to_lowercase()))
+        .collect();
+    let list_source_file: Option<String> = list
+        .file
+        .as_deref()
+        .map(crate::manifest::normalize_declared_path);
+    let list_source_table: Option<String> = list.table.as_deref().map(strip_main_lower);
+    let mut outside_file_producers: Vec<(String, String)> = Vec::new();
+    let mut outside_table_producers: Vec<(String, String)> = Vec::new();
+    for (step_name, sa) in &run.asset_graph.steps {
+        if run.manifest.block_of(step_name).map(|b| b.name.as_str()) == Some(block.name.as_str()) {
+            continue;
+        }
+        if progress
+            .step_outcomes
+            .get(step_name)
+            .is_some_and(|o| o.state == "skipped")
+        {
+            continue;
+        }
+        for p in &sa.produces {
+            let kind = sa
+                .declared_kind
+                .get(p)
+                .copied()
+                .unwrap_or_else(|| crate::asset_kind::default_kind_for_declared_name(p));
+            if matches!(kind, AssetKind::File | AssetKind::Directory) {
+                outside_file_producers.push((
+                    step_name.clone(),
+                    crate::manifest::normalize_declared_path(p),
+                ));
+            } else if kind == AssetKind::Table {
+                outside_table_producers.push((step_name.clone(), strip_main_lower(p)));
+            }
+        }
+    }
     let normalized_inputs: Vec<(&str, String)> = run
         .manifest
         .inputs
@@ -1162,7 +1206,8 @@ fn run_list_block(
             };
             let mut step_writes: Vec<(String, AssetKind)> = Vec::new();
             let mut step_tables: Vec<String> = Vec::new();
-            let mut step_local_paths: Vec<String> = Vec::new();
+            // (path, is_read, from_source_dir)
+            let mut step_local_paths: Vec<(String, bool, bool)> = Vec::new();
             if let Some(op_ref) = &filled.op {
                 let assets = match crate::operator::assets_for(op_ref, filled.with.as_ref()) {
                     Ok(assets) => assets,
@@ -1192,7 +1237,7 @@ fn run_list_block(
                         kind,
                         AssetKind::File | AssetKind::Directory | AssetKind::Pattern
                     ) {
-                        step_local_paths.push(path.clone());
+                        step_local_paths.push((path.clone(), true, false));
                     }
                 }
                 for path in assets.produces {
@@ -1203,7 +1248,7 @@ fn run_list_block(
                         kind,
                         AssetKind::File | AssetKind::Directory | AssetKind::Pattern
                     ) {
-                        step_local_paths.push(path.clone());
+                        step_local_paths.push((path.clone(), false, false));
                     }
                     if matches!(kind, AssetKind::File | AssetKind::Directory) {
                         step_writes.push((path, kind));
@@ -1218,7 +1263,7 @@ fn run_list_block(
                     kind,
                     AssetKind::File | AssetKind::Directory | AssetKind::Pattern
                 ) {
-                    step_local_paths.push(path.clone());
+                    step_local_paths.push((path.clone(), true, false));
                 }
             }
             for path in &filled.produces {
@@ -1227,7 +1272,7 @@ fn run_list_block(
                     kind,
                     AssetKind::File | AssetKind::Directory | AssetKind::Pattern
                 ) {
-                    step_local_paths.push(path.clone());
+                    step_local_paths.push((path.clone(), false, false));
                 }
                 if matches!(kind, AssetKind::File | AssetKind::Directory)
                     && !step_writes.iter().any(|(existing, _)| existing == path)
@@ -1239,11 +1284,53 @@ fn run_list_block(
                     step_tables.push(path.clone());
                 }
             }
-            step_local_paths.extend(crate::block::filled_non_asset_local_paths(inner, &filled));
+            for (path, from_source) in crate::block::filled_non_asset_local_paths(inner, &filled) {
+                step_local_paths.push((path, true, from_source));
+            }
             // Defense-in-depth: refuse any filled local read or write path that escapes
-            // the Protocol folder before item 1 starts.
-            for path in &step_local_paths {
-                if crate::block::leaves_the_folder(path) {
+            // the Protocol (or source) folder, either lexically or via a symlinked
+            // existing component, before item 1 starts. Preserve recorded staged inputs.
+            for (path, is_read, from_source) in &step_local_paths {
+                let root = if *from_source {
+                    run.effective_source_dir
+                } else {
+                    run.dir
+                };
+                let is_staged_input = *is_read
+                    && !*from_source
+                    && matches!(
+                        crate::subflow::resolve_staged_input(
+                            run.dir,
+                            &run.manifest.inputs,
+                            &crate::manifest::normalize_declared_path(path),
+                        ),
+                        Ok(Some(_))
+                    );
+                let escapes_lexically = crate::block::leaves_the_folder(path);
+                let escapes_symlink = if escapes_lexically || is_staged_input {
+                    false
+                } else {
+                    match escapes_root_via_symlink(root, path) {
+                        Ok(b) => b,
+                        Err(e) => {
+                            let err = Error::BlockFailed {
+                                step: block.name.clone(),
+                                reason: format!(
+                                    "block '{}': item '{}': step '{}' could not verify path '{path}': {e}",
+                                    block.name, item.key, filled.name
+                                ),
+                            };
+                            return Err(fail_early(
+                                run,
+                                progress,
+                                err,
+                                Some(list_info),
+                                condition_info,
+                            ));
+                        }
+                    }
+                };
+                if escapes_lexically || escapes_symlink {
                     let err = Error::BlockFailed {
                         step: block.name.clone(),
                         reason: format!(
@@ -1302,20 +1389,115 @@ fn run_list_block(
                         ));
                     }
                 }
+                if let Some(ref src_file) = list_source_file
+                    && paths_refer_to_same_or_overlap(run.dir, &norm, src_file)
+                {
+                    let err = Error::BlockFailed {
+                        step: block.name.clone(),
+                        reason: format!(
+                            "block '{}': item '{}': step '{}' writes '{path}', which overlaps \
+                             the list's own source file '{src_file}'",
+                            block.name, item.key, filled.name
+                        ),
+                    };
+                    return Err(fail_early(
+                        run,
+                        progress,
+                        err,
+                        Some(list_info),
+                        condition_info,
+                    ));
+                }
+                for (other_step, other_path) in &outside_file_producers {
+                    if paths_refer_to_same_or_overlap(run.dir, &norm, other_path) {
+                        let err = Error::BlockFailed {
+                            step: block.name.clone(),
+                            reason: format!(
+                                "block '{}': item '{}': step '{}' writes '{path}', which \
+                                 collides with step '{other_step}' ('{other_path}')",
+                                block.name, item.key, filled.name
+                            ),
+                        };
+                        return Err(fail_early(
+                            run,
+                            progress,
+                            err,
+                            Some(list_info),
+                            condition_info,
+                        ));
+                    }
+                }
+                for active_other in &progress.list_active_files {
+                    if paths_refer_to_same_or_overlap(run.dir, &norm, active_other) {
+                        let err = Error::BlockFailed {
+                            step: block.name.clone(),
+                            reason: format!(
+                                "block '{}': item '{}': step '{}' writes '{path}', which \
+                                 collides with an earlier list block's output ('{active_other}')",
+                                block.name, item.key, filled.name
+                            ),
+                        };
+                        return Err(fail_early(
+                            run,
+                            progress,
+                            err,
+                            Some(list_info),
+                            condition_info,
+                        ));
+                    }
+                }
                 written_paths.insert(norm_lower, (item.key.clone(), filled.name.clone()));
                 item_declared_writes.push(norm);
             }
             for table in &step_tables {
                 steps_writing_tables.insert(filled.name.clone());
-                let lower = table.trim().to_lowercase();
-                let norm_lower = lower.strip_prefix("main.").unwrap_or(&lower).to_string();
-                if norm_lower == items_table_lower {
+                let norm_lower = strip_main_lower(table);
+                if let Some((owner_block, _)) =
+                    all_items_tables.iter().find(|(_, t)| *t == norm_lower)
+                {
                     let err = Error::BlockFailed {
                         step: block.name.clone(),
                         reason: format!(
                             "block '{}': item '{}': step '{}' writes table '{table}', which \
-                             clashes with the list table '{}_items'",
-                            block.name, item.key, filled.name, block.name
+                             clashes with the list table '{owner_block}_items'",
+                            block.name, item.key, filled.name
+                        ),
+                    };
+                    return Err(fail_early(
+                        run,
+                        progress,
+                        err,
+                        Some(list_info),
+                        condition_info,
+                    ));
+                }
+                if list_source_table.as_deref() == Some(norm_lower.as_str()) {
+                    let err = Error::BlockFailed {
+                        step: block.name.clone(),
+                        reason: format!(
+                            "block '{}': item '{}': step '{}' writes table '{table}', which \
+                             clashes with the list's own source table",
+                            block.name, item.key, filled.name
+                        ),
+                    };
+                    return Err(fail_early(
+                        run,
+                        progress,
+                        err,
+                        Some(list_info),
+                        condition_info,
+                    ));
+                }
+                if let Some((other_step, _)) = outside_table_producers
+                    .iter()
+                    .find(|(_, t)| *t == norm_lower)
+                {
+                    let err = Error::BlockFailed {
+                        step: block.name.clone(),
+                        reason: format!(
+                            "block '{}': item '{}': step '{}' writes table '{table}', which \
+                             collides with step '{other_step}'",
+                            block.name, item.key, filled.name
                         ),
                     };
                     return Err(fail_early(
@@ -1407,9 +1589,20 @@ fn run_list_block(
     let mut next_outputs: std::collections::BTreeMap<String, RecordedItemOutputs> =
         std::collections::BTreeMap::new();
     let mut active_run_files: Vec<String> = Vec::new();
-    let mut pending_not_found_cleanups: Vec<(Vec<String>, Vec<String>)> = Vec::new();
-    let mut pending_moved_files: Vec<String> = Vec::new();
+    let mut pending_not_found_cleanups: Vec<(Vec<RecordedOutput>, Vec<String>)> = Vec::new();
+    let mut pending_moved_files: Vec<RecordedOutput> = Vec::new();
+    let mut pending_moved_hashes: Vec<RecordedHashedOutput> = Vec::new();
     let mut removed_any_output = false;
+    // Snapshots taken before each item starts so an all-`not_found` fault can restore
+    // earlier inner steps' overwritten files and per-item state rows untouched.
+    let mut all_nf_saved_files: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut all_nf_absent_files: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
+    let mut all_nf_created_outputs: Vec<RecordedOutput> = Vec::new();
+    let mut all_nf_saved_states: Vec<(String, Option<crate::state::StepState>)> = Vec::new();
+    let mut all_nf_seen_files: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
+    let static_roots = static_output_roots(inner_steps);
 
     for (idx, ((item, filled_steps), declared_writes)) in items
         .iter()
@@ -1473,6 +1666,35 @@ fn run_list_block(
             continue;
         }
 
+        // Snapshot pre-existing files and per-item state rows before this item starts
+        // while all items so far could still end in `all_not_found`.
+        if counts.done == 0 && counts.failed == 0 {
+            for sk in &item_step_keys {
+                if let Ok(prev) = run.state.get_step_state(sk) {
+                    all_nf_saved_states.push((sk.clone(), prev));
+                }
+            }
+            for rel in declared_writes {
+                for cand in [rel.clone(), format!("{rel}.arcmeta")] {
+                    if !all_nf_seen_files.insert(cand.clone()) {
+                        continue;
+                    }
+                    let full = run.dir.join(&cand);
+                    match std::fs::symlink_metadata(&full) {
+                        Ok(m) if m.is_file() => {
+                            if let Ok(bytes) = std::fs::read(&full) {
+                                all_nf_saved_files.push((cand, bytes));
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            all_nf_absent_files.insert(cand);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
         let saved_env = progress.env_map.clone();
         let saved_captured = progress.captured_hashes.clone();
         for (k, v) in crate::block::item_env(item) {
@@ -1480,8 +1702,8 @@ fn run_list_block(
         }
 
         let mut this_item_steps: Vec<ItemStep> = Vec::with_capacity(filled_steps.len());
-        let mut item_files: Vec<(String, String)> = Vec::new();
-        let mut owned_item_files: Vec<(String, String)> = Vec::new();
+        let mut item_files: Vec<super::step_run::ProducedFile> = Vec::new();
+        let mut owned_item_files: Vec<super::step_run::ProducedFile> = Vec::new();
         let mut this_item_file_hashes: Vec<(String, Vec<(String, String)>)> = Vec::new();
         let mut this_item_skipped_keys: Vec<(String, String)> = Vec::new();
         let mut item_failed_step: Option<String> = None;
@@ -1491,23 +1713,39 @@ fn run_list_block(
         let mut item_ran_a_step = false;
 
         for filled in filled_steps {
-            let step_res = run.run_item_step(filled, item, &list.not_found, progress);
+            let mut step_res = run.run_item_step(filled, item, &list.not_found, progress);
             if step_res.entry.attempts > 0 {
                 item_ran_a_step = true;
             }
             if step_res.asked {
                 item_asked_at = Some(contract::now_iso());
             }
+            let non_sidecar_hashes: Vec<(String, String)> = step_res
+                .files
+                .as_slice()
+                .iter()
+                .filter(|f| !f.is_sidecar)
+                .map(|f| (f.path.clone(), f.hash.clone()))
+                .collect();
+            if let Some(ref mut cr) = step_res.child_run {
+                for check in &mut cr.flagged_checks {
+                    check.item = Some(match &check.item {
+                        Some(inner) => format!("{scrubbed_key}/{inner}"),
+                        None => scrubbed_key.clone(),
+                    });
+                }
+                step_res.entry.child_run = Some(cr.clone());
+            }
             if let Some(agg) = inner_aggs.get_mut(&filled.name) {
                 if step_res.entry.attempts > 0 {
                     agg.ran += 1;
                     agg.attempts = agg.attempts.saturating_add(step_res.entry.attempts);
-                    if step_res.files.as_slice().is_empty() {
+                    if non_sidecar_hashes.is_empty() {
                         agg.has_non_file_outputs = true;
                     }
                 } else if step_res.entry.state == "skipped" {
                     agg.skipped += 1;
-                    if step_res.files.as_slice().is_empty() {
+                    if non_sidecar_hashes.is_empty() {
                         agg.has_non_file_outputs = true;
                     }
                     this_item_skipped_keys.push((
@@ -1521,22 +1759,15 @@ fn run_list_block(
                 if let Some(dur) = step_res.entry.duration_sec {
                     agg.total_duration += dur;
                 }
-                if !step_res.files.as_slice().is_empty() {
-                    this_item_file_hashes
-                        .push((filled.name.clone(), step_res.files.as_slice().to_vec()));
+                if !non_sidecar_hashes.is_empty() {
+                    this_item_file_hashes.push((filled.name.clone(), non_sidecar_hashes));
                 }
                 for pack in step_res.packs {
                     if !agg.packs.iter().any(|p| p.pack_id == pack.pack_id) {
                         agg.packs.push(pack);
                     }
                 }
-                if let Some(mut cr) = step_res.child_run {
-                    for check in &mut cr.flagged_checks {
-                        check.item = Some(match &check.item {
-                            Some(inner) => format!("{scrubbed_key}/{inner}"),
-                            None => scrubbed_key.clone(),
-                        });
-                    }
+                if let Some(cr) = step_res.child_run {
                     match agg.child_run.as_mut() {
                         Some(existing) => {
                             existing.checks.passed += cr.checks.passed;
@@ -1544,8 +1775,15 @@ fn run_list_block(
                             existing.checks.failed += cr.checks.failed;
                             existing.checks.not_run += cr.checks.not_run;
                             existing.flagged_checks.extend(cr.flagged_checks);
-                            if cr.outcome != "success" {
+                            if cr.outcome != "success" && existing.outcome == "success" {
+                                existing.run_id = cr.run_id;
+                                existing.log_path = cr.log_path;
+                                existing.protocol = cr.protocol;
+                                existing.protocol_name = cr.protocol_name;
+                                existing.revision = cr.revision;
+                                existing.source_hash = cr.source_hash;
                                 existing.outcome = cr.outcome;
+                                existing.failed_step = cr.failed_step;
                             }
                         }
                         None => agg.child_run = Some(cr),
@@ -1607,148 +1845,200 @@ fn run_list_block(
             .map(|s| s.attempts)
             .max()
             .unwrap_or(0);
-        let merge_recorded =
-            |target: &mut RecordedItemOutputs, files: &[(String, String)], step_keys: &[String]| {
-                for (p, _) in files {
-                    // Never persist a path containing a declared secret (raw or
-                    // `path_safe`-encoded) into `_arcform_state`; record a hash marker
-                    // instead so `not_found` can verify arc previously wrote that path.
-                    if run.scrubber.path_contains_secret(p) {
-                        let norm_lower = crate::manifest::normalize_declared_path(p).to_lowercase();
-                        let marker = crate::state::content_hash(norm_lower.as_bytes());
-                        if !target.file_hashes.contains(&marker) {
-                            target.file_hashes.push(marker);
-                        }
-                    } else if !target.files.contains(p) {
-                        target.files.push(p.clone());
-                    }
-                }
-                for sk in step_keys {
-                    if !target.step_keys.contains(sk) {
-                        target.step_keys.push(sk.clone());
-                    }
-                }
-            };
-        let (outcome, attempts) = if pipeline_timed_out.is_some()
-            && item_failed_step.is_none()
-            && !item_not_found
-        {
-            let mut merged = prior_outputs.remove(&rec_key).unwrap_or_default();
-            merge_recorded(&mut merged, &owned_item_files, &item_step_keys);
-            for (p, _) in &item_files {
-                active_run_files.push(crate::manifest::normalize_declared_path(p).to_lowercase());
-            }
-            if !merged.files.is_empty()
-                || !merged.file_hashes.is_empty()
-                || !merged.step_keys.is_empty()
-            {
-                next_outputs.insert(rec_key, merged);
-            }
-            for (step_name, files) in this_item_file_hashes {
-                if let Some(agg) = inner_aggs.get_mut(&step_name) {
-                    agg.item_file_hashes.push((scrubbed_key.clone(), files));
-                }
-            }
-            for (step_name, sk) in this_item_skipped_keys {
-                if let Some(agg) = inner_aggs.get_mut(&step_name) {
-                    agg.skipped_state_keys.push(sk);
-                }
-            }
-            counts.not_run += 1;
-            ("not_run", max_step_attempts)
-        } else if item_not_found {
-            // Defer deletion until after the item loop so an all-`not_found` fault
-            // leaves the last good outputs and state rows intact. Clean only outputs
-            // arc itself previously recorded (plain paths, or declared write paths
-            // matching a recorded secret-path hash marker) or wrote in earlier steps
-            // of this same item, never unrecorded pre-existing files.
-            let mut files_to_clean: Vec<String> = Vec::new();
-            let mut keys_to_clear: Vec<String> = Vec::new();
-            if let Some(prev) = prior_outputs.remove(&rec_key) {
-                files_to_clean.extend(prev.files);
-                keys_to_clear.extend(prev.step_keys);
-                if !prev.file_hashes.is_empty() {
-                    for rel in declared_writes {
-                        let norm_lower =
-                            crate::manifest::normalize_declared_path(rel).to_lowercase();
-                        let marker = crate::state::content_hash(norm_lower.as_bytes());
-                        if prev.file_hashes.contains(&marker) && !files_to_clean.contains(rel) {
-                            files_to_clean.push(rel.clone());
-                        }
-                    }
-                }
-            }
-            for (rel, _) in &owned_item_files {
-                if !files_to_clean.contains(rel) {
-                    files_to_clean.push(rel.clone());
-                }
-            }
-            for sk in &item_step_keys {
-                if !keys_to_clear.contains(sk) {
-                    keys_to_clear.push(sk.clone());
-                }
-            }
-            pending_not_found_cleanups.push((files_to_clean, keys_to_clear));
-            counts.not_found += 1;
-            ("not_found", max_step_attempts)
-        } else if item_failed_step.is_some() {
-            let mut merged = prior_outputs.remove(&rec_key).unwrap_or_default();
-            merge_recorded(&mut merged, &owned_item_files, &item_step_keys);
-            for (p, _) in &item_files {
-                active_run_files.push(crate::manifest::normalize_declared_path(p).to_lowercase());
-            }
-            if !merged.files.is_empty()
-                || !merged.file_hashes.is_empty()
-                || !merged.step_keys.is_empty()
-            {
-                next_outputs.insert(rec_key, merged);
-            }
-            for (step_name, files) in this_item_file_hashes {
-                if let Some(agg) = inner_aggs.get_mut(&step_name) {
-                    agg.item_file_hashes.push((scrubbed_key.clone(), files));
-                }
-            }
-            for (step_name, sk) in this_item_skipped_keys {
-                if let Some(agg) = inner_aggs.get_mut(&step_name) {
-                    agg.skipped_state_keys.push(sk);
-                }
-            }
-            counts.failed += 1;
-            ("failed", max_step_attempts)
-        } else {
-            for (p, _) in &item_files {
-                active_run_files.push(crate::manifest::normalize_declared_path(p).to_lowercase());
-            }
-            let current_lower: std::collections::BTreeSet<String> = item_files
-                .iter()
-                .map(|(p, _)| crate::manifest::normalize_declared_path(p).to_lowercase())
-                .collect();
-            if let Some(prev) = prior_outputs.remove(&rec_key) {
-                for old_rel in prev.files {
-                    let old_lower =
-                        crate::manifest::normalize_declared_path(&old_rel).to_lowercase();
-                    if !current_lower.contains(&old_lower) {
-                        pending_moved_files.push(old_rel);
-                    }
-                }
-            }
-            let mut rec = RecordedItemOutputs::default();
-            merge_recorded(&mut rec, &owned_item_files, &item_step_keys);
-            next_outputs.insert(rec_key, rec);
-            for (step_name, files) in this_item_file_hashes {
-                if let Some(agg) = inner_aggs.get_mut(&step_name) {
-                    agg.item_file_hashes.push((scrubbed_key.clone(), files));
-                }
-            }
-            for (step_name, sk) in this_item_skipped_keys {
-                if let Some(agg) = inner_aggs.get_mut(&step_name) {
-                    agg.skipped_state_keys.push(sk);
-                }
-            }
-            counts.done += 1;
-            ("done", max_step_attempts)
+        let to_recorded = |f: &super::step_run::ProducedFile| RecordedOutput {
+            path: crate::manifest::normalize_declared_path(&f.path),
+            kind: if f.is_dir {
+                RecordedKind::Dir
+            } else {
+                RecordedKind::File
+            },
+            hash: if f.is_dir {
+                f.hash.clone()
+            } else {
+                String::new()
+            },
         };
+        let merge_recorded = |target: &mut RecordedItemOutputs,
+                              files: &[super::step_run::ProducedFile],
+                              step_keys: &[String]| {
+            for f in files {
+                let rec = to_recorded(f);
+                // Never persist a path containing a declared secret (raw or
+                // `path_safe`-encoded) into `_arcform_state`; record a hash marker
+                // instead so `not_found`, moves, and removals can verify ownership.
+                if run.scrubber.path_contains_secret(&rec.path) {
+                    let marker = crate::state::content_hash(rec.path.as_bytes());
+                    let entry = RecordedHashedOutput {
+                        path_hash: marker,
+                        kind: rec.kind,
+                        hash: rec.hash,
+                    };
+                    if let Some(existing) = target
+                        .file_hashes
+                        .iter_mut()
+                        .find(|e| e.path_hash == entry.path_hash)
+                    {
+                        *existing = entry;
+                    } else {
+                        target.file_hashes.push(entry);
+                    }
+                } else if let Some(existing) = target.files.iter_mut().find(|e| e.path == rec.path)
+                {
+                    *existing = rec;
+                } else {
+                    target.files.push(rec);
+                }
+            }
+            for sk in step_keys {
+                if !target.step_keys.contains(sk) {
+                    target.step_keys.push(sk.clone());
+                }
+            }
+        };
+        let (outcome, attempts) =
+            if pipeline_timed_out.is_some() && item_failed_step.is_none() && !item_not_found {
+                let mut merged = prior_outputs.remove(&rec_key).unwrap_or_default();
+                merge_recorded(&mut merged, &owned_item_files, &item_step_keys);
+                for f in &item_files {
+                    active_run_files.push(crate::manifest::normalize_declared_path(&f.path));
+                }
+                if !merged.files.is_empty()
+                    || !merged.file_hashes.is_empty()
+                    || !merged.step_keys.is_empty()
+                {
+                    next_outputs.insert(rec_key, merged);
+                }
+                for (step_name, files) in this_item_file_hashes {
+                    if let Some(agg) = inner_aggs.get_mut(&step_name) {
+                        agg.item_file_hashes.push((scrubbed_key.clone(), files));
+                    }
+                }
+                for (step_name, sk) in this_item_skipped_keys {
+                    if let Some(agg) = inner_aggs.get_mut(&step_name) {
+                        agg.skipped_state_keys.push(sk);
+                    }
+                }
+                counts.not_run += 1;
+                ("not_run", max_step_attempts)
+            } else if item_not_found {
+                // Defer deletion until after the item loop so an all-`not_found` fault
+                // restores earlier steps' outputs and preserves the last good outputs and state.
+                let mut files_to_clean: Vec<RecordedOutput> = Vec::new();
+                let mut keys_to_clear: Vec<String> = Vec::new();
+                if let Some(prev) = prior_outputs.remove(&rec_key) {
+                    files_to_clean.extend(prev.files);
+                    keys_to_clear.extend(prev.step_keys);
+                    if !prev.file_hashes.is_empty() {
+                        for rel in declared_writes {
+                            for cand in [rel.clone(), format!("{rel}.arcmeta")] {
+                                let norm = crate::manifest::normalize_declared_path(&cand);
+                                let marker = crate::state::content_hash(norm.as_bytes());
+                                if let Some(h) =
+                                    prev.file_hashes.iter().find(|e| e.path_hash == marker)
+                                    && !files_to_clean.iter().any(|e| e.path == norm)
+                                {
+                                    files_to_clean.push(RecordedOutput {
+                                        path: norm,
+                                        kind: h.kind,
+                                        hash: h.hash.clone(),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                for f in &owned_item_files {
+                    let rec = to_recorded(f);
+                    if all_nf_absent_files.contains(&rec.path)
+                        && !all_nf_created_outputs.iter().any(|e| e.path == rec.path)
+                    {
+                        all_nf_created_outputs.push(rec.clone());
+                    }
+                    if !files_to_clean.iter().any(|e| e.path == rec.path) {
+                        files_to_clean.push(rec);
+                    }
+                }
+                for sk in &item_step_keys {
+                    if !keys_to_clear.contains(sk) {
+                        keys_to_clear.push(sk.clone());
+                    }
+                }
+                pending_not_found_cleanups.push((files_to_clean, keys_to_clear));
+                counts.not_found += 1;
+                ("not_found", max_step_attempts)
+            } else if item_failed_step.is_some() {
+                let mut merged = prior_outputs.remove(&rec_key).unwrap_or_default();
+                merge_recorded(&mut merged, &owned_item_files, &item_step_keys);
+                for f in &item_files {
+                    active_run_files.push(crate::manifest::normalize_declared_path(&f.path));
+                }
+                if !merged.files.is_empty()
+                    || !merged.file_hashes.is_empty()
+                    || !merged.step_keys.is_empty()
+                {
+                    next_outputs.insert(rec_key, merged);
+                }
+                for (step_name, files) in this_item_file_hashes {
+                    if let Some(agg) = inner_aggs.get_mut(&step_name) {
+                        agg.item_file_hashes.push((scrubbed_key.clone(), files));
+                    }
+                }
+                for (step_name, sk) in this_item_skipped_keys {
+                    if let Some(agg) = inner_aggs.get_mut(&step_name) {
+                        agg.skipped_state_keys.push(sk);
+                    }
+                }
+                counts.failed += 1;
+                ("failed", max_step_attempts)
+            } else {
+                let current_exact: Vec<String> = item_files
+                    .iter()
+                    .map(|f| crate::manifest::normalize_declared_path(&f.path))
+                    .collect();
+                for p in &current_exact {
+                    active_run_files.push(p.clone());
+                }
+                let mut rec = RecordedItemOutputs::default();
+                merge_recorded(&mut rec, &owned_item_files, &item_step_keys);
+                if let Some(prev) = prior_outputs.remove(&rec_key) {
+                    for old in prev.files {
+                        let still_current = current_exact
+                            .iter()
+                            .any(|cur| paths_refer_to_same_or_overlap(run.dir, &old.path, cur));
+                        if !still_current {
+                            pending_moved_files.push(old);
+                        }
+                    }
+                    for old_h in prev.file_hashes {
+                        let still_current = rec
+                            .file_hashes
+                            .iter()
+                            .any(|cur| cur.path_hash == old_h.path_hash);
+                        if !still_current {
+                            pending_moved_hashes.push(old_h);
+                        }
+                    }
+                }
+                next_outputs.insert(rec_key, rec);
+                for (step_name, files) in this_item_file_hashes {
+                    if let Some(agg) = inner_aggs.get_mut(&step_name) {
+                        agg.item_file_hashes.push((scrubbed_key.clone(), files));
+                    }
+                }
+                for (step_name, sk) in this_item_skipped_keys {
+                    if let Some(agg) = inner_aggs.get_mut(&step_name) {
+                        agg.skipped_state_keys.push(sk);
+                    }
+                }
+                counts.done += 1;
+                ("done", max_step_attempts)
+            };
 
+        let item_state_files: Vec<(String, String)> = item_files
+            .into_iter()
+            .filter(|f| !f.is_sidecar)
+            .map(|f| (f.path, f.hash))
+            .collect();
         item_entries.push(ItemEntry {
             key: scrubbed_key.clone(),
             values: to_entry_values(&scrubbed_values),
@@ -1764,7 +2054,7 @@ fn run_list_block(
             message: item_message,
             attempts,
             asked_at: item_asked_at,
-            files: item_files,
+            files: item_state_files,
         });
 
         if outcome != "not_run" {
@@ -1777,8 +2067,8 @@ fn run_list_block(
             && item_ran_a_step
             && let Some(pause) = list.pause_sec
             && pause > 0.0
+            && let Ok(delay) = Duration::try_from_secs_f64(pause)
         {
-            let delay = Duration::from_secs_f64(pause);
             if run
                 .pipeline_timeout
                 .is_some_and(|limit| outlasts(run.pipeline_start.elapsed(), delay, limit))
@@ -1795,20 +2085,53 @@ fn run_list_block(
 
     // Determine whether every item returned `not_found` before carrying out any deferred
     // file/state cleanup or recording inner step summaries: an all-`not_found` fault
-    // preserves the last good outputs, state rows, and `list_outputs` record untouched.
+    // restores any files overwritten by earlier inner steps and preserves the last good
+    // outputs, state rows, and `list_outputs` record untouched.
     let all_not_found = pipeline_timed_out.is_none()
         && counts.failed == 0
         && counts.done == 0
         && counts.not_found == total;
 
     let mut inner_state_err: Option<Error> = None;
-    if !all_not_found {
+    if all_not_found {
+        // Restore prior files overwritten by earlier steps, remove newly created files
+        // from this faulted run, and restore prior per-item state rows.
+        for (rel, bytes) in all_nf_saved_files {
+            let full = run.dir.join(&rel);
+            if let Some(parent) = full.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(&full, bytes);
+        }
+        for rec in all_nf_created_outputs {
+            let _ = remove_recorded_output(run.dir, &block.name, &rec.path, rec.kind, &rec.hash);
+        }
+        for (sk, prev) in all_nf_saved_states {
+            match prev {
+                Some(row) => {
+                    let _ = run.state.record_step(
+                        &sk,
+                        RanWith {
+                            sql_hash: &row.sql_hash,
+                            artifact_hash: &row.artifact_hash,
+                            pack_hash: &row.pack_hash,
+                            param_hash: &row.param_hash,
+                            remote_state: &row.remote_state,
+                            input_hash: &row.input_hash,
+                        },
+                        row.status,
+                    );
+                }
+                None => {
+                    let _ = run.state.clear_step_state(&sk);
+                }
+            }
+        }
+    } else {
         // Protect every path owned by a surviving item in this run, a declared `inputs:`
         // entry, or a step outside this block before deleting any recorded path.
-        let mut protected_paths: Vec<String> = normalized_inputs
-            .iter()
-            .map(|(_, p)| p.to_lowercase())
-            .collect();
+        let mut protected_paths: Vec<String> =
+            normalized_inputs.iter().map(|(_, p)| p.clone()).collect();
         for (step_name, sa) in &run.asset_graph.steps {
             if run.manifest.block_of(step_name).map(|b| b.name.as_str())
                 == Some(block.name.as_str())
@@ -1822,8 +2145,7 @@ fn run_list_block(
                     .copied()
                     .unwrap_or_else(|| crate::asset_kind::default_kind_for_declared_name(p));
                 if matches!(kind, AssetKind::File | AssetKind::Directory) {
-                    protected_paths
-                        .push(crate::manifest::normalize_declared_path(p).to_lowercase());
+                    protected_paths.push(crate::manifest::normalize_declared_path(p));
                 }
             }
         }
@@ -1832,10 +2154,12 @@ fn run_list_block(
         let mut protected_hashes: std::collections::BTreeSet<String> =
             std::collections::BTreeSet::new();
         for rec in next_outputs.values() {
-            for p in &rec.files {
-                protected_paths.push(crate::manifest::normalize_declared_path(p).to_lowercase());
+            for f in &rec.files {
+                protected_paths.push(crate::manifest::normalize_declared_path(&f.path));
             }
-            protected_hashes.extend(rec.file_hashes.iter().cloned());
+            for h in &rec.file_hashes {
+                protected_hashes.insert(h.path_hash.clone());
+            }
         }
         let active_step_keys: std::collections::BTreeSet<String> = next_outputs
             .values()
@@ -1851,23 +2175,32 @@ fn run_list_block(
                     continue;
                 }
                 for rec in load_recorded_outputs(run.state, &other_block.name)?.values() {
-                    for p in &rec.files {
-                        protected_paths
-                            .push(crate::manifest::normalize_declared_path(p).to_lowercase());
+                    for f in &rec.files {
+                        protected_paths.push(crate::manifest::normalize_declared_path(&f.path));
                     }
-                    protected_hashes.extend(rec.file_hashes.iter().cloned());
+                    for h in &rec.file_hashes {
+                        protected_hashes.insert(h.path_hash.clone());
+                    }
                 }
             }
             let is_protected = |rel: &str| {
-                let norm = crate::manifest::normalize_declared_path(rel).to_lowercase();
+                let norm = crate::manifest::normalize_declared_path(rel);
                 protected_paths
                     .iter()
-                    .any(|owned| crate::manifest::normalized_paths_overlap(&norm, owned))
+                    .any(|owned| paths_refer_to_same_or_overlap(run.dir, &norm, owned))
                     || protected_hashes.contains(&crate::state::content_hash(norm.as_bytes()))
             };
             for (files, step_keys) in &pending_not_found_cleanups {
-                for rel in files {
-                    if !is_protected(rel) && remove_recorded_output(run.dir, &block.name, rel)? {
+                for rec in files {
+                    if !is_protected(&rec.path)
+                        && remove_recorded_output(
+                            run.dir,
+                            &block.name,
+                            &rec.path,
+                            rec.kind,
+                            &rec.hash,
+                        )?
+                    {
                         removed_any_output = true;
                     }
                 }
@@ -1877,22 +2210,63 @@ fn run_list_block(
                     }
                 }
             }
-            for rel in &pending_moved_files {
-                if !is_protected(rel) && remove_recorded_output(run.dir, &block.name, rel)? {
+            for rec in &pending_moved_files {
+                if !is_protected(&rec.path)
+                    && remove_recorded_output(run.dir, &block.name, &rec.path, rec.kind, &rec.hash)?
+                {
                     removed_any_output = true;
                 }
             }
+            if !pending_moved_hashes.is_empty() {
+                for rec in resolve_hashed_outputs(run.dir, &static_roots, &pending_moved_hashes) {
+                    if !is_protected(&rec.path)
+                        && remove_recorded_output(
+                            run.dir,
+                            &block.name,
+                            &rec.path,
+                            rec.kind,
+                            &rec.hash,
+                        )?
+                    {
+                        removed_any_output = true;
+                    }
+                }
+            }
             if pipeline_timed_out.is_none() && counts.failed == 0 {
+                let mut removed_hashes: Vec<RecordedHashedOutput> = Vec::new();
                 for (_, old) in prior_outputs {
-                    for rel in &old.files {
-                        if !is_protected(rel) && remove_recorded_output(run.dir, &block.name, rel)?
+                    for rec in &old.files {
+                        if !is_protected(&rec.path)
+                            && remove_recorded_output(
+                                run.dir,
+                                &block.name,
+                                &rec.path,
+                                rec.kind,
+                                &rec.hash,
+                            )?
                         {
                             removed_any_output = true;
                         }
                     }
+                    removed_hashes.extend(old.file_hashes);
                     for sk in &old.step_keys {
                         if !active_step_keys.contains(sk.as_str())
                             && run.state.clear_step_state(sk)?
+                        {
+                            removed_any_output = true;
+                        }
+                    }
+                }
+                if !removed_hashes.is_empty() {
+                    for rec in resolve_hashed_outputs(run.dir, &static_roots, &removed_hashes) {
+                        if !is_protected(&rec.path)
+                            && remove_recorded_output(
+                                run.dir,
+                                &block.name,
+                                &rec.path,
+                                rec.kind,
+                                &rec.hash,
+                            )?
                         {
                             removed_any_output = true;
                         }
@@ -1957,7 +2331,7 @@ fn run_list_block(
         // "skipped" but a per-item Success row is newer than the plain summary row (or
         // the summary row is missing) after an earlier partial failure or timeout.
         let mut summary_caught_up = false;
-        if state_str == "success" || state_str == "skipped" {
+        if !all_not_found && (state_str == "success" || state_str == "skipped") {
             let mut summary_buf = String::new();
             for (k, files) in &agg.item_file_hashes {
                 summary_buf.push_str(k);
@@ -2288,9 +2662,8 @@ fn run_list_block(
     }
 
     // Record the block's state row (for every list block, conditional or plain) using a
-    // content hash over `<block>_items` without `attempts` or `asked_at`. Updating the
-    // row when that hash changes moves `last_run_at` so downstream readers of
-    // `<block>_items` re-run whenever the items table changed and skip when it did not.
+    // content hash over `<block>_items` including `attempts` (excluding only wall-clock
+    // `asked_at`, which is handled separately for downstream readers that select it).
     let items_hash = {
         let snapshot: Vec<_> = item_states
             .iter()
@@ -2301,6 +2674,7 @@ fn run_list_block(
                     "outcome": &it.outcome,
                     "failed_step": &it.failed_step,
                     "message": &it.message,
+                    "attempts": it.attempts,
                 })
             })
             .collect();
@@ -2386,6 +2760,51 @@ fn run_list_block(
         );
         return Err(err);
     }
+    // Even when stable columns and `attempts` did not change, any downstream reader of
+    // `<block>_items` that selects `asked_at` or `*` (or is non-SQL) must rebuild when
+    // `asked_at` was refreshed in this run.
+    if block_prior_same && item_states.iter().any(|it| it.asked_at.is_some()) {
+        let items_tbl = format!("{}_items", block.name).to_lowercase();
+        let mut stale_readers: Vec<String> = Vec::new();
+        for leaf in &leaves {
+            if run.manifest.block_of(&leaf.name).map(|b| b.name.as_str())
+                == Some(block.name.as_str())
+            {
+                continue;
+            }
+            let reads_items = run.asset_graph.steps.get(&leaf.name).is_some_and(|sa| {
+                sa.reads.iter().any(|r| {
+                    let lower = r.trim().to_lowercase();
+                    let bare = lower.strip_prefix("main.").unwrap_or(&lower);
+                    bare == items_tbl
+                })
+            });
+            if !reads_items {
+                continue;
+            }
+            let reads_asked_at = match leaf.sql_file() {
+                Some(sql_path) => std::fs::read_to_string(run.effective_source_dir.join(sql_path))
+                    .map(|text| {
+                        let lower = text.to_lowercase();
+                        lower.contains("asked_at") || lower.contains('*')
+                    })
+                    .unwrap_or(true),
+                None => true,
+            };
+            if reads_asked_at {
+                stale_readers.push(leaf.name.clone());
+            }
+        }
+        for reader in stale_readers {
+            progress.live_stale.insert(reader.clone());
+            progress.live_stale.extend(downstream_for_step(
+                &reader,
+                &leaves,
+                run.dir,
+                run.asset_graph,
+            ));
+        }
+    }
 
     let elapsed = block_start.elapsed();
     let detail = run.stdout_style.dimmed(format!(
@@ -2424,17 +2843,212 @@ fn run_list_block(
     Ok(())
 }
 
+/// Whether a recorded list output is a regular file or a directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+enum RecordedKind {
+    File,
+    Dir,
+}
+
+/// One plain (non-secret) output path recorded for an item of a `for_each` block.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct RecordedOutput {
+    path: String,
+    kind: RecordedKind,
+    /// For `Dir`: `hash_directory_contents` when arc wrote the directory. Empty for `File`.
+    hash: String,
+}
+
+/// One secret-bearing output recorded only by the SHA-256 digest of its normalised path.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct RecordedHashedOutput {
+    path_hash: String,
+    kind: RecordedKind,
+    hash: String,
+}
+
 /// Files and per-item state keys arc recorded for one item of a `for_each` block, kept
 /// in `_arcform_state` under `list_outputs:<block>` so a subsequent `not_found` answer or
 /// item removal deletes only outputs arc itself wrote inside the Protocol folder.
 #[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
 struct RecordedItemOutputs {
-    files: Vec<String>,
-    /// SHA-256 digests of normalised lowercase paths containing declared secrets (stored
-    /// instead of raw paths so secrets never reach `_arcform_state`, while `not_found`
-    /// can still verify arc wrote a declared write path before deleting it).
-    file_hashes: Vec<String>,
+    files: Vec<RecordedOutput>,
+    /// SHA-256 digests of normalised paths containing declared secrets (stored instead of
+    /// raw paths so secrets never reach `_arcform_state`, while cleanup can still verify
+    /// ownership before deleting).
+    file_hashes: Vec<RecordedHashedOutput>,
     step_keys: Vec<String>,
+}
+
+/// Check whether `rel` under `root` resolves outside `root` through an existing symlinked
+/// component (canonicalising the deepest existing ancestor and comparing against the
+/// canonicalised `root`). Glob components (`*`, `?`, `[`, `]`, `{`) are stripped first.
+fn escapes_root_via_symlink(root: &Path, rel: &str) -> std::io::Result<bool> {
+    let canon_root = std::fs::canonicalize(root)?;
+    let norm = crate::manifest::normalize_declared_path(rel);
+    let mut prefix = std::path::PathBuf::new();
+    for comp in Path::new(&norm).components() {
+        let s = comp.as_os_str().to_string_lossy();
+        if s.contains(['*', '?', '[', ']', '{', '}']) {
+            break;
+        }
+        prefix.push(comp);
+    }
+    let mut cur = root.join(&prefix);
+    loop {
+        if std::fs::symlink_metadata(&cur).is_ok() {
+            let canon = std::fs::canonicalize(&cur)?;
+            return Ok(!canon.starts_with(&canon_root));
+        }
+        if cur == root {
+            return Ok(false);
+        }
+        let Some(parent) = cur.parent() else {
+            return Ok(false);
+        };
+        cur = parent.to_path_buf();
+    }
+}
+
+/// Whether two filesystem paths refer to the exact same underlying entry (distinguishing
+/// case-only aliases on case-insensitive volumes from two distinct files on case-sensitive
+/// volumes).
+fn same_file_on_disk(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(ma), Ok(mb)) = (std::fs::symlink_metadata(a), std::fs::symlink_metadata(b)) {
+            return ma.dev() == mb.dev() && ma.ino() == mb.ino();
+        }
+        false
+    }
+    #[cfg(not(unix))]
+    {
+        if let (Ok(ca), Ok(cb)) = (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+            return ca == cb;
+        }
+        false
+    }
+}
+
+/// Whether normalised paths `a` and `b` overlap exactly, or differ only in case while
+/// pointing to the same underlying file on disk.
+fn paths_refer_to_same_or_overlap(dir: &Path, a: &str, b: &str) -> bool {
+    if crate::manifest::normalized_paths_overlap(a, b) {
+        return true;
+    }
+    a.eq_ignore_ascii_case(b) && same_file_on_disk(&dir.join(a), &dir.join(b))
+}
+
+/// Static non-templated parent folders under which `inner_steps` may write files or
+/// directories, used to resolve hashed secret-bearing paths on item removal or slug move.
+fn static_output_roots(inner_steps: &[crate::manifest::Step]) -> Vec<String> {
+    let mut roots: Vec<String> = Vec::new();
+    let mut add_template = |tmpl: &str| {
+        if crate::asset_kind::is_remote(tmpl) {
+            return;
+        }
+        let norm = crate::manifest::normalize_declared_path(tmpl);
+        let mut prefix = Vec::new();
+        for comp in norm.split('/') {
+            if comp.is_empty()
+                || comp.contains("{{")
+                || comp.contains("arcitem")
+                || comp.contains(['*', '?', '[', ']', '{', '}'])
+            {
+                break;
+            }
+            prefix.push(comp);
+        }
+        let root = if prefix.is_empty() {
+            ".".to_string()
+        } else {
+            prefix.join("/")
+        };
+        if !roots.contains(&root) {
+            roots.push(root);
+        }
+    };
+    for step in inner_steps {
+        for p in &step.produces {
+            add_template(p);
+        }
+        if let Some(op_ref) = &step.op
+            && let Ok(stood) = crate::block::stand_in(step)
+            && let Ok(assets) = crate::operator::assets_for(op_ref, stood.with.as_ref())
+        {
+            for p in &assets.produces {
+                let kind = assets
+                    .kinds
+                    .get(p)
+                    .copied()
+                    .unwrap_or_else(|| crate::asset_kind::default_kind_for_declared_name(p));
+                if matches!(
+                    kind,
+                    AssetKind::File | AssetKind::Directory | AssetKind::Pattern
+                ) {
+                    add_template(p);
+                }
+            }
+        }
+    }
+    roots
+}
+
+/// Walk `roots` inside `dir` (without following symlinks) to resolve any secret-path hash
+/// markers in `markers` back to their concrete relative paths on disk for removal.
+fn resolve_hashed_outputs(
+    dir: &Path,
+    roots: &[String],
+    markers: &[RecordedHashedOutput],
+) -> Vec<RecordedOutput> {
+    if markers.is_empty() {
+        return Vec::new();
+    }
+    let marker_map: HashMap<&str, &RecordedHashedOutput> =
+        markers.iter().map(|m| (m.path_hash.as_str(), m)).collect();
+    let mut found: Vec<RecordedOutput> = Vec::new();
+    let mut stack: Vec<std::path::PathBuf> = roots
+        .iter()
+        .map(|r| {
+            if r == "." {
+                dir.to_path_buf()
+            } else {
+                dir.join(r)
+            }
+        })
+        .collect();
+    while let Some(folder) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&folder) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if let Ok(rel_path) = path.strip_prefix(dir) {
+                let rel = crate::manifest::normalize_declared_path(&rel_path.to_string_lossy());
+                let digest = crate::state::content_hash(rel.as_bytes());
+                if let Some(m) = marker_map.get(digest.as_str())
+                    && !found.iter().any(|e| e.path == rel)
+                {
+                    found.push(RecordedOutput {
+                        path: rel,
+                        kind: m.kind,
+                        hash: m.hash.clone(),
+                    });
+                }
+            }
+            if meta.is_dir() {
+                stack.push(path);
+            }
+        }
+    }
+    found
 }
 
 /// Load a list block's `list_outputs:<block>` record from `_arcform_state`, failing closed
@@ -2454,12 +3068,18 @@ fn load_recorded_outputs(
     }
 }
 
-/// Remove a single recorded item output path (and its `.arcmeta` sidecar, if present)
-/// strictly inside `dir`. Never follows symlinks or deletes outside `dir`. Treats an
-/// already-absent file as a no-op (`Ok(false)`), and propagates any other filesystem
-/// error with `block_name` so hooks receive `ARC_FAILED_STEP` and stale files cannot
-/// silently survive a successful run.
-fn remove_recorded_output(dir: &Path, block_name: &str, rel: &str) -> Result<bool> {
+/// Remove a single recorded item output strictly inside `dir`, verifying kind and (for
+/// directories) matching `expected_hash` so user-added files or kind swaps are preserved
+/// and reported rather than recursively deleted. Never follows symlinks or deletes outside
+/// `dir`. Sidecars (`.arcmeta`) are tracked and passed in as their own `RecordedKind::File`
+/// entries rather than deleted implicitly.
+fn remove_recorded_output(
+    dir: &Path,
+    block_name: &str,
+    rel: &str,
+    kind: RecordedKind,
+    expected_hash: &str,
+) -> Result<bool> {
     if crate::block::leaves_the_folder(rel) {
         return Ok(false);
     }
@@ -2477,33 +3097,53 @@ fn remove_recorded_output(dir: &Path, block_name: &str, rel: &str) -> Result<boo
             dir.display()
         ))
     })?;
-    let remove_one = |target: &Path| -> Result<bool> {
-        let meta = match std::fs::symlink_metadata(target) {
-            Ok(meta) => meta,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(e) => {
+    let target = dir.join(&norm);
+    let meta = match std::fs::symlink_metadata(&target) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => {
+            return Err(fail(format!(
+                "could not inspect stale output '{}': {e}",
+                target.display()
+            )));
+        }
+    };
+    if meta.file_type().is_symlink() {
+        return Ok(false);
+    }
+    let Some(parent) = target.parent() else {
+        return Ok(false);
+    };
+    let canon_parent = std::fs::canonicalize(parent).map_err(|e| {
+        fail(format!(
+            "could not resolve parent folder of stale output '{}': {e}",
+            target.display()
+        ))
+    })?;
+    if !canon_parent.starts_with(&canon_dir) {
+        return Ok(false);
+    }
+    let res = match kind {
+        RecordedKind::File => {
+            if meta.is_dir() {
                 return Err(fail(format!(
-                    "could not inspect stale output '{}': {e}",
-                    target.display()
+                    "stale output '{norm}' was recorded as a file but is now a directory; \
+                     refusing to remove"
                 )));
             }
-        };
-        let Some(parent) = target.parent() else {
-            return Ok(false);
-        };
-        let canon_parent = std::fs::canonicalize(parent).map_err(|e| {
-            fail(format!(
-                "could not resolve parent folder of stale output '{}': {e}",
-                target.display()
-            ))
-        })?;
-        if !canon_parent.starts_with(&canon_dir) {
-            return Ok(false);
+            if !meta.is_file() {
+                return Ok(false);
+            }
+            std::fs::remove_file(&target)
         }
-        let res = if meta.file_type().is_symlink() || meta.is_file() {
-            std::fs::remove_file(target)
-        } else if meta.is_dir() {
-            let canon_target = std::fs::canonicalize(target).map_err(|e| {
+        RecordedKind::Dir => {
+            if !meta.is_dir() {
+                return Err(fail(format!(
+                    "stale output '{norm}' was recorded as a directory but is no longer one; \
+                     refusing to remove"
+                )));
+            }
+            let canon_target = std::fs::canonicalize(&target).map_err(|e| {
                 fail(format!(
                     "could not resolve stale folder '{}': {e}",
                     target.display()
@@ -2512,25 +3152,23 @@ fn remove_recorded_output(dir: &Path, block_name: &str, rel: &str) -> Result<boo
             if !canon_target.starts_with(&canon_dir) || canon_target == canon_dir {
                 return Ok(false);
             }
+            let current_hash = crate::state::hash_directory_contents(&canon_target);
+            if current_hash.as_deref() != Some(expected_hash) {
+                return Err(fail(format!(
+                    "stale folder '{norm}' has changed since arc wrote it; refusing to remove"
+                )));
+            }
             std::fs::remove_dir_all(&canon_target)
-        } else {
-            return Ok(false);
-        };
-        match res {
-            Ok(()) => Ok(true),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(e) => Err(fail(format!(
-                "could not remove stale output '{}': {e}",
-                target.display()
-            ))),
         }
     };
-    let full = dir.join(&norm);
-    let removed_main = remove_one(&full)?;
-    let mut sidecar = full.as_os_str().to_os_string();
-    sidecar.push(".arcmeta");
-    let removed_sidecar = remove_one(Path::new(&sidecar))?;
-    Ok(removed_main || removed_sidecar)
+    match res {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(fail(format!(
+            "could not remove stale output '{}': {e}",
+            target.display()
+        ))),
+    }
 }
 
 #[cfg(test)]
@@ -2626,12 +3264,59 @@ mod tests {
     fn remove_recorded_output_and_load_recorded_outputs_report_block_errors() {
         let missing_dir = tempfile::tempdir().unwrap();
         let gone = missing_dir.path().join("does-not-exist");
-        let err = remove_recorded_output(&gone, "fetch_all", "build/a.csv").unwrap_err();
+        let err = remove_recorded_output(&gone, "fetch_all", "build/a.csv", RecordedKind::File, "")
+            .unwrap_err();
         let Error::BlockFailed { step, reason } = err else {
             panic!("expected BlockFailed, got {err:?}");
         };
         assert_eq!(step, "fetch_all");
         assert!(reason.contains("block 'fetch_all'"), "{reason}");
+
+        // A recorded file replaced by a directory must not be recursively deleted.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("build/a.csv")).unwrap();
+        std::fs::write(dir.path().join("build/a.csv/user.txt"), "keep").unwrap();
+        let err = remove_recorded_output(
+            dir.path(),
+            "fetch_all",
+            "build/a.csv",
+            RecordedKind::File,
+            "",
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::BlockFailed { .. }));
+        assert!(dir.path().join("build/a.csv/user.txt").exists());
+
+        // A recorded directory with a user-added file must be preserved and reported.
+        let d = dir.path().join("build/item_dir");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("arc.csv"), "a\n").unwrap();
+        let orig_hash = crate::state::hash_directory_contents(&d).unwrap();
+        std::fs::write(d.join("user_extra.txt"), "do not delete").unwrap();
+        let err = remove_recorded_output(
+            dir.path(),
+            "fetch_all",
+            "build/item_dir",
+            RecordedKind::Dir,
+            &orig_hash,
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::BlockFailed { .. }));
+        assert!(d.join("user_extra.txt").exists());
+
+        // Once the user-added file is gone and the hash matches, directory removal succeeds.
+        std::fs::remove_file(d.join("user_extra.txt")).unwrap();
+        assert!(
+            remove_recorded_output(
+                dir.path(),
+                "fetch_all",
+                "build/item_dir",
+                RecordedKind::Dir,
+                &orig_hash,
+            )
+            .unwrap()
+        );
+        assert!(!d.exists());
 
         let state = crate::state::mock::MockStateBackend::new();
         assert!(

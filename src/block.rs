@@ -821,18 +821,20 @@ fn is_non_asset_local_path_setting(op: &str, key: &str, template: &str) -> bool 
 }
 
 /// Return any filled non-asset local paths from `filled.with` whose unfilled template in
-/// `template.with` contained a `{{column}}` placeholder. Static settings with no
+/// `template.with` contained a `{{column}}` placeholder, paired with whether the setting
+/// resolves against `source_dir` (`true` for `run_protocol.protocol` and carried scripts)
+/// rather than the Protocol's working folder (`dir`). Static settings with no
 /// placeholders (such as `run_protocol` `protocol: ../child`) are left untouched so
 /// legitimate relative paths continue to work.
-pub(crate) fn filled_non_asset_local_paths(template: &Step, filled: &Step) -> Vec<String> {
+pub(crate) fn filled_non_asset_local_paths(template: &Step, filled: &Step) -> Vec<(String, bool)> {
     let Some(op) = op_name(filled) else {
         return Vec::new();
     };
-    let key = match op {
-        "run_protocol" => "protocol",
-        "uv" | "bun" | "uvr" => "script",
-        "finetype_validate" => "extension",
-        "lake_descriptor" => "catalog",
+    let (key, from_source_dir) = match op {
+        "run_protocol" => ("protocol", true),
+        "uv" | "bun" | "uvr" => ("script", true),
+        "finetype_validate" => ("extension", false),
+        "lake_descriptor" => ("catalog", false),
         _ => return Vec::new(),
     };
     let Some(raw) = with_setting(template, key).and_then(serde_yaml::Value::as_str) else {
@@ -852,16 +854,16 @@ pub(crate) fn filled_non_asset_local_paths(template: &Step, filled: &Step) -> Ve
             ) {
                 return Vec::new();
             }
-            vec![val.to_string()]
+            vec![(val.to_string(), from_source_dir)]
         }
         "lake_descriptor" => {
             let bare = val.strip_prefix("ducklake:").unwrap_or(val);
             if crate::operator::is_lake_descriptor_url(bare) {
                 return Vec::new();
             }
-            vec![bare.to_string()]
+            vec![(bare.to_string(), from_source_dir)]
         }
-        _ => vec![val.to_string()],
+        _ => vec![(val.to_string(), from_source_dir)],
     }
 }
 
@@ -1580,10 +1582,12 @@ pub(crate) fn validate_block(block: &Step) -> Result<()> {
                 }
             }
         }
-        if list
-            .pause_sec
-            .is_some_and(|pause| !pause.is_finite() || pause < 0.0)
-        {
+        if list.pause_sec.is_some_and(|pause| {
+            std::time::Duration::try_from_secs_f64(pause)
+                .ok()
+                .and_then(|d| std::time::Instant::now().checked_add(d))
+                .is_none()
+        }) {
             return refuse("pause_sec is a number of seconds, 0 or more".to_string());
         }
         if !list.not_found.is_empty() && !steps.iter().any(reports_answer) {
@@ -2266,6 +2270,10 @@ mod tests {
             ),
             (
                 "    for_each: { values: [a], key: k, pause_sec: -1 }\n",
+                "block 'b': pause_sec is a number of seconds, 0 or more",
+            ),
+            (
+                "    for_each: { values: [a], key: k, pause_sec: 1.0e30 }\n",
                 "block 'b': pause_sec is a number of seconds, 0 or more",
             ),
             (
@@ -3221,7 +3229,7 @@ with:
         );
         assert_eq!(
             filled_non_asset_local_paths(&rp, &filled_rp),
-            vec!["./children/%2E.%2F..%2Foutside".to_string()]
+            vec![("./children/%2E.%2F..%2Foutside".to_string(), true)]
         );
 
         // run_protocol: whole-value `{{name}}` preserves valid in-folder and registry refs
@@ -3243,7 +3251,7 @@ with:
         );
         assert_eq!(
             filled_non_asset_local_paths(&rp_whole, &filled_in_folder),
-            vec!["./children/child".to_string()]
+            vec![("./children/child".to_string(), true)]
         );
         assert!(!leaves_the_folder("./children/child"));
 
@@ -3254,7 +3262,7 @@ with:
         );
         assert_eq!(
             filled_non_asset_local_paths(&rp_whole, &filled_whole_escape),
-            vec!["../../outside".to_string()]
+            vec![("../../outside".to_string(), true)]
         );
         assert!(leaves_the_folder("../../outside"));
 
@@ -3296,7 +3304,7 @@ with:
         let filled_escape = fill(&rp_escape, &plain).unwrap();
         assert_eq!(
             filled_non_asset_local_paths(&rp_escape, &filled_escape),
-            vec!["../child".to_string()]
+            vec![("../child".to_string(), true)]
         );
 
         // uv / bun / uvr: `script` gets path_safe and is reported by filled_non_asset_local_paths.
@@ -3313,7 +3321,7 @@ with:
             );
             assert_eq!(
                 filled_non_asset_local_paths(&step, &filled),
-                vec!["scripts/%2E.%2F..%2Foutside.py".to_string()],
+                vec![("scripts/%2E.%2F..%2Foutside.py".to_string(), true)],
                 "{op}"
             );
         }
@@ -3336,7 +3344,10 @@ with:
         );
         assert_eq!(
             filled_non_asset_local_paths(&ft, &filled_ft),
-            vec!["ext/%2E.%2F..%2Foutside.duckdb_extension".to_string()]
+            vec![(
+                "ext/%2E.%2F..%2Foutside.duckdb_extension".to_string(),
+                false
+            )]
         );
 
         // lake_descriptor: local catalog paths get path_safe; remote URLs stay unencoded and allowed.
@@ -3356,7 +3367,7 @@ with:
         );
         assert_eq!(
             filled_non_asset_local_paths(&ld_local, &filled_ld_local),
-            vec!["lakes/%2E.%2F..%2Foutside.ducklake".to_string()]
+            vec![("lakes/%2E.%2F..%2Foutside.ducklake".to_string(), false)]
         );
 
         let ld_url: Step = serde_yaml::from_str(
@@ -3410,7 +3421,7 @@ with:
         );
         assert_eq!(
             filled_non_asset_local_paths(&ld_s3_partial, &filled_ld_s3),
-            vec!["s3://a/%2E.%2F..%2Foutside".to_string()]
+            vec![("s3://a/%2E.%2F..%2Foutside".to_string(), false)]
         );
 
         let ld_whole: Step = serde_yaml::from_str(
@@ -3439,7 +3450,7 @@ with:
             let filled = fill(&ld_whole, &item).unwrap();
             assert_eq!(
                 filled_non_asset_local_paths(&ld_whole, &filled),
-                vec![non_http_escape.to_string()],
+                vec![(non_http_escape.to_string(), false)],
                 "{non_http_escape}"
             );
             assert!(leaves_the_folder(non_http_escape), "{non_http_escape}");

@@ -1983,6 +1983,11 @@ impl SecretScrubber {
                         if let Some(ref mut check) = item_step.check {
                             self.scrub_check_section(check);
                         }
+                        if let Some(ref mut cr) = item_step.child_run {
+                            for check in &mut cr.flagged_checks {
+                                self.scrub_check_section(check);
+                            }
+                        }
                     }
                 }
                 for try_entry in &mut block_info.tries {

@@ -438,6 +438,17 @@ pub(super) fn public_record(
                                     {
                                         scrub_check(check);
                                     }
+                                    if let Some(flagged) = item_step
+                                        .get_mut("child_run")
+                                        .and_then(|cr| cr.get_mut("flagged_checks"))
+                                        .and_then(|fc| fc.as_array_mut())
+                                    {
+                                        for check in flagged {
+                                            if let Some(check) = check.as_object_mut() {
+                                                scrub_check(check);
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }

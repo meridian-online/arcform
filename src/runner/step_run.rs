@@ -1466,6 +1466,7 @@ impl StepRun<'_> {
                         start_sec: None,
                         duration_sec: None,
                         check: None,
+                        child_run: None,
                     },
                     files: ItemFiles::None,
                     asked: false,
@@ -1504,7 +1505,7 @@ impl StepRun<'_> {
             ) {
                 Ok(true) => {
                     let current_files = collect_item_produced_files(step, self.dir);
-                    let (current_reads, has_remote_read) = collect_item_read_fingerprint(
+                    let (current_reads, has_uncacheable_read) = match collect_item_read_fingerprint(
                         self.manifest,
                         step,
                         item_key,
@@ -1512,7 +1513,29 @@ impl StepRun<'_> {
                         self.asset_graph,
                         self.state,
                         self.scrubber,
-                    );
+                    ) {
+                        Ok(res) => res,
+                        Err(err) => {
+                            let err = self.scrubber.scrub_error(err);
+                            return ItemStepRun {
+                                entry: contract::ItemStep {
+                                    step: step.name.clone(),
+                                    state: "failed".to_string(),
+                                    attempts: 0,
+                                    start_sec: None,
+                                    duration_sec: None,
+                                    check: None,
+                                    child_run: None,
+                                },
+                                files: ItemFiles::None,
+                                asked: false,
+                                not_found: false,
+                                packs: Vec::new(),
+                                child_run: None,
+                                error: Some(err),
+                            };
+                        }
+                    };
                     let current_artifact_hash = hash_item_state(&current_reads, &current_files);
                     let prior = match self.state.get_step_state(&state_key) {
                         Ok(prior) => prior,
@@ -1526,6 +1549,7 @@ impl StepRun<'_> {
                                     start_sec: None,
                                     duration_sec: None,
                                     check: None,
+                                    child_run: None,
                                 },
                                 files: ItemFiles::None,
                                 asked: false,
@@ -1536,6 +1560,10 @@ impl StepRun<'_> {
                             };
                         }
                     };
+                    let step_is_ingress = step
+                        .op
+                        .as_deref()
+                        .is_some_and(|op| operator::resolve(op).is_ok_and(|o| o.ingress()));
                     let op_stale_for_inputs = step.op.as_deref().is_some_and(|op| {
                         let with = step.with.as_ref().unwrap_or(&serde_yaml::Value::Null);
                         operator::resolve(op).is_ok_and(|o| {
@@ -1543,12 +1571,14 @@ impl StepRun<'_> {
                         })
                     });
                     // Never skip a step that declares `output:` (so later steps of the same
-                    // item always receive its captured `$ARC_PARAM_<NAME>` value) or reads
-                    // or writes a remote URL (since remote validators are not probed per item).
+                    // item always receive its captured `$ARC_PARAM_<NAME>` value), fetches
+                    // from an ingress source, or reads/writes an uncacheable remote/external
+                    // asset (since remote validators and untracked tables are not probed per item).
                     let can_skip = if step_always_runs
+                        || step_is_ingress
                         || step.output.is_some()
                         || op_stale_for_inputs
-                        || has_remote_read
+                        || has_uncacheable_read
                         || step_has_remote_produces(step)
                     {
                         false
@@ -1578,6 +1608,7 @@ impl StepRun<'_> {
                                 start_sec: None,
                                 duration_sec: None,
                                 check: None,
+                                child_run: None,
                             },
                             files: if prior.is_some() {
                                 ItemFiles::Owned(current_files)
@@ -1604,6 +1635,7 @@ impl StepRun<'_> {
                             start_sec: None,
                             duration_sec: None,
                             check: None,
+                            child_run: None,
                         },
                         files: ItemFiles::None,
                         asked: false,
@@ -1615,6 +1647,25 @@ impl StepRun<'_> {
                 }
             }
         }
+
+        // Snapshot pre-existing declared outputs before execution so any newly created or
+        // modified partial output from a failed/timed-out attempt can be tracked for cleanup
+        // without claiming untouched pre-existing files.
+        let before_files: HashMap<String, String> = collect_item_produced_files(step, self.dir)
+            .into_iter()
+            .map(|f| (f.path, f.hash))
+            .collect();
+        let dirty_outputs = || -> ItemFiles {
+            let changed: Vec<ProducedFile> = collect_item_produced_files(step, self.dir)
+                .into_iter()
+                .filter(|f| before_files.get(&f.path).is_none_or(|prev| prev != &f.hash))
+                .collect();
+            if changed.is_empty() {
+                ItemFiles::None
+            } else {
+                ItemFiles::Owned(changed)
+            }
+        };
 
         let capture_stdout = step.output.is_some();
         let effective_retry = step.retry.as_ref().or_else(|| {
@@ -1716,7 +1767,7 @@ impl StepRun<'_> {
                     }
                     write_held_stderr(&self.scrubber.scrub(&output.stderr));
                     let files = collect_item_produced_files(step, self.dir);
-                    let (reads, _) = collect_item_read_fingerprint(
+                    let (reads, _) = match collect_item_read_fingerprint(
                         self.manifest,
                         step,
                         item_key,
@@ -1724,7 +1775,30 @@ impl StepRun<'_> {
                         self.asset_graph,
                         self.state,
                         self.scrubber,
-                    );
+                    ) {
+                        Ok(res) => res,
+                        Err(err) => {
+                            let err = self.scrubber.scrub_error(err);
+                            let elapsed = step_start.elapsed().as_secs_f64();
+                            return ItemStepRun {
+                                entry: contract::ItemStep {
+                                    step: step.name.clone(),
+                                    state: "failed".to_string(),
+                                    attempts: attempt,
+                                    start_sec: Some(start_sec),
+                                    duration_sec: Some(elapsed),
+                                    check: None,
+                                    child_run: None,
+                                },
+                                files: ItemFiles::Owned(files),
+                                asked,
+                                not_found: false,
+                                packs: Vec::new(),
+                                child_run: output.child_run,
+                                error: Some(err),
+                            };
+                        }
+                    };
                     let artifact_hash = hash_item_state(&reads, &files);
                     let (pack_usages, pack_hash) = self.pack_plan.usage_for_step(&step.name);
                     if step.output.is_some() {
@@ -1763,6 +1837,7 @@ impl StepRun<'_> {
                                 start_sec: Some(start_sec),
                                 duration_sec: Some(elapsed),
                                 check: None,
+                                child_run: None,
                             },
                             files: ItemFiles::Owned(files),
                             asked,
@@ -1802,6 +1877,7 @@ impl StepRun<'_> {
                             start_sec: Some(start_sec),
                             duration_sec: Some(elapsed),
                             check: None,
+                            child_run: None,
                         },
                         files: ItemFiles::Owned(files),
                         asked,
@@ -1842,8 +1918,9 @@ impl StepRun<'_> {
                                 start_sec: Some(start_sec),
                                 duration_sec: Some(elapsed),
                                 check: None,
+                                child_run: None,
                             },
-                            files: ItemFiles::None,
+                            files: dirty_outputs(),
                             asked,
                             not_found: true,
                             packs: Vec::new(),
@@ -1898,8 +1975,9 @@ impl StepRun<'_> {
                                 start_sec: Some(start_sec),
                                 duration_sec: Some(elapsed),
                                 check: None,
+                                child_run: None,
                             },
-                            files: ItemFiles::None,
+                            files: dirty_outputs(),
                             asked,
                             not_found: false,
                             packs: Vec::new(),
@@ -1930,8 +2008,9 @@ impl StepRun<'_> {
                             start_sec: Some(start_sec),
                             duration_sec: Some(elapsed),
                             check: None,
+                            child_run: None,
                         },
-                        files: ItemFiles::None,
+                        files: dirty_outputs(),
                         asked,
                         not_found: false,
                         packs: Vec::new(),
@@ -1957,8 +2036,9 @@ impl StepRun<'_> {
                 start_sec: Some(start_sec),
                 duration_sec: Some(elapsed),
                 check: None,
+                child_run: None,
             },
-            files: ItemFiles::None,
+            files: dirty_outputs(),
             asked,
             not_found: false,
             packs: Vec::new(),
@@ -1966,6 +2046,17 @@ impl StepRun<'_> {
             error: Some(err),
         }
     }
+}
+
+/// One file or directory produced by a filled item step, with its content hash and kind.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ProducedFile {
+    pub(super) path: String,
+    pub(super) hash: String,
+    pub(super) is_dir: bool,
+    /// `true` for operator-written `.arcmeta` sidecars tracked independently for cleanup
+    /// (not hashed into the step's own summary artifact hash).
+    pub(super) is_sidecar: bool,
 }
 
 /// Files reported by one filled step of a `for_each` block, distinguishing files arc
@@ -1979,29 +2070,29 @@ pub(super) enum ItemFiles {
     /// Files observed on disk during a first-run precondition skip with no prior state
     /// row: counted toward summary staleness hashes and active-run protection, but not
     /// recorded in `list_outputs` or removed on `not_found` / item removal.
-    Observed(Vec<(String, String)>),
+    Observed(Vec<ProducedFile>),
     /// Files written by arc (this step ran, or skipped against a prior `Success` row):
     /// recorded in `list_outputs` and eligible for cleanup on `not_found`, move, or
     /// item removal.
-    Owned(Vec<(String, String)>),
+    Owned(Vec<ProducedFile>),
 }
 
 impl ItemFiles {
-    pub(super) fn as_slice(&self) -> &[(String, String)] {
+    pub(super) fn as_slice(&self) -> &[ProducedFile] {
         match self {
             Self::None => &[],
             Self::Observed(f) | Self::Owned(f) => f,
         }
     }
 
-    pub(super) fn owned_slice(&self) -> &[(String, String)] {
+    pub(super) fn owned_slice(&self) -> &[ProducedFile] {
         match self {
             Self::Owned(f) => f,
             Self::None | Self::Observed(_) => &[],
         }
     }
 
-    pub(super) fn into_vec(self) -> Vec<(String, String)> {
+    pub(super) fn into_vec(self) -> Vec<ProducedFile> {
         match self {
             Self::None => Vec::new(),
             Self::Observed(f) | Self::Owned(f) => f,
@@ -2020,8 +2111,9 @@ pub(super) struct ItemStepRun {
     pub(super) error: Option<Error>,
 }
 
-/// Collect `(relative_path, hash)` for each file or directory a filled item step produces.
-fn collect_item_produced_files(step: &crate::manifest::Step, dir: &Path) -> Vec<(String, String)> {
+/// Collect each file, directory, and operator-owned `.arcmeta` sidecar that a filled item
+/// step produces on disk.
+fn collect_item_produced_files(step: &crate::manifest::Step, dir: &Path) -> Vec<ProducedFile> {
     use crate::asset_kind::{AssetKind, default_kind_for_declared_name};
 
     let mut paths: Vec<(String, AssetKind)> = Vec::new();
@@ -2050,15 +2142,49 @@ fn collect_item_produced_files(step: &crate::manifest::Step, dir: &Path) -> Vec<
     let mut recorded = Vec::new();
     for (path, kind) in paths {
         let full = dir.join(&path);
-        let hash = match kind {
-            AssetKind::Directory => crate::state::hash_directory_contents(&full),
-            AssetKind::File => std::fs::read(&full)
-                .ok()
-                .map(|b| crate::state::content_hash(&b)),
-            _ => None,
-        };
-        if let Some(hash) = hash {
-            recorded.push((crate::manifest::normalize_declared_path(&path), hash));
+        let norm = crate::manifest::normalize_declared_path(&path);
+        match kind {
+            AssetKind::Directory => {
+                if std::fs::symlink_metadata(&full).is_ok_and(|m| m.is_dir())
+                    && let Some(hash) = crate::state::hash_directory_contents(&full)
+                {
+                    recorded.push(ProducedFile {
+                        path: norm,
+                        hash,
+                        is_dir: true,
+                        is_sidecar: false,
+                    });
+                }
+            }
+            AssetKind::File => {
+                if std::fs::symlink_metadata(&full).is_ok_and(|m| m.is_file())
+                    && let Ok(bytes) = std::fs::read(&full)
+                {
+                    recorded.push(ProducedFile {
+                        path: norm.clone(),
+                        hash: crate::state::content_hash(&bytes),
+                        is_dir: false,
+                        is_sidecar: false,
+                    });
+                    // Track operator-written `.arcmeta` sidecars explicitly as regular files
+                    // (never for `command:` steps, never directories or symlinks).
+                    if step.op.is_some() {
+                        let sidecar_rel = format!("{norm}.arcmeta");
+                        let sidecar_full = dir.join(&sidecar_rel);
+                        if std::fs::symlink_metadata(&sidecar_full).is_ok_and(|m| m.is_file())
+                            && let Ok(sb) = std::fs::read(&sidecar_full)
+                        {
+                            recorded.push(ProducedFile {
+                                path: sidecar_rel,
+                                hash: crate::state::content_hash(&sb),
+                                is_dir: false,
+                                is_sidecar: true,
+                            });
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
     }
     recorded
@@ -2157,7 +2283,7 @@ fn collect_item_read_fingerprint(
     asset_graph: &AssetGraph,
     state: &dyn StateBackend,
     scrubber: &crate::secrets::SecretScrubber,
-) -> (Vec<(String, String)>, bool) {
+) -> Result<(Vec<(String, String)>, bool)> {
     use crate::asset_kind::{AssetKind, default_kind_for_declared_name};
 
     let strip_main = |name: &str| {
@@ -2224,90 +2350,84 @@ fn collect_item_read_fingerprint(
         })
         .map(|s| s.name.as_str())
         .collect();
-    let table_producer_stamps = |table_name: &str| -> Option<String> {
+    let table_producer_stamps = |table_name: &str| -> Result<Option<String>> {
         let read_key = strip_main(table_name);
-        let mut stamps: Vec<String> = asset_graph
-            .steps
-            .iter()
-            .filter_map(|(producer, sa)| {
-                let prod_pos = asset_graph.step_order.iter().position(|s| s == producer);
-                if my_pos
-                    .zip(prod_pos)
-                    .is_none_or(|(mine, theirs)| theirs >= mine)
-                {
-                    return None;
-                }
-                let producer_untyped = untyped_producers.contains(producer.as_str());
-                let mut matched_exact = false;
-                let mut matched_pattern = false;
-                for p in &sa.produces {
-                    let prod_kind =
-                        sa.declared_kind.get(p).copied().unwrap_or_else(|| {
-                            crate::asset_kind::default_kind_for_declared_name(p)
-                        });
-                    let is_bare_untyped_pattern = prod_kind == AssetKind::Pattern
-                        && producer_untyped
-                        && !p.contains(['/', '\\'])
-                        && sa
-                            .declared_case
-                            .get(p)
-                            .is_some_and(|raws| raws.iter().any(|r| !r.contains(['/', '\\'])));
-                    let prod_key = if prod_kind == AssetKind::Table || is_bare_untyped_pattern {
-                        strip_main(p)
-                    } else {
-                        p.clone()
-                    };
-                    if crate::asset::assets_match(&prod_key, prod_kind, &read_key, AssetKind::Table)
-                    {
-                        matched_exact = true;
-                    } else if (prod_kind == AssetKind::Table || is_bare_untyped_pattern)
-                        && p.contains('*')
-                        && (prod_key.contains('.') || !read_key.contains('.'))
-                        && crate::asset_kind::component_patterns_meet(&prod_key, &read_key)
-                    {
-                        matched_pattern = true;
-                    }
-                }
-                if !matched_exact && !matched_pattern {
-                    return None;
-                }
-                // A per-item table producer in the SAME list writes its per-item
-                // state row immediately as each item runs (its plain summary row is
-                // written only after the whole list finishes), so read its per-item
-                // stamp. A per-item table producer in an EARLIER list has already
-                // written its plain summary row (and may use completely different
-                // item keys), so read its plain summary stamp.
-                let same_block = manifest.block_of(producer).map(|b| b.name.as_str())
-                    == manifest.block_of(&step.name).map(|b| b.name.as_str());
-                let lookup_key = if matched_pattern && !matched_exact && same_block {
-                    item_state_key(producer, item_key, scrubber)
+        let mut stamps: Vec<String> = Vec::new();
+        for (producer, sa) in &asset_graph.steps {
+            let prod_pos = asset_graph.step_order.iter().position(|s| s == producer);
+            if my_pos
+                .zip(prod_pos)
+                .is_none_or(|(mine, theirs)| theirs >= mine)
+            {
+                continue;
+            }
+            let producer_untyped = untyped_producers.contains(producer.as_str());
+            let mut matched_exact = false;
+            let mut matched_pattern = false;
+            for p in &sa.produces {
+                let prod_kind = sa
+                    .declared_kind
+                    .get(p)
+                    .copied()
+                    .unwrap_or_else(|| crate::asset_kind::default_kind_for_declared_name(p));
+                let is_bare_untyped_pattern = prod_kind == AssetKind::Pattern
+                    && producer_untyped
+                    && !p.contains(['/', '\\'])
+                    && sa
+                        .declared_case
+                        .get(p)
+                        .is_some_and(|raws| raws.iter().any(|r| !r.contains(['/', '\\'])));
+                let prod_key = if prod_kind == AssetKind::Table || is_bare_untyped_pattern {
+                    strip_main(p)
                 } else {
-                    producer.clone()
+                    p.clone()
                 };
-                let ts = state
-                    .get_step_state(&lookup_key)
-                    .ok()
-                    .flatten()
-                    .map(|s| s.last_run_at)
-                    .unwrap_or_else(|| "<none>".to_string());
-                Some(format!("{lookup_key}@{ts}"))
-            })
-            .collect();
+                if crate::asset::assets_match(&prod_key, prod_kind, &read_key, AssetKind::Table) {
+                    matched_exact = true;
+                } else if (prod_kind == AssetKind::Table || is_bare_untyped_pattern)
+                    && p.contains('*')
+                    && (prod_key.contains('.') || !read_key.contains('.'))
+                    && crate::asset_kind::component_patterns_meet(&prod_key, &read_key)
+                {
+                    matched_pattern = true;
+                }
+            }
+            if !matched_exact && !matched_pattern {
+                continue;
+            }
+            // A per-item table producer in the SAME list writes its per-item state row
+            // immediately as each item runs (its plain summary row is written only after
+            // the whole list finishes), so read its per-item stamp. A per-item table
+            // producer in an EARLIER list has already written its plain summary row (and
+            // may use completely different item keys), so read its plain summary stamp.
+            let same_block = manifest.block_of(producer).map(|b| b.name.as_str())
+                == manifest.block_of(&step.name).map(|b| b.name.as_str());
+            let lookup_key = if matched_pattern && !matched_exact && same_block {
+                item_state_key(producer, item_key, scrubber)
+            } else {
+                producer.clone()
+            };
+            let ts = state
+                .get_step_state(&lookup_key)?
+                .map(|s| s.last_run_at)
+                .unwrap_or_else(|| "<none>".to_string());
+            stamps.push(format!("{lookup_key}@{ts}"));
+        }
         if stamps.is_empty() {
-            return None;
+            return Ok(None);
         }
         stamps.sort();
-        Some(stamps.join(","))
+        Ok(Some(stamps.join(",")))
     };
 
     let mut out = Vec::with_capacity(reads.len());
-    let mut has_remote_read = false;
+    let mut has_uncacheable_read = false;
     for (asset, (kind, may_be_table)) in reads {
         let fp = match kind {
             AssetKind::File => match std::fs::read(dir.join(&asset)) {
                 Ok(b) => crate::state::content_hash(&b),
                 Err(_) if may_be_table => {
-                    table_producer_stamps(&asset).unwrap_or_else(|| "<missing>".to_string())
+                    table_producer_stamps(&asset)?.unwrap_or_else(|| "<missing>".to_string())
                 }
                 Err(_) => "<missing>".to_string(),
             },
@@ -2317,23 +2437,26 @@ fn collect_item_read_fingerprint(
                 super::staleness::hash_pattern_files(dir, &asset, None, false, false)
                     .unwrap_or_else(|| "<unreadable>".to_string())
             }
-            AssetKind::Table => {
-                table_producer_stamps(&asset).unwrap_or_else(|| "<external>".to_string())
-            }
+            AssetKind::Table => match table_producer_stamps(&asset)? {
+                Some(stamps) => stamps,
+                None => {
+                    // An external or untracked table has no state stamp we can trust;
+                    // mark uncacheable so precondition-gated steps do not skip over edits.
+                    has_uncacheable_read = true;
+                    "<external>".to_string()
+                }
+            },
             AssetKind::Remote => {
-                has_remote_read = true;
+                has_uncacheable_read = true;
                 "<remote>".to_string()
             }
         };
         out.push((asset, fp));
     }
-    (out, has_remote_read)
+    Ok((out, has_uncacheable_read))
 }
 
-fn hash_item_state(reads: &[(String, String)], produced: &[(String, String)]) -> String {
-    if reads.is_empty() && produced.is_empty() {
-        return String::new();
-    }
+fn hash_item_state(reads: &[(String, String)], produced: &[ProducedFile]) -> String {
     let mut joined = String::new();
     for (asset, fp) in reads {
         joined.push_str("read:");
@@ -2342,12 +2465,18 @@ fn hash_item_state(reads: &[(String, String)], produced: &[(String, String)]) ->
         joined.push_str(fp);
         joined.push('\n');
     }
-    for (path, hash) in produced {
+    for f in produced {
+        if f.is_sidecar {
+            continue;
+        }
         joined.push_str("prod:");
-        joined.push_str(path);
+        joined.push_str(&f.path);
         joined.push('=');
-        joined.push_str(hash);
+        joined.push_str(&f.hash);
         joined.push('\n');
+    }
+    if joined.is_empty() {
+        return String::new();
     }
     crate::state::content_hash(joined.as_bytes())
 }
@@ -2549,7 +2678,8 @@ steps:
             &graph,
             &state,
             &scrubber,
-        );
+        )
+        .unwrap();
         let artifact_hash = hash_item_state(&reads, &files);
         state
             .record_step(

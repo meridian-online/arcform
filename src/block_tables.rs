@@ -81,6 +81,7 @@ pub(crate) fn write_items_table(db: &Path, block: &Step, items: &[ItemState]) ->
     enum ColType {
         Boolean,
         BigInt,
+        UBigInt,
         Double,
         Varchar,
     }
@@ -89,6 +90,7 @@ pub(crate) fn write_items_table(db: &Path, block: &Step, items: &[ItemState]) ->
             match self {
                 ColType::Boolean => "BOOLEAN",
                 ColType::BigInt => "BIGINT",
+                ColType::UBigInt => "UBIGINT",
                 ColType::Double => "DOUBLE",
                 ColType::Varchar => "VARCHAR",
             }
@@ -100,7 +102,8 @@ pub(crate) fn write_items_table(db: &Path, block: &Step, items: &[ItemState]) ->
             let mut saw_any = false;
             let mut all_bool = true;
             let mut all_i64 = true;
-            let mut all_num = true;
+            let mut all_u64 = true;
+            let mut all_exact_double = true;
             for item in items {
                 let Some(val) = lookup_column_ci(&item.values, col) else {
                     continue;
@@ -115,8 +118,18 @@ pub(crate) fn write_items_table(db: &Path, block: &Step, items: &[ItemState]) ->
                 if val.as_i64().is_none() {
                     all_i64 = false;
                 }
-                if val.as_f64().is_none_or(|n| !n.is_finite()) {
-                    all_num = false;
+                if val.as_u64().is_none() {
+                    all_u64 = false;
+                }
+                let exact_f64 = if let Some(u) = val.as_u64() {
+                    (u as f64) as u64 == u
+                } else if let Some(i) = val.as_i64() {
+                    (i as f64) as i64 == i
+                } else {
+                    val.as_f64().is_some_and(f64::is_finite)
+                };
+                if !exact_f64 {
+                    all_exact_double = false;
                 }
             }
             if !saw_any {
@@ -125,7 +138,9 @@ pub(crate) fn write_items_table(db: &Path, block: &Step, items: &[ItemState]) ->
                 ColType::Boolean
             } else if all_i64 {
                 ColType::BigInt
-            } else if all_num {
+            } else if all_u64 {
+                ColType::UBigInt
+            } else if all_exact_double {
                 ColType::Double
             } else {
                 ColType::Varchar
@@ -186,6 +201,10 @@ pub(crate) fn write_items_table(db: &Path, block: &Step, items: &[ItemState]) ->
                     (Some(v), ColType::BigInt) => v
                         .as_i64()
                         .map(duckdb::types::Value::BigInt)
+                        .unwrap_or(duckdb::types::Value::Null),
+                    (Some(v), ColType::UBigInt) => v
+                        .as_u64()
+                        .map(duckdb::types::Value::UBigInt)
                         .unwrap_or(duckdb::types::Value::Null),
                     (Some(v), ColType::Double) => v
                         .as_f64()
@@ -580,6 +599,72 @@ steps:
                 "message",
                 "attempts",
                 "asked_at",
+            ]
+        );
+    }
+
+    #[test]
+    fn write_items_table_preserves_large_unsigned_and_mixed_integers_losslessly() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("items.duckdb");
+        let mut block = Step::new("big");
+        block.for_each = Some(crate::block::ForEach {
+            values: Some(vec![]),
+            table: None,
+            file: None,
+            key: "id".into(),
+            not_found: Vec::new(),
+            pause_sec: None,
+        });
+
+        let a: u64 = (i64::MAX as u64) + 1; // 9223372036854775808
+        let b: u64 = (i64::MAX as u64) + 2; // 9223372036854775809
+        let mut v1 = IndexMap::new();
+        v1.insert("id".into(), Value::from(a));
+        v1.insert("mixed".into(), Value::from(-1i64));
+        let mut v2 = IndexMap::new();
+        v2.insert("id".into(), Value::from(b));
+        v2.insert("mixed".into(), Value::from(b));
+
+        let states = vec![
+            ItemState {
+                key: a.to_string(),
+                values: v1,
+                outcome: "done".into(),
+                failed_step: None,
+                message: None,
+                attempts: 1,
+                asked_at: None,
+                files: Vec::new(),
+            },
+            ItemState {
+                key: b.to_string(),
+                values: v2,
+                outcome: "done".into(),
+                failed_step: None,
+                message: None,
+                attempts: 1,
+                asked_at: None,
+                files: Vec::new(),
+            },
+        ];
+
+        write_items_table(&db, &block, &states).unwrap();
+
+        let conn = duckdb::Connection::open(&db).unwrap();
+        let mut stmt = conn
+            .prepare("SELECT CAST(id AS VARCHAR), mixed FROM big_items ORDER BY id")
+            .unwrap();
+        let got: Vec<(String, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (a.to_string(), "-1".to_string()),
+                (b.to_string(), b.to_string()),
             ]
         );
     }

@@ -4017,3 +4017,481 @@ steps:
         "multi-line command stderr should record the final non-empty error line"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn symlinked_output_folder_outside_protocol_is_refused_before_first_item() {
+    let outside = tempfile::tempdir().unwrap();
+    let site = companies_site();
+    let manifest = format!(
+        r#"name: p
+db: build/p.duckdb
+steps:
+  - name: company_files
+    for_each: {{ values: [ACME], key: ticker }}
+    steps:
+      - name: fetch_company
+        op: http_fetch@1
+        with: {{ url: "{site}/{{{{ticker}}}}.csv", out: "build/companies/{{{{ticker}}}}.csv" }}
+"#,
+        site = site.url
+    );
+    let dir = folder(&[("arcform.yaml", &manifest)]);
+    std::fs::create_dir_all(dir.path().join("build")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), dir.path().join("build/companies")).unwrap();
+
+    let (code, stdout, stderr) = run(dir.path());
+    assert_ne!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        !outside.path().join("ACME.csv").exists(),
+        "symlinked output folder outside Protocol must be refused before fetching"
+    );
+}
+
+#[test]
+fn command_list_does_not_delete_sibling_arcmeta_item_output() {
+    let manifest_for = |values: &str| {
+        format!(
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each: {{ values: [{values}], key: name }}
+    steps:
+      - name: write_item
+        command: 'mkdir -p data && echo "$ARC_ITEM_NAME" > "data/$ARC_ITEM_NAME_FILE"'
+        produces: ["data/{{{{name}}}}"]
+"#
+        )
+    };
+    let dir = folder(&[("arcform.yaml", &manifest_for("A, A.arcmeta"))]);
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(dir.path().join("data/A").exists());
+    assert!(dir.path().join("data/A.arcmeta").exists());
+
+    // Drop A while A.arcmeta remains: command outputs never implicitly delete `.arcmeta`.
+    std::fs::write(dir.path().join("arcform.yaml"), manifest_for("A.arcmeta")).unwrap();
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(!dir.path().join("data/A").exists());
+    assert!(
+        dir.path().join("data/A.arcmeta").exists(),
+        "surviving A.arcmeta command output must not be deleted as a sidecar of A"
+    );
+}
+
+#[test]
+fn precondition_gated_ingress_fetch_does_not_skip_remote_change_or_404() {
+    let site = companies_site();
+    site.pages(
+        "/ACME.csv",
+        &[
+            (200, "ticker,price\nACME,10\n"),
+            (200, "ticker,price\nACME,99\n"),
+        ],
+    );
+    site.pages(
+        "/APEX.csv",
+        &[(200, "ticker,price\nAPEX,20\n"), (404, "gone")],
+    );
+    let manifest = format!(
+        r#"name: p
+db: build/p.duckdb
+steps:
+  - name: company_files
+    for_each: {{ values: [ACME, APEX], key: ticker, not_found: [404] }}
+    steps:
+      - name: fetch_company
+        op: http_fetch@1
+        with: {{ url: "{site}/{{{{ticker}}}}.csv", out: "build/{{{{ticker}}}}.csv" }}
+        preconditions:
+          - command: 'test -f "build/$ARC_ITEM_TICKER_FILE.csv"'
+"#,
+        site = site.url
+    );
+    let dir = folder(&[("arcform.yaml", &manifest)]);
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        std::fs::read_to_string(dir.path().join("build/ACME.csv"))
+            .unwrap()
+            .contains("10")
+    );
+
+    // Run 2: even though preconditions pass, ingress fetch must run again and pick up
+    // updated ACME bytes and APEX's 404.
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        std::fs::read_to_string(dir.path().join("build/ACME.csv"))
+            .unwrap()
+            .contains("99"),
+        "gated ingress fetch must refresh changed remote bytes"
+    );
+    assert!(
+        !dir.path().join("build/APEX.csv").exists(),
+        "gated ingress fetch must notice remote 404 and clean up stale file"
+    );
+}
+
+#[test]
+fn all_not_found_restores_earlier_prep_step_outputs_and_state() {
+    let site = companies_site();
+    site.pages(
+        "/ACME.csv",
+        &[(200, "ticker,price\nACME,10\n"), (404, "gone")],
+    );
+    site.pages(
+        "/APEX.csv",
+        &[(200, "ticker,price\nAPEX,20\n"), (404, "gone")],
+    );
+    let manifest_for = |ver: &str| {
+        format!(
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each: {{ values: [ACME, APEX], key: ticker, not_found: [404] }}
+    steps:
+      - name: prep
+        command: 'mkdir -p build && echo "{ver}-$ARC_ITEM_TICKER" > "build/$ARC_ITEM_TICKER_FILE.prep"'
+        produces: ["build/{{{{ticker}}}}.prep"]
+      - name: fetch
+        op: http_fetch@1
+        with: {{ url: "{site}/{{{{ticker}}}}.csv", out: "build/{{{{ticker}}}}.csv" }}
+"#,
+            site = site.url
+        )
+    };
+    let dir = folder(&[("arcform.yaml", &manifest_for("v1"))]);
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("build/ACME.prep"))
+            .unwrap()
+            .trim(),
+        "v1-ACME"
+    );
+
+    // Run 2: change prep to v2, and every item's fetch answers 404 -> all_not_found fault
+    // must restore Run 1's v1 prep outputs and keep Run 1's fetched CSVs intact.
+    std::fs::write(dir.path().join("arcform.yaml"), manifest_for("v2")).unwrap();
+    let (code, stdout, stderr) = run(dir.path());
+    assert_ne!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("build/ACME.prep"))
+            .unwrap()
+            .trim(),
+        "v1-ACME",
+        "all_not_found must restore prior prep file bytes"
+    );
+    assert!(dir.path().join("build/ACME.csv").exists());
+}
+
+#[test]
+fn downstream_reader_of_attempts_reruns_when_retry_count_changes() {
+    let site = companies_site();
+    site.pages(
+        "/ACME.csv",
+        &[
+            (500, "flaky"),
+            (200, "ticker,price\nACME,10\n"),
+            (200, "ticker,price\nACME,10\n"),
+        ],
+    );
+    let manifest = format!(
+        r#"name: p
+db: build/p.duckdb
+steps:
+  - name: company_files
+    for_each: {{ values: [ACME], key: ticker }}
+    steps:
+      - name: fetch_company
+        op: http_fetch@1
+        with: {{ url: "{site}/{{{{ticker}}}}.csv", out: "build/{{{{ticker}}}}.csv" }}
+        retry: {{ max_attempts: 2, backoff_sec: 0 }}
+  - name: summary
+    sql: summary.sql
+"#,
+        site = site.url
+    );
+    let dir = folder(&[
+        ("arcform.yaml", &manifest),
+        (
+            "summary.sql",
+            "CREATE OR REPLACE TABLE summary AS SELECT ticker, attempts FROM company_files_items;",
+        ),
+    ]);
+
+    // Run 1: ACME fails once then succeeds -> attempts = 2.
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(rows(dir.path(), "SELECT attempts FROM summary"), [["2"]]);
+
+    // Run 2: ACME succeeds on attempt 1 -> summary must rebuild with attempts = 1.
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(
+        rows(dir.path(), "SELECT attempts FROM summary"),
+        [["1"]],
+        "downstream reader of attempts must rebuild when attempt count changes"
+    );
+}
+
+#[test]
+fn secret_named_output_removed_on_item_removal_and_slug_move() {
+    let slash_secret = "super-secret/token+998877";
+    let slash_encoded = "super-secret%2Ftoken+998877";
+    let manifest_for = |values: &str| {
+        format!(
+            r#"name: p
+db: build/p.duckdb
+dotenv: [.env]
+steps:
+  - name: items
+    for_each:
+      key: id
+      values:
+{values}
+    steps:
+      - name: write_item
+        command: 'mkdir -p build/out && echo "$ARC_ITEM_ID" > "build/out/$ARC_ITEM_SLUG_FILE.txt"'
+        produces: ["build/out/{{{{slug}}}}.txt"]
+"#
+        )
+    };
+    let dir = folder(&[
+        (
+            "arcform.yaml",
+            &manifest_for(&format!(
+                "        - {{ id: a, slug: \"{slash_secret}\" }}\n        - {{ id: b, slug: plain }}"
+            )),
+        ),
+        (".env", &format!("API_TOKEN={slash_secret}\n")),
+    ]);
+
+    // Run 1: writes secret-named output.
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let secret_file = dir.path().join(format!("build/out/{slash_encoded}.txt"));
+    assert!(secret_file.exists());
+
+    // Run 2: move item `a`'s slug from secret to `moved` -> old secret-named file removed!
+    std::fs::write(
+        dir.path().join("arcform.yaml"),
+        manifest_for("        - { id: a, slug: moved }\n        - { id: b, slug: plain }"),
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        !secret_file.exists(),
+        "moved secret-named output must be cleaned up via resolved hash marker"
+    );
+    assert!(dir.path().join("build/out/moved.txt").exists());
+
+    // Run 3: move back to secret, then Run 4 remove item `a` completely -> secret file removed!
+    std::fs::write(
+        dir.path().join("arcform.yaml"),
+        manifest_for(&format!(
+            "        - {{ id: a, slug: \"{slash_secret}\" }}\n        - {{ id: b, slug: plain }}"
+        )),
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(secret_file.exists());
+
+    std::fs::write(
+        dir.path().join("arcform.yaml"),
+        manifest_for("        - { id: b, slug: plain }"),
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        !secret_file.exists(),
+        "removed item's secret-named output must be cleaned up via resolved hash marker"
+    );
+}
+
+#[test]
+fn partial_output_from_failed_item_is_cleaned_when_item_is_removed() {
+    let manifest_for = |values: &str| {
+        format!(
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each: {{ values: [{values}], key: ticker }}
+    steps:
+      - name: write_item
+        command: 'mkdir -p build/out && echo "$ARC_ITEM_TICKER" > "build/out/$ARC_ITEM_TICKER_FILE.csv"; if [ "$ARC_ITEM_TICKER" = "BAD" ]; then exit 1; fi'
+        produces: ["build/out/{{{{ticker}}}}.csv"]
+"#
+        )
+    };
+    let dir = folder(&[("arcform.yaml", &manifest_for("GOOD, BAD"))]);
+
+    // Run 1: BAD writes partial output then exits 1.
+    let (code, stdout, stderr) = run(dir.path());
+    assert_ne!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(dir.path().join("build/out/BAD.csv").exists());
+
+    // Run 2: drop BAD from the list -> partial output BAD.csv must be cleaned up.
+    std::fs::write(dir.path().join("arcform.yaml"), manifest_for("GOOD")).unwrap();
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        !dir.path().join("build/out/BAD.csv").exists(),
+        "partial output written by a failed item must be removed when the item leaves the list"
+    );
+}
+
+#[test]
+fn filled_list_write_colliding_with_outside_step_is_refused_before_fetch() {
+    let site = companies_site();
+    site.page("/index.csv", 200, "ticker,price\nindex,1\n");
+    let manifest = format!(
+        r#"name: p
+db: build/p.duckdb
+steps:
+  - name: make_index
+    command: 'mkdir -p build/companies && echo "original" > build/companies/index.csv'
+    produces: ["build/companies/index.csv"]
+  - name: company_files
+    for_each: {{ values: [ACME, index], key: ticker }}
+    steps:
+      - name: fetch_company
+        op: http_fetch@1
+        with: {{ url: "{site}/{{{{ticker}}}}.csv", out: "build/companies/{{{{ticker}}}}.csv" }}
+"#,
+        site = site.url
+    );
+    let dir = folder(&[("arcform.yaml", &manifest)]);
+    let (code, stdout, stderr) = run(dir.path());
+    assert_ne!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("build/companies/index.csv"))
+            .unwrap()
+            .trim(),
+        "original",
+        "colliding list item must be refused before overwriting make_index's output"
+    );
+    assert!(
+        !dir.path().join("build/companies/ACME.csv").exists(),
+        "preflight collision check must refuse before fetching any item"
+    );
+}
+
+#[test]
+fn child_run_failure_on_second_item_preserves_failing_child_provenance() {
+    let parent_yaml = r#"name: parent
+db: build/parent.duckdb
+steps:
+  - name: run_all
+    for_each:
+      key: name
+      values:
+        - { name: ok_item, child: ./child_ok }
+        - { name: bad_item, child: ./child_bad }
+    steps:
+      - name: run_child
+        op: run_protocol@1
+        with:
+          protocol: "{{child}}"
+          outputs:
+            build/out.txt: "build/{{name}}.txt"
+"#;
+    let ok_child = r#"name: child_ok
+db: build/c.duckdb
+outputs:
+  - build/out.txt
+steps:
+  - name: ok_step
+    command: 'mkdir -p build && echo ok > build/out.txt'
+    produces: ["build/out.txt"]
+"#;
+    let bad_child = r#"name: child_bad
+db: build/c.duckdb
+outputs:
+  - build/out.txt
+steps:
+  - name: fail_here
+    command: 'echo child broke >&2; exit 1'
+    produces: ["build/out.txt"]
+"#;
+    let dir = folder(&[
+        ("arcform.yaml", parent_yaml),
+        ("child_ok/arcform.yaml", ok_child),
+        ("child_bad/arcform.yaml", bad_child),
+    ]);
+    let (code, stdout, stderr) = run(dir.path());
+    assert_ne!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let run_log = log(dir.path());
+    let parent_child = &entry(&run_log, "run_child")["child_run"];
+    assert_eq!(parent_child["protocol_name"], "child_bad", "{run_log}");
+    assert_eq!(parent_child["failed_step"], "fail_here");
+    let items = entry(&run_log, "run_all")["block_info"]["items"]
+        .as_array()
+        .unwrap();
+    assert_eq!(
+        items[0]["steps"][0]["child_run"]["protocol_name"],
+        "child_ok"
+    );
+    assert_eq!(
+        items[1]["steps"][0]["child_run"]["protocol_name"],
+        "child_bad"
+    );
+    assert_eq!(
+        items[1]["steps"][0]["child_run"]["failed_step"],
+        "fail_here"
+    );
+}
+
+#[test]
+fn precondition_gated_table_reader_with_external_table_does_not_skip_stale() {
+    let yaml = r#"name: p
+db: build/p.duckdb
+steps:
+  - name: export_all
+    for_each: { values: [A], key: part }
+    steps:
+      - name: export_part
+        op: parquet_export@1
+        with:
+          input: external_tbl
+          dest: "build/{{part}}.parquet"
+        preconditions:
+          - command: 'test -f "build/$ARC_ITEM_PART_FILE.parquet"'
+"#;
+    let dir = folder(&[("arcform.yaml", yaml)]);
+    std::fs::create_dir_all(dir.path().join("build")).unwrap();
+    let db = dir.path().join("build/p.duckdb");
+    {
+        let conn = duckdb::Connection::open(&db).unwrap();
+        conn.execute_batch("CREATE TABLE external_tbl AS SELECT 'v1' AS txt;")
+            .unwrap();
+    }
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+
+    // Mutate external_tbl outside arc; gated export_part must not skip stale.
+    {
+        let conn = duckdb::Connection::open(&db).unwrap();
+        conn.execute_batch("CREATE OR REPLACE TABLE external_tbl AS SELECT 'v2' AS txt;")
+            .unwrap();
+    }
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let parquet_path = dir.path().join("build/A.parquet");
+    assert_eq!(
+        rows(
+            dir.path(),
+            &format!("SELECT txt FROM read_parquet('{}')", parquet_path.display())
+        ),
+        [["v2"]],
+        "precondition-gated reader of an untracked external table must not skip over edits"
+    );
+}
