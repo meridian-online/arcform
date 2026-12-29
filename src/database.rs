@@ -305,6 +305,29 @@ fn open_attached_with(
     application_name: Option<String>,
     pins: crate::engine::ExtensionPins,
 ) -> Result<Attached, DatabaseError> {
+    open_attached_with_probe(
+        name,
+        connection,
+        env,
+        dir,
+        seconds,
+        application_name,
+        pins,
+        answers,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open_attached_with_probe(
+    name: &str,
+    connection: &Connection,
+    env: HashMap<String, String>,
+    dir: &Path,
+    seconds: u64,
+    application_name: Option<String>,
+    pins: crate::engine::ExtensionPins,
+    probe: impl FnOnce(Kind, &Connection, u64) -> Result<(), DatabaseError>,
+) -> Result<Attached, DatabaseError> {
     if let Some(reason) = crate::connection::apple_silicon_refusal(connection.r#type) {
         return Err(DatabaseError::new(DatabaseErrorCode::Refused, reason));
     }
@@ -357,11 +380,26 @@ fn open_attached_with(
             ));
         }
     }
+    // The address is tried before anything is downloaded for it, and held to the
+    // request's time; the download that may follow takes as long as it takes and is no
+    // part of that time. A file names no host, so nothing is tried for one.
+    let trying = Instant::now();
+    probe(kind, &connection, seconds)?;
+    let tried = trying.elapsed();
     let config = duckdb::Config::default()
         .with("autoinstall_known_extensions", "false")
         .map_err(|e| failed(&e.to_string(), &[]))?;
     let conn = crate::scratch_duckdb::open_in_memory_with_flags(config)
         .map_err(|e| failed(&e.to_string(), &[]))?;
+    crate::inspect::install_for_one(&conn, name, &connection, dir, &env, &pins).map_err(
+        |reason| {
+            DatabaseError::new(
+                DatabaseErrorCode::Failed,
+                format!("arc could not open the database: {reason}"),
+            )
+        },
+    )?;
+    let remaining = remaining_attach_budget(seconds, tried)?;
     let attached = Attached {
         conn,
         alias: name.to_string(),
@@ -371,41 +409,16 @@ fn open_attached_with(
         env,
         secrets: RefCell::new(Vec::new()),
         attached: Cell::new(false),
-        statement_timeout_ms: Cell::new(seconds.max(1).saturating_mul(1_000)),
-        first_deadline: Cell::new(None),
+        statement_timeout_ms: Cell::new(
+            u64::try_from(remaining.as_millis())
+                .unwrap_or(u64::MAX)
+                .max(1),
+        ),
+        first_deadline: Cell::new(Some(Instant::now() + remaining)),
         application_name,
         cancel: RefCell::new(None),
         pins,
     };
-    // The address is tried before anything is downloaded for it, and held to the
-    // request's time; the download that may follow takes as long as it takes and is no
-    // part of that time. A file names no host, so nothing is tried for one.
-    let trying = Instant::now();
-    answers(kind, &attached.connection, seconds)?;
-    let tried = trying.elapsed();
-    crate::inspect::install_for_one(
-        &attached.conn,
-        &attached.alias,
-        &attached.connection,
-        &attached.dir,
-        &attached.env,
-        &attached.pins,
-    )
-    .map_err(|reason| {
-        DatabaseError::new(
-            DatabaseErrorCode::Failed,
-            format!("arc could not open the database: {reason}"),
-        )
-    })?;
-    let remaining = remaining_attach_budget(seconds, tried)?;
-    attached
-        .first_deadline
-        .set(Some(Instant::now() + remaining));
-    attached.statement_timeout_ms.set(
-        u64::try_from(remaining.as_millis())
-            .unwrap_or(u64::MAX)
-            .max(1),
-    );
     attached.attach()?;
     Ok(attached)
 }
@@ -1662,6 +1675,31 @@ mod tests {
             remaining_attach_budget(0, Duration::from_millis(5)),
             Ok(Duration::ZERO)
         );
+    }
+
+    #[test]
+    fn open_attached_refuses_when_probe_exhausts_the_time_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("app.duckdb");
+        duckdb::Connection::open(&file).unwrap();
+        let conn: Connection =
+            serde_json::from_str(r#"{"type": "duckdb", "path": "app.duckdb"}"#).unwrap();
+        let err = open_attached_with_probe(
+            "db",
+            &conn,
+            HashMap::new(),
+            dir.path(),
+            1,
+            None,
+            crate::engine::ExtensionPins::new(),
+            |_, _, _| {
+                std::thread::sleep(Duration::from_millis(1_050));
+                Ok(())
+            },
+        )
+        .err()
+        .expect("exhausted probe budget must return TimeLimit");
+        assert_eq!(err.code, DatabaseErrorCode::TimeLimit);
     }
 
     #[test]

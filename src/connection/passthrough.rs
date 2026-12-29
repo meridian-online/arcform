@@ -809,10 +809,10 @@ impl Visitor for FindMssqlReservedAlias {
 struct FindMssqlRemoteRowset;
 
 fn mssql_remote_rowset_name(name: &ObjectName) -> Option<String> {
-    if name.0.len() != 1 {
+    let [part] = name.0.as_slice() else {
         return None;
-    }
-    let ident = name.0[0].as_ident()?;
+    };
+    let ident = part.as_ident()?;
     let upper = ident.value.to_ascii_uppercase();
     matches!(
         upper.as_str(),
@@ -2093,6 +2093,7 @@ mod tests {
             "SELECT * FROM OPENJSON('[1,2]')",
             "SELECT * FROM linked_srv.db.dbo.orders",
             "SELECT * FROM dbo.OPENQUERY(1)",
+            "SELECT * FROM openquery.my_function(1)",
             "SELECT * FROM dbo.sales PIVOT (SUM(amount) FOR region IN ([north], [south])) AS p",
         ] {
             assert_eq!(
