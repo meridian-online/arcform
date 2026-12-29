@@ -5,13 +5,14 @@
 //! |---|---|---|---|
 //! | PostgreSQL | `pg_class.reltuples` and `pg_total_relation_size` | `pg_index`, `pg_constraint` | `pg_stats` |
 //! | MySQL | `information_schema.TABLES` | `KEY_COLUMN_USAGE` | `COLUMN_STATISTICS`, where present |
+//! | SQL Server | `sys.partitions` and `sys.allocation_units` | `sys.indexes`, `sys.foreign_keys` | none |
 //! | SQLite | `count(*)` | its pragmas | none |
 //! | DuckDB file | `count(*)` | `duckdb_constraints()` | none |
 //!
-//! PostgreSQL, MySQL and SQLite are asked in their own SQL, through the query function of
-//! the extension that attached them. A DuckDB file is asked through DuckDB's catalogue
-//! functions. Every name that goes into a statement goes in as a quoted literal or
-//! identifier, in the quoting of the database that reads it.
+//! PostgreSQL, MySQL, SQL Server and SQLite are asked in their own SQL, through the query
+//! function of the extension that attached them. A DuckDB file is asked through DuckDB's
+//! catalogue functions. Every name that goes into a statement goes in as a quoted literal
+//! or identifier, in the quoting of the database that reads it.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -77,6 +78,12 @@ pub(crate) struct Destination {
     /// partitions or children, whose rows a delete from this table reaches. Such a key
     /// is not among those read for the table itself.
     pub(crate) partition_referenced_by: Option<String>,
+    /// True on SQL Server when the login lacks database-level `VIEW DEFINITION`, so
+    /// `sys.foreign_keys` cannot guarantee no unseen child table references this table.
+    pub(crate) unverified_references: bool,
+    /// SQL Server column types and collations (keyed by lowercased column name) for
+    /// collation-accurate `add_new` key comparisons. Empty for other databases.
+    pub(crate) mssql_columns: BTreeMap<String, super::mssql::MssqlColumnInfo>,
 }
 
 /// The schema and name `table` stands for on `connection`, where its type is one arc
@@ -89,6 +96,7 @@ pub(crate) fn resolved_name(
     let kind = match connection.r#type {
         ConnectionType::Postgres => Kind::Postgres,
         ConnectionType::Mysql => Kind::Mysql,
+        ConnectionType::Mssql => Kind::Mssql,
         ConnectionType::Sqlite => Kind::Sqlite,
         ConnectionType::Duckdb => Kind::Duckdb,
         _ => return None,
@@ -97,19 +105,19 @@ pub(crate) fn resolved_name(
 }
 
 /// `schema.table`, written as a [`TableRef`] writes itself.
-fn named(schema: &str, table: &str) -> String {
+pub(super) fn named(schema: &str, table: &str) -> String {
     TableRef::new(Some(schema), table).to_string()
 }
 
-fn text(row: &Row, at: usize) -> String {
+pub(super) fn text(row: &Row, at: usize) -> String {
     row.get(at).cloned().flatten().unwrap_or_default()
 }
 
-fn opt(row: &Row, at: usize) -> Option<String> {
+pub(super) fn opt(row: &Row, at: usize) -> Option<String> {
     row.get(at).cloned().flatten()
 }
 
-fn count(row: &Row, at: usize) -> Option<u64> {
+pub(super) fn count(row: &Row, at: usize) -> Option<u64> {
     opt(row, at)?.parse().ok()
 }
 
@@ -138,8 +146,8 @@ pub(super) fn my_ident(value: &str) -> String {
 /// not list (a MySQL `SYSTEM VIEW`).
 fn kind_of(word: &str) -> Option<TableKind> {
     match word {
-        "r" | "p" | "f" | "BASE TABLE" | "table" => Some(TableKind::Table),
-        "v" | "m" | "VIEW" | "view" => Some(TableKind::View),
+        "r" | "p" | "f" | "BASE TABLE" | "table" | "U" => Some(TableKind::Table),
+        "v" | "m" | "VIEW" | "view" | "V" => Some(TableKind::View),
         _ => None,
     }
 }
@@ -159,6 +167,10 @@ fn resolve(
             .schema
             .clone()
             .unwrap_or_else(|| "public".to_string()),
+        (None, Kind::Mssql) => connection
+            .schema
+            .clone()
+            .unwrap_or_else(|| "dbo".to_string()),
         (None, Kind::Mysql) => connection.database.clone().ok_or_else(|| {
             DatabaseError::new(
                 DatabaseErrorCode::Refused,
@@ -181,10 +193,11 @@ fn resolve(
     Ok((schema, table.name.clone()))
 }
 
-/// The one schema a connection can see, when `asked` is another: a PostgreSQL connection
-/// that sets `schema:` is attached to that schema alone. `None` when `asked` can be seen.
-fn only_schema<'a>(kind: Kind, set: Option<&'a str>, asked: &str) -> Option<&'a str> {
-    set.filter(|only| kind == Kind::Postgres && *only != asked)
+/// The one schema a connection can see, when `asked` is another: a PostgreSQL or SQL
+/// Server connection that sets `schema:` is attached to that schema alone. `None` when
+/// `asked` can be seen.
+pub(super) fn only_schema<'a>(kind: Kind, set: Option<&'a str>, asked: &str) -> Option<&'a str> {
+    set.filter(|only| matches!(kind, Kind::Postgres | Kind::Mssql) && *only != asked)
 }
 
 /// The PostgreSQL schemas arc does not list: the server's own.
@@ -200,7 +213,7 @@ impl Attached {
         resolve(self.kind, &self.connection, table)
     }
 
-    fn not_found(&self, schema: &str, name: &str) -> DatabaseError {
+    pub(super) fn not_found(&self, schema: &str, name: &str) -> DatabaseError {
         DatabaseError::new(
             DatabaseErrorCode::NotFound,
             format!(
@@ -217,6 +230,7 @@ impl Attached {
         let (tables, columns) = match self.kind {
             Kind::Postgres => self.pg_list(clock)?,
             Kind::Mysql => self.my_list(clock)?,
+            Kind::Mssql => self.mssql_list(clock)?,
             Kind::Sqlite => self.sqlite_list(clock)?,
             Kind::Duckdb => self.duckdb_list(clock)?,
         };
@@ -293,6 +307,7 @@ impl Attached {
         let mut facts = match self.kind {
             Kind::Postgres => self.pg_facts(clock, &schema, &name)?,
             Kind::Mysql => self.my_facts(clock, &schema, &name)?,
+            Kind::Mssql => self.mssql_facts(clock, &schema, &name)?,
             Kind::Sqlite => self.sqlite_facts(clock, &schema, &name)?,
             Kind::Duckdb => self.duckdb_facts(clock, &schema, &name)?,
         };
@@ -403,6 +418,7 @@ impl Attached {
                     ),
                 )?)
             }
+            Kind::Mssql => self.mssql_fills_itself(&clock, &schema, &name)?,
             Kind::Sqlite => {
                 let rows = self.remote_rows(
                     &clock,
@@ -439,6 +455,13 @@ impl Attached {
                 ),
             )?),
         };
+        let unverified_references =
+            self.kind == Kind::Mssql && !self.mssql_can_see_all_references(&clock)?;
+        let mssql_columns = if self.kind == Kind::Mssql {
+            self.mssql_column_info(&clock, &schema, &name)?
+        } else {
+            BTreeMap::new()
+        };
         Ok(Some(Destination {
             is_view: facts.kind == TableKind::View,
             description: facts.description,
@@ -446,6 +469,8 @@ impl Attached {
             engine,
             is_partition,
             partition_referenced_by,
+            unverified_references,
+            mssql_columns,
         }))
     }
 
@@ -453,6 +478,7 @@ impl Attached {
     /// text: a type DuckDB lacks. DuckDB is asked what it would read each column as,
     /// which reads the table's definition and none of its rows.
     fn mark_as_text(&self, clock: &Clock, facts: &mut Facts) -> Result<(), DatabaseError> {
+        self.refresh_mssql_timeout(clock)?;
         let landing = match self.local_rows(
             clock,
             &format!(
@@ -517,6 +543,7 @@ impl Attached {
                 ]
                 .contains(&base)
             }
+            Kind::Mssql => super::mssql::mssql_is_text_type(&ty),
             // SQLite's rule for text affinity.
             Kind::Sqlite => ["char", "clob", "text"]
                 .iter()
@@ -1298,7 +1325,7 @@ impl Attached {
 }
 
 /// `rows` gathered by the values at `by`, in the order of those values.
-fn grouped<'a>(rows: &'a [Row], by: &[usize]) -> BTreeMap<Vec<String>, Vec<&'a Row>> {
+pub(super) fn grouped<'a>(rows: &'a [Row], by: &[usize]) -> BTreeMap<Vec<String>, Vec<&'a Row>> {
     let mut groups: BTreeMap<Vec<String>, Vec<&Row>> = BTreeMap::new();
     for row in rows {
         groups
@@ -1310,7 +1337,7 @@ fn grouped<'a>(rows: &'a [Row], by: &[usize]) -> BTreeMap<Vec<String>, Vec<&'a R
 }
 
 /// The values at `value`, ordered by the whole number at `position`.
-fn in_order(rows: &[&Row], position: usize, value: usize) -> Vec<String> {
+pub(super) fn in_order(rows: &[&Row], position: usize, value: usize) -> Vec<String> {
     let mut ordered: Vec<(u64, String)> = rows
         .iter()
         .map(|row| (count(row, position).unwrap_or(0), text(row, value)))
@@ -1321,7 +1348,10 @@ fn in_order(rows: &[&Row], position: usize, value: usize) -> Vec<String> {
 
 /// `links` as the keys that start at `this` and the keys that end at it. A table that
 /// points at itself is in both.
-fn both_ways(mut links: Vec<ForeignKey>, this: &str) -> (Vec<ForeignKey>, Vec<ForeignKey>) {
+pub(super) fn both_ways(
+    mut links: Vec<ForeignKey>,
+    this: &str,
+) -> (Vec<ForeignKey>, Vec<ForeignKey>) {
     links.sort_by(|a, b| (&a.from, &a.columns, &a.to).cmp(&(&b.from, &b.columns, &b.to)));
     let outgoing = links.iter().filter(|l| l.from == this).cloned().collect();
     let incoming = links.into_iter().filter(|l| l.to == this).collect();
@@ -1329,7 +1359,7 @@ fn both_ways(mut links: Vec<ForeignKey>, this: &str) -> (Vec<ForeignKey>, Vec<Fo
 }
 
 /// The first value of each row, sorted.
-fn sorted_names(rows: &[Row]) -> Vec<String> {
+pub(super) fn sorted_names(rows: &[Row]) -> Vec<String> {
     let mut names: Vec<String> = rows.iter().map(|row| text(row, 0)).collect();
     names.sort();
     names

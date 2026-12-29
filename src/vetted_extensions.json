@@ -36,6 +36,14 @@
       "proof": "render a template once per row and once over all rows"
     },
     {
+      "name": "mssql",
+      "source": "community",
+      "licence": "MIT",
+      "repository": "hugr-lab/mssql-extension",
+      "duckdb_versions": ["v2.0.1"],
+      "proof": "browse, read, join, query and write tables in SQL Server"
+    },
+    {
       "name": "nanoarrow",
       "source": "community",
       "licence": "MIT",

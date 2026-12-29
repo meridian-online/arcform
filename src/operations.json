@@ -7934,6 +7934,9 @@
      "word": "Write to Postgres"
     },
     {
+     "word": "Write to SQL Server"
+    },
+    {
      "word": "Write to SQLite"
     }
    ],
