@@ -329,7 +329,8 @@ def _parse_iso_utc_datetime(raw: str) -> datetime.datetime:
             elif len(tz) == 4 and tz.isdigit():
                 text = text[: pos + 1] + tz[:2] + ":" + tz[2:]
             break
-    # Truncate nanoseconds to microseconds (Python datetime resolution).
+    # Truncate nanoseconds to microseconds, and pad short fractional seconds
+    # (e.g. `.1` or `.25` emitted by DuckDB) to 6 digits for Python 3.10 `fromisoformat`.
     if "." in text:
         head, tail = text.split(".", 1)
         frac_end = 0
@@ -337,9 +338,11 @@ def _parse_iso_utc_datetime(raw: str) -> datetime.datetime:
             frac_end += 1
         frac = tail[:frac_end]
         suffix = tail[frac_end:]
-        if len(frac) > 6:
-            frac = frac[:6]
-        text = f"{head}.{frac}{suffix}"
+        if frac:
+            frac = frac[:6].ljust(6, "0")
+            text = f"{head}.{frac}{suffix}"
+        else:
+            text = f"{head}{suffix}"
     dt = datetime.datetime.fromisoformat(text)
     if dt.tzinfo is None:
         return dt.replace(tzinfo=datetime.timezone.utc)
@@ -492,32 +495,118 @@ def convert_doc_by_types(doc: dict[str, Any], column_types: dict[str, str]) -> d
     return out
 
 
+MAX_SCHEMA_DEPTH = 8
+MAX_STRUCT_FIELDS = 100
+
+
+class _BsonTypeNode:
+    """Recursive accumulator that infers an exact DuckDB SQL type from real BSON values,
+    so DuckDB loads JSON Lines with `auto_detect=false, records=true, columns={...}` and
+    never guesses dates, times or UUIDs from strings or collapses sparse fields to MAP.
+    """
+
+    __slots__ = ("kinds", "fields", "element")
+
+    def __init__(self) -> None:
+        self.kinds: set[str] = set()
+        self.fields: dict[str, _BsonTypeNode] | None = None
+        self.element: _BsonTypeNode | None = None
+
+    def observe(self, value: Any, depth: int = 0) -> None:
+        if value is None:
+            return
+        if depth >= MAX_SCHEMA_DEPTH:
+            self.kinds.add("mixed")
+            return
+        if isinstance(value, dict):
+            self.kinds.add("object")
+            if self.fields is None:
+                self.fields = {}
+            for k, v in value.items():
+                key = str(k)
+                child = self.fields.get(key)
+                if child is None:
+                    child = _BsonTypeNode()
+                    self.fields[key] = child
+                child.observe(v, depth + 1)
+            return
+        if isinstance(value, (list, tuple)):
+            self.kinds.add("array")
+            if self.element is None:
+                self.element = _BsonTypeNode()
+            for item in value:
+                self.element.observe(item, depth + 1)
+            return
+        type_name, _ = classify_bson_type(value)
+        self.kinds.add(type_name)
+
+    def to_duckdb_type(self, top_level: bool = False) -> str:
+        if not self.kinds:
+            return "VARCHAR"
+        if self.kinds == {"bool"}:
+            return "BOOLEAN"
+        if self.kinds == {"int"}:
+            return "BIGINT"
+        if self.kinds == {"double"} or self.kinds == {"int", "double"}:
+            return "DOUBLE"
+        if self.kinds == {"date"}:
+            return "TIMESTAMPTZ" if top_level else "VARCHAR"
+        if len(self.kinds) == 1:
+            only = next(iter(self.kinds))
+            if only == "object":
+                if not self.fields or len(self.fields) > MAX_STRUCT_FIELDS:
+                    return "JSON"
+                seen_lower: set[str] = set()
+                parts: list[str] = []
+                for k, child in self.fields.items():
+                    low = k.lower()
+                    if not k or low in seen_lower:
+                        return "JSON"
+                    seen_lower.add(low)
+                    quoted = '"' + k.replace('"', '""') + '"'
+                    parts.append(f"{quoted} {child.to_duckdb_type(top_level=False)}")
+                return f"STRUCT({', '.join(parts)})"
+            if only == "array":
+                if self.element is None or not self.element.kinds:
+                    return "JSON[]"
+                return f"{self.element.to_duckdb_type(top_level=False)}[]"
+            # Single text-serialized BSON type (string, objectId, decimal, binary, uuid,
+            # regex, timestamp) always stays verbatim VARCHAR.
+            return "VARCHAR"
+        # Multiple distinct BSON types (e.g. int+string, date+string, objectId+string).
+        return "JSON"
+
+
 def _write_jsonl_atomic_core(
     docs_iter: Any,
     out_path: str,
-) -> tuple[int, dict[str, str]]:
-    """Stream documents as JSON Lines to `<out_path>.part`, tracking top-level BSON
-    types in one pass, then rename atomically to `<out_path>`.
+) -> tuple[int, list[list[str]]]:
+    """Stream documents as JSON Lines to `<out_path>.part`, inferring exact recursive
+    DuckDB column types from the real BSON values in one pass, then rename atomically.
+    Returns `(row_count, [[col_name, duckdb_type], ...])` preserving first-seen order.
     """
     parent = os.path.dirname(os.path.abspath(out_path))
     if parent:
         os.makedirs(parent, exist_ok=True)
     part_path = f"{out_path}.part"
     count = 0
-    seen_types: dict[str, set[str]] = {}
+    nodes: dict[str, _BsonTypeNode] = {}
+    lower_to_name: dict[str, str] = {}
     try:
         with open(part_path, "w", encoding="utf-8") as fh:
             for doc in docs_iter:
                 if isinstance(doc, dict):
                     for key, val in doc.items():
                         name = str(key)
-                        bucket = seen_types.get(name)
-                        if bucket is None:
-                            bucket = set()
-                            seen_types[name] = bucket
-                        if val is not None:
-                            type_name, _ = classify_bson_type(val)
-                            bucket.add(type_name)
+                        if not name:
+                            continue
+                        low = name.lower()
+                        canonical_name = lower_to_name.get(low)
+                        if canonical_name is None:
+                            lower_to_name[low] = name
+                            canonical_name = name
+                            nodes[canonical_name] = _BsonTypeNode()
+                        nodes[canonical_name].observe(val, depth=0)
                 line = json.dumps(
                     bson_to_json(doc),
                     ensure_ascii=False,
@@ -537,20 +626,9 @@ def _write_jsonl_atomic_core(
             pass
         raise
 
-    column_types: dict[str, str] = {}
-    for name, types in seen_types.items():
-        if not types:
-            column_types[name] = "varchar"
-        elif len(types) == 1:
-            only = next(iter(types))
-            if only in ("date", "bool", "int", "double", "object", "array"):
-                column_types[name] = only
-            else:
-                column_types[name] = "varchar"
-        elif types == {"int", "double"}:
-            column_types[name] = "double"
-        else:
-            column_types[name] = "mixed"
+    column_types = [
+        [name, node.to_duckdb_type(top_level=True)] for name, node in nodes.items()
+    ]
     return count, column_types
 
 
@@ -1064,6 +1142,104 @@ def _drop_staging_quietly(db: Any, staging: str) -> None:
         pass
 
 
+# MongoDB error codes whose outcome on a rename cannot be guaranteed untouched
+# (timeouts, write-concern uncertainty, shutdown, or primary step-down).
+_UNCERTAIN_OPERATION_CODES = frozenset(
+    {
+        50,  # MaxTimeMSExpired
+        64,  # WriteConcernFailed
+        79,  # UnknownReplWriteConcern
+        89,  # NetworkTimeout
+        91,  # ShutdownInProgress
+        189,  # PrimarySteppedDown
+        10107,  # NotWritablePrimary
+        11600,  # InterruptedAtShutdown
+        11602,  # InterruptedDueToReplStateChange
+        13435,  # NotPrimaryNoSecondaryOk
+        13436,  # NotPrimaryOrSecondary
+    }
+)
+
+
+def _is_definite_server_refusal(exc: BaseException) -> bool:
+    """Return True when `exc` is a definite MongoDB `OperationFailure` refusal (such as
+    `NotAuthorized` or `NamespaceExists`) where the server confirmed the rename did not
+    happen, rather than a network, timeout, or write-concern uncertainty.
+    """
+    if type(exc).__name__ != "OperationFailure":
+        return False
+    code = getattr(exc, "code", None)
+    if code in _UNCERTAIN_OPERATION_CODES:
+        return False
+    has_label = getattr(exc, "has_error_label", None)
+    if callable(has_label) and (
+        has_label("UnknownTransactionCommitResult")
+        or has_label("TransientTransactionError")
+    ):
+        return False
+    lower = str(exc).lower()
+    if "maxtimems" in lower or "timeout" in lower or "write concern" in lower:
+        return False
+    return True
+
+
+def _stage_and_rename(
+    db: Any,
+    collection: str,
+    docs: list[dict[str, Any]],
+    deadline: float | None,
+    *,
+    info: dict[str, Any] | None,
+    index_specs: list[tuple[list[tuple[str, Any]], dict[str, Any]]],
+    drop_target: bool,
+    action_label: str,
+    emit_finalizing: Any = None,
+) -> None:
+    """Load `docs` into a fresh staging collection carrying `info`/`index_specs`, then
+    rename it onto `collection`.
+
+    - Any error before `rename` drops the staging collection and re-raises.
+    - A definite server refusal during `rename` (e.g. NotAuthorized, NamespaceExists)
+      drops the staging collection and reports an ordinary failure saying the target
+      was not changed.
+    - Any network, timeout, interrupt, or uncertain error during `rename` skips the
+      blocking drop and raises `MongoOpError("unsure", ...)` immediately.
+    """
+    if emit_finalizing is None:
+        emit_finalizing = _emit_finalizing
+
+    staging = f"__arc_stage_{uuid.uuid4().hex[:16]}"
+    renaming = False
+    try:
+        _remaining_ms(deadline)
+        _create_staging_with_options(db, staging, info, index_specs)
+        if docs:
+            _insert_in_batches(db[staging], docs, deadline)
+        _remaining_ms(deadline)
+        renaming = True
+        emit_finalizing()
+        db[staging].rename(collection, dropTarget=drop_target)
+    except BaseException as exc:
+        if not renaming:
+            _drop_staging_quietly(db, staging)
+            raise
+        if isinstance(exc, MongoOpError):
+            raise
+        if _is_definite_server_refusal(exc):
+            _drop_staging_quietly(db, staging)
+            code, msg = classify_pymongo_error(exc)
+            raise MongoOpError(
+                code,
+                f"{action_label} {collection} was refused by MongoDB and the target was not "
+                f"changed: {msg}",
+            ) from exc
+        raise MongoOpError(
+            "unsure",
+            f"{action_label} {collection} failed while finalizing the rename; check its "
+            f"contents before running again: {exc}",
+        ) from exc
+
+
 def _emit_progress(stage: str) -> None:
     """Tell the host process about a write milestone on stdout."""
     sys.stdout.write(json.dumps({"progress": stage}) + "\n")
@@ -1242,28 +1418,16 @@ def action_write(
 
     if mode == "replace":
         if not exists:
-            staging = f"__arc_stage_{uuid.uuid4().hex[:16]}"
-            renaming = False
-            try:
-                _remaining_ms(deadline)
-                _create_staging_with_options(db, staging, None, [])
-                if docs:
-                    _insert_in_batches(db[staging], docs, deadline)
-                _remaining_ms(deadline)
-                renaming = True
-                _emit_finalizing()
-                db[staging].rename(collection, dropTarget=False)
-            except BaseException as exc:
-                if not renaming:
-                    _drop_staging_quietly(db, staging)
-                    raise
-                if not isinstance(exc, MongoOpError):
-                    raise MongoOpError(
-                        "unsure",
-                        f"creating {collection} failed while finalizing the rename; check "
-                        f"whether the collection was created before running again: {exc}",
-                    ) from exc
-                raise
+            _stage_and_rename(
+                db,
+                collection,
+                docs,
+                deadline,
+                info=None,
+                index_specs=[],
+                drop_target=False,
+                action_label="creating",
+            )
             return {
                 "created": True,
                 "deleted": 0,
@@ -1277,28 +1441,16 @@ def action_write(
             # same indexes and validators, then swap it atomically over the old one.
             index_specs = _extract_index_specs(db[collection].index_information())
             deleted = int(db[collection].count_documents({}, **_max_time_kw(deadline)))
-            staging = f"__arc_stage_{uuid.uuid4().hex[:16]}"
-            renaming = False
-            try:
-                _remaining_ms(deadline)
-                _create_staging_with_options(db, staging, info, index_specs)
-                if docs:
-                    _insert_in_batches(db[staging], docs, deadline)
-                _remaining_ms(deadline)
-                renaming = True
-                _emit_finalizing()
-                db[staging].rename(collection, dropTarget=True)
-            except BaseException as exc:
-                if not renaming:
-                    _drop_staging_quietly(db, staging)
-                    raise
-                if not isinstance(exc, MongoOpError):
-                    raise MongoOpError(
-                        "unsure",
-                        f"replacing {collection} failed while finalizing the rename; check "
-                        f"its contents before running again: {exc}",
-                    ) from exc
-                raise
+            _stage_and_rename(
+                db,
+                collection,
+                docs,
+                deadline,
+                info=info,
+                index_specs=index_specs,
+                drop_target=True,
+                action_label="replacing",
+            )
             return {
                 "created": False,
                 "deleted": deleted,
@@ -1351,28 +1503,16 @@ def action_write(
 
     # mode == "add_new"
     if not exists:
-        staging = f"__arc_stage_{uuid.uuid4().hex[:16]}"
-        renaming = False
-        try:
-            _remaining_ms(deadline)
-            _create_staging_with_options(db, staging, None, [])
-            if docs:
-                _insert_in_batches(db[staging], docs, deadline)
-            _remaining_ms(deadline)
-            renaming = True
-            _emit_finalizing()
-            db[staging].rename(collection, dropTarget=False)
-        except BaseException as exc:
-            if not renaming:
-                _drop_staging_quietly(db, staging)
-                raise
-            if not isinstance(exc, MongoOpError):
-                raise MongoOpError(
-                    "unsure",
-                    f"creating {collection} failed while finalizing the rename; check "
-                    f"whether the collection was created before running again: {exc}",
-                ) from exc
-            raise
+        _stage_and_rename(
+            db,
+            collection,
+            docs,
+            deadline,
+            info=None,
+            index_specs=[],
+            drop_target=False,
+            action_label="creating",
+        )
         return {
             "created": True,
             "deleted": 0,

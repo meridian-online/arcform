@@ -467,49 +467,36 @@ fn saw_unconfirmed_write(stdout_text: &str) -> bool {
     saw_finalizing || (saw_standalone_writing && !saw_rollback_complete)
 }
 
-/// Extract the `column_types` map returned by `mongodb.py`'s `sample` or `read` action.
-pub(crate) fn extract_column_types(payload: &Value) -> HashMap<String, String> {
+/// Extract the ordered `[name, duckdb_type]` column schema returned by `mongodb.py`'s
+/// `sample` or `read` action.
+pub(crate) fn extract_column_schema(payload: &Value) -> Vec<(String, String)> {
     payload
         .get("column_types")
-        .and_then(Value::as_object)
-        .map(|obj| {
-            obj.iter()
-                .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    let pair = item.as_array()?;
+                    Some((
+                        pair.first()?.as_str()?.to_string(),
+                        pair.get(1)?.as_str()?.to_string(),
+                    ))
+                })
                 .collect()
         })
         .unwrap_or_default()
 }
 
-/// Build a `SELECT` projection that turns raw DuckDB `read_json` columns (read with
-/// `dateformat='none', timestampformat='none'`) into DuckDB types matching the actual
-/// BSON types observed by `mongodb.py`:
-/// - BSON `date` -> `TIMESTAMPTZ`
-/// - BSON `varchar` (string, ObjectId, Decimal128, Binary, UUID, etc.) -> `VARCHAR`
-/// - BSON `mixed` -> `JSON`
-/// - BSON `object` / `array` / `bool` / `int` / `double` -> keep DuckDB's inferred type.
-pub(crate) fn build_bson_typed_select(
-    raw_cols: &[(String, String)],
-    bson_types: &HashMap<String, String>,
-) -> String {
-    raw_cols
+/// Format an explicit DuckDB `read_json(..., columns={...})` struct literal from ordered
+/// `(column_name, duckdb_type)` pairs inferred from the real BSON documents.
+pub(crate) fn format_read_json_columns(columns: &[(String, String)]) -> String {
+    let entries = columns
         .iter()
-        .map(|(col, raw_ty)| {
-            let q = crate::contract::quote_ident(col);
-            match bson_types.get(col).map(String::as_str) {
-                Some("date") => format!("CAST({q} AS TIMESTAMPTZ) AS {q}"),
-                Some("varchar") => format!("CAST({q} AS VARCHAR) AS {q}"),
-                Some("mixed") => {
-                    if raw_ty.eq_ignore_ascii_case("JSON") {
-                        q
-                    } else {
-                        format!("to_json({q}) AS {q}")
-                    }
-                }
-                _ => q,
-            }
-        })
+        .map(|(name, ty)| format!("{}: {}", literal(name), literal(ty)))
         .collect::<Vec<_>>()
-        .join(", ")
+        .join(", ");
+    format!("{{{entries}}}")
 }
 
 fn parse_script_error_line(stdout_text: &str, secrets: &[String]) -> Option<ScriptError> {
@@ -553,14 +540,15 @@ fn parse_error_code(code: &str) -> DatabaseErrorCode {
 }
 
 /// Convert a JSON Lines file written by `mongodb.py` into a Parquet file using DuckDB,
-/// preserving embedded documents as `STRUCT`, arrays as `LIST`, BSON dates as
-/// `TIMESTAMPTZ`, BSON strings/UUIDs/ObjectIds as `VARCHAR`, and mixed-type fields as
-/// `JSON`.
+/// loading with `auto_detect=false, records=true` and the explicit BSON-derived column
+/// schema so strings stay verbatim `VARCHAR`, sparse fields stay columns, top-level BSON
+/// dates become `TIMESTAMPTZ`, embedded documents stay `STRUCT`, arrays stay `LIST`, and
+/// mixed-type fields become `JSON`.
 pub(crate) fn jsonl_to_parquet(
     jsonl_path: &Path,
     parquet_path: &Path,
     expected_rows: u64,
-    column_types: &HashMap<String, String>,
+    column_schema: &[(String, String)],
     secrets: &[String],
 ) -> Result<u64, DatabaseError> {
     let config = duckdb::Config::default()
@@ -578,23 +566,17 @@ pub(crate) fn jsonl_to_parquet(
         return Ok(0);
     }
     let in_str = sample::path_text(jsonl_path)?;
-    conn.execute_batch(&format!(
-        "CREATE TEMP TABLE __arc_mongo_raw AS \
-         SELECT * FROM read_json({}, format='newline_delimited', auto_detect=true, \
-         sample_size=-1, dateformat='none', timestampformat='none');",
-        literal(in_str)
-    ))
-    .map_err(|e| failed(&e.to_string(), secrets))?;
-    let raw_cols: Vec<(String, String)> = conn
-        .prepare("DESCRIBE __arc_mongo_raw")
-        .and_then(|mut stmt| {
-            stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-                .collect::<duckdb::Result<Vec<_>>>()
-        })
-        .map_err(|e| failed(&e.to_string(), secrets))?;
-    let select = build_bson_typed_select(&raw_cols, column_types);
+    let fallback = [("_id".to_string(), "VARCHAR".to_string())];
+    let effective = if column_schema.is_empty() {
+        &fallback[..]
+    } else {
+        column_schema
+    };
+    let columns_expr = format_read_json_columns(effective);
     let sql = format!(
-        "COPY (SELECT {select} FROM __arc_mongo_raw) TO {} (FORMAT parquet)",
+        "COPY (SELECT * FROM read_json({}, format='newline_delimited', auto_detect=false, \
+         records=true, columns={columns_expr})) TO {} (FORMAT parquet)",
+        literal(in_str),
         literal(out_str)
     );
     conn.execute_batch(&sql)
@@ -825,7 +807,7 @@ impl Remote for MongoDb {
         };
 
         let expected_rows = payload.get("rows").and_then(Value::as_u64).unwrap_or(0);
-        let column_types = extract_column_types(&payload);
+        let column_schema = extract_column_schema(&payload);
         let method = payload
             .get("method")
             .and_then(Value::as_str)
@@ -835,7 +817,7 @@ impl Remote for MongoDb {
             &jsonl_path,
             &parquet_path,
             expected_rows,
-            &column_types,
+            &column_schema,
             &self.secrets,
         )?;
         Ok(Sample {
@@ -882,12 +864,12 @@ impl Remote for MongoDb {
             Err(e) => return Err(e),
         };
         let expected_rows = payload.get("rows").and_then(Value::as_u64).unwrap_or(0);
-        let column_types = extract_column_types(&payload);
+        let column_schema = extract_column_schema(&payload);
         let rows = jsonl_to_parquet(
             &jsonl_path,
             &parquet_path,
             expected_rows,
-            &column_types,
+            &column_schema,
             &self.secrets,
         )?;
         Ok(Sample {

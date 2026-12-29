@@ -8,8 +8,9 @@ Reads documents from a MongoDB collection into a table in the Protocol's DuckDB 
 
 - Embedded documents arrive as DuckDB `STRUCT` columns.
 - Arrays arrive as DuckDB `LIST` columns.
-- Fields whose type varies across documents (for example an integer in one document and text in another) arrive as DuckDB `JSON` columns.
-- `ObjectId`, `Decimal128`, `Binary`, and `UUID` values arrive as text (ISO 8601 UTC for dates, base64 for binary).
+- Fields whose BSON type varies across documents (for example an integer in one document and text in another) arrive as DuckDB `JSON` columns.
+- A top-level field holding only BSON dates arrives as `TIMESTAMP WITH TIME ZONE`; dates inside embedded documents and arrays arrive as ISO 8601 UTC text.
+- BSON strings (including date-like, time-like, or UUID-like text) stay `VARCHAR` verbatim, and `ObjectId`, `Decimal128`, `Binary` (base64), and `UUID` values arrive as text.
 
 ## Reading options
 

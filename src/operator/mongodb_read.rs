@@ -3,7 +3,7 @@
 //! database, keeping embedded documents as `STRUCT`, arrays as `LIST`, and mixed-type
 //! fields as `JSON`.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use serde::Deserialize;
@@ -15,7 +15,7 @@ use crate::connection::ConnectionType;
 use crate::contract::quote_ident;
 use crate::database::DatabaseErrorCode;
 use crate::database::mongodb::{
-    build_bson_typed_select, connection_payload, extract_column_types, run_script,
+    connection_payload, extract_column_schema, format_read_json_columns, run_script,
     validate_pipeline_json,
 };
 use crate::engine::StepOutput;
@@ -196,14 +196,14 @@ impl Operator for MongodbRead {
             })?;
 
         let expected_rows = payload.get("rows").and_then(Json::as_u64).unwrap_or(0);
-        let column_types = extract_column_types(&payload);
+        let column_schema = extract_column_schema(&payload);
         let loaded = load_jsonl_into_table(
             ctx.db_path,
             &cfg.output,
             &jsonl_path,
             expected_rows,
             cfg.fields.as_deref(),
-            &column_types,
+            &column_schema,
         )?;
 
         let stderr = format!(
@@ -264,19 +264,19 @@ fn top_level_fields(fields: &[String]) -> Vec<String> {
 }
 
 /// Load a JSON Lines file written by `mongodb.py` into `output` in `db_path` inside one
-/// transaction. Uses the top-level BSON types observed by `mongodb.py` (`column_types`)
-/// so BSON strings (including date-like or UUID-like strings) stay `VARCHAR`, BSON dates
-/// become `TIMESTAMPTZ`, embedded documents stay `STRUCT`, arrays stay `LIST`, and
-/// mixed-type fields become `JSON`. Any top-level field requested in `fields` that
-/// appeared in no returned document is added as a nullable `VARCHAR` column so
-/// downstream SQL referencing it still resolves.
+/// transaction using DuckDB's `read_json(..., auto_detect=false, records=true, columns=...)`
+/// with the exact recursive BSON-derived `column_schema`. Strings stay verbatim `VARCHAR`
+/// (top-level and nested), sparse fields always become columns, top-level BSON dates
+/// become `TIMESTAMPTZ`, embedded documents stay `STRUCT`, arrays stay `LIST`, mixed-type
+/// fields become `JSON`, and any top-level field requested in `fields` that appeared in
+/// no returned document is included as nullable `VARCHAR`.
 fn load_jsonl_into_table(
     db_path: &Path,
     output: &str,
     jsonl_path: &Path,
     expected_rows: u64,
     fields: Option<&[String]>,
-    column_types: &HashMap<String, String>,
+    column_schema: &[(String, String)],
 ) -> Result<u64> {
     let conn = crate::scratch_duckdb::open(db_path)
         .map_err(|e| failed(NAME, format!("open db {}: {e}", db_path.display())))?;
@@ -305,47 +305,30 @@ fn load_jsonl_into_table(
                 .map_err(|e| failed(NAME, format!("create empty table '{output}': {e}")))?;
             return Ok(0);
         }
-        let path_lit = format!("'{}'", jsonl_path.to_string_lossy().replace('\'', "''"));
-        conn.execute_batch(&format!(
-            "CREATE OR REPLACE TEMP TABLE __arc_mongo_raw AS \
-             SELECT * FROM read_json({path_lit}, format='newline_delimited', \
-             auto_detect=true, sample_size=-1, dateformat='none', timestampformat='none');"
-        ))
-        .map_err(|e| failed(NAME, format!("load rows into '{output}': {e}")))?;
-        let raw_cols: Vec<(String, String)> = conn
-            .prepare("DESCRIBE __arc_mongo_raw")
-            .and_then(|mut stmt| {
-                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-                    .collect::<duckdb::Result<Vec<_>>>()
-            })
-            .map_err(|e| failed(NAME, format!("describe loaded rows for '{output}': {e}")))?;
-        let select = build_bson_typed_select(&raw_cols, column_types);
-        conn.execute_batch(&format!(
-            "CREATE OR REPLACE TABLE {target} AS SELECT {select} FROM __arc_mongo_raw; \
-             DROP TABLE __arc_mongo_raw;"
-        ))
-        .map_err(|e| failed(NAME, format!("materialize rows into '{output}': {e}")))?;
 
+        let mut cols: Vec<(String, String)> = column_schema.to_vec();
         if let Some(list) = fields {
-            let existing: BTreeSet<String> = conn
-                .prepare(&format!("DESCRIBE {target}"))
-                .and_then(|mut stmt| {
-                    stmt.query_map([], |r| Ok(r.get::<_, String>(0)?.to_ascii_lowercase()))?
-                        .collect::<duckdb::Result<BTreeSet<_>>>()
-                })
-                .map_err(|e| failed(NAME, format!("describe '{output}': {e}")))?;
             for col in top_level_fields(list) {
-                if !existing.contains(&col.to_ascii_lowercase()) {
-                    conn.execute_batch(&format!(
-                        "ALTER TABLE {target} ADD COLUMN {} VARCHAR;",
-                        quote_ident(&col)
-                    ))
-                    .map_err(|e| {
-                        failed(NAME, format!("add absent field '{col}' to '{output}': {e}"))
-                    })?;
+                if !cols
+                    .iter()
+                    .any(|(existing, _)| existing.eq_ignore_ascii_case(&col))
+                {
+                    cols.push((col, "VARCHAR".to_string()));
                 }
             }
         }
+        if cols.is_empty() {
+            cols.push(("_id".to_string(), "VARCHAR".to_string()));
+        }
+
+        let path_lit = format!("'{}'", jsonl_path.to_string_lossy().replace('\'', "''"));
+        let columns_expr = format_read_json_columns(&cols);
+        conn.execute_batch(&format!(
+            "CREATE OR REPLACE TABLE {target} AS \
+             SELECT * FROM read_json({path_lit}, format='newline_delimited', \
+             auto_detect=false, records=true, columns={columns_expr});"
+        ))
+        .map_err(|e| failed(NAME, format!("load rows into '{output}': {e}")))?;
 
         let count: i64 = conn
             .query_row(&format!("SELECT count(*) FROM {target}"), [], |r| r.get(0))
@@ -446,13 +429,20 @@ mod tests {
             "customer.name".to_string(),
             "missing_note".to_string(),
         ];
+        let schema = vec![
+            ("sku".to_string(), "VARCHAR".to_string()),
+            (
+                "customer".to_string(),
+                "STRUCT(\"city\" VARCHAR)".to_string(),
+            ),
+        ];
         let rows = load_jsonl_into_table(
             &db_path,
             "orders",
             &jsonl_path,
             1,
             Some(&requested),
-            &HashMap::new(),
+            &schema,
         )
         .unwrap();
         assert_eq!(rows, 1);
@@ -480,7 +470,7 @@ mod tests {
             &empty_path,
             0,
             Some(&requested),
-            &HashMap::new(),
+            &[],
         )
         .unwrap();
         assert_eq!(empty_rows, 0);
@@ -496,43 +486,62 @@ mod tests {
     }
 
     #[test]
-    fn load_jsonl_into_table_follows_bson_types_rather_than_guessing_from_text() {
+    fn load_jsonl_into_table_preserves_verbatim_strings_and_sparse_fields() {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("pipe.duckdb");
         let jsonl_path = dir.path().join("rows.jsonl");
         std::fs::write(
             &jsonl_path,
             concat!(
-                "{\"date_str\":\"2026-01-15\",\"offset_str\":\"2026-01-15T09:00:00+10:00\",",
-                "\"uuid_str\":\"12345678-1234-5678-1234-567812345678\",",
+                "{\"time_str\":\"09:30\",\"none_str\":\"none\",\"offset_str\":\"2026-01-15T09:00:00+10:00\",",
+                "\"upper_uuid\":\"ABCDEF01-2345-6789-ABCD-EF0123456789\",",
+                "\"nested\":{\"t\":\"1:30\",\"n\":\"none\",\"u\":\"ABCDEF01-2345-6789-ABCD-EF0123456789\"},",
+                "\"arr\":[\"09:30\",\"none\"],",
                 "\"bson_dt\":\"2026-01-15T00:00:00+00:00\",\"mix_dt\":\"2026-01-15T00:00:00+00:00\"}\n",
-                "{\"date_str\":\"2026-01-16\",\"offset_str\":\"2026-01-16T09:00:00+10:00\",",
-                "\"uuid_str\":\"12345678-1234-5678-1234-567812345679\",",
+                "{\"time_str\":\"1:30\",\"none_str\":\"none\",\"offset_str\":\"2026-01-16T09:00:00+10:00\",",
+                "\"upper_uuid\":\"ABCDEF01-2345-6789-ABCD-EF0123456780\",",
+                "\"nested\":{\"t\":\"09:30\",\"n\":\"none\",\"u\":\"ABCDEF01-2345-6789-ABCD-EF0123456780\"},",
+                "\"arr\":[\"1:30\"],",
                 "\"bson_dt\":\"2026-06-20T00:00:00+00:00\",\"mix_dt\":\"not-a-date\"}\n",
             ),
         )
         .unwrap();
 
-        let column_types: HashMap<String, String> = [
-            ("date_str", "varchar"),
-            ("offset_str", "varchar"),
-            ("uuid_str", "varchar"),
-            ("bson_dt", "date"),
-            ("mix_dt", "mixed"),
+        let schema: Vec<(String, String)> = [
+            ("time_str", "VARCHAR"),
+            ("none_str", "VARCHAR"),
+            ("offset_str", "VARCHAR"),
+            ("upper_uuid", "VARCHAR"),
+            (
+                "nested",
+                "STRUCT(\"t\" VARCHAR, \"n\" VARCHAR, \"u\" VARCHAR)",
+            ),
+            ("arr", "VARCHAR[]"),
+            ("bson_dt", "TIMESTAMPTZ"),
+            ("mix_dt", "JSON"),
         ]
         .into_iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect();
 
         let loaded =
-            load_jsonl_into_table(&db_path, "typed", &jsonl_path, 2, None, &column_types).unwrap();
+            load_jsonl_into_table(&db_path, "typed", &jsonl_path, 2, None, &schema).unwrap();
         assert_eq!(loaded, 2);
 
         let conn = crate::scratch_duckdb::open(&db_path).unwrap();
-        let row: (String, String, String, String, String, String) = conn
+        let row: (
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+        ) = conn
             .query_row(
-                "SELECT typeof(date_str), typeof(offset_str), typeof(uuid_str), \
-                 typeof(bson_dt), typeof(mix_dt), offset_str FROM typed LIMIT 1",
+                "SELECT time_str, none_str, offset_str, upper_uuid, nested.t, nested.u, \
+                 typeof(bson_dt), typeof(mix_dt) FROM typed LIMIT 1",
                 [],
                 |r| {
                     Ok((
@@ -542,16 +551,60 @@ mod tests {
                         r.get(3)?,
                         r.get(4)?,
                         r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
                     ))
                 },
             )
             .unwrap();
-        assert_eq!(row.0, "VARCHAR");
-        assert_eq!(row.1, "VARCHAR");
-        assert_eq!(row.2, "VARCHAR");
-        assert_eq!(row.3, "TIMESTAMP WITH TIME ZONE");
-        assert_eq!(row.4, "JSON");
-        assert_eq!(row.5, "2026-01-15T09:00:00+10:00");
+        assert_eq!(row.0, "09:30");
+        assert_eq!(row.1, "none");
+        assert_eq!(row.2, "2026-01-15T09:00:00+10:00");
+        assert_eq!(row.3, "ABCDEF01-2345-6789-ABCD-EF0123456789");
+        assert_eq!(row.4, "1:30");
+        assert_eq!(row.5, "ABCDEF01-2345-6789-ABCD-EF0123456789");
+        assert_eq!(row.6, "TIMESTAMP WITH TIME ZONE");
+        assert_eq!(row.7, "JSON");
+        drop(conn);
+
+        // Sparse field: 1 row with `discount: 5` and 19 `{}` rows (5% appearance).
+        // Must load as a single `discount` column holding 5 (no `json` MAP column).
+        let sparse_path = dir.path().join("sparse.jsonl");
+        let mut lines = String::from("{\"discount\":5}\n");
+        for _ in 0..19 {
+            lines.push_str("{}\n");
+        }
+        std::fs::write(&sparse_path, lines).unwrap();
+        let sparse_schema = vec![("discount".to_string(), "BIGINT".to_string())];
+        let sparse_fields = vec!["discount".to_string()];
+        let loaded_sparse = load_jsonl_into_table(
+            &db_path,
+            "sparse_orders",
+            &sparse_path,
+            20,
+            Some(&sparse_fields),
+            &sparse_schema,
+        )
+        .unwrap();
+        assert_eq!(loaded_sparse, 20);
+
+        let conn = crate::scratch_duckdb::open(&db_path).unwrap();
+        let cols: Vec<String> = conn
+            .prepare("DESCRIBE sparse_orders")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<duckdb::Result<_>>()
+            .unwrap();
+        assert_eq!(cols, vec!["discount"]);
+        let (total, non_null, sum_val): (i64, i64, i64) = conn
+            .query_row(
+                "SELECT count(*), count(discount), sum(discount) FROM sparse_orders",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!((total, non_null, sum_val), (20, 1, 5));
     }
 
     #[test]

@@ -528,6 +528,141 @@ class PipelineOrderAndSignalTests(unittest.TestCase):
         finally:
             signal.signal(signal.SIGTERM, prev)
 
+    def test_short_fractional_seconds_parse_on_all_pythons(self) -> None:
+        self.assertEqual(
+            mongodb._parse_iso_utc_datetime("2026-12-28 10:30:00.1"),
+            datetime.datetime(2026, 12, 28, 10, 30, 0, 100000, tzinfo=datetime.timezone.utc),
+        )
+        self.assertEqual(
+            mongodb._parse_iso_utc_datetime("2026-12-28 10:30:00.25+00"),
+            datetime.datetime(2026, 12, 28, 10, 30, 0, 250000, tzinfo=datetime.timezone.utc),
+        )
+        self.assertEqual(
+            mongodb._parse_iso_utc_datetime("2026-12-28 10:30:00.123456789+05:30"),
+            datetime.datetime(2026, 12, 28, 5, 0, 0, 123456, tzinfo=datetime.timezone.utc),
+        )
+
+    def test_write_jsonl_atomic_core_infers_recursive_duckdb_types_from_bson(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = os.path.join(tmp, "rows.jsonl")
+            docs = [
+                {
+                    "time_str": "09:30",
+                    "none_str": "none",
+                    "upper_uuid": "ABCDEF01-2345-6789-ABCD-EF0123456789",
+                    "created": datetime.datetime(2026, 1, 15, 0, 0, 0),
+                    "nested": {
+                        "at": datetime.datetime(2026, 1, 15, 0, 0, 0),
+                        "label": "09:30",
+                    },
+                    "tags": ["09:30", "none"],
+                    "score": 42,
+                },
+                {
+                    "time_str": "1:30",
+                    "none_str": "none",
+                    "upper_uuid": "ABCDEF01-2345-6789-ABCD-EF0123456780",
+                    "created": datetime.datetime(2026, 6, 20, 0, 0, 0),
+                    "nested": {
+                        "at": datetime.datetime(2026, 6, 20, 0, 0, 0),
+                        "label": "none",
+                    },
+                    "tags": ["1:30"],
+                    "score": "pending",
+                    "sparse": 7,
+                },
+            ]
+            count, col_types = mongodb._write_jsonl_atomic_core(docs, out)
+            self.assertEqual(count, 2)
+            self.assertEqual(
+                col_types,
+                [
+                    ["time_str", "VARCHAR"],
+                    ["none_str", "VARCHAR"],
+                    ["upper_uuid", "VARCHAR"],
+                    ["created", "TIMESTAMPTZ"],
+                    ["nested", 'STRUCT("at" VARCHAR, "label" VARCHAR)'],
+                    ["tags", "VARCHAR[]"],
+                    ["score", "JSON"],
+                    ["sparse", "BIGINT"],
+                ],
+            )
+
+
+class FakeOperationFailure(Exception):
+    def __init__(self, message: str, code: int) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+FakeOperationFailure.__name__ = "OperationFailure"
+
+
+class StageAndRenameTests(unittest.TestCase):
+    def _make_db(self, rename_exc: BaseException):
+        dropped: list[str] = []
+
+        class _Coll:
+            def __init__(self, name: str) -> None:
+                self.name = name
+
+            def insert_many(self, batch: list, ordered: bool = True) -> None:
+                pass
+
+            def rename(self, target: str, dropTarget: bool = False) -> None:
+                raise rename_exc
+
+        class _Db:
+            def create_collection(self, name: str, **opts: object) -> None:
+                pass
+
+            def __getitem__(self, name: str) -> _Coll:
+                return _Coll(name)
+
+            def drop_collection(self, name: str) -> None:
+                dropped.append(name)
+
+        return _Db(), dropped
+
+    def test_definite_server_refusal_drops_staging_and_reports_ordinary_error(self) -> None:
+        db, dropped = self._make_db(FakeOperationFailure("not authorized on admin", code=13))
+        with self.assertRaises(mongodb.MongoOpError) as ctx:
+            mongodb._stage_and_rename(
+                db,
+                "orders",
+                [{"a": 1}],
+                None,
+                info=None,
+                index_specs=[],
+                drop_target=False,
+                action_label="creating",
+                emit_finalizing=lambda: None,
+            )
+        self.assertEqual(ctx.exception.code, "sign_in")
+        self.assertIn("target was not changed", ctx.exception.message)
+        self.assertEqual(len(dropped), 1)
+
+    def test_disconnect_or_timeout_during_rename_raises_unsure_without_dropping(self) -> None:
+        for exc in (
+            RuntimeError("connection closed"),
+            FakeOperationFailure("operation exceeded time limit", code=50),
+        ):
+            db, dropped = self._make_db(exc)
+            with self.assertRaises(mongodb.MongoOpError) as ctx:
+                mongodb._stage_and_rename(
+                    db,
+                    "orders",
+                    [{"a": 1}],
+                    None,
+                    info=None,
+                    index_specs=[],
+                    drop_target=True,
+                    action_label="replacing",
+                    emit_finalizing=lambda: None,
+                )
+            self.assertEqual(ctx.exception.code, "unsure")
+            self.assertEqual(dropped, [])
+
 
 if __name__ == "__main__":
     unittest.main()
