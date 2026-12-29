@@ -202,13 +202,15 @@ impl Attached {
         let col_rows = self.remote_rows(
             clock,
             &format!(
-                "SELECT c.column_id AS pos, c.name AS col_name, t.name AS type_name, \
+                "SELECT c.column_id AS pos, c.name AS col_name, \
+                 COALESCE(st.name, t.name) AS type_name, \
                  CAST(c.max_length AS BIGINT) AS max_len, \
                  CAST(c.precision AS INT) AS prec, \
                  CAST(c.scale AS INT) AS scl, \
                  CAST(c.is_nullable AS INT) AS is_nullable \
                  FROM sys.columns c \
                  JOIN sys.types t ON t.user_type_id = c.user_type_id \
+                 LEFT JOIN sys.types st ON st.user_type_id = c.system_type_id \
                  WHERE c.object_id = {obj_id}"
             ),
         )?;
@@ -342,9 +344,11 @@ impl Attached {
                  JOIN sys.objects o ON o.object_id = c.object_id \
                  JOIN sys.schemas s ON s.schema_id = o.schema_id \
                  JOIN sys.types t ON t.user_type_id = c.user_type_id \
+                 LEFT JOIN sys.types st ON st.user_type_id = c.system_type_id \
                  WHERE s.name = {} AND o.name = {} \
                  AND (c.default_object_id <> 0 OR c.is_identity = 1 OR c.is_computed = 1 \
-                 OR c.generated_always_type <> 0 OR t.name IN ('timestamp', 'rowversion'))",
+                 OR c.generated_always_type <> 0 \
+                 OR COALESCE(st.name, t.name) IN ('timestamp', 'rowversion'))",
                 mssql_literal(schema),
                 mssql_literal(name)
             ),
@@ -378,7 +382,7 @@ impl Attached {
         let rows = self.remote_rows(
             clock,
             &format!(
-                "SELECT c.name AS col_name, t.name AS type_name, \
+                "SELECT c.name AS col_name, COALESCE(st.name, t.name) AS type_name, \
                  CAST(c.max_length AS BIGINT) AS max_len, \
                  CAST(c.precision AS INT) AS prec, \
                  CAST(c.scale AS INT) AS scl, \
@@ -387,6 +391,7 @@ impl Attached {
                  JOIN sys.objects o ON o.object_id = c.object_id \
                  JOIN sys.schemas s ON s.schema_id = o.schema_id \
                  JOIN sys.types t ON t.user_type_id = c.user_type_id \
+                 LEFT JOIN sys.types st ON st.user_type_id = c.system_type_id \
                  WHERE s.name = {} AND o.name = {}",
                 mssql_literal(schema),
                 mssql_literal(name)

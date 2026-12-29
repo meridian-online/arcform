@@ -498,7 +498,13 @@ enum MssqlKeyFormat {
     DecimalOrFloat,
     Bit,
     Binary,
+    /// `datetime2`: ISO-8601 `YYYY-MM-DDTHH:MM:SS[.fffffff]`.
     Timestamp,
+    /// `datetime` or `smalldatetime`: accepts at most 3 fractional digits in a literal, so
+    /// convert through `datetime2(7)` on SQL Server to match stored rounding.
+    LegacyDatetime(&'static str),
+    /// `datetimeoffset` / DuckDB `TIMESTAMPTZ`: ISO-8601 with explicit `[+-]HH:MM` offset.
+    TimestampTz,
     String,
 }
 
@@ -1121,7 +1127,9 @@ impl Write<'_> {
                 .map(|(expr, spec)| match spec.format {
                     MssqlKeyFormat::Bit => format!("CASE WHEN ({expr}) THEN '1' ELSE '0' END"),
                     MssqlKeyFormat::Binary => format!("hex({expr})"),
-                    MssqlKeyFormat::Timestamp => {
+                    MssqlKeyFormat::Timestamp
+                    | MssqlKeyFormat::LegacyDatetime(_)
+                    | MssqlKeyFormat::TimestampTz => {
                         format!("replace(({expr})::VARCHAR, ' ', 'T')")
                     }
                     MssqlKeyFormat::WholeNumber
@@ -1577,7 +1585,10 @@ fn mssql_spec_from_column_info(
             }
             "bit" => MssqlKeyFormat::Bit,
             "binary" | "varbinary" => MssqlKeyFormat::Binary,
-            "datetime" | "smalldatetime" | "datetime2" => MssqlKeyFormat::Timestamp,
+            "datetime" => MssqlKeyFormat::LegacyDatetime("datetime"),
+            "smalldatetime" => MssqlKeyFormat::LegacyDatetime("smalldatetime"),
+            "datetime2" => MssqlKeyFormat::Timestamp,
+            "datetimeoffset" => MssqlKeyFormat::TimestampTz,
             _ => MssqlKeyFormat::String,
         }
     };
@@ -1609,6 +1620,9 @@ fn mssql_spec_from_duckdb_type(
         "BOOLEAN" => ("bit".to_string(), MssqlKeyFormat::Bit),
         "BLOB" => ("varbinary(max)".to_string(), MssqlKeyFormat::Binary),
         "DATE" => ("date".to_string(), MssqlKeyFormat::String),
+        "TIMESTAMPTZ" | "TIMESTAMP WITH TIME ZONE" => {
+            ("datetimeoffset(6)".to_string(), MssqlKeyFormat::TimestampTz)
+        }
         _ if upper.starts_with("DECIMAL") => {
             (upper.to_ascii_lowercase(), MssqlKeyFormat::DecimalOrFloat)
         }
@@ -1617,6 +1631,46 @@ fn mssql_spec_from_duckdb_type(
         }
         _ => ("nvarchar(max)".to_string(), MssqlKeyFormat::String),
     }
+}
+
+/// Normalise a DuckDB `TIMESTAMP` / `TIMESTAMPTZ` text form (already with `T` replacing
+/// the date/time space) into an ISO-8601 string T-SQL's `datetime2(7)` or
+/// `datetimeoffset` accepts: caps fractional digits at 7 and, when `with_offset` is true,
+/// ensures an explicit `[+-]HH:MM` suffix (`+00` -> `+00:00`, `Z` -> `+00:00`, bare -> `+00:00`).
+fn format_tsql_temporal(val: &str, with_offset: bool) -> String {
+    let trimmed = val.trim();
+    // Split optional timezone suffix after the time part (`T` separates date and time).
+    let time_start = trimmed.find('T').map_or(0, |i| i + 1);
+    let rest = &trimmed[time_start..];
+    let (body, raw_tz) = if let Some(stripped) = trimmed.strip_suffix(['Z', 'z']) {
+        (stripped, "Z")
+    } else if let Some(rel) = rest.rfind(['+', '-']) {
+        let idx = time_start + rel;
+        (&trimmed[..idx], &trimmed[idx..])
+    } else {
+        (trimmed, "")
+    };
+    let capped_body = if let Some((whole, frac)) = body.split_once('.') {
+        if frac.len() > 7 {
+            format!("{whole}.{}", &frac[..7])
+        } else {
+            body.to_string()
+        }
+    } else {
+        body.to_string()
+    };
+    if !with_offset {
+        return capped_body;
+    }
+    let tz = match raw_tz {
+        "" | "Z" | "z" => "+00:00".to_string(),
+        s if s.len() == 3 && matches!(s.as_bytes()[0], b'+' | b'-') => format!("{s}:00"),
+        s if s.len() == 5 && matches!(s.as_bytes()[0], b'+' | b'-') && !s.contains(':') => {
+            format!("{}:{}", &s[..3], &s[3..])
+        }
+        s => s.to_string(),
+    };
+    format!("{capped_body}{tz}")
 }
 
 /// Build the `SET NOCOUNT ON; DECLARE @k TABLE (...); INSERT INTO @k VALUES ...;` prefix
@@ -1657,7 +1711,23 @@ fn mssql_key_table_preamble(specs: &[MssqlKeySpec], rows: &[(i64, Vec<String>)])
                             crate::database::mssql_literal(val)
                         ));
                     }
-                    MssqlKeyFormat::Timestamp | MssqlKeyFormat::String => {
+                    MssqlKeyFormat::Timestamp => {
+                        sql.push_str(&crate::database::mssql_literal(&format_tsql_temporal(
+                            val, false,
+                        )));
+                    }
+                    MssqlKeyFormat::LegacyDatetime(target_ty) => {
+                        sql.push_str(&format!(
+                            "CAST(CAST({} AS datetime2(7)) AS {target_ty})",
+                            crate::database::mssql_literal(&format_tsql_temporal(val, false))
+                        ));
+                    }
+                    MssqlKeyFormat::TimestampTz => {
+                        sql.push_str(&crate::database::mssql_literal(&format_tsql_temporal(
+                            val, true,
+                        )));
+                    }
+                    MssqlKeyFormat::String => {
                         sql.push_str(&crate::database::mssql_literal(val));
                     }
                 }
@@ -2106,6 +2176,34 @@ mod tests {
         assert_eq!(
             named("data/new.sqlite"),
             dir.join("data/new.sqlite").display().to_string()
+        );
+    }
+
+    #[test]
+    fn tsql_temporal_normalises_offsets_and_fractional_seconds() {
+        assert_eq!(
+            format_tsql_temporal("2026-03-01T12:30:00+00", true),
+            "2026-03-01T12:30:00+00:00"
+        );
+        assert_eq!(
+            format_tsql_temporal("2026-03-01T12:30:00.123456+10", true),
+            "2026-03-01T12:30:00.123456+10:00"
+        );
+        assert_eq!(
+            format_tsql_temporal("2026-03-01T12:30:00Z", true),
+            "2026-03-01T12:30:00+00:00"
+        );
+        assert_eq!(
+            format_tsql_temporal("2026-03-01T12:30:00.123456789+05:30", true),
+            "2026-03-01T12:30:00.1234567+05:30"
+        );
+        assert_eq!(
+            format_tsql_temporal("2026-03-01T12:30:00.123456789", false),
+            "2026-03-01T12:30:00.1234567"
+        );
+        assert_eq!(
+            format_tsql_temporal("2026-03-01T12:30:00.123456+00", false),
+            "2026-03-01T12:30:00.123456"
         );
     }
 }

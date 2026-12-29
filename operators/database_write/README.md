@@ -22,6 +22,7 @@ Each is checked before anything is written, and the step fails naming the cause:
 - The table exists, the step does not say `existing: true`, and arc's record of this Protocol's runs on this computer does not show that this step made it. A table with the same name and columns could be a colleague's, so matching proves nothing.
 - The step has a column the table lacks, or lacks one the table needs: one that may not be empty and has no default.
 - `replace`, where other tables point at the table's rows by foreign key: deleting them could delete theirs.
+- `replace` on SQL Server when the login lacks database-level `VIEW DEFINITION`, so arc cannot verify that no other table points at the table's rows. Use `mode: add_new`, or grant `VIEW DEFINITION` on the database.
 - A MySQL table whose storage engine has no transactions (MyISAM), which could not undo a failed write. A table the step creates on a server that makes new tables that way is left empty and refused the same way.
 - `add_new`, where a row of the step holds NULL in a key column, or two rows share a key. An empty text is a value like any other.
 - `replace`, where `into` is one partition of a PostgreSQL table. Replace the whole table, or use `add_new`.
@@ -38,7 +39,7 @@ The record is kept on the computer that ran the step, and counts only for the sa
 
 ## What to know
 
-- **A key is compared as the table holds it.** A key value the table would store as another, such as 1.2 in a whole-number column, is compared as the value stored. Two rows of the step whose keys would be stored as one value are refused as one key twice.
+- **A key is compared as the table holds it.** A key value the table would store as another, such as 1.2 in a whole-number column, is compared as the value stored. Two rows of the step whose keys would be stored as one value are refused as one key twice. On SQL Server, when the key includes a text column, duplicate checks and matching against existing rows run on the server under the column's collation (or the database's default collation for a new table), so `North` and `north` (or trailing spaces) match as one key under a case-insensitive collation.
 - **Someone changing the table at the same moment.** The table is checked just before the write. A foreign key another session adds between that check and the write is not seen.
 - **A write the database did not confirm** (the connection lost as the write was being kept) is never tried again by a `retry:`: look at the table first.
 - **A view that reads the same connection** the step writes to cannot be the step's table. Make a table of it with a SQL step first.
@@ -47,7 +48,7 @@ The record is kept on the computer that ran the step, and counts only for the sa
 - **MySQL creates and changes tables outside a transaction.** A column added to a MySQL table stays if the rows then fail to write. A table the failed run created stays too, empty, and arc remembers it as this step's, so the next run fills it.
 - **MySQL's `TINYINT(1)` columns** are written and compared as the numbers they hold, not as true and false. A `BIT(1)` column takes true and false, or 1 and 0.
 - **Times with a zone** are written as the same moment whichever computer runs the step. MySQL holds a time on a clock, and is given the UTC one.
-- **A large table.** The rows already in the table are deleted, and the keys of an `add_new` compared, through DuckDB, which reads the table's keys to do it.
+- **A large table.** The rows already in the table are deleted, and the keys of an `add_new` compared, through DuckDB, which reads the table's keys to do it (on SQL Server with a text key, the step's keys are sent to the server to compare under the column's collation).
 - **The report** in the run log holds the connection, the table, whether it was created, how many rows were deleted, inserted and already there, the columns added and how long it took. It holds no values.
 
 The step publishes: `arc run --no-publish` and `arc test` skip it, and a failing error check stops it. It runs on every run, since what the table holds may have changed since the last one.

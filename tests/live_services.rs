@@ -2400,6 +2400,113 @@ fn mssql_is_replaced_added_to_and_refused() {
         &format!("DROP TABLE dbo.{temporal}"),
         &format!("DROP TABLE dbo.{temporal}_history"),
     ]);
+
+    // Composite key pairing a text column with TIMESTAMPTZ: creates the table on the
+    // first run and adds 0 rows on the second run.
+    let tz_tbl = unique("tz_key");
+    let tz_p = Protocol::new(&sends_to(
+        &server,
+        &format!("dbo.{tz_tbl}"),
+        "      mode: add_new\n      key: [region, seen]\n",
+    ))
+    .env("ARC_LIVE_USER", setting("ARC_TEST_USER"))
+    .env("ARC_LIVE_PASSWORD", setting("ARC_TEST_PASSWORD"));
+    tz_p.write(
+        "summary.sql",
+        "CREATE OR REPLACE TABLE region_summary AS \
+         SELECT * FROM (VALUES \
+           ('north', TIMESTAMPTZ '2026-03-01 12:30:00.123456+00', 10), \
+           ('south', TIMESTAMPTZ '2026-03-01 23:59:59+10', 20)) \
+         AS t(region, seen, amount);\n",
+    );
+    tz_p.arc(&["run"]);
+    tz_p.arc(&["run"]);
+    let tz_newest = std::fs::read_dir(tz_p.path("build/.arcform/runs"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|x| x == "json"))
+        .max()
+        .expect("a run log");
+    let tz_log: Value = serde_json::from_slice(&std::fs::read(tz_newest).unwrap()).unwrap();
+    let tz_report = one(&tz_log["steps"], "name", "send")["report"].clone();
+    assert_eq!(tz_report["inserted"], 0, "{tz_report}");
+    assert_eq!(tz_report["already_present"], 2, "{tz_report}");
+    server.execute(&[&format!("DROP TABLE dbo.{tz_tbl}")]);
+
+    // Existing table with a legacy `datetime` key paired with text, where the step holds
+    // microsecond timestamps: rounds through `datetime2` to match stored `datetime` ticks.
+    let dt_tbl = unique("dt_key");
+    server.execute(&[&format!(
+        "CREATE TABLE dbo.{dt_tbl} (region NVARCHAR(50) NOT NULL, seen DATETIME NOT NULL, amount INT NOT NULL)"
+    )]);
+    let dt_p = Protocol::new(&sends_to(
+        &server,
+        &format!("dbo.{dt_tbl}"),
+        "      mode: add_new\n      key: [region, seen]\n      existing: true\n",
+    ))
+    .env("ARC_LIVE_USER", setting("ARC_TEST_USER"))
+    .env("ARC_LIVE_PASSWORD", setting("ARC_TEST_PASSWORD"));
+    dt_p.write(
+        "summary.sql",
+        "CREATE OR REPLACE TABLE region_summary AS \
+         SELECT * FROM (VALUES \
+           ('north', TIMESTAMP '2026-03-01 12:30:00.123456', 10)) \
+         AS t(region, seen, amount);\n",
+    );
+    dt_p.arc(&["run"]);
+    dt_p.arc(&["run"]);
+    let dt_newest = std::fs::read_dir(dt_p.path("build/.arcform/runs"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|x| x == "json"))
+        .max()
+        .expect("a run log");
+    let dt_log: Value = serde_json::from_slice(&std::fs::read(dt_newest).unwrap()).unwrap();
+    let dt_report = one(&dt_log["steps"], "name", "send")["report"].clone();
+    assert_eq!(dt_report["inserted"], 0, "{dt_report}");
+    assert_eq!(dt_report["already_present"], 1, "{dt_report}");
+    server.execute(&[&format!("DROP TABLE dbo.{dt_tbl}")]);
+
+    // User-defined alias type (`CREATE TYPE ... FROM nvarchar(50)`): `describe` reports
+    // `as_text: false` and `add_new` keyed on that alias adds only new rows.
+    let alias_ty = unique("region_name");
+    let alias_tbl = unique("alias_key");
+    server.execute(&[
+        &format!("CREATE TYPE dbo.{alias_ty} FROM NVARCHAR(50) NOT NULL"),
+        &format!(
+            "CREATE TABLE dbo.{alias_tbl} (region dbo.{alias_ty} PRIMARY KEY, amount INT NOT NULL)"
+        ),
+        &format!("INSERT INTO dbo.{alias_tbl} VALUES (N'north', 10)"),
+    ]);
+    let alias_desc = server.arc(&["describe", &format!("dbo.{alias_tbl}")]);
+    assert_eq!(
+        one(&alias_desc["columns"], "name", "region")["as_text"],
+        false,
+        "{alias_desc:#}"
+    );
+    let alias_p = Protocol::new(&sends_to(
+        &server,
+        &format!("dbo.{alias_tbl}"),
+        "      mode: add_new\n      key: [region]\n      existing: true\n",
+    ))
+    .env("ARC_LIVE_USER", setting("ARC_TEST_USER"))
+    .env("ARC_LIVE_PASSWORD", setting("ARC_TEST_PASSWORD"));
+    alias_p.write(
+        "summary.sql",
+        "CREATE OR REPLACE TABLE region_summary AS \
+         SELECT * FROM (VALUES ('North', 99), ('South', 20)) AS t(region, amount);\n",
+    );
+    alias_p.arc(&["run"]);
+    assert_eq!(
+        server.query(&format!(
+            "SELECT region, amount FROM dbo.{alias_tbl} ORDER BY region"
+        )),
+        "north,10\nSouth,20"
+    );
+    server.execute(&[
+        &format!("DROP TABLE dbo.{alias_tbl}"),
+        &format!("DROP TYPE dbo.{alias_ty}"),
+    ]);
 }
 
 // ---------------------------------------------------------------------------------------
