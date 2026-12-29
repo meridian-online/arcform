@@ -1837,9 +1837,10 @@ pub(crate) fn refuse_list_table_clashes(
                     )));
                 }
                 // An operator inside a list that writes a literal local table (with no
-                // `{{column}}`, which `over_items` turns into `AssetKind::Pattern`) would
-                // overwrite the same table on every item and keep only the last item's rows.
-                if kind == AssetKind::Table && leaf.op.is_some() {
+                // `{{column}}`, which `over_items` turns into a `*` pattern on the table
+                // name) would overwrite the same table on every item and keep only the
+                // last item's rows.
+                if kind == AssetKind::Table && leaf.op.is_some() && !created.contains('*') {
                     let written = sa.as_written(created);
                     return Err(Error::ManifestValidation(format!(
                         "step '{}' writes table '{written}' for each item: use a column in its \

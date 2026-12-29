@@ -378,6 +378,7 @@ pub(super) fn public_record(
     let scrub_check = |check: &mut serde_json::Map<String, serde_json::Value>| {
         if !check_samples {
             check.insert("sample".to_string(), serde_json::json!([]));
+            check.remove("item");
         }
         if check.get("error").is_some_and(|e| !e.is_null()) {
             check.insert(

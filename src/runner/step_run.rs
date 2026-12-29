@@ -1473,17 +1473,23 @@ impl StepRun<'_> {
             }
         }
 
-        let sql_hash = if step.op.is_some() {
-            op_config_hash(step, self.effective_source_dir).unwrap_or_default()
+        let step_always_runs = super::staleness::always_runs(step);
+        let config_hash: Option<String> = if step.op.is_some() {
+            if step_always_runs {
+                None
+            } else {
+                op_config_hash(step, self.effective_source_dir)
+            }
         } else if step.command.is_some() {
             // Commands read item columns through `ARC_ITEM_*`, so fold a SHA-256 hash of
             // the item's values (never storing raw secrets) into the config hash.
             let item_bytes = serde_json::to_vec(&item.values).unwrap_or_default();
             let item_hash = crate::state::content_hash(&item_bytes);
-            format!("{}:{item_hash}", command_config_hash(step))
+            Some(format!("{}:{item_hash}", command_config_hash(step)))
         } else {
-            String::new()
+            Some(String::new())
         };
+        let sql_hash = config_hash.as_deref().unwrap_or_default();
         let param_hash = with_captures(
             step_param_fingerprint(step, self.dir, &self.manifest.params, self.resolved_params),
             step,
@@ -1507,7 +1513,9 @@ impl StepRun<'_> {
             ) {
                 Ok(true) => {
                     let current_files = collect_item_produced_files(step, self.dir);
-                    let current_artifact_hash = hash_item_files(&current_files);
+                    let current_reads =
+                        collect_item_read_fingerprint(step, self.dir, self.asset_graph, self.state);
+                    let current_artifact_hash = hash_item_state(&current_reads, &current_files);
                     let prior = match self.state.get_step_state(&state_key) {
                         Ok(prior) => prior,
                         Err(err) => {
@@ -1530,14 +1538,20 @@ impl StepRun<'_> {
                             };
                         }
                     };
-                    let can_skip = match prior {
-                        Some(ref prev) => {
-                            prev.status == StepStatus::Success
-                                && prev.sql_hash == sql_hash
-                                && prev.param_hash == param_hash
-                                && prev.artifact_hash == current_artifact_hash
+                    let can_skip = if step_always_runs {
+                        false
+                    } else {
+                        match prior {
+                            Some(ref prev) => {
+                                prev.status == StepStatus::Success
+                                    && config_hash
+                                        .as_deref()
+                                        .is_some_and(|ch| !ch.is_empty() && prev.sql_hash == ch)
+                                    && prev.param_hash == param_hash
+                                    && prev.artifact_hash == current_artifact_hash
+                            }
+                            None => step.command.is_some(),
                         }
-                        None => step.command.is_some(),
                     };
                     if can_skip {
                         return ItemStepRun {
@@ -1561,7 +1575,7 @@ impl StepRun<'_> {
                 Ok(false) => {}
                 Err(err) => {
                     let err = self.scrubber.scrub_error(err);
-                    record_failed_step_state(self.state, &state_key, &sql_hash, self.scrubber);
+                    record_failed_step_state(self.state, &state_key, sql_hash, self.scrubber);
                     return ItemStepRun {
                         entry: contract::ItemStep {
                             step: step.name.clone(),
@@ -1664,7 +1678,9 @@ impl StepRun<'_> {
                     }
                     write_held_stderr(&self.scrubber.scrub(&output.stderr));
                     let files = collect_item_produced_files(step, self.dir);
-                    let artifact_hash = hash_item_files(&files);
+                    let reads =
+                        collect_item_read_fingerprint(step, self.dir, self.asset_graph, self.state);
+                    let artifact_hash = hash_item_state(&reads, &files);
                     let (pack_usages, pack_hash) = self.pack_plan.usage_for_step(&step.name);
                     if step.output.is_some() {
                         let value = output.stdout.as_deref().unwrap_or_default();
@@ -1679,7 +1695,7 @@ impl StepRun<'_> {
                     {
                         ""
                     } else {
-                        &sql_hash
+                        sql_hash
                     };
                     if let Err(err) = self.state.record_step(
                         &state_key,
@@ -1832,7 +1848,7 @@ impl StepRun<'_> {
                 }
                 Err(e) => {
                     let e = self.scrubber.scrub_error(e);
-                    record_failed_step_state(self.state, &state_key, &sql_hash, self.scrubber);
+                    record_failed_step_state(self.state, &state_key, sql_hash, self.scrubber);
                     let elapsed = step_start.elapsed().as_secs_f64();
                     return ItemStepRun {
                         entry: contract::ItemStep {
@@ -1859,7 +1875,7 @@ impl StepRun<'_> {
             Error::ChildRunFailed { child_run, .. } => child_run.as_deref().cloned(),
             _ => None,
         };
-        record_failed_step_state(self.state, &state_key, &sql_hash, self.scrubber);
+        record_failed_step_state(self.state, &state_key, sql_hash, self.scrubber);
         let elapsed = step_start.elapsed().as_secs_f64();
         ItemStepRun {
             entry: contract::ItemStep {
@@ -1935,12 +1951,111 @@ fn collect_item_produced_files(step: &crate::manifest::Step, dir: &Path) -> Vec<
     recorded
 }
 
-fn hash_item_files(files: &[(String, String)]) -> String {
-    if files.is_empty() {
+/// Collect `(asset, fingerprint)` for everything a filled item step reads (`depends_on:`
+/// and operator reads) so a precondition-gated list step re-runs when a script, input file,
+/// upstream table, or earlier step's output for that item changes.
+fn collect_item_read_fingerprint(
+    step: &crate::manifest::Step,
+    dir: &Path,
+    asset_graph: &AssetGraph,
+    state: &dyn StateBackend,
+) -> Vec<(String, String)> {
+    use crate::asset_kind::{AssetKind, default_kind_for_declared_name};
+
+    let mut reads: std::collections::BTreeMap<String, AssetKind> =
+        std::collections::BTreeMap::new();
+    if let Some(op_ref) = &step.op
+        && let Ok(assets) = operator::assets_for(op_ref, step.with.as_ref())
+    {
+        for path in assets.reads {
+            let kind = assets
+                .kinds
+                .get(&path)
+                .copied()
+                .unwrap_or_else(|| default_kind_for_declared_name(&path));
+            let key = match kind {
+                AssetKind::File | AssetKind::Directory | AssetKind::Pattern => {
+                    crate::manifest::normalize_declared_path(&path)
+                }
+                _ => path,
+            };
+            reads.entry(key).or_insert(kind);
+        }
+    }
+    for path in &step.depends_on {
+        let kind = default_kind_for_declared_name(path);
+        let key = match kind {
+            AssetKind::File | AssetKind::Directory | AssetKind::Pattern => {
+                crate::manifest::normalize_declared_path(path)
+            }
+            _ => path.clone(),
+        };
+        reads.entry(key).or_insert(kind);
+    }
+
+    let mut out = Vec::with_capacity(reads.len());
+    for (asset, kind) in reads {
+        let fp = match kind {
+            AssetKind::File => std::fs::read(dir.join(&asset))
+                .ok()
+                .map(|b| crate::state::content_hash(&b))
+                .unwrap_or_else(|| "<missing>".to_string()),
+            AssetKind::Directory => crate::state::hash_directory_contents(&dir.join(&asset))
+                .unwrap_or_else(|| "<missing>".to_string()),
+            AssetKind::Pattern => {
+                super::staleness::hash_pattern_files(dir, &asset, None, false, false)
+                    .unwrap_or_else(|| "<unreadable>".to_string())
+            }
+            AssetKind::Table => {
+                let lower = asset.to_lowercase();
+                let mut stamps: Vec<String> = asset_graph
+                    .steps
+                    .iter()
+                    .filter(|(producer, sa)| {
+                        *producer != &step.name
+                            && sa.produces.iter().any(|p| {
+                                sa.declared_kind.get(p) == Some(&AssetKind::Table)
+                                    && p.to_lowercase() == lower
+                            })
+                    })
+                    .map(|(producer, _)| {
+                        let ts = state
+                            .get_step_state(producer)
+                            .ok()
+                            .flatten()
+                            .map(|s| s.last_run_at)
+                            .unwrap_or_else(|| "<none>".to_string());
+                        format!("{producer}@{ts}")
+                    })
+                    .collect();
+                stamps.sort();
+                if stamps.is_empty() {
+                    "<external>".to_string()
+                } else {
+                    stamps.join(",")
+                }
+            }
+            AssetKind::Remote => "<remote>".to_string(),
+        };
+        out.push((asset, fp));
+    }
+    out
+}
+
+fn hash_item_state(reads: &[(String, String)], produced: &[(String, String)]) -> String {
+    if reads.is_empty() && produced.is_empty() {
         return String::new();
     }
     let mut joined = String::new();
-    for (path, hash) in files {
+    for (asset, fp) in reads {
+        joined.push_str("read:");
+        joined.push_str(asset);
+        joined.push('=');
+        joined.push_str(fp);
+        joined.push('\n');
+    }
+    for (path, hash) in produced {
+        joined.push_str("prod:");
         joined.push_str(path);
         joined.push('=');
         joined.push_str(hash);

@@ -1376,7 +1376,10 @@ fn run_list_block(
                 }
                 if let Some(mut cr) = step_res.child_run {
                     for check in &mut cr.flagged_checks {
-                        check.name = format!("[{scrubbed_key}] {}", check.name);
+                        check.item = Some(match &check.item {
+                            Some(inner) => format!("{scrubbed_key}/{inner}"),
+                            None => scrubbed_key.clone(),
+                        });
                     }
                     match agg.child_run.as_mut() {
                         Some(existing) => {

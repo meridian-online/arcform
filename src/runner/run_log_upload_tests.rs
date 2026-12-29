@@ -591,7 +591,8 @@ fn public_record_scrubs_child_flagged_checks_and_forwarded_secrets() {
                         "rows_returned": 1,
                         "sample": [[forwarded_secret]],
                         "sample_columns": ["secret_col"],
-                        "error": null
+                        "error": null,
+                        "item": "customer-42"
                     },
                     {
                         "name": "broken_query",
@@ -623,10 +624,15 @@ fn public_record_scrubs_child_flagged_checks_and_forwarded_secrets() {
         "{scrubbed_text}"
     );
     assert!(!scrubbed_text.contains(&home), "{scrubbed_text}");
+    assert!(
+        !scrubbed_text.contains("customer-42"),
+        "check_samples=false must strip CheckSection.item: {scrubbed_text}"
+    );
     let v: serde_json::Value = serde_json::from_slice(&scrubbed).unwrap();
     let flagged = v["steps"][0]["child_run"]["flagged_checks"]
         .as_array()
         .unwrap();
+    assert!(flagged[0].get("item").is_none());
     assert_eq!(flagged[0]["sample"], serde_json::json!([]));
     assert_eq!(
         flagged[0]["sample_columns"],
@@ -697,6 +703,7 @@ fn nothing_in_a_block_escapes_scrubbing() {
         sample: vec![vec![Some(format!("sample-{secret}"))]],
         sample_columns: vec!["col".to_string()],
         error: Some(format!("duckdb error naming {secret}")),
+        item: None,
     };
 
     let mut values = serde_json::Map::new();
@@ -1364,6 +1371,7 @@ fn a_corrected_record_is_scrubbed_and_refused_as_the_first_upload_is() {
         sample: vec![vec![Some("cell".to_string())]],
         sample_columns: vec!["v".to_string()],
         error: None,
+        item: None,
     });
     let secret = SecretScrubber::new(vec!["zq-token-4471".to_string()]);
     let none = SecretScrubber::new(Vec::new());

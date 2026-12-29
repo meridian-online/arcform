@@ -226,6 +226,11 @@ pub struct CheckSection {
     /// Why the check's query did not run; absent when it ran.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Key of the `for_each` item that produced this check (for child runs inside a list);
+    /// absent outside list blocks and removed from published records when `check_samples` is
+    /// false so item keys never leave the machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item: Option<String>,
 }
 
 /// Summary of a child Protocol run executed by a `run_protocol` step.
@@ -3385,6 +3390,7 @@ steps:
             sample: Vec::new(),
             sample_columns: Vec::new(),
             error: error.map(String::from),
+            item: None,
         };
         let checks = [
             section("error", true, None),
@@ -3774,6 +3780,7 @@ steps:
             sample: Vec::new(),
             sample_columns: Vec::new(),
             error: None,
+            item: None,
         };
         let make_step =
             |name: &str, check: Option<CheckSection>, child_run: Option<ChildRunInfo>| StepEntry {
@@ -4095,6 +4102,7 @@ steps:
                         sample: vec![vec![Some(format!("cell-{secret}-postgres")), None]],
                         sample_columns: vec!["postgres_col".to_string(), "other".to_string()],
                         error: Some(format!("duckdb error quoting {secret} and postgres")),
+                        item: None,
                     }),
                     measure: None,
                     packs: Vec::new(),
@@ -4412,6 +4420,7 @@ steps:
             sample: Vec::new(),
             sample_columns: Vec::new(),
             error: None,
+            item: None,
         };
         let child_warn = CheckSection {
             name: "child_warn".to_string(),
@@ -4422,6 +4431,7 @@ steps:
             sample: vec![vec![Some("a".to_string())]],
             sample_columns: vec!["col".to_string()],
             error: None,
+            item: None,
         };
         let success_child = ChildRunInfo {
             protocol: "../child".to_string(),
@@ -4544,6 +4554,7 @@ steps:
             sample: Vec::new(),
             sample_columns: Vec::new(),
             error: None,
+            item: None,
         };
         let failed_child = ChildRunInfo {
             protocol: "../child".to_string(),

@@ -1631,6 +1631,7 @@ mod exit_code_tests {
                     sample: Vec::new(),
                     sample_columns: Vec::new(),
                     error: None,
+                    item: None,
                 }),
             },
             Error::StepFailed {

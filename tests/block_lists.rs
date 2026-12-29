@@ -1273,9 +1273,10 @@ steps:
         .as_array()
         .unwrap();
     assert_eq!(flagged.len(), 1);
+    assert_eq!(flagged[0]["item"], "WARN_ONE", "{flagged:?}");
     assert!(
-        flagged[0]["name"].as_str().unwrap().contains("WARN_ONE"),
-        "{flagged:?}"
+        !flagged[0]["name"].as_str().unwrap().contains("WARN_ONE"),
+        "item key belongs in `item`, not `name`: {flagged:?}"
     );
 
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_arc"))
@@ -1546,6 +1547,250 @@ steps:
         combined.contains("ARC_ITEM_TICKER_FILE")
             && combined.contains("ticker")
             && combined.contains("ticker_file"),
+        "{combined}"
+    );
+}
+
+#[test]
+fn precondition_gated_list_step_reruns_when_read_or_earlier_step_changes() {
+    // 1. Editing a `depends_on:` file invalidates a precondition-gated list step.
+    let yaml = r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each: { values: [ACME], key: ticker }
+    steps:
+      - name: clean
+        depends_on: ["scripts/clean.txt"]
+        produces: ["build/{{ticker}}.out"]
+        command: 'cat scripts/clean.txt > "build/$ARC_ITEM_TICKER_FILE.out" && echo x >> build/clean_runs.log'
+        preconditions:
+          - command: 'test -f "build/$ARC_ITEM_TICKER_FILE.out"'
+"#;
+    let dir = folder(&[("arcform.yaml", yaml), ("scripts/clean.txt", "v1\n")]);
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("build/ACME.out"))
+            .unwrap()
+            .trim(),
+        "v1"
+    );
+    // Unchanged input skips.
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("build/clean_runs.log"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+    // Edited input re-runs.
+    std::fs::write(dir.path().join("scripts/clean.txt"), "v2\n").unwrap();
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("build/ACME.out"))
+            .unwrap()
+            .trim(),
+        "v2"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("build/clean_runs.log"))
+            .unwrap()
+            .lines()
+            .count(),
+        2
+    );
+
+    // 2. Two-step item: when step 1 writes new bytes read by a gated step 2, step 2 re-runs.
+    let two_step_yaml = r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each: { values: [ACME], key: ticker }
+    steps:
+      - name: fetch
+        depends_on: ["src.txt"]
+        produces: ["build/{{ticker}}.raw"]
+        command: 'cat src.txt > "build/$ARC_ITEM_TICKER_FILE.raw"'
+      - name: transform
+        depends_on: ["build/{{ticker}}.raw"]
+        produces: ["build/{{ticker}}.done"]
+        command: 'cat "build/$ARC_ITEM_TICKER_FILE.raw" > "build/$ARC_ITEM_TICKER_FILE.done" && echo x >> build/t_runs.log'
+        preconditions:
+          - command: 'test -f "build/$ARC_ITEM_TICKER_FILE.done"'
+"#;
+    let dir2 = folder(&[("arcform.yaml", two_step_yaml), ("src.txt", "first\n")]);
+    let (code, stdout, stderr) = run(dir2.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(
+        std::fs::read_to_string(dir2.path().join("build/ACME.done"))
+            .unwrap()
+            .trim(),
+        "first"
+    );
+    // Unchanged source: step 2 skips.
+    let (code, stdout, stderr) = run(dir2.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(
+        std::fs::read_to_string(dir2.path().join("build/t_runs.log"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+    // Changed source: step 1 rewrites ACME.raw, step 2 re-runs and updates ACME.done.
+    std::fs::write(dir2.path().join("src.txt"), "second\n").unwrap();
+    let (code, stdout, stderr) = run(dir2.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(
+        std::fs::read_to_string(dir2.path().join("build/ACME.done"))
+            .unwrap()
+            .trim(),
+        "second"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir2.path().join("build/t_runs.log"))
+            .unwrap()
+            .lines()
+            .count(),
+        2
+    );
+
+    // 3. AlwaysStale operator (`run_protocol@1` whose child has a `command:` step) never
+    //    skips on a passing precondition, and keeps surfacing its warnings.
+    let child_yaml = r#"name: child
+db: build/child.duckdb
+outputs:
+  - build/out.txt
+steps:
+  - name: make_out
+    command: 'echo ok > build/out.txt'
+    produces: ["build/out.txt"]
+  - name: seed
+    sql: seed.sql
+  - name: warn_check
+    check: warn.sql
+    severity: warn
+    risk: "always warns"
+"#;
+    let parent_yaml = r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each: { values: [ACME], key: ticker }
+    steps:
+      - name: run_child
+        op: run_protocol@1
+        with:
+          protocol: ./child
+          outputs:
+            build/out.txt: "build/{{ticker}}.txt"
+        preconditions:
+          - command: 'test -f "build/$ARC_ITEM_TICKER_FILE.txt"'
+"#;
+    let dir3 = folder(&[
+        ("arcform.yaml", parent_yaml),
+        ("child/arcform.yaml", child_yaml),
+        (
+            "child/seed.sql",
+            "CREATE OR REPLACE TABLE t AS SELECT 1 AS n",
+        ),
+        ("child/warn.sql", "SELECT n FROM t"),
+    ]);
+    for _ in 0..2 {
+        let (code, stdout, stderr) = run(dir3.path());
+        assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+        let run_log = log(dir3.path());
+        assert_eq!(
+            run_log["run"]["checks"]["warned"], 1,
+            "AlwaysStale child with warning must not skip on passing precondition"
+        );
+    }
+}
+
+#[test]
+fn per_item_operator_table_links_downstream_reader_and_enforces_order() {
+    let yaml = r#"name: p
+db: build/p.duckdb
+steps:
+  - name: seed
+    sql: seed.sql
+  - name: parts
+    for_each: { values: [a, b], key: part }
+    steps:
+      - name: clean_part
+        op: convert_charset@1
+        with:
+          input: raw
+          output: "clean_{{part}}"
+          column: txt
+          from: utf-8
+          to: utf-8
+  - name: summary
+    sql: summary.sql
+"#;
+    let dir = folder(&[
+        ("arcform.yaml", yaml),
+        ("data.csv", "txt\nhello\n"),
+        (
+            "seed.sql",
+            "CREATE OR REPLACE TABLE raw AS SELECT txt FROM read_csv('data.csv')",
+        ),
+        (
+            "summary.sql",
+            "CREATE OR REPLACE TABLE summary AS SELECT txt FROM clean_a",
+        ),
+    ]);
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(rows(dir.path(), "SELECT txt FROM summary"), [["hello"]]);
+
+    // Changing data.csv rebuilds `raw` -> `clean_a` -> `summary` must re-run and see `updated`.
+    std::fs::write(dir.path().join("data.csv"), "txt\nupdated\n").unwrap();
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(rows(dir.path(), "SELECT txt FROM summary"), [["updated"]]);
+
+    // Placing the reader before the list is refused by order validation.
+    let bad_order = r#"name: p
+db: build/p.duckdb
+steps:
+  - name: seed
+    sql: seed.sql
+  - name: summary
+    sql: summary.sql
+  - name: parts
+    for_each: { values: [a, b], key: part }
+    steps:
+      - name: clean_part
+        op: convert_charset@1
+        with:
+          input: raw
+          output: "clean_{{part}}"
+          column: txt
+          from: utf-8
+          to: utf-8
+"#;
+    let bad_dir = folder(&[
+        ("arcform.yaml", bad_order),
+        ("data.csv", "txt\nhello\n"),
+        (
+            "seed.sql",
+            "CREATE OR REPLACE TABLE raw AS SELECT txt FROM read_csv('data.csv')",
+        ),
+        (
+            "summary.sql",
+            "CREATE OR REPLACE TABLE summary AS SELECT txt FROM clean_a",
+        ),
+    ]);
+    let (code, stdout, stderr) = run(bad_dir.path());
+    assert_ne!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let combined = format!("{stdout}\n{stderr}");
+    assert!(
+        combined.contains("summary") && combined.contains("clean_part"),
         "{combined}"
     );
 }

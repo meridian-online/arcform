@@ -523,6 +523,7 @@ impl AssetGraph {
         // The files a list's steps write, each as the pattern over every item, lowercased,
         // paired with (writer_step_name, list_read_from, block_name).
         let mut list_made: BTreeMap<String, (String, Option<String>, String)> = BTreeMap::new();
+        let mut list_made_tables: BTreeMap<String, (String, String)> = BTreeMap::new();
 
         // Phase 1 & 2: Infer from SQL + merge declared fields. A block has a node of its
         // own, just before its steps', holding what its list and its condition read and
@@ -866,10 +867,18 @@ impl AssetGraph {
                     .and_then(|list| list.file.as_deref())
                     .map(|file| crate::manifest::normalize_declared_path(file).to_lowercase());
                 for name in &step_assets.produces {
-                    if step_assets.declared_kind.get(name) == Some(&AssetKind::Pattern) {
-                        list_made.entry(name.clone()).or_insert_with(|| {
-                            (written.name.clone(), read_from.clone(), block_name.clone())
-                        });
+                    match step_assets.declared_kind.get(name) {
+                        Some(AssetKind::Pattern) => {
+                            list_made.entry(name.clone()).or_insert_with(|| {
+                                (written.name.clone(), read_from.clone(), block_name.clone())
+                            });
+                        }
+                        Some(AssetKind::Table) if name.contains('*') => {
+                            list_made_tables
+                                .entry(name.clone())
+                                .or_insert_with(|| (written.name.clone(), block_name.clone()));
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -914,7 +923,7 @@ impl AssetGraph {
             }
         }
 
-        graph.link_reads_to_lists(manifest, &list_made);
+        graph.link_reads_to_lists(manifest, &list_made, &list_made_tables);
 
         // A table function called with a string or a quoted identifier records no input
         // (see `SqlAssets::unread_table_functions`), so arc cannot tell what the step
@@ -947,10 +956,10 @@ impl AssetGraph {
         }
     }
 
-    /// Link each read that no step makes by that name and that meets a pattern an inner
-    /// step of a `for_each` block makes.
+    /// Link each read that no step makes by that name and that meets a pattern (file,
+    /// folder, or per-item table) an inner step of a `for_each` block makes.
     ///
-    /// - A file read is replaced by the list's pattern.
+    /// - A file read or table read is replaced by the list's pattern.
     /// - A pattern read inside the same list block (for example `build/files/*/data.csv`
     ///   where an earlier step of the list writes `build/files/*/**`) is replaced by the
     ///   list's pattern.
@@ -962,10 +971,15 @@ impl AssetGraph {
         &mut self,
         manifest: &Manifest,
         list_made: &BTreeMap<String, (String, Option<String>, String)>,
+        list_made_tables: &BTreeMap<String, (String, String)>,
     ) {
-        if list_made.is_empty() {
+        if list_made.is_empty() && list_made_tables.is_empty() {
             return;
         }
+        let strip_main = |name: &str| {
+            let lower = name.to_lowercase();
+            lower.strip_prefix("main.").unwrap_or(&lower).to_string()
+        };
         let made_by_name: BTreeSet<String> = self
             .steps
             .values()
@@ -973,6 +987,17 @@ impl AssetGraph {
             .flat_map(|name| {
                 let norm = crate::manifest::normalize_declared_path(name).to_lowercase();
                 [name.clone(), norm]
+            })
+            .collect();
+        let made_tables_lower: BTreeSet<String> = self
+            .steps
+            .values()
+            .flat_map(|assets| {
+                assets
+                    .produces
+                    .iter()
+                    .filter(|name| assets.declared_kind.get(*name) == Some(&AssetKind::Table))
+                    .map(|name| strip_main(name))
             })
             .collect();
         let reader_blocks: BTreeMap<&str, &str> = manifest
@@ -985,37 +1010,73 @@ impl AssetGraph {
             })
             .collect();
 
+        struct LinkedRead {
+            read: String,
+            replace: bool,
+            patterns: Vec<(String, AssetKind)>,
+        }
         for (reader, assets) in self.steps.iter_mut() {
             let reader_block = reader_blocks.get(reader.as_str()).copied();
-            let found: Vec<(String, bool, Vec<String>)> = assets
+            let found: Vec<LinkedRead> = assets
                 .reads
                 .iter()
-                .filter(|read| {
-                    let norm = crate::manifest::normalize_declared_path(read).to_lowercase();
-                    !made_by_name.contains(*read) && !made_by_name.contains(&norm)
-                })
-                // A path that leaves the folder is never one of a list's files, and
-                // keeps its name so the checks on such paths still see it.
-                .filter(|read| {
-                    let written = assets.declared_case.get(*read);
-                    !crate::record::leaves_the_folder(read)
-                        && !written.is_some_and(|raws| {
-                            raws.iter().any(|raw| crate::record::leaves_the_folder(raw))
-                        })
-                })
                 .filter_map(|read| {
                     let kind = assets.declared_kind.get(read).copied()?;
+                    if kind == AssetKind::Table {
+                        if list_made_tables.is_empty() {
+                            return None;
+                        }
+                        let read_key = strip_main(read);
+                        if made_tables_lower.contains(&read_key) {
+                            return None;
+                        }
+                        let matched: Vec<(String, AssetKind)> = list_made_tables
+                            .iter()
+                            .filter(|(made, (writer, _block_name))| {
+                                writer != reader
+                                    && crate::asset_kind::component_patterns_meet(
+                                        &strip_main(made),
+                                        &read_key,
+                                    )
+                            })
+                            .map(|(made, _)| (made.clone(), AssetKind::Table))
+                            .collect();
+                        if matched.is_empty() {
+                            return None;
+                        }
+                        return Some(LinkedRead {
+                            read: read.clone(),
+                            replace: true,
+                            patterns: matched,
+                        });
+                    }
+                    if list_made.is_empty() {
+                        return None;
+                    }
+                    let norm = crate::manifest::normalize_declared_path(read).to_lowercase();
+                    if made_by_name.contains(read) || made_by_name.contains(&norm) {
+                        return None;
+                    }
+                    // A path that leaves the folder is never one of a list's files, and
+                    // keeps its name so the checks on such paths still see it.
+                    let written = assets.declared_case.get(read);
+                    if crate::record::leaves_the_folder(read)
+                        || written.is_some_and(|raws| {
+                            raws.iter().any(|raw| crate::record::leaves_the_folder(raw))
+                        })
+                    {
+                        return None;
+                    }
                     let folder = match kind {
                         AssetKind::File | AssetKind::Pattern => false,
                         AssetKind::Directory => true,
                         _ => return None,
                     };
-                    let as_compared = crate::manifest::normalize_declared_path(read).to_lowercase();
                     let matched: Vec<(&String, &String)> = list_made
                         .iter()
                         .filter(|(made, (writer, read_from, _block_name))| {
                             writer != reader
-                                && read_from.as_deref() != Some(as_compared.as_str())
+                                && read_from.as_deref() != Some(norm.as_str())
                                 && crate::block::may_meet(made, read, folder)
                         })
                         .map(|(made, (_, _, block_name))| (made, block_name))
@@ -1030,24 +1091,35 @@ impl AssetGraph {
                                 .any(|(_, block_name)| block_name.as_str() == rb)
                         });
                     let replace = kind == AssetKind::File || same_list_pattern;
-                    let patterns: Vec<String> =
-                        matched.into_iter().map(|(made, _)| made.clone()).collect();
-                    Some((read.clone(), replace, patterns))
+                    let patterns: Vec<(String, AssetKind)> = matched
+                        .into_iter()
+                        .map(|(made, _)| (made.clone(), AssetKind::Pattern))
+                        .collect();
+                    Some(LinkedRead {
+                        read: read.clone(),
+                        replace,
+                        patterns,
+                    })
                 })
                 .collect();
-            for (read, replace, patterns) in found {
+            for LinkedRead {
+                read,
+                replace,
+                patterns,
+            } in found
+            {
                 if replace {
                     assets.reads.remove(&read);
                     assets.declared_case.remove(&read);
                     assets.declared_kind.remove(&read);
                 }
-                for pattern in patterns {
+                for (pattern, kind) in patterns {
                     StepAssets::record(
                         &mut assets.reads,
                         &mut assets.declared_case,
                         &mut assets.declared_kind,
                         &pattern,
-                        AssetKind::Pattern,
+                        kind,
                     );
                 }
             }

@@ -1968,6 +1968,9 @@ impl SecretScrubber {
         if let Some(ref mut err) = check.error {
             *err = self.scrub(err);
         }
+        if let Some(ref mut item) = check.item {
+            *item = self.scrub(item);
+        }
         for row in &mut check.sample {
             for cell in row.iter_mut().flatten() {
                 *cell = self.scrub(cell);
