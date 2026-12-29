@@ -178,8 +178,9 @@ jobs:
         run: python3 -I scripts/check_duckdb_version_selftest.py
 
   # Wiring a review should never have to catch, read from the source without a build:
-  # every #[ignore]d test is selected by some `cargo test ... --include-ignored` in
-  # these workflows (or its reason starts `not run by CI:`), every file the crate
+  # every #[ignore]d test is selected by some `cargo test ... -- --include-ignored`
+  # (or `--ignored`) or `cargo nextest run ... --run-ignored all|only` in these
+  # workflows (or its reason starts `not run by CI:`), every file the crate
   # embeds outside test code is in Cargo.toml's `include` list (the `package` job
   # finds the same fault by building the packaged crate, much later), and
   # .roborev.toml's review guidelines still carry REVIEW.md, which they replace.
@@ -280,6 +281,21 @@ jobs:
             echo "LD_LIBRARY_PATH=$HOME/duckdb${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           } >> "$GITHUB_ENV"
           echo "$HOME/duckdb" >> "$GITHUB_PATH"
+
+      - name: Stage the finetype DuckDB extension
+        run: |
+          set -euo pipefail
+          archive="finetype-${FINETYPE_EXT_VERSION}-x86_64-unknown-linux-gnu.duckdb_extension"
+          ext="$HOME/finetype-ext/finetype.duckdb_extension"
+          mkdir -p "$HOME/finetype-ext"
+          curl -fsSL -o "$ext" \
+            "https://github.com/meridian-online/finetype/releases/download/${FINETYPE_EXT_VERSION}/$archive"
+          echo "${FINETYPE_EXT_SHA256}  $ext" | sha256sum -c -
+          "$HOME/duckdb/duckdb" -unsigned -c "LOAD '$ext';"
+          {
+            echo "FINETYPE_DUCKDB_EXT=$ext"
+            echo "ARCFORM_REQUIRE_FINETYPE_EXT=1"
+          } >> "$GITHUB_ENV"
 
       # `--all-targets` so the test modules are linted too, not just the binary.
       - name: clippy
@@ -1132,8 +1148,11 @@ jobs:
     # Sharded across three parallel Linux runners with cargo-nextest: each shard
     # runs 1/3 of the baseline (covering 100% across active shards) plus a 5-minute
     # mutation budget (15 minutes of total mutation compute, stopping on first
-    # failing test per mutant via nextest's --fail-fast).
-    timeout-minutes: 60
+    # failing test per mutant via nextest's --fail-fast). The worst case is 105
+    # minutes: the baseline limit (25), the per-shard budget (5), and a mutant and
+    # its probe already running when the budget ends, each capped at 1.5 times the
+    # baseline limit (37.5); the remaining 15 minutes cover setup and the self-test.
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:

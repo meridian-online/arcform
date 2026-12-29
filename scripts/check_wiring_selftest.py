@@ -520,6 +520,14 @@ code, out = run(**{
 })
 expect("a heredoc in a step that runs `cargo nextest run` is refused", code, out, 2)
 
+code, out = run(**{
+    ".github/workflows/ci.yml": WORKFLOW + """
+      - run: |
+          cargo nextest run --workspace --test uv_operator --run-ignored all -E 'test(a_uv_step_runs)'
+"""
+})
+expect("a nextest filterset (-E) is refused rather than read as no filter", code, out, 2, "filterset")
+
 if failures:
     print(f"\n{len(failures)} case(s) failed")
     sys.exit(1)

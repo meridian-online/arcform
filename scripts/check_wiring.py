@@ -4,12 +4,14 @@
 package.
 
 1. An #[ignore]d test runs only where a workflow asks for it with
-   `--include-ignored` (or `--ignored`). A new ignored test, a renamed module or
-   a moved file can leave a test that no job ever executes, and `cargo test`
-   reports it as `ignored`, which reads like a decision. This reads each Rust
-   file under src/ and tests/, finds every #[test] carrying #[ignore], works
-   out the name libtest gives it, and requires some `cargo test` command in
-   .github/workflows/ that runs ignored tests to select it: the right target
+   `cargo test ... -- --include-ignored` (or `--ignored`) or
+   `cargo nextest run ... --run-ignored all` (or `only`). A new ignored test,
+   a renamed module or a moved file can leave a test that no job ever executes,
+   and `cargo test` reports it as `ignored`, which reads like a decision. This
+   reads each Rust file under src/ and tests/, finds every #[test] carrying
+   #[ignore], works out the name libtest gives it, and requires some `cargo test`
+   or `cargo nextest run` command in .github/workflows/ that runs ignored tests
+   to select it: the right target
    (`--lib` for src/, `--test <name>` for the test target that compiles a file
    under tests/), a filter that matches, and the Cargo features its `#[cfg(...)]` gates need: those on the
    test, on its enclosing modules, on the file (`#![cfg(...)]`) and on the
@@ -500,7 +502,7 @@ CARGO_VALUE_FLAGS = {
     "--exclude", "--message-format", "--color", "--config", "-Z",
 }
 NEXTEST_VALUE_FLAGS = {
-    "--partition", "-E", "--filterset", "--no-tests", "--test-threads",
+    "--partition", "--no-tests", "--test-threads",
     "--retries", "--flaky-result", "--max-fail", "--failure-output",
     "--success-output", "--status-level", "--final-status-level",
     "--show-progress", "--max-progress-running", "--message-format-version",
@@ -665,6 +667,11 @@ def parse_cargo_test(args, is_nextest=False):
             features += feature_names(a.split("=", 1)[1])
         elif a.startswith("-F") and not a.startswith("--"):
             features += feature_names(a[2:])
+        elif is_nextest and (a in ("-E", "--filterset") or a.startswith(("--filterset=", "-E"))):
+            raise Fault(
+                f"cannot read nextest filterset `{a}` in `cargo nextest run {' '.join(args)}`: "
+                "use plain name filters after `--` so wiring can verify every test"
+            )
         elif is_nextest and (a == "--run-ignored" or a.startswith("--run-ignored=")):
             val = pre[i + 1] if a == "--run-ignored" and i + 1 < len(pre) else a.split("=", 1)[-1]
             if a == "--run-ignored":
@@ -940,8 +947,9 @@ def main():
                     f"reason with \"{JUSTIFIED} <why>\"")
                 continue
             problems.append(
-                f"{label} is #[ignore]d and no workflow runs it: add `cargo test {how} -- --include-ignored "
-                f"<filter>` to the job that has what it needs, or start its reason with "
+                f"{label} is #[ignore]d and no workflow runs it: add `cargo nextest run {how} "
+                f"--run-ignored all -- <filter>` (or `cargo test {how} -- --include-ignored "
+                f"<filter>`) to the job that has what it needs, or start its reason with "
                 f"\"{JUSTIFIED} <why>\"")
 
     if include is None:

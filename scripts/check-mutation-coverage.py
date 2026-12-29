@@ -4317,7 +4317,7 @@ def main(argv: list[str] | None = None) -> int:
                 failing_tests=baseline.failing_tests,
                 compile_error=baseline.compile_error,
                 timed_out=baseline.timed_out,
-                seconds=baseline.seconds * active_shards,
+                seconds=min(baseline.seconds * active_shards, args.baseline_timeout),
                 ignored=baseline.ignored,
             )
             if partition is not None
