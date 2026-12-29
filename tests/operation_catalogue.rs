@@ -104,6 +104,9 @@ const TEST_MEANS: &str = "test-means";
 const TEST_GROUPS: &str = "test-groups";
 const TEST_COUNTS: &str = "test-counts";
 const SIMULATE_ROWS: &str = "simulate-rows";
+const FIT_SURVIVAL: &str = "fit-survival";
+const EVALUATE_DISTRIBUTION: &str = "evaluate-distribution";
+const ESTIMATE_DENSITY: &str = "estimate-density";
 const PARSE_ADDRESS: &str = "parse-address";
 const EMBED_TEXT: &str = "embed-text";
 const TRAIN_TEXT_CLASSIFIER: &str = "train-text-classifier";
@@ -540,6 +543,9 @@ fn list_prints_each_operation_with_a_sentence() {
         TEST_GROUPS,
         TEST_COUNTS,
         SIMULATE_ROWS,
+        FIT_SURVIVAL,
+        EVALUATE_DISTRIBUTION,
+        ESTIMATE_DENSITY,
         PARSE_ADDRESS,
         EMBED_TEXT,
         TRAIN_TEXT_CLASSIFIER,
@@ -649,6 +655,9 @@ fn list_prints_each_operation_with_a_sentence() {
         TEST_GROUPS,
         TEST_COUNTS,
         SIMULATE_ROWS,
+        FIT_SURVIVAL,
+        EVALUATE_DISTRIBUTION,
+        ESTIMATE_DENSITY,
         PARSE_ADDRESS,
         EMBED_TEXT,
         TRAIN_TEXT_CLASSIFIER,
@@ -937,6 +946,9 @@ fn describe_prints_each_operator_and_each_operation_in_its_own_keys() {
         TEST_GROUPS,
         TEST_COUNTS,
         SIMULATE_ROWS,
+        FIT_SURVIVAL,
+        EVALUATE_DISTRIBUTION,
+        ESTIMATE_DENSITY,
         PARSE_ADDRESS,
         EMBED_TEXT,
         TRAIN_TEXT_CLASSIFIER,
@@ -1001,6 +1013,7 @@ fn describe_prints_each_operator_and_each_operation_in_its_own_keys() {
                 | TEST_MEANS
                 | TEST_GROUPS
                 | TEST_COUNTS
+                | EVALUATE_DISTRIBUTION
                 | PARSE_ADDRESS
                 | EMBED_TEXT
                 | TRAIN_TEXT_CLASSIFIER
@@ -1439,6 +1452,9 @@ fn list_prints_operations_and_explorer_facing_operators_only() {
         TEST_GROUPS,
         TEST_COUNTS,
         SIMULATE_ROWS,
+        FIT_SURVIVAL,
+        EVALUATE_DISTRIBUTION,
+        ESTIMATE_DENSITY,
         PARSE_ADDRESS,
         EMBED_TEXT,
         TRAIN_TEXT_CLASSIFIER,

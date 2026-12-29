@@ -85,6 +85,7 @@ mod row_ops;
 mod simulate_ops;
 mod sink_ops;
 mod spatial_ops;
+mod stats_ops;
 mod table_ops;
 mod text_ops;
 
@@ -1207,6 +1208,9 @@ const CATALOGUE: &[Operation] = &[
     ml_ops::TEST_GROUPS_OP,
     ml_ops::TEST_COUNTS_OP,
     simulate_ops::SIMULATE_ROWS_OP,
+    stats_ops::FIT_SURVIVAL_OP,
+    stats_ops::EVALUATE_DISTRIBUTION_OP,
+    stats_ops::ESTIMATE_DENSITY_OP,
     extension_ops::PARSE_ADDRESS_OP,
     text_ops::EMBED_TEXT_OP,
     text_ops::TRAIN_TEXT_CLASSIFIER_OP,
@@ -1727,6 +1731,9 @@ pub(crate) fn typed_arguments(
                 {
                     Some(list_of_objects(long_name, &key, text)?)
                 }
+                Some(text) if property["type"] == "object" => {
+                    Some(object_value(long_name, &key, text)?)
+                }
                 _ => None,
             };
             Ok((key, typed.unwrap_or(value)))
@@ -1785,6 +1792,18 @@ fn list_of_objects(long_name: &str, key: &str, text: &str) -> Result<serde_json:
         Ok(list @ serde_json::Value::Array(_)) => Ok(list),
         _ => Err(refused(format!(
             "the argument `{key}` of `{long_name}` must be a JSON array of objects"
+        ))),
+    }
+}
+
+/// The command line's `text` for an object argument `key` of `long_name`, as
+/// [`typed_arguments`] reads it: a JSON object, refused when it does not parse
+/// as one.
+fn object_value(long_name: &str, key: &str, text: &str) -> Result<serde_json::Value> {
+    match serde_json::from_str::<serde_json::Value>(text) {
+        Ok(obj @ serde_json::Value::Object(_)) => Ok(obj),
+        _ => Err(refused(format!(
+            "the argument `{key}` of `{long_name}` must be a JSON object"
         ))),
     }
 }

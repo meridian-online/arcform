@@ -602,6 +602,7 @@ const MODULE_FILES: [&str; 236] = [
     "record/simulate_ops.rs",
     "record/sink_ops.rs",
     "record/spatial_ops.rs",
+    "record/stats_ops.rs",
     "record/table_ops.rs",
     "record/tests.rs",
     "record/tests/arguments.rs",

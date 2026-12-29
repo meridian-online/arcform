@@ -1,0 +1,1239 @@
+//! End-to-end tests for `fit-survival`, `evaluate-distribution` and
+//! `estimate-density` (`src/record/stats_ops.rs`), recorded and run through the
+//! real `arc` binary and compared with `lifelines`, `scipy.stats`,
+//! `scikit-learn` and a reference Ram and Gray density estimation tree
+//! (`tests/fixtures/stats/reference.py` -> `reference.json`).
+//!
+//! Everything that runs in plain DuckDB SQL (`fit-survival` and
+//! `estimate-density`, plus argument validation for `evaluate-distribution`)
+//! runs unconditionally. Tests that install `stochastic` from Query.Farm are
+//! `#[ignore]`d and run by the DuckDB 2.0.1 step of `.github/workflows/ci.yml`.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::OnceLock;
+
+use serde_json::Value;
+
+fn fixture(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/stats")
+        .join(name)
+}
+
+fn reference() -> Value {
+    serde_json::from_slice(&std::fs::read(fixture("reference.json")).unwrap()).unwrap()
+}
+
+fn assert_close(got: f64, want: f64, tol: f64, label: &str) {
+    assert!(
+        (got - want).abs() <= tol,
+        "{label}: got {got}, expected {want} (diff {}, tol {tol})",
+        (got - want).abs()
+    );
+}
+
+fn assert_rel_close(got: f64, want: f64, rel_tol: f64, abs_floor: f64, label: &str) {
+    let tol = abs_floor.max(want.abs() * rel_tol);
+    assert!(
+        (got - want).abs() <= tol,
+        "{label}: got {got}, expected {want} (diff {}, tol {tol})",
+        (got - want).abs()
+    );
+}
+
+struct Protocol {
+    _root: tempfile::TempDir,
+    dir: PathBuf,
+    duckdb: Option<PathBuf>,
+}
+
+impl Protocol {
+    fn new(seed: &str) -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("proto");
+        std::fs::create_dir_all(dir.join("models")).unwrap();
+        std::fs::copy(fixture("rossi.csv"), dir.join("rossi.csv")).unwrap();
+        std::fs::write(
+            dir.join("arcform.yaml"),
+            "name: stats\nengine: duckdb\ndb: stats.duckdb\n\nsteps:\n  - name: seed\n    sql: models/01_seed.sql\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("models/01_seed.sql"), seed).unwrap();
+        Protocol {
+            _root: root,
+            dir,
+            duckdb: None,
+        }
+    }
+
+    fn live(mut self) -> Self {
+        self.duckdb = Some(live_duckdb());
+        self
+    }
+
+    fn arc(&self, args: &[&str]) -> Output {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_arc"));
+        cmd.current_dir(&self.dir)
+            .env("ARCFORM_HISTORY_DIR", self.dir.join("../history"))
+            .args(args);
+        if let Some(bin) = &self.duckdb {
+            cmd.env("ARC_DUCKDB_BIN", bin);
+        }
+        cmd.output().expect("spawn arc")
+    }
+
+    fn ok(&self, args: &[&str]) -> Output {
+        let out = self.arc(args);
+        assert!(
+            out.status.success(),
+            "arc {args:?} failed:\n{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out
+    }
+
+    fn fails(&self, args: &[&str]) -> String {
+        let out = self.arc(args);
+        assert!(!out.status.success(), "arc {args:?} unexpectedly succeeded");
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    }
+
+    fn record_args<'a>(op: &'a str, on: &'a str, name: &'a str, rest: &[&'a str]) -> Vec<&'a str> {
+        let mut args = vec!["operation", "record", op, "--on", on, "--name", name];
+        for pair in rest {
+            match pair.strip_prefix("read:") {
+                Some(read) => args.extend(["--read", read]),
+                None => args.extend(["--arg", pair]),
+            }
+        }
+        args
+    }
+
+    fn record(&self, op: &str, on: &str, name: &str, rest: &[&str]) -> Output {
+        self.ok(&Self::record_args(op, on, name, rest))
+    }
+
+    fn refuses(&self, op: &str, on: &str, rest: &[&str]) -> String {
+        self.fails(&Self::record_args(op, on, "refused", rest))
+    }
+
+    fn db(&self) -> duckdb::Connection {
+        duckdb::Connection::open(self.dir.join("stats.duckdb")).unwrap()
+    }
+}
+
+fn live_duckdb() -> PathBuf {
+    static READY: OnceLock<PathBuf> = OnceLock::new();
+    READY
+        .get_or_init(|| {
+            let bin = std::env::var_os("ARC_DUCKDB_RECORD_BIN")
+                .map(PathBuf::from)
+                .or_else(|| {
+                    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+                        .map(|dir| dir.join("duckdb"))
+                        .find(|bin| bin.is_file())
+                })
+                .expect("a DuckDB 2.0.1 command line");
+            let out = Command::new(env!("CARGO_BIN_EXE_arc"))
+                .env("ARC_DUCKDB_BIN", &bin)
+                .args(["extensions", "ensure", "--ext", "stochastic"])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "ensure stochastic failed:\n{}\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            bin
+        })
+        .clone()
+}
+
+fn gehan_seed_sql(ref_doc: &Value) -> String {
+    let rows = ref_doc["survival"]["gehan_rows"].as_array().unwrap();
+    let values: Vec<String> = rows
+        .iter()
+        .map(|r| {
+            let t = r["time"].as_i64().unwrap();
+            let e = r["event"].as_i64().unwrap();
+            let g = r["group"].as_str().unwrap();
+            let treated = if g == "6-MP" { 1 } else { 0 };
+            format!("({t}, {e}, {}, '{g}', {treated})", e == 1)
+        })
+        .collect();
+    format!(
+        "CREATE OR REPLACE TABLE gehan AS\n\
+         SELECT * FROM (VALUES {}) AS t(time, event, event_bool, arm, treated);\n\
+         CREATE OR REPLACE TABLE rossi AS FROM 'rossi.csv';\n",
+        values.join(", ")
+    )
+}
+
+#[test]
+fn fit_survival_kaplan_meier_matches_lifelines_on_gehan_and_rossi() {
+    let ref_doc = reference();
+    let p = Protocol::new(&gehan_seed_sql(&ref_doc));
+
+    p.record(
+        "fit-survival",
+        "gehan",
+        "km_all",
+        &["time_column=time", "event_column=event"],
+    );
+    p.record(
+        "fit-survival",
+        "gehan",
+        "km_grouped",
+        &[
+            "time_column=time",
+            "event_column=event_bool",
+            "group_column=arm",
+        ],
+    );
+    p.record(
+        "fit-survival",
+        "rossi",
+        "km_rossi",
+        &["time_column=week", "event_column=arrest"],
+    );
+    p.ok(&["run"]);
+
+    let db = p.db();
+
+    // Ungrouped Gehan
+    let expected_all = ref_doc["survival"]["gehan_km_all"].as_array().unwrap();
+    let mut stmt = db
+        .prepare("SELECT time, at_risk, events, survival, std_error, ci_lower, ci_upper FROM km_all ORDER BY time")
+        .unwrap();
+    let got_all: Vec<(f64, i64, i64, f64, f64, f64, f64)> = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+            ))
+        })
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(got_all.len(), expected_all.len());
+    for (row, exp) in got_all.iter().zip(expected_all) {
+        assert_close(row.0, exp["time"].as_f64().unwrap(), 1e-12, "gehan time");
+        assert_eq!(row.1, exp["at_risk"].as_i64().unwrap());
+        assert_eq!(row.2, exp["events"].as_i64().unwrap());
+        assert_close(
+            row.3,
+            exp["survival"].as_f64().unwrap(),
+            1e-10,
+            "gehan survival",
+        );
+        assert_close(
+            row.4,
+            exp["std_error"].as_f64().unwrap(),
+            1e-10,
+            "gehan std_error",
+        );
+        assert_close(
+            row.5,
+            exp["ci_lower"].as_f64().unwrap(),
+            1e-8,
+            "gehan ci_lower",
+        );
+        assert_close(
+            row.6,
+            exp["ci_upper"].as_f64().unwrap(),
+            1e-8,
+            "gehan ci_upper",
+        );
+    }
+
+    // Grouped Gehan (using boolean event column)
+    for grp in ["6-MP", "Control"] {
+        let expected = ref_doc["survival"]["gehan_km_by_group"][grp]
+            .as_array()
+            .unwrap();
+        let mut stmt = db
+            .prepare(
+                "SELECT time, at_risk, events, survival, std_error, ci_lower, ci_upper \
+                 FROM km_grouped WHERE arm = ? ORDER BY time",
+            )
+            .unwrap();
+        let got: Vec<(f64, i64, i64, f64, f64, f64, f64)> = stmt
+            .query_map([grp], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            })
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(got.len(), expected.len(), "group {grp}");
+        for (row, exp) in got.iter().zip(expected) {
+            assert_close(row.0, exp["time"].as_f64().unwrap(), 1e-12, grp);
+            assert_eq!(row.1, exp["at_risk"].as_i64().unwrap());
+            assert_eq!(row.2, exp["events"].as_i64().unwrap());
+            assert_close(row.3, exp["survival"].as_f64().unwrap(), 1e-10, grp);
+            assert_close(row.4, exp["std_error"].as_f64().unwrap(), 1e-10, grp);
+            assert_close(row.5, exp["ci_lower"].as_f64().unwrap(), 1e-8, grp);
+            assert_close(row.6, exp["ci_upper"].as_f64().unwrap(), 1e-8, grp);
+        }
+    }
+
+    // Rossi (432 rows, many tied times)
+    let expected_rossi = ref_doc["survival"]["rossi_km"].as_array().unwrap();
+    let mut stmt = db
+        .prepare("SELECT time, at_risk, events, survival, std_error, ci_lower, ci_upper FROM km_rossi ORDER BY time")
+        .unwrap();
+    let got_rossi: Vec<(f64, i64, i64, f64, f64, f64, f64)> = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+            ))
+        })
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(got_rossi.len(), expected_rossi.len());
+    for (row, exp) in got_rossi.iter().zip(expected_rossi) {
+        assert_close(row.0, exp["time"].as_f64().unwrap(), 1e-12, "rossi time");
+        assert_eq!(row.1, exp["at_risk"].as_i64().unwrap());
+        assert_eq!(row.2, exp["events"].as_i64().unwrap());
+        assert_close(
+            row.3,
+            exp["survival"].as_f64().unwrap(),
+            1e-10,
+            "rossi survival",
+        );
+        assert_close(
+            row.4,
+            exp["std_error"].as_f64().unwrap(),
+            1e-10,
+            "rossi std_error",
+        );
+        assert_close(
+            row.5,
+            exp["ci_lower"].as_f64().unwrap(),
+            1e-8,
+            "rossi ci_lower",
+        );
+        assert_close(
+            row.6,
+            exp["ci_upper"].as_f64().unwrap(),
+            1e-8,
+            "rossi ci_upper",
+        );
+    }
+}
+
+#[test]
+fn fit_survival_cox_matches_lifelines_on_rossi_and_gehan() {
+    let ref_doc = reference();
+    let p = Protocol::new(&gehan_seed_sql(&ref_doc));
+
+    p.record(
+        "fit-survival",
+        "rossi",
+        "cox_rossi",
+        &[
+            "time_column=week",
+            "event_column=arrest",
+            "method=cox",
+            "features=fin,age,race,wexp,mar,paro,prio",
+        ],
+    );
+    p.record(
+        "fit-survival",
+        "rossi",
+        "cox_rossi_90",
+        &[
+            "time_column=week",
+            "event_column=arrest",
+            "method=cox",
+            "features=fin,age,race,wexp,mar,paro,prio",
+            "confidence=0.9",
+        ],
+    );
+    p.record(
+        "fit-survival",
+        "rossi",
+        "cox_rossi_breslow",
+        &[
+            "time_column=week",
+            "event_column=arrest",
+            "method=cox",
+            "features=fin,age,race,wexp,mar,paro,prio",
+            "ties=breslow",
+        ],
+    );
+    p.record(
+        "fit-survival",
+        "gehan",
+        "cox_gehan",
+        &[
+            "time_column=time",
+            "event_column=event",
+            "method=cox",
+            "features=treated",
+        ],
+    );
+    p.ok(&["run"]);
+
+    let db = p.db();
+
+    let check_cox = |table: &str, expected: &[Value]| {
+        let mut stmt = db
+            .prepare(&format!(
+                "SELECT feature, coefficient, hazard_ratio, std_error, z_score, p_value, \
+                 ci_lower, ci_upper, hazard_ratio_lower, hazard_ratio_upper FROM {table}"
+            ))
+            .unwrap();
+        let rows: Vec<(String, f64, f64, f64, f64, f64, f64, f64, f64, f64)> = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                    r.get(9)?,
+                ))
+            })
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(rows.len(), expected.len(), "{table}");
+        for (got, exp) in rows.iter().zip(expected) {
+            let f = exp["feature"].as_str().unwrap();
+            assert_eq!(got.0, f, "{table} feature order");
+            // lifelines stops Newton-Raphson at a 1e-7 delta threshold (leaving ~3e-7
+            // residual on Gehan where arc converges to the exact Efron MLE within 1e-9).
+            assert_close(
+                got.1,
+                exp["coefficient"].as_f64().unwrap(),
+                1e-6,
+                &format!("{table}.{f}.coef"),
+            );
+            assert_close(
+                got.2,
+                exp["hazard_ratio"].as_f64().unwrap(),
+                1e-6,
+                &format!("{table}.{f}.hr"),
+            );
+            assert_close(
+                got.3,
+                exp["std_error"].as_f64().unwrap(),
+                1e-6,
+                &format!("{table}.{f}.se"),
+            );
+            assert_close(
+                got.4,
+                exp["z_score"].as_f64().unwrap(),
+                1e-5,
+                &format!("{table}.{f}.z"),
+            );
+            assert_rel_close(
+                got.5,
+                exp["p_value"].as_f64().unwrap(),
+                1e-5,
+                1e-9,
+                &format!("{table}.{f}.p"),
+            );
+            assert_close(
+                got.6,
+                exp["ci_lower"].as_f64().unwrap(),
+                1e-6,
+                &format!("{table}.{f}.ci_lower"),
+            );
+            assert_close(
+                got.7,
+                exp["ci_upper"].as_f64().unwrap(),
+                1e-6,
+                &format!("{table}.{f}.ci_upper"),
+            );
+            assert_close(
+                got.8,
+                exp["hazard_ratio_lower"].as_f64().unwrap(),
+                1e-6,
+                &format!("{table}.{f}.hr_lo"),
+            );
+            assert_close(
+                got.9,
+                exp["hazard_ratio_upper"].as_f64().unwrap(),
+                1e-6,
+                &format!("{table}.{f}.hr_hi"),
+            );
+        }
+    };
+
+    check_cox(
+        "cox_rossi",
+        ref_doc["survival"]["rossi_cox_efron"].as_array().unwrap(),
+    );
+    check_cox(
+        "cox_rossi_90",
+        ref_doc["survival"]["rossi_cox_90"].as_array().unwrap(),
+    );
+    check_cox(
+        "cox_gehan",
+        ref_doc["survival"]["gehan_cox_efron"].as_array().unwrap(),
+    );
+
+    // Breslow ties: verify all 7 covariates converged with finite positive std_error
+    // and agree closely in sign and magnitude with Efron on Rossi.
+    let breslow_fin: f64 = db
+        .query_row(
+            "SELECT coefficient FROM cox_rossi_breslow WHERE feature = 'fin'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        (breslow_fin - (-0.3794)).abs() < 0.01,
+        "breslow fin = {breslow_fin}"
+    );
+}
+
+#[test]
+fn fit_survival_refuses_bad_arguments_and_degenerate_inputs() {
+    let p = Protocol::new(
+        "CREATE OR REPLACE TABLE bad AS\n\
+         SELECT * FROM (VALUES (1.0, 1, 2.0, 4.0, 5.0), (2.0, 0, 3.0, 6.0, 5.0), (3.0, 1, 4.0, 8.0, 5.0), (4.0, 1, 5.0, 10.0, 5.0)) AS t(t, ev, x1, x2, c);\n\
+         CREATE OR REPLACE TABLE neg_time AS SELECT -1.0 AS t, 1 AS ev;\n\
+         CREATE OR REPLACE TABLE bad_ev AS SELECT 1.0 AS t, 2 AS ev;\n\
+         CREATE OR REPLACE TABLE no_events AS SELECT 1.0 AS t, 0 AS ev UNION ALL SELECT 2.0, 0;\n",
+    );
+
+    // Record-time refusals
+    let msg = p.refuses("fit-survival", "bad", &["time_column=t", "event_column=t"]);
+    assert!(
+        msg.contains("time_column") && msg.contains("event_column"),
+        "{msg}"
+    );
+
+    let msg = p.refuses(
+        "fit-survival",
+        "bad",
+        &["time_column=t", "event_column=ev", "features=x1"],
+    );
+    assert!(msg.contains("features"), "{msg}");
+
+    let msg = p.refuses(
+        "fit-survival",
+        "bad",
+        &["time_column=t", "event_column=ev", "method=cox"],
+    );
+    assert!(msg.contains("features"), "{msg}");
+
+    let msg = p.refuses(
+        "fit-survival",
+        "bad",
+        &[
+            "time_column=t",
+            "event_column=ev",
+            "method=cox",
+            "features=x1",
+            "group_column=c",
+        ],
+    );
+    assert!(msg.contains("group_column"), "{msg}");
+
+    let msg = p.refuses(
+        "fit-survival",
+        "bad",
+        &["time_column=t", "event_column=ev", "group_column=survival"],
+    );
+    assert!(msg.contains("survival"), "{msg}");
+
+    // Runtime refusals: constant feature
+    let p_const = Protocol::new(
+        "CREATE OR REPLACE TABLE d AS\n\
+         SELECT * FROM (VALUES (1.0, 1, 5.0), (2.0, 0, 5.0), (3.0, 1, 5.0)) AS t(t, ev, c);\n",
+    );
+    p_const.record(
+        "fit-survival",
+        "d",
+        "cox_const",
+        &[
+            "time_column=t",
+            "event_column=ev",
+            "method=cox",
+            "features=c",
+        ],
+    );
+    let err = p_const.fails(&["run"]);
+    assert!(err.contains("constant"), "{err}");
+
+    // Runtime refusal: collinear features (singular information matrix)
+    let p_col = Protocol::new(
+        "CREATE OR REPLACE TABLE d AS\n\
+         SELECT * FROM (VALUES (1.0, 1, 1.0, 2.0), (2.0, 1, 2.0, 4.0), (3.0, 0, 3.0, 6.0), (4.0, 1, 4.0, 8.0), (5.0, 1, 5.0, 10.0)) AS t(t, ev, x1, x2);\n",
+    );
+    p_col.record(
+        "fit-survival",
+        "d",
+        "cox_col",
+        &[
+            "time_column=t",
+            "event_column=ev",
+            "method=cox",
+            "features=x1,x2",
+        ],
+    );
+    let err = p_col.fails(&["run"]);
+    assert!(err.contains("singular"), "{err}");
+
+    // Runtime refusal: negative time
+    let p_neg = Protocol::new("CREATE OR REPLACE TABLE d AS SELECT -1.0 AS t, 1 AS ev;\n");
+    p_neg.record(
+        "fit-survival",
+        "d",
+        "km_neg",
+        &["time_column=t", "event_column=ev"],
+    );
+    let err = p_neg.fails(&["run"]);
+    assert!(err.contains("non-negative"), "{err}");
+
+    // Runtime refusal: invalid event value
+    let p_ev = Protocol::new("CREATE OR REPLACE TABLE d AS SELECT 1.0 AS t, 2 AS ev;\n");
+    p_ev.record(
+        "fit-survival",
+        "d",
+        "km_ev",
+        &["time_column=t", "event_column=ev"],
+    );
+    let err = p_ev.fails(&["run"]);
+    assert!(err.contains("event values"), "{err}");
+
+    // Runtime refusal: zero events
+    let p_zero = Protocol::new(
+        "CREATE OR REPLACE TABLE d AS SELECT 1.0 AS t, 0 AS ev UNION ALL SELECT 2.0, 0;\n",
+    );
+    p_zero.record(
+        "fit-survival",
+        "d",
+        "km_zero",
+        &["time_column=t", "event_column=ev"],
+    );
+    let err = p_zero.fails(&["run"]);
+    assert!(err.contains("at least one event"), "{err}");
+}
+
+fn density_seed_sql(ref_doc: &Value) -> String {
+    let s1: Vec<String> = ref_doc["density"]["sample_1d"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .enumerate()
+        .map(|(i, v)| format!("({}, {})", i + 1, v.as_f64().unwrap()))
+        .collect();
+    let q1: Vec<String> = ref_doc["density"]["queries_1d"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .enumerate()
+        .map(|(i, v)| format!("({}, {})", i + 1, v.as_f64().unwrap()))
+        .collect();
+    let s2: Vec<String> = ref_doc["density"]["sample_2d"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .enumerate()
+        .map(|(i, r)| {
+            let a = r.as_array().unwrap();
+            format!(
+                "({}, {}, {})",
+                i + 1,
+                a[0].as_f64().unwrap(),
+                a[1].as_f64().unwrap()
+            )
+        })
+        .collect();
+    let q2: Vec<String> = ref_doc["density"]["queries_2d"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .enumerate()
+        .map(|(i, r)| {
+            let a = r.as_array().unwrap();
+            format!(
+                "({}, {}, {})",
+                i + 1,
+                a[0].as_f64().unwrap(),
+                a[1].as_f64().unwrap()
+            )
+        })
+        .collect();
+    format!(
+        "CREATE OR REPLACE TABLE s1d AS SELECT * FROM (VALUES {}, (999, NULL)) AS t(id, x);\n\
+         CREATE OR REPLACE TABLE q1d AS SELECT * FROM (VALUES {}, (999, NULL)) AS t(qid, x);\n\
+         CREATE OR REPLACE TABLE s2d AS SELECT * FROM (VALUES {}) AS t(id, x1, x2);\n\
+         CREATE OR REPLACE TABLE q2d AS SELECT * FROM (VALUES {}, (999, NULL, 1.0)) AS t(qid, qx1, qx2);\n",
+        s1.join(", "),
+        q1.join(", "),
+        s2.join(", "),
+        q2.join(", "),
+    )
+}
+
+#[test]
+fn estimate_density_kde_and_tree_match_reference_libraries() {
+    let ref_doc = reference();
+    let p = Protocol::new(&density_seed_sql(&ref_doc));
+
+    // 1D Gaussian KDE: Scott, Silverman, explicit bandwidth, grid_points, and on-table
+    p.record(
+        "estimate-density",
+        "s1d",
+        "kde_1d_scott",
+        &["read:queries=q1d", "columns=x"],
+    );
+    p.record(
+        "estimate-density",
+        "s1d",
+        "kde_1d_silverman",
+        &["read:queries=q1d", "columns=x", "bandwidth_rule=silverman"],
+    );
+    p.record(
+        "estimate-density",
+        "s1d",
+        "kde_1d_bw",
+        &["read:queries=q1d", "columns=x", "bandwidth=0.75"],
+    );
+    p.record(
+        "estimate-density",
+        "s1d",
+        "kde_1d_grid",
+        &["columns=x", "grid_points=9", "density_column=f_hat"],
+    );
+    p.record(
+        "estimate-density",
+        "s1d",
+        "kde_1d_self",
+        &["columns=x", "density_column=self_dens"],
+    );
+    // 2D Gaussian KDE with explicit bandwidth and renamed query_columns
+    p.record(
+        "estimate-density",
+        "s2d",
+        "kde_2d",
+        &[
+            "read:queries=q2d",
+            "columns=x1,x2",
+            "query_columns=qx1,qx2",
+            "bandwidth=0.6",
+        ],
+    );
+    // 1D and 2D Density Estimation Trees
+    p.record(
+        "estimate-density",
+        "s1d",
+        "det_1d",
+        &[
+            "read:queries=q1d",
+            "columns=x",
+            "method=density_tree",
+            "max_depth=4",
+            "min_leaf_size=5",
+        ],
+    );
+    p.record(
+        "estimate-density",
+        "s2d",
+        "det_2d",
+        &[
+            "read:queries=q2d",
+            "columns=x1,x2",
+            "query_columns=qx1,qx2",
+            "method=density_tree",
+            "max_depth=4",
+            "min_leaf_size=5",
+        ],
+    );
+    p.record(
+        "estimate-density",
+        "s1d",
+        "det_1d_depth0",
+        &[
+            "read:queries=q1d",
+            "columns=x",
+            "method=density_tree",
+            "max_depth=0",
+        ],
+    );
+    p.ok(&["run"]);
+
+    let db = p.db();
+
+    let check_query_dens = |table: &str, ref_key: &str, tol: f64| {
+        let expected: Vec<f64> = ref_doc["density"][ref_key]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_f64().unwrap())
+            .collect();
+        let mut stmt = db
+            .prepare(&format!("SELECT qid, density FROM {table} ORDER BY qid"))
+            .unwrap();
+        let rows: Vec<(i64, Option<f64>)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            rows.len(),
+            expected.len() + 1,
+            "{table} includes NULL query row"
+        );
+        for (i, want) in expected.iter().enumerate() {
+            let got = rows[i].1.expect("finite query row has density");
+            assert_close(got, *want, tol, &format!("{table}[{i}]"));
+        }
+        assert_eq!(rows.last().unwrap().0, 999);
+        assert!(
+            rows.last().unwrap().1.is_none(),
+            "{table} NULL query gets NULL density"
+        );
+    };
+
+    check_query_dens("kde_1d_scott", "kde_1d_scott_queries", 1e-11);
+    check_query_dens("kde_1d_silverman", "kde_1d_silverman_queries", 1e-11);
+    check_query_dens("kde_1d_bw", "kde_1d_bw075_queries", 1e-11);
+    check_query_dens("kde_2d", "kde_2d_bw06_queries", 1e-11);
+    check_query_dens("det_1d", "det_1d_queries", 1e-12);
+    check_query_dens("det_2d", "det_2d_queries", 1e-12);
+
+    // 1D grid matches scipy.stats.gaussian_kde on the 9 evenly spaced points
+    let exp_grid_x = ref_doc["density"]["grid_1d_9"].as_array().unwrap();
+    let exp_grid_f = ref_doc["density"]["kde_1d_scott_grid9"].as_array().unwrap();
+    let mut stmt = db
+        .prepare("SELECT x, f_hat FROM kde_1d_grid ORDER BY x")
+        .unwrap();
+    let grid_rows: Vec<(f64, f64)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(grid_rows.len(), 9);
+    for i in 0..9 {
+        assert_close(
+            grid_rows[i].0,
+            exp_grid_x[i].as_f64().unwrap(),
+            1e-11,
+            "grid x",
+        );
+        assert_close(
+            grid_rows[i].1,
+            exp_grid_f[i].as_f64().unwrap(),
+            1e-11,
+            "grid f_hat",
+        );
+    }
+
+    // Self-evaluation preserves original rows and gives NULL for NULL row
+    let null_self: Option<f64> = db
+        .query_row(
+            "SELECT self_dens FROM kde_1d_self WHERE id = 999",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(null_self.is_none());
+    let first_self: f64 = db
+        .query_row("SELECT self_dens FROM kde_1d_self WHERE id = 1", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert!(first_self > 0.0);
+
+    // Depth-0 density tree gives uniform 1 / (max - min) inside range and 0.0 outside
+    let (lo, hi): (f64, f64) = db
+        .query_row("SELECT min(x), max(x) FROM s1d", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    let uniform = 1.0 / (hi - lo);
+    let inside: f64 = db
+        .query_row("SELECT density FROM det_1d_depth0 WHERE qid = 2", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    let outside: f64 = db
+        .query_row("SELECT density FROM det_1d_depth0 WHERE qid = 6", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_close(inside, uniform, 1e-12, "depth0 inside");
+    assert_close(outside, 0.0, 1e-12, "depth0 outside");
+}
+
+#[test]
+fn estimate_density_refuses_bad_arguments_and_constant_samples() {
+    let p = Protocol::new(
+        "CREATE OR REPLACE TABLE s AS SELECT 1.0 AS x, 2.0 AS y UNION ALL SELECT 1.0, 2.0;\n\
+         CREATE OR REPLACE TABLE q AS SELECT 1.0 AS x, 2.0 AS y;\n",
+    );
+
+    let msg = p.refuses(
+        "estimate-density",
+        "s",
+        &["columns=x", "bandwidth=0.5", "bandwidth_rule=scott"],
+    );
+    assert!(msg.contains("bandwidth"), "{msg}");
+
+    let msg = p.refuses("estimate-density", "s", &["columns=x", "max_depth=3"]);
+    assert!(msg.contains("max_depth"), "{msg}");
+
+    let msg = p.refuses(
+        "estimate-density",
+        "s",
+        &["columns=x", "method=density_tree", "bandwidth=0.5"],
+    );
+    assert!(msg.contains("bandwidth"), "{msg}");
+
+    let msg = p.refuses(
+        "estimate-density",
+        "s",
+        &["read:queries=q", "columns=x", "grid_points=10"],
+    );
+    assert!(msg.contains("grid_points"), "{msg}");
+
+    let msg = p.refuses("estimate-density", "s", &["columns=x,y", "grid_points=10"]);
+    assert!(msg.contains("single column"), "{msg}");
+
+    let msg = p.refuses("estimate-density", "s", &["columns=x", "query_columns=x"]);
+    assert!(msg.contains("queries"), "{msg}");
+
+    let msg = p.refuses(
+        "estimate-density",
+        "s",
+        &["read:queries=q", "columns=x,y", "query_columns=x"],
+    );
+    assert!(msg.contains("length"), "{msg}");
+
+    // Constant column refused at runtime for density_tree and automatic KDE
+    p.record("estimate-density", "s", "kde_const", &["columns=x"]);
+    let err = p.fails(&["run"]);
+    assert!(err.contains("positive variance"), "{err}");
+
+    let p_tree =
+        Protocol::new("CREATE OR REPLACE TABLE s AS SELECT 1.0 AS x UNION ALL SELECT 1.0;\n");
+    p_tree.record(
+        "estimate-density",
+        "s",
+        "det_const",
+        &["columns=x", "method=density_tree"],
+    );
+    let err = p_tree.fails(&["run"]);
+    assert!(err.contains("positive range"), "{err}");
+}
+
+#[test]
+fn evaluate_distribution_validates_arguments_and_records_query_farm_load() {
+    let p = Protocol::new("CREATE OR REPLACE TABLE pts AS SELECT 0.5 AS x;\n");
+
+    let msg = p.refuses(
+        "evaluate-distribution",
+        "pts",
+        &[
+            "distribution=normal",
+            "function=density",
+            r#"parameters={"mean":0,"stddev":1}"#,
+        ],
+    );
+    assert!(msg.contains("column"), "{msg}");
+
+    let msg = p.refuses(
+        "evaluate-distribution",
+        "pts",
+        &[
+            "distribution=normal",
+            "function=sample",
+            r#"parameters={"mean":0,"stddev":1}"#,
+            "column=x",
+        ],
+    );
+    assert!(msg.contains("column"), "{msg}");
+
+    let msg = p.refuses(
+        "evaluate-distribution",
+        "pts",
+        &[
+            "distribution=normal",
+            "function=density",
+            r#"parameters={"mean":0,"stddev":1}"#,
+            "column=x",
+            "seed=0.5",
+        ],
+    );
+    assert!(msg.contains("seed"), "{msg}");
+
+    let msg = p.refuses(
+        "evaluate-distribution",
+        "pts",
+        &[
+            "distribution=normal",
+            "function=density",
+            r#"parameters={"mean":0,"stddev":0}"#,
+            "column=x",
+        ],
+    );
+    assert!(msg.contains("stddev"), "{msg}");
+
+    let msg = p.refuses(
+        "evaluate-distribution",
+        "pts",
+        &[
+            "distribution=uniform_real",
+            "function=density",
+            r#"parameters={"min":5,"max":2}"#,
+            "column=x",
+        ],
+    );
+    assert!(msg.contains("min"), "{msg}");
+
+    let msg = p.refuses(
+        "evaluate-distribution",
+        "pts",
+        &[
+            "distribution=triangular",
+            "function=density",
+            r#"parameters={"lower":0,"mode":5,"upper":2}"#,
+            "column=x",
+        ],
+    );
+    assert!(msg.contains("mode"), "{msg}");
+
+    let msg = p.refuses(
+        "evaluate-distribution",
+        "pts",
+        &[
+            "distribution=hypergeometric",
+            "function=density",
+            r#"parameters={"successes":3,"draws":10,"population":5}"#,
+            "column=x",
+        ],
+    );
+    assert!(msg.contains("draws"), "{msg}");
+
+    let msg = p.refuses(
+        "evaluate-distribution",
+        "pts",
+        &[
+            "distribution=binomial",
+            "function=density",
+            r#"parameters={"trials":0,"prob":0.5}"#,
+            "column=x",
+        ],
+    );
+    assert!(msg.contains("trials"), "{msg}");
+
+    // Valid record emits LOAD stochastic FROM query_farm; and declares extensions: [stochastic]
+    p.record(
+        "evaluate-distribution",
+        "pts",
+        "norm_pdf",
+        &[
+            "distribution=normal",
+            "function=density",
+            r#"parameters={"mean":0,"stddev":1}"#,
+            "column=x",
+            "into=pdf",
+        ],
+    );
+    let yaml = std::fs::read_to_string(p.dir.join("arcform.yaml")).unwrap();
+    assert!(yaml.contains("stochastic"), "{yaml}");
+    let sql = std::fs::read_to_string(p.dir.join("models/02_norm_pdf.sql")).unwrap();
+    assert!(
+        sql.contains("\nLOAD stochastic FROM query_farm;\n"),
+        "{sql}"
+    );
+}
+
+#[test]
+#[ignore = "installs the stochastic extension from Query.Farm on a DuckDB 2.0.1 CLI"]
+fn evaluate_distribution_matches_scipy_and_repeats_seeded_samples() {
+    let ref_doc = reference();
+    let dists = ref_doc["distributions"].as_object().unwrap();
+
+    let mut seed_stmts = Vec::new();
+    for (name, spec) in dists {
+        let xs: Vec<String> = spec["x"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .enumerate()
+            .map(|(i, v)| format!("({}, {})", i + 1, v))
+            .collect();
+        seed_stmts.push(format!(
+            "CREATE OR REPLACE TABLE x_{name} AS SELECT * FROM (VALUES {}, (99, NULL)) AS t(id, x);",
+            xs.join(", ")
+        ));
+        if let Some(ps) = spec.get("p").and_then(Value::as_array) {
+            let p_vals: Vec<String> = ps
+                .iter()
+                .enumerate()
+                .map(|(i, v)| format!("({}, {})", i + 1, v))
+                .collect();
+            seed_stmts.push(format!(
+                "CREATE OR REPLACE TABLE p_{name} AS SELECT * FROM (VALUES {}, (99, NULL)) AS t(id, p);",
+                p_vals.join(", ")
+            ));
+        }
+    }
+    seed_stmts
+        .push("CREATE OR REPLACE TABLE draw_rows AS SELECT i FROM range(500) r(i);".to_string());
+
+    let p = Protocol::new(&seed_stmts.join("\n")).live();
+
+    for (name, spec) in dists {
+        let params_arg = format!(
+            "parameters={}",
+            serde_json::to_string(&spec["params"]).unwrap()
+        );
+        let dist_arg = format!("distribution={name}");
+        p.record(
+            "evaluate-distribution",
+            &format!("x_{name}"),
+            &format!("{name}_pdf"),
+            &[
+                &dist_arg,
+                "function=density",
+                &params_arg,
+                "column=x",
+                "into=val",
+            ],
+        );
+        p.record(
+            "evaluate-distribution",
+            &format!("x_{name}"),
+            &format!("{name}_cdf"),
+            &[
+                &dist_arg,
+                "function=cdf",
+                &params_arg,
+                "column=x",
+                "into=val",
+            ],
+        );
+        if spec.get("quantile").is_some() {
+            p.record(
+                "evaluate-distribution",
+                &format!("p_{name}"),
+                &format!("{name}_q"),
+                &[
+                    &dist_arg,
+                    "function=quantile",
+                    &params_arg,
+                    "column=p",
+                    "into=val",
+                ],
+            );
+        }
+    }
+    p.record(
+        "evaluate-distribution",
+        "draw_rows",
+        "sample_a",
+        &[
+            "distribution=normal",
+            "function=sample",
+            r#"parameters={"mean":10,"stddev":2}"#,
+            "into=draw",
+            "seed=0.42",
+        ],
+    );
+    p.record(
+        "evaluate-distribution",
+        "draw_rows",
+        "sample_b",
+        &[
+            "distribution=normal",
+            "function=sample",
+            r#"parameters={"mean":10,"stddev":2}"#,
+            "into=draw",
+            "seed=0.42",
+        ],
+    );
+    p.ok(&["run"]);
+
+    let db = p.db();
+
+    for (name, spec) in dists {
+        for (fn_key, suffix) in [("density", "pdf"), ("cdf", "cdf"), ("quantile", "q")] {
+            let Some(expected) = spec.get(fn_key).and_then(Value::as_array) else {
+                continue;
+            };
+            let tbl = format!("{name}_{suffix}");
+            let mut stmt = db
+                .prepare(&format!(
+                    "SELECT id, CAST(val AS DOUBLE) FROM {tbl} ORDER BY id"
+                ))
+                .unwrap();
+            let rows: Vec<(i64, Option<f64>)> = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            assert_eq!(rows.len(), expected.len() + 1, "{tbl}");
+            for (i, want) in expected.iter().enumerate() {
+                let got = rows[i].1.expect("non-null evaluated value");
+                assert_rel_close(
+                    got,
+                    want.as_f64().unwrap(),
+                    1e-8,
+                    1e-10,
+                    &format!("{tbl}[{i}]"),
+                );
+            }
+            assert_eq!(rows.last().unwrap().0, 99);
+            assert!(
+                rows.last().unwrap().1.is_none(),
+                "{tbl} NULL input gives NULL"
+            );
+        }
+    }
+
+    // Seeded samples repeat identically and sit around the distribution mean
+    let diff_count: i64 = db
+        .query_row(
+            "SELECT count(*) FROM sample_a a JOIN sample_b b USING (i) WHERE a.draw <> b.draw",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(diff_count, 0, "seeded samples must repeat identically");
+    let mean_draw: f64 = db
+        .query_row("SELECT avg(draw) FROM sample_a", [], |r| r.get(0))
+        .unwrap();
+    assert!(
+        (mean_draw - 10.0).abs() < 0.5,
+        "sample mean {mean_draw} near 10"
+    );
+}

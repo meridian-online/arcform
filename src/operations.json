@@ -5529,6 +5529,78 @@
   {
    "aliases": [
     {
+     "word": "Cox proportional hazards"
+    },
+    {
+     "word": "Cox regression"
+    },
+    {
+     "word": "Hazard ratio"
+    },
+    {
+     "word": "Kaplan-Meier"
+    },
+    {
+     "word": "Survival analysis"
+    },
+    {
+     "word": "Time to event"
+    }
+   ],
+   "long_name": "fit-survival",
+   "sentence": "Fit a Kaplan-Meier survival curve, one row per event time, or a Cox proportional hazards regression on censored time-to-event data.",
+   "title": "Fit a survival model"
+  },
+  {
+   "aliases": [
+    {
+     "word": "CDF"
+    },
+    {
+     "word": "Cumulative distribution"
+    },
+    {
+     "word": "PDF"
+    },
+    {
+     "word": "PMF"
+    },
+    {
+     "word": "Probability distribution"
+    },
+    {
+     "word": "Quantile"
+    }
+   ],
+   "long_name": "evaluate-distribution",
+   "sentence": "Add a column evaluated from a named probability distribution's density, cumulative probability, quantile or random sample.",
+   "title": "Evaluate a probability distribution"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Density estimation tree"
+    },
+    {
+     "word": "Gaussian KDE"
+    },
+    {
+     "word": "KDE"
+    },
+    {
+     "word": "Kernel density"
+    },
+    {
+     "word": "Kernel density estimation"
+    }
+   ],
+   "long_name": "estimate-density",
+   "sentence": "Fit a probability density to a sample by Gaussian kernels or a density tree and evaluate it at query points or on a grid.",
+   "title": "Estimate a probability density"
+  },
+  {
+   "aliases": [
+    {
      "word": "Address parser"
     },
     {

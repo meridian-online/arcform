@@ -11,6 +11,10 @@ Rationale for each change is recorded in the project's design notes and commit h
 
 ### Added
 
+- **Three survival, distribution and density operations join arc's operation catalogue (`fit-survival`, `evaluate-distribution` and `estimate-density`).** Each is checked against `lifelines`, SciPy, scikit-learn or a reference density tree on the same data.
+  - **`fit-survival`** fits a Kaplan-Meier survival curve (one row per event time, optionally grouped, with Greenwood log-log intervals) or a Cox proportional hazards regression (Newton-Raphson with Efron or Breslow ties), in plain DuckDB SQL.
+  - **`evaluate-distribution`** adds a column from a named probability distribution's density, cumulative probability, quantile or sample through the vetted `stochastic` extension.
+  - **`estimate-density`** fits a density to a sample by Gaussian kernels (explicit bandwidth, Scott or Silverman rule) or a density estimation tree, evaluated at a query table, on a grid or at the sample's own rows, in plain DuckDB SQL.
 - **MongoDB support for browsing, reading and writing (`type: mongodb`, `mongodb_read@1`, and `database_write@1`).**
   - **Connections:** `connections:` accepts `type: mongodb` with credential slots `user` and `password`, and options `auth_source`, `replica_set`, `tls` and `srv`. Because MongoDB has no SQL interface, the DuckDB session prelude attaches nothing for it and any SQL naming a MongoDB connection is refused pointing at `mongodb_read`.
   - **Browsing:** `arc database tables`, `describe`, `sample`, `query`, `serve` and `arc mcp`'s `database_browse` reach MongoDB through one pinned Python script (`pymongo==4.20.3` under `uv`), listing collections with estimated document counts and sampling with `$sample`.
