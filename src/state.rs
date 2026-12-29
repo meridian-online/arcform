@@ -233,9 +233,10 @@ pub struct RanWith<'a> {
 /// forgets it, as running on another computer does.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MadeTable {
-    /// Where the database is: `<type>://<host>:<port>/<database>`, or a file's canonical
-    /// path. A connection pointed somewhere else has another address, and a table of
-    /// the same name there is not this one.
+    /// Where the database is: `<type>://<host>:<port>/<database>`, or
+    /// `<type>://<canonical path>` for a SQLite or DuckDB file. A connection pointed
+    /// somewhere else has another address, and a table of the same name there is not
+    /// this one.
     pub address: String,
     /// The table, with its schema: `public.region_summary`.
     pub table: String,

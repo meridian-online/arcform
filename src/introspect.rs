@@ -731,6 +731,49 @@ pub(crate) fn read_sql_with_connections(
     from_duckdb_named(sql, duckdb_reading(sql, duckdb), duckdb, naming)
 }
 
+fn read_sql_whole_step(sql: &str, connections: &ConnectionCatalog) -> StepSql {
+    let naming = Naming {
+        connections,
+        whole_names: true,
+    };
+    #[cfg(test)]
+    if !test_reading::is_set() {
+        return sqlparser_step_with_dialect(sql, &DuckDbDialect {}, true, naming);
+    }
+    from_duckdb_named(sql, duckdb_reading(sql, None), None, naming)
+}
+
+/// Local table names a SQL query reads with their schema qualifiers kept
+/// (`staging.clean_regions`, lowercased), using the same DuckDB-first reader (with
+/// sqlparser-rs fallback) as [`read_sql_with_connections`], for check guards that need to
+/// distinguish `staging.clean_regions` from bare `clean_regions` or `audit.clean_regions`.
+pub(crate) fn read_sql_whole_table_reads(
+    sql: &str,
+    connections: &ConnectionCatalog,
+) -> BTreeSet<String> {
+    let merged = read_sql_whole_step(sql, connections).merged();
+    merged
+        .inputs
+        .into_iter()
+        .filter(|name| merged.kinds.get(name) == Some(&AssetKind::Table))
+        .collect()
+}
+
+/// Local table names a SQL step creates with their schema qualifiers kept
+/// (`staging.clean_regions`, lowercased), matching [`read_sql_whole_table_reads`].
+/// Uses `creates` only (excluding in-place `changes` and index `tracks_creates`).
+pub(crate) fn read_sql_whole_table_creates(
+    sql: &str,
+    connections: &ConnectionCatalog,
+) -> BTreeSet<String> {
+    let merged = read_sql_whole_step(sql, connections).merged();
+    merged
+        .creates
+        .into_iter()
+        .filter(|name| merged.kinds.get(name) == Some(&AssetKind::Table))
+        .collect()
+}
+
 /// The reading of a query a step sends to connection `alias`, by sqlparser-rs alone in
 /// `dialect` (an engine name, as [`dialect_for_engine`] takes it): DuckDB is not asked.
 ///

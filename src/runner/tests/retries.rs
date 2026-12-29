@@ -801,3 +801,44 @@ steps:
         "final error should be StepTimeout: {msg}"
     );
 }
+
+// StepExecution (the variant `database_write` uses for an unconfirmed COMMIT or an
+// ambiguous MySQL CREATE) is never retried even when `retry:` is configured.
+#[test]
+fn test_res_step_execution_is_not_retried() {
+    let dir = tempfile::tempdir().unwrap();
+    let yaml = r#"
+name: test
+steps:
+  - name: unconfirmed
+    command: "echo write"
+    retry:
+      max_attempts: 3
+      backoff_sec: 0.0
+"#;
+    setup_project(dir.path(), yaml, &[]);
+    let engine = MockEngine::new();
+    engine.set_execution_error(
+        "database_write: the write to main.orders was sent, and the database did not confirm",
+    );
+    let state = MockStateBackend::new();
+
+    let result = run(dir.path(), &engine, &state, false);
+    assert!(
+        matches!(&result, Err(Error::StepExecution { .. })),
+        "{result:?}"
+    );
+    let cmd_calls: Vec<_> = engine
+        .calls
+        .borrow()
+        .iter()
+        .filter(|c| matches!(c, MockCall::Command { .. }))
+        .cloned()
+        .collect();
+    assert_eq!(
+        cmd_calls.len(),
+        1,
+        "StepExecution must halt on the first attempt without retrying"
+    );
+    assert_eq!(state.total_retries.get(), 0, "no retries may be recorded");
+}

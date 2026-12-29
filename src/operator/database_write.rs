@@ -151,15 +151,19 @@ impl Operator for DatabaseWrite {
     fn assets(&self, with: &Value) -> Result<OpAssets> {
         let cfg = DatabaseWriteConfig::parse(with)?;
         let mut assets = OpAssets::default();
-        assets.record_produces(
-            format!("{}.{}", cfg.connection, cfg.into),
-            AssetKind::Remote,
-        );
-        // The Protocol's table by its own name, as a SQL step that makes or checks it
-        // names it, whatever schema the step spells: an error check on the table then
-        // guards this step.
-        let (_, table) = super::column_transform::split_table_ref(&cfg.table);
-        assets.record_reads(table.to_string(), AssetKind::Table);
+        let dest = cfg
+            .destination()
+            .map_err(|why| Error::ManifestValidation(format!("{NAME}: {why}")))?;
+        let remote = match &dest.schema {
+            Some(schema) => format!("{}.{}.{}", cfg.connection, schema, dest.name),
+            None => format!("{}.{}", cfg.connection, dest.name),
+        };
+        assets.record_produces(remote, AssetKind::Remote);
+        // Recorded as written so `AssetGraph` can resolve connection-qualified names
+        // (`upstream.orders`) against `connections:`, match tables another operator made
+        // as `schema.table`, and fall back to the bare table name for SQL steps and
+        // checks.
+        assets.record_reads(cfg.table, AssetKind::Table);
         Ok(assets)
     }
 
@@ -193,18 +197,9 @@ impl Operator for DatabaseWrite {
             ctx.scrubber
                 .scrub(&crate::engine::scrub_secrets(message, &handed.scrub))
         };
-        let report = step.run().map_err(|stop| match stop {
-            Stop::TimedOut => Error::StepTimeout {
-                step: ctx.step_name.to_string(),
-            },
-            Stop::Failed(message) | Stop::Left(message) => failed(NAME, scrubbed(&message)),
-            // Not a failure the runner tries again: what the first attempt left has to
-            // be looked at before anything writes there a second time.
-            Stop::Unsure(message) => Error::StepExecution {
-                step: ctx.step_name.to_string(),
-                source: std::io::Error::other(format!("{NAME}: {}", scrubbed(&message))),
-            },
-        })?;
+        let report = step
+            .run()
+            .map_err(|stop| stop_to_error(ctx.step_name, stop, scrubbed))?;
         let into = report.into.to_string();
         let mut stderr = match (cfg.mode, report.created) {
             (_, true) => format!(
@@ -226,14 +221,30 @@ impl Operator for DatabaseWrite {
                 ctx.step_name
             ));
         }
-        if report.created && step.address().is_none() {
-            stderr.push_str(&format!(
-                "{NAME}: arc cannot tell from connection '{}' alone which database it \
-                 made {into} in (it names no one host and database of its own), and has \
-                 not recorded making it: add existing: true to step '{}' before its \
-                 next run\n",
-                cfg.connection, ctx.step_name
-            ));
+        if report.created && !report.recorded_address {
+            let mysql_localhost = handed.connection.r#type == ConnectionType::Mysql
+                && handed
+                    .connection
+                    .host
+                    .as_deref()
+                    .is_some_and(|host| host.trim().eq_ignore_ascii_case("localhost"));
+            if mysql_localhost {
+                stderr.push_str(&format!(
+                    "{NAME}: connection '{}' names host 'localhost' on MySQL, which \
+                     connects through a socket rather than a TCP address, so arc has not \
+                     recorded making {into} (use a TCP address such as 127.0.0.1, or add \
+                     existing: true to step '{}' before its next run)\n",
+                    cfg.connection, ctx.step_name
+                ));
+            } else {
+                stderr.push_str(&format!(
+                    "{NAME}: arc cannot tell from connection '{}' alone which database it \
+                     made {into} in (it names no one host and database of its own), and \
+                     has not recorded making it: add existing: true to step '{}' before \
+                     its next run\n",
+                    cfg.connection, ctx.step_name
+                ));
+            }
         } else if report.created && !cfg.existing {
             stderr.push_str(&format!(
                 "{NAME}: To run this on another computer, add existing: true to step '{}'\n",
@@ -259,14 +270,16 @@ impl Operator for DatabaseWrite {
 }
 
 /// Where a connection's database is, as arc remembers the tables a step made there:
-/// `<type>://<host>:<port>/<database>` for a PostgreSQL or MySQL server, or the
-/// canonical path of a SQLite or DuckDB file on this machine. `ambient` reads the
-/// environment the database's client reads.
+/// `<type>://<host>:<port>/<database>` for a PostgreSQL or MySQL server, or
+/// `<type>://<canonical path>` for a SQLite or DuckDB file on this machine. `ambient`
+/// reads the environment the database's client reads.
 ///
 /// `None` where that cannot be told: a server whose host or database the connection
-/// leaves to the client's environment, or whose port is a variable that holds no
-/// number. A table is then never taken to be one the step made. A port the connection
-/// leaves out is the one the client will use: its variable's, else its type's own.
+/// leaves to the client's environment, a host list or socket folder, MySQL `localhost`
+/// (which connects via Unix socket ignoring `port:` and `MYSQL_TCP_PORT`), or a port
+/// variable that holds no number. A table is then never taken to be one the step made. A
+/// port the connection leaves out is the one the client will use: its variable's, else
+/// its type's own.
 pub(crate) fn address(
     connection: &Connection,
     dir: &Path,
@@ -299,9 +312,13 @@ pub(crate) fn address(
         }
         ConnectionType::Sqlite | ConnectionType::Duckdb => {
             let path = connection.path.as_deref()?;
-            return kind
-                .is_local_file(Some(path))
-                .then(|| canonical(&dir.join(path)).display().to_string());
+            return kind.is_local_file(Some(path)).then(|| {
+                format!(
+                    "{}://{}",
+                    kind.canonical_name(),
+                    canonical(&dir.join(path)).display()
+                )
+            });
         }
         _ => return None,
     };
@@ -310,8 +327,14 @@ pub(crate) fn address(
     }
     let host = named(&connection.host)?;
     // A list of hosts is tried in turn by the client, so which one answered is not
-    // known; a socket's folder is a path, and where it leads is not a host either.
-    if host.contains(',') || host.starts_with('/') || host.starts_with('@') {
+    // known; a socket's folder is a path, and MySQL's `localhost` connects through a
+    // socket ignoring `port:` and `MYSQL_TCP_PORT`, so where it leads is not known
+    // either.
+    if host.contains(',')
+        || host.starts_with('/')
+        || host.starts_with('@')
+        || (kind == ConnectionType::Mysql && host.eq_ignore_ascii_case("localhost"))
+    {
         return None;
     }
     let database = named(&connection.database)?;
@@ -369,16 +392,8 @@ pub(crate) fn same_file_within(file: &Path, input: &Path) -> bool {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
             Err(_) => return true,
         };
-        #[cfg(windows)]
         let mut visited = BTreeSet::new();
-        holds(
-            input,
-            &target,
-            #[cfg(unix)]
-            file,
-            #[cfg(windows)]
-            &mut visited,
-        )
+        holds(input, &target, &mut visited)
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -459,24 +474,12 @@ fn open_file_identity(path: &Path) -> std::io::Result<FileIdentity> {
 }
 
 /// Whether `path` is the file `target` identifies, or a folder with it inside.
-/// On Unix a link to a folder is not walked, so a link back up the tree ends the search:
-/// the file is inside such a folder where its own path, `at`, with links followed, is.
-/// On Windows linked folders (symlinks and junctions) are walked and `visited` remembers
-/// each folder's identity so a loop ends while hard links inside a linked folder are still
-/// caught.
+/// Linked folders (symlinks on Unix; symlinks and junctions on Windows) are walked while
+/// tracking each visited folder's identity in `visited` so a loop ends while hard links
+/// inside a linked folder are still caught.
 #[cfg(any(unix, windows))]
-fn holds(
-    path: &Path,
-    target: &FileIdentity,
-    #[cfg(unix)] at: &Path,
-    #[cfg(windows)] visited: &mut BTreeSet<FileId>,
-) -> bool {
+fn holds(path: &Path, target: &FileIdentity, visited: &mut BTreeSet<FileId>) -> bool {
     let gone = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
-    #[cfg(unix)]
-    let own = match std::fs::symlink_metadata(path) {
-        Ok(own) => own,
-        Err(e) => return !gone(&e),
-    };
     let meta = match std::fs::metadata(path) {
         Ok(meta) => meta,
         Err(e) => return !gone(&e),
@@ -499,8 +502,11 @@ fn holds(
         return false;
     }
     #[cfg(unix)]
-    if own.file_type().is_symlink() {
-        return canonical(at).starts_with(canonical(path));
+    {
+        use std::os::unix::fs::MetadataExt;
+        if !visited.insert((meta.dev(), meta.ino())) {
+            return false;
+        }
     }
     #[cfg(windows)]
     {
@@ -516,14 +522,7 @@ fn holds(
         return true;
     };
     entries.into_iter().any(|entry| match entry {
-        Ok(entry) => holds(
-            &entry.path(),
-            target,
-            #[cfg(unix)]
-            at,
-            #[cfg(windows)]
-            visited,
-        ),
+        Ok(entry) => holds(&entry.path(), target, visited),
         Err(_) => true,
     })
 }
@@ -639,6 +638,22 @@ impl Stop {
     }
 }
 
+/// Map a [`Stop`] to the runner [`Error`] that controls retryability.
+fn stop_to_error(step: &str, stop: Stop, scrub: impl Fn(&str) -> String) -> Error {
+    match stop {
+        Stop::TimedOut => Error::StepTimeout {
+            step: step.to_string(),
+        },
+        Stop::Failed(message) | Stop::Left(message) => failed(NAME, scrub(&message)),
+        // Not a failure the runner tries again: what the first attempt left has to
+        // be looked at before anything writes there a second time.
+        Stop::Unsure(message) => Error::StepExecution {
+            step: step.to_string(),
+            source: std::io::Error::other(format!("{NAME}: {}", scrub(&message))),
+        },
+    }
+}
+
 /// The table of the write's own that an `add_new` reads the step's rows into.
 const STAGED: &str = "__arc_rows";
 
@@ -663,6 +678,8 @@ struct Report {
     inserted: usize,
     already_present: usize,
     added_columns: Vec<String>,
+    /// Whether the connection had an address arc could record the made table under.
+    recorded_address: bool,
 }
 
 /// What a write will do, settled before anything is written.
@@ -679,6 +696,14 @@ struct Plan {
     add: Vec<(String, String)>,
     /// arc remembers this step making the destination, or makes it now.
     made_here: bool,
+    /// Where this connection reaches, resolved once before attaching so a redirected
+    /// symbolic link during the write cannot record the wrong database.
+    address: Option<String>,
+    /// The destination has one or more triggers, so row counts are verified before COMMIT.
+    has_triggers: bool,
+    /// Lowercased destination column names whose MySQL type is fixed-width `CHAR`,
+    /// which strips trailing ASCII spaces on retrieval.
+    trim_key_columns: BTreeSet<String>,
     /// SQL Server column types and collations (keyed by lowercased column name) read
     /// from the existing destination before writing. Empty for other databases or new tables.
     mssql_columns: BTreeMap<String, crate::database::MssqlColumnInfo>,
@@ -789,30 +814,36 @@ impl Write<'_> {
         };
         let resolved = resolved.map_err(|e| e.message)?;
         self.in_time()?;
-        let conn = self.session()?;
-        // One limit over all that follows: reading the step's table, which may be a
-        // view that takes long to work out, as much as the write. The limit is looked
-        // at before each part starts, and the watcher stops the one it runs out in.
+        let conn = self.open_session()?;
+        // One limit over all that follows: attaching source connections, reading the
+        // step's table (which may be a view that takes long to work out), and the write.
+        // The limit is looked at before each part starts, and the watcher stops the one
+        // it runs out in.
         let (plan, report) = within(&conn, self.deadline, &self.settling, || {
+            self.in_time()?;
+            self.attach_sources(&conn)?;
             self.in_time()?;
             let source = self.source_columns(&conn)?;
             self.in_time()?;
             let rows = self.rows(&conn, &source)?;
             // What is at the destination is read as late as it can be, so that as
             // little time as may be passes between the checks made of it and the write.
+            // Resolve the connection's address once here, before attaching, so a
+            // redirected symlink mid-write cannot record the wrong database.
             self.in_time()?;
+            let here = self.address();
             let destination = self.destination(&resolved)?;
-            let plan = self.plan(resolved, destination, source)?;
+            let plan = self.plan(resolved, destination, source, here)?;
             self.in_time()?;
             self.attach(&conn)?;
-            let target = self.target(&plan);
+            let target = self.target_of(&plan.into);
             self.in_time()?;
             let keys = self.check_key(&conn, &plan, &target, &rows)?;
             let report = self.write(&conn, &plan, &target, &rows, &keys)?;
             Ok::<_, Stop>((plan, report))
         })?;
         if plan.made_here {
-            self.remember(&plan);
+            self.remember_at(plan.address.as_deref(), &report.into, &plan.source);
         }
         Ok(report)
     }
@@ -830,9 +861,11 @@ impl Write<'_> {
         let into = TableRef::new(None, &collection);
 
         self.in_time()?;
-        let conn = self.session()?;
+        let conn = self.open_session()?;
         let (source, resolved_keys, scratch, jsonl_path) =
             within(&conn, self.deadline, &self.settling, || {
+                self.in_time()?;
+                self.attach_sources(&conn)?;
                 self.in_time()?;
                 let source = self.source_columns(&conn)?;
                 validate_mongodb_column_names(&source)?;
@@ -943,16 +976,7 @@ impl Write<'_> {
             .unwrap_or(created);
 
         if record_made {
-            let plan = Plan {
-                into: into.clone(),
-                create: created,
-                columns: source.iter().map(|(c, _)| c.clone()).collect(),
-                source,
-                add: Vec::new(),
-                made_here: true,
-                mssql_columns: BTreeMap::new(),
-            };
-            self.remember(&plan);
+            self.remember_at(here.as_deref(), &into, &source);
         }
 
         Ok(Report {
@@ -962,6 +986,7 @@ impl Write<'_> {
             inserted,
             already_present,
             added_columns: Vec::new(),
+            recorded_address: here.is_some(),
         })
     }
 
@@ -1024,16 +1049,16 @@ impl Write<'_> {
         })
     }
 
-    /// Have the runner record that this step made the table of `plan`. Nothing is
-    /// recorded where the connection's address cannot be told.
-    fn remember(&self, plan: &Plan) {
-        let Some(address) = self.address() else {
+    /// Have the runner record that this step made `into` with `columns` at `address`.
+    /// Nothing is recorded where the connection's address could not be told.
+    fn remember_at(&self, address: Option<&str>, into: &TableRef, columns: &[(String, String)]) {
+        let Some(address) = address else {
             return;
         };
         let made = MadeTable {
-            address,
-            table: plan.into.to_string(),
-            columns: plan.source.clone(),
+            address: address.to_string(),
+            table: into.to_string(),
+            columns: columns.to_vec(),
         };
         *self
             .handed
@@ -1042,13 +1067,33 @@ impl Write<'_> {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(made);
     }
 
-    /// The destination as the write's DuckDB names it.
-    fn target(&self, plan: &Plan) -> String {
+    /// Record columns MySQL already committed via `ADD COLUMN` before a later failure, so
+    /// the next run knows the table now carries them and refuses a step that drops them.
+    fn remember_added_columns(&self, plan: &Plan, into: &TableRef, added: &[(String, String)]) {
+        let mut columns = self
+            .handed
+            .made
+            .as_ref()
+            .map(|made| made.columns.clone())
+            .unwrap_or_default();
+        for (column, ty) in added {
+            if !columns
+                .iter()
+                .any(|(existing, _)| same_name(existing, column))
+            {
+                columns.push((column.clone(), ty.clone()));
+            }
+        }
+        self.remember_at(plan.address.as_deref(), into, &columns);
+    }
+
+    /// `into` as the write's DuckDB names it.
+    fn target_of(&self, into: &TableRef) -> String {
         format!(
             "{}.{}.{}",
             ident(&self.handed.name),
-            ident(plan.into.schema.as_deref().unwrap_or_default()),
-            ident(&plan.into.name)
+            ident(into.schema.as_deref().unwrap_or_default()),
+            ident(&into.name)
         )
     }
 
@@ -1101,7 +1146,7 @@ impl Write<'_> {
 
     /// A DuckDB in memory with the Protocol's own database attached read-only and made
     /// the one a bare table name is looked for in.
-    fn session(&self) -> std::result::Result<duckdb::Connection, String> {
+    fn open_session(&self) -> std::result::Result<duckdb::Connection, String> {
         let config = duckdb::Config::default()
             .with("autoinstall_known_extensions", "false")
             .map_err(|e| e.to_string())?;
@@ -1118,6 +1163,12 @@ impl Write<'_> {
         // Without DuckDB's `icu` extension there is no such setting, and UTC is the only
         // clock DuckDB has.
         let _ = conn.execute_batch("SET TimeZone = 'UTC';");
+        Ok(conn)
+    }
+
+    /// Attach any read-only source connections that the step's table or view reads from.
+    /// Runs inside [`within`] so attaching a slow source is bounded by `timeout_sec:`.
+    fn attach_sources(&self, conn: &duckdb::Connection) -> std::result::Result<(), String> {
         // The step's table may be a view over other connections, which are attached
         // read-only before it is read. The destination is attached later, to write.
         let sources = &self.handed.sources;
@@ -1133,6 +1184,7 @@ impl Write<'_> {
             .iter()
             .chain(&sources.attach_statements)
         {
+            self.in_time()?;
             conn.execute_batch(statement).map_err(|e| {
                 format!(
                     "arc could not open a connection `{}` reads: {e}",
@@ -1148,7 +1200,7 @@ impl Write<'_> {
         // A source may have left its own database as the default.
         conn.execute_batch(&format!("USE {PROTOCOL};"))
             .map_err(|e| e.to_string())?;
-        Ok(conn)
+        Ok(())
     }
 
     /// The columns of the step's table, each with its DuckDB type.
@@ -1182,6 +1234,7 @@ impl Write<'_> {
         resolved: TableRef,
         destination: Option<Destination>,
         source: Vec<(String, String)>,
+        here: Option<String>,
     ) -> std::result::Result<Plan, String> {
         let name = &self.handed.name;
         let step = self.step();
@@ -1193,6 +1246,9 @@ impl Write<'_> {
                 source,
                 add: Vec::new(),
                 made_here: true,
+                address: here,
+                has_triggers: false,
+                trim_key_columns: BTreeSet::new(),
                 mssql_columns: BTreeMap::new(),
             });
         };
@@ -1206,7 +1262,6 @@ impl Write<'_> {
         }
         // What arc remembers counts only for this table at this address: a connection
         // pointed at another database holds another table, whatever it is called.
-        let here = self.address();
         let made = self.handed.made.as_ref().filter(|made| {
             here.as_deref() == Some(made.address.as_str()) && made.table == into.to_string()
         });
@@ -1348,6 +1403,19 @@ impl Write<'_> {
                     .map_or_else(|| column.clone(), |spelt| spelt.to_string())
             })
             .collect();
+        let trim_key_columns = if self.handed.connection.r#type == ConnectionType::Mysql {
+            description
+                .columns
+                .iter()
+                .filter(|column| {
+                    let ty = column.r#type.to_lowercase();
+                    ty == "char" || ty.starts_with("char(")
+                })
+                .map(|column| column.name.to_lowercase())
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
         Ok(Plan {
             into,
             create: false,
@@ -1355,6 +1423,9 @@ impl Write<'_> {
             source,
             add: lacking,
             made_here: made.is_some(),
+            address: here,
+            has_triggers: !description.triggers.is_empty(),
+            trim_key_columns,
             mssql_columns: destination.mssql_columns,
         })
     }
@@ -1511,7 +1582,14 @@ impl Write<'_> {
             .iter()
             .map(|column| {
                 let ours = format!("s.{}", ident(column));
-                match held.get(&plan.their_name(column).to_lowercase()) {
+                let theirs = plan.their_name(column).to_lowercase();
+                match held.get(&theirs) {
+                    Some(held_as)
+                        if held_as.eq_ignore_ascii_case("VARCHAR")
+                            && plan.trim_key_columns.contains(&theirs) =>
+                    {
+                        format!("rtrim(CAST({ours} AS {held_as}), ' ')")
+                    }
                     Some(held_as) => format!("CAST({ours} AS {held_as})"),
                     // A key column the step is about to add holds nothing yet.
                     None => ours,
@@ -1701,6 +1779,142 @@ impl Write<'_> {
         .flatten()
     }
 
+    /// Whether MySQL's `table` already holds `column`, asked of the server itself after
+    /// an `ALTER TABLE ... ADD COLUMN` failure. `None` where the server could not be
+    /// asked.
+    fn mysql_has_column(
+        &self,
+        conn: &duckdb::Connection,
+        table: &TableRef,
+        column: &str,
+    ) -> Option<bool> {
+        let asks = format!(
+            "SELECT CAST(COUNT(*) AS CHAR) AS n FROM information_schema.COLUMNS \
+             WHERE TABLE_SCHEMA = '{}' AND TABLE_NAME = '{}' \
+             AND LOWER(COLUMN_NAME) = LOWER('{}')",
+            mysql_text(table.schema.as_deref().unwrap_or_default()),
+            mysql_text(&table.name),
+            mysql_text(column)
+        );
+        conn.query_row(
+            &format!(
+                "SELECT n::VARCHAR FROM mysql_query('{}', '{}')",
+                self.handed.name.replace('\'', "''"),
+                asks.replace('\'', "''")
+            ),
+            [],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .ok()
+        .flatten()
+        .map(|n| n != "0")
+    }
+
+    /// The schema and table name as the database's own catalogue spells a table this
+    /// step just created, so the made-table record matches what the next run reads back
+    /// (for example `main.orders` when the step wrote `into: MAIN.orders`). PostgreSQL
+    /// preserves the exact quoted spelling given to `CREATE TABLE` and matches it
+    /// case-sensitively, so it keeps `asked` without an extra round trip.
+    fn canonical_created_into(&self, conn: &duckdb::Connection, asked: &TableRef) -> TableRef {
+        let schema = asked.schema.as_deref().unwrap_or_default();
+        let name = asked.name.as_str();
+        let sql_lit = |value: &str| format!("'{}'", value.replace('\'', "''"));
+        let found: Option<(String, String)> = match self.handed.connection.r#type {
+            ConnectionType::Duckdb => conn
+                .query_row(
+                    &format!(
+                        "SELECT schema_name, table_name FROM duckdb_tables() \
+                         WHERE database_name = {} AND lower(schema_name) = lower({}) \
+                         AND lower(table_name) = lower({}) \
+                         ORDER BY (schema_name = {} AND table_name = {}) DESC LIMIT 1",
+                        sql_lit(&self.handed.name),
+                        sql_lit(schema),
+                        sql_lit(name),
+                        sql_lit(schema),
+                        sql_lit(name),
+                    ),
+                    [],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                )
+                .ok(),
+            ConnectionType::Sqlite => {
+                let query = format!(
+                    "SELECT name FROM sqlite_master WHERE type = 'table' \
+                     AND lower(name) = lower({}) \
+                     ORDER BY (name = {}) DESC LIMIT 1",
+                    sql_lit(name),
+                    sql_lit(name),
+                );
+                conn.query_row(
+                    &format!(
+                        "SELECT name::VARCHAR FROM sqlite_query({}, {})",
+                        sql_lit(&self.handed.name),
+                        sql_lit(&query),
+                    ),
+                    [],
+                    |row| Ok(("main".to_string(), row.get::<_, String>(0)?)),
+                )
+                .ok()
+            }
+            ConnectionType::Mysql => {
+                let (s, t) = (mysql_text(schema), mysql_text(name));
+                let query = format!(
+                    "SELECT CAST(TABLE_SCHEMA AS CHAR) AS s, CAST(TABLE_NAME AS CHAR) AS t \
+                     FROM information_schema.TABLES \
+                     WHERE LOWER(TABLE_SCHEMA) = LOWER('{s}') AND LOWER(TABLE_NAME) = LOWER('{t}') \
+                     ORDER BY (TABLE_SCHEMA = '{s}' AND TABLE_NAME = '{t}') DESC LIMIT 1"
+                );
+                conn.query_row(
+                    &format!(
+                        "SELECT s::VARCHAR, t::VARCHAR FROM mysql_query({}, {})",
+                        sql_lit(&self.handed.name),
+                        sql_lit(&query),
+                    ),
+                    [],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                )
+                .ok()
+            }
+            ConnectionType::Mssql => {
+                let schema_lit = format!("N'{}'", schema.replace('\'', "''"));
+                let name_lit = format!("N'{}'", name.replace('\'', "''"));
+                let schema_match = if self.handed.connection.schema.is_some() {
+                    format!(
+                        "s.name COLLATE Latin1_General_BIN2 = {schema_lit} \
+                         COLLATE Latin1_General_BIN2"
+                    )
+                } else {
+                    format!("s.name = {schema_lit}")
+                };
+                let query = format!(
+                    "SELECT TOP 1 s.name AS s, o.name AS t \
+                     FROM sys.objects o \
+                     JOIN sys.schemas s ON s.schema_id = o.schema_id \
+                     WHERE {schema_match} AND o.name = {name_lit} \
+                     AND o.type = 'U' AND o.is_ms_shipped = 0 \
+                     ORDER BY CASE WHEN s.name COLLATE Latin1_General_BIN2 = {schema_lit} \
+                     COLLATE Latin1_General_BIN2 AND o.name COLLATE Latin1_General_BIN2 = \
+                     {name_lit} COLLATE Latin1_General_BIN2 THEN 0 ELSE 1 END"
+                );
+                conn.query_row(
+                    &format!(
+                        "SELECT s::VARCHAR, t::VARCHAR FROM mssql_scan({}, {})",
+                        sql_lit(&self.handed.name),
+                        sql_lit(&query),
+                    ),
+                    [],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                )
+                .ok()
+            }
+            _ => None,
+        };
+        match found {
+            Some((s, t)) => TableRef::new(Some(&s), &t),
+            None => asked.clone(),
+        }
+    }
+
     /// The write itself: one transaction, rolled back whole on any failure.
     fn write(
         &self,
@@ -1711,6 +1925,11 @@ impl Write<'_> {
         keys: &CheckedKeys,
     ) -> std::result::Result<Report, Stop> {
         let mysql = self.handed.connection.r#type == ConnectionType::Mysql;
+        let sqlite = self.handed.connection.r#type == ConnectionType::Sqlite;
+        // Verify row counts before COMMIT whenever the destination has triggers (which
+        // can drop or delete rows) or is SQLite (where `ON CONFLICT REPLACE`/`IGNORE`
+        // can silently delete an existing row or skip a new one).
+        let check_counts = !plan.create && (plan.has_triggers || sqlite);
         let select = plan
             .source
             .iter()
@@ -1732,20 +1951,21 @@ impl Write<'_> {
             self.in_time()?;
             conn.execute_batch(sql).map_err(|e| e.to_string())
         };
+        let count_rows = |sql: &str| -> std::result::Result<usize, String> {
+            self.in_time()?;
+            conn.query_row(sql, [], |row| row.get::<_, usize>(0))
+                .map_err(|e| e.to_string())
+        };
         // Undoing a failed write is never refused or stopped for the time limit.
         let settle = |sql: &str| conn.execute_batch(sql).map_err(|e| e.to_string());
         // The rows an add_new inserts are worked out before the transaction opens: a
         // table is not read and written through one connection at once.
         let mut insert_from = format!("SELECT {select} FROM {rows} s");
         let mut offered = None;
+        let mut expected_new = None;
+        let mut expected_replace = None;
         if self.cfg.mode == Mode::AddNew && !plan.create {
-            self.in_time()?;
-            offered = Some(
-                conn.query_row(&format!("SELECT count(*) FROM {rows}"), [], |row| {
-                    row.get::<_, usize>(0)
-                })
-                .map_err(|e| e.to_string())?,
-            );
+            offered = Some(count_rows(&format!("SELECT count(*) FROM {rows}"))?);
             // A key column the step is about to add holds nothing yet, so every row is new.
             let adds_key = self
                 .cfg
@@ -1824,82 +2044,221 @@ impl Write<'_> {
                     "CREATE OR REPLACE TEMP TABLE __arc_new_rows AS {new_rows};"
                 ))?;
             }
+            if check_counts {
+                expected_new = Some(count_rows("SELECT count(*) FROM temp.main.__arc_new_rows")?);
+            }
             insert_from = "SELECT * FROM temp.main.__arc_new_rows".to_string();
+        } else if self.cfg.mode == Mode::Replace && check_counts {
+            // Stage once so the offered count and the insert read the same rows.
+            batch(&format!(
+                "CREATE OR REPLACE TEMP TABLE {STAGED} AS {insert_from};"
+            ))?;
+            expected_replace = Some(count_rows(&format!(
+                "SELECT count(*) FROM temp.main.{STAGED}"
+            ))?);
+            insert_from = format!("SELECT * FROM temp.main.{STAGED}");
         }
 
-        let alter = |sql: &dyn Fn(&str) -> std::result::Result<usize, String>| {
-            plan.add.iter().try_for_each(|(column, ty)| {
-                sql(&format!(
-                    "ALTER TABLE {target} ADD COLUMN {} {ty}",
-                    ident(column)
-                ))
-                .map(|_| ())
-            })
-        };
-        // MySQL commits a change to a table's shape by itself, so it is made before the
-        // transaction: a failure after it leaves a new, empty column and the old rows.
-        if mysql {
-            alter(&run)?;
-        }
-        batch("BEGIN TRANSACTION;")?;
+        let mut actual_into = plan.into.clone();
+        let mut write_target = target.to_string();
         let mut created = false;
-        let mut creating = false;
-        let mut committing = false;
-        let written = (|| {
-            if plan.create {
-                self.in_time()?;
-                creating = true;
-                run(&format!(
-                    "CREATE TABLE {target} AS SELECT {select} FROM {rows} s LIMIT 0"
-                ))?;
-                creating = false;
-                created = true;
-                // MySQL made the table with the server's own choice of storage, and
-                // only some can undo a failed write: no row goes into one that cannot.
-                if mysql {
-                    match self.mysql_engine(conn, &plan.into) {
-                        Some(engine) if engine.eq_ignore_ascii_case("InnoDB") => {}
-                        Some(engine) => {
-                            return Err(format!(
-                                "this server makes new tables with MySQL's {engine} \
-                                 storage, which cannot undo a failed write, so no rows \
-                                 were written"
-                            ));
+        let mut added_committed: Vec<(String, String)> = Vec::new();
+        let left_added = |added: &[(String, String)], into: &TableRef, message: &str| {
+            let names: Vec<&str> = added.iter().map(|(c, _)| c.as_str()).collect();
+            Stop::Left(format!(
+                "the write to {into} failed and its rows were undone: {message}. \
+                 Added column(s) {} stayed on {into}",
+                list(&names)
+            ))
+        };
+
+        // MySQL commits DDL (`CREATE TABLE`, `ALTER TABLE`) implicitly: running either
+        // inside `BEGIN TRANSACTION` would end the transaction before `INSERT`, letting
+        // earlier insert batches commit on a partial failure. Run MySQL DDL before
+        // `BEGIN TRANSACTION` so the row fill runs inside a genuine transaction.
+        if mysql && plan.create {
+            self.in_time()?;
+            if let Err(message) = run(&format!(
+                "CREATE TABLE {write_target} AS SELECT {select} FROM {rows} s LIMIT 0"
+            )) {
+                // Stop the timeout watcher before asking the server whether the table
+                // was created, so a late interrupt does not turn a clean timeout into
+                // an ambiguous `Stop::Unsure`.
+                self.settling.store(true, Ordering::SeqCst);
+                // MySQL may have made the table though the request to make it failed: it
+                // keeps a table it creates, whatever follows. It is not dropped, since a
+                // table there now may be one someone else made in the same moment.
+                if self.mysql_holds(conn, &actual_into) != Some(false) {
+                    return Err(Stop::Unsure(format!(
+                        "the write to {actual_into} failed while {actual_into} was being \
+                         created: {message}. The table may be there and empty, so look for \
+                         it: drop it, or add existing: true to step '{}'",
+                        self.step()
+                    )));
+                }
+                return Err(Stop::Failed(format!(
+                    "the write to {actual_into} failed and was undone, so it holds what it \
+                     held before: {message}"
+                )));
+            }
+            created = true;
+            actual_into = self.canonical_created_into(conn, &actual_into);
+            write_target = self.target_of(&actual_into);
+            // MySQL made the table with the server's own choice of storage, and only
+            // some can undo a failed write: no row goes into one that cannot.
+            let engine_problem = match self.mysql_engine(conn, &actual_into) {
+                Some(engine) if engine.eq_ignore_ascii_case("InnoDB") => None,
+                Some(engine) => Some(format!(
+                    "this server makes new tables with MySQL's {engine} storage, which \
+                     cannot undo a failed write, so no rows were written"
+                )),
+                None => Some(
+                    "arc could not find out which storage MySQL made the new table with, \
+                     and so whether a failed write to it could be undone, so no rows were \
+                     written"
+                        .to_string(),
+                ),
+            };
+            if let Some(message) = engine_problem {
+                self.remember_at(plan.address.as_deref(), &actual_into, &plan.source);
+                return Err(Stop::Left(format!(
+                    "the write to {actual_into} failed and its rows were undone: {message}. \
+                     {actual_into} was created by this step and is left there, empty"
+                )));
+            }
+        } else if mysql && !plan.add.is_empty() {
+            for (column, ty) in &plan.add {
+                if let Err(message) = self.in_time() {
+                    if plan.made_here && !added_committed.is_empty() {
+                        self.remember_added_columns(plan, &actual_into, &added_committed);
+                    }
+                    if !added_committed.is_empty() {
+                        return Err(left_added(&added_committed, &actual_into, &message));
+                    }
+                    return Err(Stop::Failed(message));
+                }
+                if let Err(message) = run(&format!(
+                    "ALTER TABLE {write_target} ADD COLUMN {} {ty}",
+                    ident(column)
+                )) {
+                    // Stop the timeout watcher before asking MySQL whether the column
+                    // landed, since MySQL commits ADD COLUMN implicitly even if the
+                    // client dropped or timed out waiting for the reply.
+                    self.settling.store(true, Ordering::SeqCst);
+                    match self.mysql_has_column(conn, &actual_into, column) {
+                        Some(true) => {
+                            added_committed.push((column.clone(), ty.clone()));
+                            if plan.made_here {
+                                self.remember_added_columns(plan, &actual_into, &added_committed);
+                            }
+                            return Err(left_added(&added_committed, &actual_into, &message));
+                        }
+                        Some(false) => {
+                            if plan.made_here && !added_committed.is_empty() {
+                                self.remember_added_columns(plan, &actual_into, &added_committed);
+                            }
+                            if !added_committed.is_empty() {
+                                return Err(left_added(&added_committed, &actual_into, &message));
+                            }
+                            return Err(Stop::Failed(format!(
+                                "the write to {actual_into} failed and was undone, so it holds \
+                                 what it held before: {message}"
+                            )));
                         }
                         None => {
-                            return Err("arc could not find out which storage MySQL made \
-                                 the new table with, and so whether a failed write to it \
-                                 could be undone, so no rows were written"
-                                .to_string());
+                            if plan.made_here && !added_committed.is_empty() {
+                                self.remember_added_columns(plan, &actual_into, &added_committed);
+                            }
+                            return Err(Stop::Unsure(format!(
+                                "the write to {actual_into} failed while adding column {column}: \
+                                 {message}. The column may have been added, so look at \
+                                 {actual_into} before running this again"
+                            )));
                         }
                     }
                 }
+                added_committed.push((column.clone(), ty.clone()));
+            }
+        }
+
+        if let Err(message) = batch("BEGIN TRANSACTION;") {
+            if mysql && plan.made_here && !added_committed.is_empty() {
+                self.remember_added_columns(plan, &actual_into, &added_committed);
+            }
+            if created && mysql {
+                self.remember_at(plan.address.as_deref(), &actual_into, &plan.source);
+                return Err(Stop::Left(format!(
+                    "the write to {actual_into} failed and its rows were undone: {message}. \
+                     {actual_into} was created by this step and is left there, empty"
+                )));
+            }
+            if mysql && !added_committed.is_empty() {
+                return Err(left_added(&added_committed, &actual_into, &message));
+            }
+            return Err(Stop::Failed(format!(
+                "the write to {actual_into} failed and was undone, so it holds what it \
+                 held before: {message}"
+            )));
+        }
+
+        let mut committing = false;
+        let written = (|| {
+            if !mysql && plan.create {
+                run(&format!(
+                    "CREATE TABLE {write_target} AS SELECT {select} FROM {rows} s LIMIT 0"
+                ))?;
             } else if !mysql {
-                alter(&run)?;
+                for (column, ty) in &plan.add {
+                    run(&format!(
+                        "ALTER TABLE {write_target} ADD COLUMN {} {ty}",
+                        ident(column)
+                    ))?;
+                }
             }
             let deleted = if self.cfg.mode == Mode::Replace && !plan.create {
                 // DuckDB's MySQL extension answers a delete with no count of the rows
                 // it deleted, so they are counted first, in the same transaction. MySQL
                 // itself does the counting.
                 let held = if mysql {
-                    Some(
-                        conn.query_row(&format!("SELECT count(*) FROM {target}"), [], |row| {
-                            row.get::<_, usize>(0)
-                        })
-                        .map_err(|e| e.to_string())?,
-                    )
+                    Some(count_rows(&format!("SELECT count(*) FROM {write_target}"))?)
                 } else {
                     None
                 };
-                let deleted = run(&format!("DELETE FROM {target}"))?;
+                let deleted = run(&format!("DELETE FROM {write_target}"))?;
                 held.unwrap_or(deleted)
             } else {
                 0
             };
-            let inserted = run(&format!("INSERT INTO {target} ({columns}) {insert_from}"))?;
+            let before_add = match expected_new {
+                Some(_) => Some(count_rows(&format!("SELECT count(*) FROM {write_target}"))?),
+                None => None,
+            };
+            let inserted = run(&format!(
+                "INSERT INTO {write_target} ({columns}) {insert_from}"
+            ))?;
+            if let Some(expected) = expected_replace {
+                let after = count_rows(&format!("SELECT count(*) FROM {write_target}"))?;
+                if after != expected {
+                    return Err(format!(
+                        "{actual_into} ended with {after} row(s) after {expected} were \
+                         offered (a trigger or conflict rule changed the rows)"
+                    ));
+                }
+            }
+            if let (Some(before), Some(expected)) = (before_add, expected_new) {
+                let after = count_rows(&format!("SELECT count(*) FROM {write_target}"))?;
+                if after != before + expected {
+                    return Err(format!(
+                        "{actual_into} ended with {after} row(s) instead of {} (a trigger \
+                         or conflict rule changed existing or inserted rows)",
+                        before + expected
+                    ));
+                }
+            }
             // Past here the database has been asked to keep the write, so the limit is
             // looked at first and the request itself is not held to it.
             self.in_time()?;
+            self.settling.store(true, Ordering::SeqCst);
             committing = true;
             settle("COMMIT;")?;
             Ok::<_, String>((deleted, inserted))
@@ -1907,51 +2266,51 @@ impl Write<'_> {
         let (deleted, inserted) = match written {
             Ok(counts) => counts,
             Err(message) => {
-                let into = &plan.into;
                 self.settling.store(true, Ordering::SeqCst);
                 let _ = settle("ROLLBACK;");
+                if mysql && plan.made_here && !added_committed.is_empty() {
+                    self.remember_added_columns(plan, &actual_into, &added_committed);
+                }
                 // The database was asked to keep the write and did not say it had: the
                 // rows may be there or may not, and saying either would be a guess.
                 if committing {
                     return Err(Stop::Unsure(format!(
-                        "the write to {into} was sent, and the database did not confirm \
-                         it kept it, so look at {into} before running this again: {message}"
-                    )));
-                }
-                // MySQL may have made the table though the request to make it failed: it
-                // keeps a table it creates, whatever follows. It is not dropped, since a
-                // table there now may be one someone else made in the same moment.
-                if creating && mysql && self.mysql_holds(conn, into) != Some(false) {
-                    return Err(Stop::Unsure(format!(
-                        "the write to {into} failed while {into} was being created: \
-                         {message}. The table may be there and empty, so look for it: \
-                         drop it, or add existing: true to step '{}'",
-                        self.step()
+                        "the write to {actual_into} was sent, and the database did not \
+                         confirm it kept it, so look at {actual_into} before running this \
+                         again: {message}"
                     )));
                 }
                 // MySQL keeps a table it was told to create, whatever follows. It is left
                 // there, empty, and remembered as this step's, so the next run fills it:
                 // by now another session may have put rows in it, which a drop would take.
                 if created && mysql {
-                    self.remember(plan);
+                    self.remember_at(plan.address.as_deref(), &actual_into, &plan.source);
                     return Err(Stop::Left(format!(
-                        "the write to {into} failed and its rows were undone: {message}. \
-                         {into} was created by this step and is left there, empty"
+                        "the write to {actual_into} failed and its rows were undone: \
+                         {message}. {actual_into} was created by this step and is left \
+                         there, empty"
                     )));
                 }
+                if mysql && !added_committed.is_empty() {
+                    return Err(left_added(&added_committed, &actual_into, &message));
+                }
                 return Err(Stop::Failed(format!(
-                    "the write to {into} failed and was undone, so it holds what it held \
-                     before: {message}"
+                    "the write to {actual_into} failed and was undone, so it holds what \
+                     it held before: {message}"
                 )));
             }
         };
+        if !mysql && plan.create {
+            actual_into = self.canonical_created_into(conn, &actual_into);
+        }
         Ok(Report {
-            into: plan.into.clone(),
+            into: actual_into,
             created: plan.create,
             deleted,
             inserted,
             already_present: offered.map_or(0, |offered: usize| offered.saturating_sub(inserted)),
             added_columns: plan.add.iter().map(|(column, _)| column.clone()).collect(),
+            recorded_address: plan.address.is_some(),
         })
     }
 }
@@ -2274,12 +2633,15 @@ mod tests {
         );
         let none = |_: &str| None;
         for partly in [
-            // A list of hosts the client tries in turn, and a socket's folder.
+            // A list of hosts the client tries in turn, a socket's folder, and MySQL's
+            // `localhost`, which connects via a Unix socket ignoring TCP port.
             "type: postgres\nhost: 'a.example,b.example'\ndatabase: d\n",
             "type: postgres\nhost: /var/run/postgresql\ndatabase: d\n",
             "type: postgres\ndatabase: d\n",
             "type: postgres\nhost: h\n",
             "type: mysql\nhost: ''\ndatabase: d\n",
+            "type: mysql\nhost: localhost\ndatabase: d\n",
+            "type: mysql\nhost: LOCALHOST\nport: 3307\ndatabase: d\n",
             "type: bigquery\ndatabase: sales\n",
         ] {
             assert_eq!(address(&connection(partly), dir, none), None, "{partly}");
@@ -2430,6 +2792,18 @@ mod tests {
         // Nor a table the failed write left behind.
         let left = || Stop::Left("an empty table is left there".to_string());
         assert_eq!(left().once(true), left());
+        assert!(matches!(
+            stop_to_error("send", unsure(), str::to_string),
+            Error::StepExecution { ref step, .. } if step == "send"
+        ));
+        assert!(matches!(
+            stop_to_error("send", Stop::TimedOut, str::to_string),
+            Error::StepTimeout { ref step } if step == "send"
+        ));
+        assert!(matches!(
+            stop_to_error("send", failed(), str::to_string),
+            Error::StepFailed { .. }
+        ));
     }
 
     /// Hard links to an input file or a file inside an input folder are recognised on
@@ -2540,6 +2914,10 @@ mod tests {
         std::fs::remove_file(given.join("lone.db")).unwrap();
         std::os::unix::fs::symlink(dir.join("apart"), given.join("apart")).unwrap();
         assert!(same_file_within(&dir.join("apart/lone.db"), &given));
+        // A hard link to a file inside a folder reached only through a symlink in the
+        // input is caught too.
+        std::fs::hard_link(dir.join("apart/lone.db"), dir.join("lone-hard.db")).unwrap();
+        assert!(same_file_within(&dir.join("lone-hard.db"), &given));
         assert!(!same_file_within(&dir.join("other.db"), &given));
         // A link round to the folder itself does not send the search round again.
         std::os::unix::fs::symlink(&given, given.join("round")).unwrap();
@@ -2610,23 +2988,41 @@ mod tests {
         let dir = root.path().canonicalize().unwrap();
         std::fs::create_dir_all(dir.join("data")).unwrap();
         std::fs::write(dir.join("data/app.sqlite"), b"").unwrap();
-        let named = |path: &str| {
+        let named = |kind: &str, path: &str| {
             address(
-                &connection(&format!("type: sqlite\npath: {path}\n")),
+                &connection(&format!("type: {kind}\npath: {path}\n")),
                 &dir,
                 |_| None,
             )
             .expect("a file has an address")
         };
-        let plain = named("data/app.sqlite");
-        assert_eq!(plain, dir.join("data/app.sqlite").display().to_string());
-        assert_eq!(named("data/../data/app.sqlite"), plain);
-        assert_ne!(named("data/other.sqlite"), plain);
+        let plain = named("sqlite", "data/app.sqlite");
+        assert_eq!(
+            plain,
+            format!("sqlite://{}", dir.join("data/app.sqlite").display())
+        );
+        assert_eq!(named("sqlite", "data/../data/app.sqlite"), plain);
+        assert_ne!(named("sqlite", "data/other.sqlite"), plain);
+        // The file address carries the database type so sqlite and duckdb at the same
+        // path do not share an ownership record.
+        assert_ne!(named("duckdb", "data/app.sqlite"), plain);
         // A file that is not there yet is still addressed inside its real folder.
         assert_eq!(
-            named("data/new.sqlite"),
-            dir.join("data/new.sqlite").display().to_string()
+            named("sqlite", "data/new.sqlite"),
+            format!("sqlite://{}", dir.join("data/new.sqlite").display())
         );
+    }
+
+    #[test]
+    fn assets_unquote_remote_into_and_keep_table_qualification() {
+        let with: Value = serde_yaml::from_str(
+            "table: staging.region_summary\nconnection: app_db\ninto: 'sales.\"Order Items\"'\n\
+             mode: replace\n",
+        )
+        .unwrap();
+        let assets = DatabaseWrite.assets(&with).unwrap();
+        assert_eq!(assets.produces, vec!["app_db.sales.Order Items"]);
+        assert_eq!(assets.reads, vec!["staging.region_summary"]);
     }
 
     #[test]
