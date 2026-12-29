@@ -741,6 +741,7 @@ pub(crate) fn fill(step: &Step, item: &Item) -> Result<Step> {
 
     if let Some(with) = &step.with {
         let stood_with = stood_step.as_ref().and_then(|s| s.with.as_ref());
+        let ctx = op_name(step).map_or(WithPathCtx::Nested, WithPathCtx::Root);
         filled.with = Some(fill_yaml_value(
             &step.name,
             with,
@@ -748,10 +749,89 @@ pub(crate) fn fill(step: &Step, item: &Item) -> Result<Step> {
             &op_schema,
             item,
             &path_assets,
+            ctx,
         )?);
     }
 
     Ok(filled)
+}
+
+#[derive(Clone, Copy)]
+enum WithPathCtx<'a> {
+    Root(&'a str),
+    Field(&'a str, &'a str),
+    Nested,
+}
+
+/// Top-level `with:` settings that resolve local filesystem paths outside `OpAssets`
+/// (child Protocols, carried scripts, DuckDB extensions, or local lake catalogues).
+fn is_non_asset_local_path_setting(op: &str, key: &str, template: &str) -> bool {
+    match (op, key) {
+        ("run_protocol", "protocol")
+        | ("uv" | "bun" | "uvr", "script")
+        | ("finetype_validate", "extension") => true,
+        ("lake_descriptor", "catalog") => {
+            let bare = template.strip_prefix("ducklake:").unwrap_or(template);
+            let is_whole = matches!(
+                placeholders(bare).as_slice(),
+                [(range, _)] if *range == (0..bare.len())
+            );
+            !is_whole
+                && !matches!(
+                    crate::record::path_place(bare),
+                    crate::record::PathPlace::Remote(_)
+                )
+        }
+        _ => false,
+    }
+}
+
+/// Return any filled non-asset local paths from `filled.with` whose unfilled template in
+/// `template.with` contained a `{{column}}` placeholder. Static settings with no
+/// placeholders (such as `run_protocol` `protocol: ../child`) are left untouched so
+/// legitimate relative paths continue to work.
+pub(crate) fn filled_non_asset_local_paths(template: &Step, filled: &Step) -> Vec<String> {
+    let Some(op) = op_name(filled) else {
+        return Vec::new();
+    };
+    let key = match op {
+        "run_protocol" => "protocol",
+        "uv" | "bun" | "uvr" => "script",
+        "finetype_validate" => "extension",
+        "lake_descriptor" => "catalog",
+        _ => return Vec::new(),
+    };
+    let Some(raw) = with_setting(template, key).and_then(serde_yaml::Value::as_str) else {
+        return Vec::new();
+    };
+    if placeholders(raw).is_empty() {
+        return Vec::new();
+    }
+    let Some(val) = with_setting(filled, key).and_then(serde_yaml::Value::as_str) else {
+        return Vec::new();
+    };
+    match op {
+        "run_protocol" => {
+            if matches!(
+                crate::subflow::parse_protocol_ref(val),
+                Ok(crate::subflow::ProtocolRef::Registry { .. })
+            ) {
+                return Vec::new();
+            }
+            vec![val.to_string()]
+        }
+        "lake_descriptor" => {
+            let bare = val.strip_prefix("ducklake:").unwrap_or(val);
+            if matches!(
+                crate::record::path_place(bare),
+                crate::record::PathPlace::Remote(_)
+            ) {
+                return Vec::new();
+            }
+            vec![bare.to_string()]
+        }
+        _ => vec![val.to_string()],
+    }
 }
 
 fn fill_yaml_value(
@@ -761,6 +841,7 @@ fn fill_yaml_value(
     schema: &serde_json::Value,
     item: &Item,
     path_assets: &BTreeSet<String>,
+    ctx: WithPathCtx<'_>,
 ) -> Result<serde_yaml::Value> {
     match value {
         serde_yaml::Value::String(text) => {
@@ -785,7 +866,12 @@ fn fill_yaml_value(
             let stood_norm = stood
                 .and_then(|v| v.as_str())
                 .map(|s| crate::manifest::normalize_declared_path(s).to_lowercase());
-            let is_path = matches_path_asset(&tokened_norm)
+            let is_extra_local_path = matches!(
+                ctx,
+                WithPathCtx::Field(op, key) if is_non_asset_local_path_setting(op, key, text)
+            );
+            let is_path = is_extra_local_path
+                || matches_path_asset(&tokened_norm)
                 || stood_norm.as_deref().is_some_and(matches_path_asset);
             // A whole `{{column}}` that does not name a local path keeps its value's type
             // (or coerces between string and number/boolean when the operator's schema
@@ -816,6 +902,7 @@ fn fill_yaml_value(
                         &schema["items"],
                         item,
                         path_assets,
+                        WithPathCtx::Nested,
                     )
                 })
                 .collect::<Result<Vec<_>>>()
@@ -830,6 +917,12 @@ fn fill_yaml_value(
                     .map(|name| &schema["properties"][name])
                     .filter(|found| !found.is_null())
                     .unwrap_or(&schema["additionalProperties"]);
+                let child_ctx = match ctx {
+                    WithPathCtx::Root(op) => k
+                        .as_str()
+                        .map_or(WithPathCtx::Nested, |name| WithPathCtx::Field(op, name)),
+                    WithPathCtx::Field(_, _) | WithPathCtx::Nested => WithPathCtx::Nested,
+                };
                 out.insert(
                     k.clone(),
                     fill_yaml_value(
@@ -839,6 +932,7 @@ fn fill_yaml_value(
                         child_schema,
                         item,
                         path_assets,
+                        child_ctx,
                     )?,
                 );
             }
@@ -3058,5 +3152,201 @@ steps:
         let err = Manifest::from_yaml_str(yaml).unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("outcome") && msg.contains("reserved"), "{msg}");
+    }
+
+    #[test]
+    fn fill_and_non_asset_local_paths_contain_traversal_in_operator_settings() {
+        let make_item = |key: &str, val: &str| {
+            let mut values = IndexMap::new();
+            values.insert(key.to_string(), serde_json::json!(val));
+            Item {
+                key: val.to_string(),
+                values,
+            }
+        };
+        let traversal = make_item("name", "../../outside");
+        let plain = make_item("name", "child");
+        let sha = "0".repeat(64);
+
+        // run_protocol: template in `protocol` gets path_safe, nested `params.protocol` does not.
+        let rp: Step = serde_yaml::from_str(
+            r#"name: sub
+op: run_protocol@1
+with:
+  protocol: "./children/{{name}}"
+  params:
+    protocol: "{{name}}"
+"#,
+        )
+        .unwrap();
+        let filled_rp = fill(&rp, &traversal).unwrap();
+        assert_eq!(
+            filled_rp.with.as_ref().unwrap()["protocol"].as_str(),
+            Some("./children/%2E.%2F..%2Foutside")
+        );
+        assert_eq!(
+            filled_rp.with.as_ref().unwrap()["params"]["protocol"].as_str(),
+            Some("../../outside")
+        );
+        assert_eq!(
+            filled_non_asset_local_paths(&rp, &filled_rp),
+            vec!["./children/%2E.%2F..%2Foutside".to_string()]
+        );
+
+        // run_protocol: whole-value `{{name}}` also gets path_safe.
+        let rp_whole: Step = serde_yaml::from_str(
+            r#"name: sub
+op: run_protocol@1
+with:
+  protocol: "{{name}}"
+"#,
+        )
+        .unwrap();
+        let filled_whole = fill(&rp_whole, &traversal).unwrap();
+        assert_eq!(
+            filled_whole.with.as_ref().unwrap()["protocol"].as_str(),
+            Some("%2E.%2F..%2Foutside")
+        );
+
+        // run_protocol: static `../child` (no placeholder) is preserved; registry ref is skipped.
+        let rp_static: Step = serde_yaml::from_str(
+            r#"name: sub
+op: run_protocol@1
+with:
+  protocol: "../child"
+"#,
+        )
+        .unwrap();
+        let filled_static = fill(&rp_static, &plain).unwrap();
+        assert!(filled_non_asset_local_paths(&rp_static, &filled_static).is_empty());
+
+        let rp_reg: Step = serde_yaml::from_str(
+            r#"name: sub
+op: run_protocol@1
+with:
+  protocol: "myorg/{{name}}@1.0.0"
+"#,
+        )
+        .unwrap();
+        let filled_reg = fill(&rp_reg, &plain).unwrap();
+        assert_eq!(
+            filled_reg.with.as_ref().unwrap()["protocol"].as_str(),
+            Some("myorg/child@1.0.0")
+        );
+        assert!(filled_non_asset_local_paths(&rp_reg, &filled_reg).is_empty());
+
+        let rp_escape: Step = serde_yaml::from_str(
+            r#"name: sub
+op: run_protocol@1
+with:
+  protocol: "../{{name}}"
+"#,
+        )
+        .unwrap();
+        let filled_escape = fill(&rp_escape, &plain).unwrap();
+        assert_eq!(
+            filled_non_asset_local_paths(&rp_escape, &filled_escape),
+            vec!["../child".to_string()]
+        );
+
+        // uv / bun / uvr: `script` gets path_safe and is reported by filled_non_asset_local_paths.
+        for op in ["uv@1", "bun@1", "uvr@1"] {
+            let step: Step = serde_yaml::from_str(&format!(
+                "name: run\nop: {op}\nwith:\n  script: \"scripts/{{{{name}}}}.py\"\n  sha256: \"{sha}\"\n"
+            ))
+            .unwrap();
+            let filled = fill(&step, &traversal).unwrap();
+            assert_eq!(
+                filled.with.as_ref().unwrap()["script"].as_str(),
+                Some("scripts/%2E.%2F..%2Foutside.py"),
+                "{op}"
+            );
+            assert_eq!(
+                filled_non_asset_local_paths(&step, &filled),
+                vec!["scripts/%2E.%2F..%2Foutside.py".to_string()],
+                "{op}"
+            );
+        }
+
+        // finetype_validate: `extension` gets path_safe and is reported.
+        let ft: Step = serde_yaml::from_str(
+            r#"name: gate
+op: finetype_validate@1
+with:
+  parquet: "build/{{name}}.parquet"
+  schema: "build/schema.json"
+  extension: "ext/{{name}}.duckdb_extension"
+"#,
+        )
+        .unwrap();
+        let filled_ft = fill(&ft, &traversal).unwrap();
+        assert_eq!(
+            filled_ft.with.as_ref().unwrap()["extension"].as_str(),
+            Some("ext/%2E.%2F..%2Foutside.duckdb_extension")
+        );
+        assert_eq!(
+            filled_non_asset_local_paths(&ft, &filled_ft),
+            vec!["ext/%2E.%2F..%2Foutside.duckdb_extension".to_string()]
+        );
+
+        // lake_descriptor: local catalog paths get path_safe; remote URLs stay unencoded and allowed.
+        let ld_local: Step = serde_yaml::from_str(
+            r#"name: desc
+op: lake_descriptor@1
+with:
+  catalog: "ducklake:lakes/{{name}}.ducklake"
+  all: "build/{{name}}.json"
+"#,
+        )
+        .unwrap();
+        let filled_ld_local = fill(&ld_local, &traversal).unwrap();
+        assert_eq!(
+            filled_ld_local.with.as_ref().unwrap()["catalog"].as_str(),
+            Some("ducklake:lakes/%2E.%2F..%2Foutside.ducklake")
+        );
+        assert_eq!(
+            filled_non_asset_local_paths(&ld_local, &filled_ld_local),
+            vec!["lakes/%2E.%2F..%2Foutside.ducklake".to_string()]
+        );
+
+        let ld_url: Step = serde_yaml::from_str(
+            r#"name: desc
+op: lake_descriptor@1
+with:
+  catalog: "ducklake:https://example.com/{{name}}/c.ducklake"
+  all: "build/{{name}}.json"
+"#,
+        )
+        .unwrap();
+        let slash_item = make_item("name", "a/b");
+        let filled_ld_url = fill(&ld_url, &slash_item).unwrap();
+        assert_eq!(
+            filled_ld_url.with.as_ref().unwrap()["catalog"].as_str(),
+            Some("ducklake:https://example.com/a/b/c.ducklake")
+        );
+        assert!(filled_non_asset_local_paths(&ld_url, &filled_ld_url).is_empty());
+
+        let ld_whole: Step = serde_yaml::from_str(
+            r#"name: desc
+op: lake_descriptor@1
+with:
+  catalog: "{{name}}"
+  all: "build/out.json"
+"#,
+        )
+        .unwrap();
+        let url_item = make_item("name", "https://example.com/c.ducklake");
+        let filled_ld_whole_url = fill(&ld_whole, &url_item).unwrap();
+        assert_eq!(
+            filled_ld_whole_url.with.as_ref().unwrap()["catalog"].as_str(),
+            Some("https://example.com/c.ducklake")
+        );
+        assert!(filled_non_asset_local_paths(&ld_whole, &filled_ld_whole_url).is_empty());
+
+        let filled_ld_whole_escape = fill(&ld_whole, &traversal).unwrap();
+        assert_eq!(
+            filled_non_asset_local_paths(&ld_whole, &filled_ld_whole_escape),
+            vec!["../../outside".to_string()]
+        );
     }
 }

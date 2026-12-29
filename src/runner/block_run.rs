@@ -1235,6 +1235,7 @@ fn run_list_block(
                     step_tables.push(path.clone());
                 }
             }
+            step_local_paths.extend(crate::block::filled_non_asset_local_paths(inner, &filled));
             // Defense-in-depth: refuse any filled local read or write path that escapes
             // the Protocol folder before item 1 starts.
             for path in &step_local_paths {

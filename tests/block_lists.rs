@@ -2489,3 +2489,164 @@ steps:
         "interrupted inner step must not write a Success summary state row"
     );
 }
+
+#[test]
+fn non_asset_local_path_settings_cannot_escape_protocol_folder() {
+    // Set up a workspace containing a parent Protocol and a sibling `outside` Protocol.
+    // A list item with `../../outside` in `run_protocol.protocol` must never escape to
+    // execute `outside`, while a static `protocol: ../sibling` without placeholders still works.
+    let root = tempfile::tempdir().unwrap();
+    let outside = root.path().join("outside");
+    let parent = root.path().join("parent");
+    let sibling = root.path().join("sibling");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::create_dir_all(parent.join("children")).unwrap();
+    std::fs::create_dir_all(&sibling).unwrap();
+
+    let sentinel = root.path().join("escaped.txt");
+    std::fs::write(
+        outside.join("arcform.yaml"),
+        format!(
+            r#"name: outside
+db: build/outside.duckdb
+steps:
+  - name: pwn
+    command: 'echo escaped > "{}"'
+    produces: ["build/done.txt"]
+"#,
+            sentinel.display()
+        ),
+    )
+    .unwrap();
+
+    std::fs::write(
+        sibling.join("arcform.yaml"),
+        r#"name: sibling
+db: build/sibling.duckdb
+params:
+  item_name:
+    type: text
+    required: true
+outputs:
+  - build/out.txt
+steps:
+  - name: make
+    command: 'echo "$ARC_PARAM_ITEM_NAME" > build/out.txt'
+    produces: ["build/out.txt"]
+"#,
+    )
+    .unwrap();
+
+    // 1. Traversal item in `./children/{{name}}` is path_safe-encoded and never executes `outside`.
+    std::fs::write(
+        parent.join("arcform.yaml"),
+        r#"name: parent
+db: build/parent.duckdb
+steps:
+  - name: run_children
+    for_each: { values: ["../../outside"], key: name }
+    steps:
+      - name: child
+        op: run_protocol@1
+        with:
+          protocol: "./children/{{name}}"
+"#,
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run(&parent);
+    assert_ne!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        !sentinel.exists(),
+        "list row must never escape ./children/ to execute ../outside"
+    );
+
+    // 2. Templated `../{{name}}` is refused before item 1 runs.
+    let parent2 = root.path().join("parent2");
+    std::fs::create_dir_all(&parent2).unwrap();
+    std::fs::write(
+        parent2.join("arcform.yaml"),
+        r#"name: parent2
+db: build/parent2.duckdb
+steps:
+  - name: run_children
+    for_each: { values: ["outside"], key: name }
+    steps:
+      - name: child
+        op: run_protocol@1
+        with:
+          protocol: "../{{name}}"
+"#,
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run(&parent2);
+    assert_ne!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let combined = format!("{stdout}\n{stderr}");
+    assert!(
+        combined.contains("leaves the Protocol's folder"),
+        "{combined}"
+    );
+    assert!(!sentinel.exists(), "must refuse before item 1 runs");
+
+    // 3. Templated `uv@1` `script: "../{{name}}.py"` is refused before item 1 runs.
+    let sha = "0".repeat(64);
+    let parent_uv = root.path().join("parent_uv");
+    std::fs::create_dir_all(&parent_uv).unwrap();
+    std::fs::write(
+        parent_uv.join("arcform.yaml"),
+        format!(
+            r#"name: parent_uv
+db: build/parent_uv.duckdb
+steps:
+  - name: run_scripts
+    for_each: {{ values: ["outside"], key: name }}
+    steps:
+      - name: run_script
+        op: uv@1
+        with:
+          script: "../{{{{name}}}}.py"
+          sha256: "{sha}"
+          reads: ["data/{{{{name}}}}.csv"]
+          produces: ["build/{{{{name}}}}.txt"]
+"#
+        ),
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run(&parent_uv);
+    assert_ne!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let combined = format!("{stdout}\n{stderr}");
+    assert!(
+        combined.contains("leaves the Protocol's folder"),
+        "{combined}"
+    );
+
+    // 4. Static `protocol: ../sibling` (no placeholders) continues to work.
+    let parent_static = root.path().join("parent_static");
+    std::fs::create_dir_all(&parent_static).unwrap();
+    std::fs::write(
+        parent_static.join("arcform.yaml"),
+        r#"name: parent_static
+db: build/parent_static.duckdb
+steps:
+  - name: run_sibling
+    for_each: { values: [ACME], key: name }
+    steps:
+      - name: child
+        op: run_protocol@1
+        with:
+          protocol: "../sibling"
+          params:
+            item_name: "{{name}}"
+          outputs:
+            build/out.txt: "build/{{name}}.txt"
+"#,
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run(&parent_static);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(
+        std::fs::read_to_string(parent_static.join("build/ACME.txt"))
+            .unwrap()
+            .trim(),
+        "ACME"
+    );
+}
