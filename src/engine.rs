@@ -1097,12 +1097,13 @@ impl SqlStderr {
 }
 
 /// How long a timed-out process has to stop after it is asked before it is killed.
+#[cfg(unix)]
 const STOP_GRACE: Duration = Duration::from_secs(2);
 
 /// Stop a timed-out `child` and every program it started, found with `ps`, returning once
 /// they have all exited. For a program such as uvr that starts the real work as a child of
 /// its own and, asked to stop, leaves it running. They are asked first (SIGTERM), and
-/// whatever has not exited after [`STOP_GRACE`] is killed. Where `ps` is missing only
+/// whatever has not exited after `STOP_GRACE` is killed. Where `ps` is missing only
 /// `child` is stopped.
 ///
 /// They stay in arc's own process group, so that Ctrl-C still reaches them.
