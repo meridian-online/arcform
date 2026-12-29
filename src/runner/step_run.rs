@@ -747,6 +747,7 @@ impl StepRun<'_> {
                                     made_now: std::sync::Mutex::new(None),
                                     env: self.session.lookup.clone(),
                                     scrub: attaches.scrub,
+                                    extensions: self.manifest.extensions.clone(),
                                 })
                             }
                             None => None,

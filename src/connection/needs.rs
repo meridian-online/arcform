@@ -468,6 +468,7 @@ pub(crate) fn step_needs(
             ),
             ConnectionType::Postgres
             | ConnectionType::Mysql
+            | ConnectionType::Mssql
             | ConnectionType::Bigquery
             | ConnectionType::Snowflake
             | ConnectionType::Athena
@@ -1144,12 +1145,14 @@ fn connection_arg_spec(name: &str) -> Option<(usize, &'static str)> {
     match name {
         "postgres_query"
         | "mysql_query"
+        | "mssql_scan"
         | "bigquery_query"
         | "redshift_query"
         | "athena_query"
         | "sqlite_query"
         | "postgres_execute"
         | "mysql_execute"
+        | "mssql_exec"
         | "bigquery_execute"
         | "redshift_execute"
         | "athena_execute"
@@ -2919,6 +2922,29 @@ mod tests {
         assert_eq!(
             step_needs(&manifest, step, sql, Some(&parsed), &names, &defs),
             Needs::Only(set(&["up"]))
+        );
+    }
+
+    #[test]
+    fn mssql_scan_in_view_and_scalar_mssql_exec_need_their_connection() {
+        let names = set(&["app_db", "other"]);
+        let mut defs = Definitions::default();
+        assert_eq!(
+            needed(
+                "SELECT mssql_exec('app_db', 'SELECT 1');",
+                None,
+                &names,
+                &defs
+            ),
+            Needs::Only(set(&["app_db"]))
+        );
+        defs.record_sql(
+            "CREATE VIEW remote_orders AS SELECT * FROM mssql_scan('app_db', 'SELECT 1');",
+            &names,
+        );
+        assert_eq!(
+            needed("SELECT * FROM remote_orders;", None, &names, &defs),
+            Needs::Only(set(&["app_db"]))
         );
     }
 }

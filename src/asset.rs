@@ -2530,6 +2530,95 @@ mod tests {
         assert!(p.contains("t") && p.contains("measures"), "{p:?}");
     }
 
+    // Inline queries (`only_if`, `wait`, `for_each`) separate arc's reserved check and
+    // measure tables from ordinary tables only when the Protocol declares a check or a
+    // measure: otherwise `measures` is an ordinary table of the Protocol's own.
+    #[test]
+    fn an_inline_querys_reads_separate_reserved_and_ordinary_tables_when_checks_exist() {
+        let build = |extra_step: &str, only_if: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            fs::create_dir_all(dir.path().join("models")).unwrap();
+            fs::write(
+                dir.path().join("models/inner.sql"),
+                "CREATE TABLE out_t AS SELECT 1 AS id;\n",
+            )
+            .unwrap();
+            fs::write(dir.path().join("models/extra.sql"), "SELECT 1 AS n;\n").unwrap();
+            let yaml = format!(
+                "name: inline_reserved\n\
+                 engine: duckdb\n\
+                 steps:\n\
+                 {extra_step}\
+                 {s2}- name: gate\n\
+                 {s4}only_if: \"{only_if}\"\n\
+                 {s4}steps:\n\
+                 {s6}- name: inner\n\
+                 {s8}sql: models/inner.sql\n",
+                s2 = "  ",
+                s4 = "    ",
+                s6 = "      ",
+                s8 = "        ",
+            );
+            let manifest = Manifest::from_yaml_str(&yaml).unwrap();
+            AssetGraph::build(&manifest, dir.path())
+        };
+
+        // Protocol with a check (and no measure): reserved `measures` is tracked via
+        // `reads_measures` and kept out of `reads`, while ordinary `orders` stays in `reads`.
+        let with_check = build(
+            "  - name: c\n    check: models/extra.sql\n    risk: check failed\n",
+            "SELECT count(*) > 0 FROM measures JOIN orders ON true",
+        );
+        let gate = &with_check.steps["gate"];
+        assert!(gate.reads_measures, "expected reads_measures with check");
+        assert!(
+            gate.reads.contains("orders") && !gate.reads.contains("measures"),
+            "{:?}",
+            gate.reads
+        );
+
+        // Protocol with a measure (and no check): `measure_history` is likewise kept apart
+        // from ordinary `orders`.
+        let with_measure = build(
+            "  - name: m\n    measure: models/extra.sql\n",
+            "SELECT count(*) > 0 FROM measure_history JOIN orders ON true",
+        );
+        let gate = &with_measure.steps["gate"];
+        assert!(gate.reads_measures, "expected reads_measures with measure");
+        assert!(
+            gate.reads.contains("orders") && !gate.reads.contains("measure_history"),
+            "{:?}",
+            gate.reads
+        );
+
+        // Protocol with a check whose inline query reads only an ordinary table:
+        // `reads_measures` stays false and the ordinary table is recorded in `reads`.
+        let check_ordinary_only = build(
+            "  - name: c\n    check: models/extra.sql\n    risk: check failed\n",
+            "SELECT count(*) > 0 FROM orders",
+        );
+        let gate = &check_ordinary_only.steps["gate"];
+        assert!(
+            !gate.reads_measures,
+            "ordinary table must not set reads_measures"
+        );
+        assert!(gate.reads.contains("orders"), "{:?}", gate.reads);
+
+        // Protocol with neither check nor measure: `measures` is an ordinary table, not
+        // treated as arc's reserved table.
+        let without_checks = build("", "SELECT count(*) > 0 FROM measures JOIN orders ON true");
+        let gate = &without_checks.steps["gate"];
+        assert!(
+            !gate.reads_measures,
+            "without checks or measures, `measures` must not set reads_measures"
+        );
+        assert!(
+            gate.reads.contains("orders") && gate.reads.contains("measures"),
+            "{:?}",
+            gate.reads
+        );
+    }
+
     // SQL steps auto-discover produced assets.
     #[test]
     fn test_sql_discovers_outputs() {
