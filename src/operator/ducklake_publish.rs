@@ -149,6 +149,35 @@ fn has_scheme(s: &str) -> bool {
         .is_some_and(|(scheme, _)| scheme.len() > 1 && is_identifier(scheme))
 }
 
+/// Split a `catalog:` value into its optional local backend prefix (`sqlite:` or `duckdb:`,
+/// normalised to lowercase) and the catalog location after stripping an optional
+/// case-insensitive `ducklake:` prefix.
+fn split_catalog(catalog: &str) -> (Option<&'static str>, &str) {
+    fn strip_ascii_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+        s.get(..prefix.len())
+            .filter(|head| head.eq_ignore_ascii_case(prefix))
+            .map(|_| &s[prefix.len()..])
+    }
+    let after_ducklake = strip_ascii_ci(catalog, "ducklake:").unwrap_or(catalog);
+    if let Some(rest) = strip_ascii_ci(after_ducklake, "sqlite:") {
+        (Some("sqlite:"), rest)
+    } else if let Some(rest) = strip_ascii_ci(after_ducklake, "duckdb:") {
+        (Some("duckdb:"), rest)
+    } else {
+        (None, after_ducklake)
+    }
+}
+
+/// The local filesystem path a `catalog:` names, or `None` for a remote connection
+/// string (`postgres:...`, `s3://...`) or an in-memory database (`:memory:`).
+fn local_catalog_path(catalog: &str) -> Option<&str> {
+    let (_, inner) = split_catalog(catalog);
+    if inner.eq_ignore_ascii_case(":memory:") || has_scheme(inner) {
+        return None;
+    }
+    Some(inner)
+}
+
 /// A variable's value from the process environment, where a blank or unset entry defers
 /// to the manifest's `dotenv:` files, matching [`crate::runner::resolve_env_value`].
 fn lookup_var(
@@ -192,10 +221,13 @@ impl DucklakePublishConfig {
     /// manifest directory here, because DuckDB would resolve them against whatever
     /// directory `arc` happened to be started from.
     fn attach_sql(&self, dir: &Path) -> String {
-        let catalog = self
-            .catalog
-            .strip_prefix("ducklake:")
-            .unwrap_or(&self.catalog);
+        let (backend, inner) = split_catalog(&self.catalog);
+        let location = if inner.eq_ignore_ascii_case(":memory:") {
+            inner.to_string()
+        } else {
+            resolve_location(dir, inner)
+        };
+        let catalog = format!("{}{location}", backend.unwrap_or(""));
         let options = self
             .data_path
             .as_deref()
@@ -208,7 +240,7 @@ impl DucklakePublishConfig {
             .unwrap_or_default();
         format!(
             "ATTACH {} AS {LAKE}{options};",
-            sql_string_literal(&format!("ducklake:{}", resolve_location(dir, catalog)))
+            sql_string_literal(&format!("ducklake:{catalog}"))
         )
     }
 }
@@ -602,6 +634,16 @@ impl Operator for DucklakePublish {
 
     fn run(&self, with: &Value, ctx: &OpContext) -> Result<StepOutput> {
         let cfg = DucklakePublishConfig::parse(with)?;
+        let mut writes = Vec::new();
+        if let Some(catalog) = local_catalog_path(&cfg.catalog) {
+            writes.push(("catalog", catalog));
+        }
+        if let Some(data_path) = cfg.data_path.as_deref()
+            && !has_scheme(data_path)
+        {
+            writes.push(("data_path", data_path));
+        }
+        super::packaged_script::refuse_protected_writes(NAME, &writes, ctx.dir)?;
         let (schema, table) = split_table(&cfg.table).expect("parse validated the table");
 
         // The credential is checked before anything is attached or written: a publish
@@ -1358,5 +1400,63 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(!err.contains("bad-var-value"), "{err}");
+    }
+
+    #[test]
+    fn attach_sql_resolves_relative_sqlite_duckdb_and_uppercase_ducklake_catalogs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let sqlite_joined = root.join("lake/open.sqlite").display().to_string();
+        let duckdb_joined = root.join("lake/open.duckdb").display().to_string();
+        let plain_joined = root.join("lake/open.ducklake").display().to_string();
+        let abs_sqlite = root.join("abs.sqlite").display().to_string();
+        for (catalog, expected) in [
+            (
+                "sqlite:lake/open.sqlite".to_string(),
+                format!("ducklake:sqlite:{sqlite_joined}"),
+            ),
+            (
+                "ducklake:sqlite:lake/open.sqlite".to_string(),
+                format!("ducklake:sqlite:{sqlite_joined}"),
+            ),
+            (
+                "DUCKLAKE:DUCKDB:lake/open.duckdb".to_string(),
+                format!("ducklake:duckdb:{duckdb_joined}"),
+            ),
+            (
+                "DUCKLAKE:lake/open.ducklake".to_string(),
+                format!("ducklake:{plain_joined}"),
+            ),
+            (
+                format!("sqlite:{abs_sqlite}"),
+                format!("ducklake:sqlite:{abs_sqlite}"),
+            ),
+            (
+                "sqlite::memory:".to_string(),
+                "ducklake:sqlite::memory:".to_string(),
+            ),
+            (
+                "postgres:dbname=lake".to_string(),
+                "ducklake:postgres:dbname=lake".to_string(),
+            ),
+        ] {
+            let yaml = format!("file: in.parquet\ncatalog: '{catalog}'\ntable: t\n");
+            let cfg = DucklakePublishConfig::parse(&with(&yaml)).unwrap();
+            assert_eq!(
+                cfg.attach_sql(root),
+                format!("ATTACH {} AS {LAKE};", sql_string_literal(&expected)),
+                "{catalog}"
+            );
+        }
+        assert_eq!(
+            local_catalog_path("sqlite:lake/open.sqlite"),
+            Some("lake/open.sqlite")
+        );
+        assert_eq!(
+            local_catalog_path("DUCKLAKE:DUCKDB:lake/open.duckdb"),
+            Some("lake/open.duckdb")
+        );
+        assert_eq!(local_catalog_path("sqlite::memory:"), None);
+        assert_eq!(local_catalog_path("postgres:dbname=lake"), None);
     }
 }

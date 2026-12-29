@@ -28,6 +28,7 @@ mod finetype_validate;
 mod packaged_scripts;
 mod parquet_export;
 mod processes;
+mod protected_writes;
 mod step_secrets;
 mod transport;
 mod umap_project;

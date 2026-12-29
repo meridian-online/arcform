@@ -207,6 +207,9 @@ impl Operator for ModelStore {
     fn run(&self, with: &Value, ctx: &OpContext) -> Result<StepOutput> {
         let cfg = ModelStoreConfig::parse(with)?;
         let work = cfg.work()?;
+        if let Some(save) = &work.save {
+            save.check_destination(ctx.dir)?;
+        }
         let conn = crate::scratch_duckdb::open(ctx.db_path)
             .map_err(|e| failed(format!("open db {}: {e}", ctx.db_path.display())))?;
         // The load first: it is the half that refuses, and it leaves nothing written.
@@ -263,7 +266,7 @@ fn trained_with(conn: &Connection, source: &str, called: &str) -> Result<Trained
 }
 
 impl Save<'_> {
-    fn run(&self, conn: &Connection, dir: &Path) -> Result<()> {
+    fn check_destination(&self, dir: &Path) -> Result<PathBuf> {
         let store = dir.join(normalize_declared_path(self.store));
         if !crate::protocol_files::resolves_inside(dir, &store)? {
             return Err(Error::ManifestValidation(format!(
@@ -272,6 +275,12 @@ impl Save<'_> {
                 self.store
             )));
         }
+        super::packaged_script::refuse_protected_dir(NAME, "store", self.store, dir)?;
+        Ok(store)
+    }
+
+    fn run(&self, conn: &Connection, dir: &Path) -> Result<()> {
+        let store = self.check_destination(dir)?;
         refuse_other_contents(&store, self.store)?;
         let table = quote_table_ref(self.table);
         let trained = trained_with(conn, &table, &format!("`table: {}`", self.table))?;

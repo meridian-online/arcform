@@ -229,6 +229,11 @@ impl Operator for HtmlLinkDiscover {
     fn run(&self, with: &Value, ctx: &OpContext) -> Result<StepOutput> {
         let cfg = HtmlLinkDiscoverConfig::parse(with)?;
         let pattern = cfg.compiled_pattern()?;
+        super::packaged_script::refuse_protected_writes(
+            "html_link_discover",
+            &[("out", &cfg.out)],
+            ctx.dir,
+        )?;
         let secret_headers = resolve_headers_env(&cfg.headers_env, ctx)?;
         let out = ctx.dir.join(&cfg.out);
         if let Some(parent) = out.parent() {

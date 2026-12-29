@@ -133,6 +133,7 @@ pub(crate) fn ready_source(
 /// written beside `dest` and renamed over it, so it has to be a name in a folder that is
 /// inside, not wherever that name points. `dest` has passed [`check_relative_path`].
 pub(crate) fn ready_dest(op: &str, field: &str, dir: &Path, dest: &str) -> Result<PathBuf> {
+    super::packaged_script::refuse_protected_writes(op, &[(field, dest)], dir)?;
     let (folder, name) = dest.rsplit_once('/').unwrap_or((".", dest));
     let folder = crate::subflow::canonicalize_inside(dir, &dir.join(folder))
         .map_err(|e| failed(op, format!("`{field}`: {e}")))?;

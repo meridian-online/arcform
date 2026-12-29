@@ -199,6 +199,14 @@ impl Operator for LakeDescriptor {
     #[cfg(feature = "http-fetch")]
     fn run(&self, with: &Value, ctx: &OpContext) -> Result<StepOutput> {
         let cfg = LakeDescriptorConfig::parse(with)?;
+        let mut writes = Vec::new();
+        if let Some(out) = &cfg.out {
+            writes.push(("out", out.as_str()));
+        }
+        if let Some(all) = &cfg.all {
+            writes.push(("all", all.as_str()));
+        }
+        super::packaged_script::refuse_protected_writes(NAME, &writes, ctx.dir)?;
         let catalog = resolve(&cfg.catalog, ctx.dir);
         let lake = descriptor::read_lake(&catalog).map_err(lake_failed)?;
         let stored = lake.stored();

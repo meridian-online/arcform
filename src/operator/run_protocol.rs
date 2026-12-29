@@ -241,6 +241,24 @@ impl Operator for RunProtocol {
             return test_run_hook::run(with, ctx);
         }
         let cfg = RunProtocolConfig::parse_and_validate(with)?;
+        let protected = crate::protocol_files::ProtectedTargets::scan(ctx.dir);
+        for parent_dest in cfg.outputs.values() {
+            let dst = ctx.dir.join(parent_dest.trim_end_matches('/'));
+            if let Some(own) = protected.check(&dst) {
+                return Err(Error::ManifestValidation(format!(
+                    "{NAME}: `outputs: {parent_dest}` is a Protocol's {own}, and the step does \
+                     not write over a spec or a version log"
+                )));
+            }
+            if std::fs::symlink_metadata(&dst).is_ok_and(|m| m.file_type().is_dir())
+                && let Some(own) = protected.check_dir(&dst)
+            {
+                return Err(Error::ManifestValidation(format!(
+                    "{NAME}: `outputs: {parent_dest}` holds a Protocol's {own}, and the step does \
+                     not write over a spec or a version log"
+                )));
+            }
+        }
         let proto_ref = parse_protocol_ref(&cfg.protocol)?;
         let resolved = resolve_protocol(&proto_ref, ctx.source_dir)?;
 
@@ -1416,6 +1434,7 @@ fn hand_back_requested_outputs(
         .map(|entry| (normalize_declared_path(&entry.path), entry))
         .collect();
 
+    let protected = crate::protocol_files::ProtectedTargets::scan(ctx.dir);
     let mut planned = Vec::with_capacity(cfg.outputs.len());
     for (child_out, parent_dest) in &cfg.outputs {
         let norm = normalize_declared_path(child_out);
@@ -1468,6 +1487,40 @@ fn hand_back_requested_outputs(
         let dst = ctx.dir.join(parent_dest.trim_end_matches('/'));
         canonicalize_inside(canon_work_dir, &src)?;
         canonicalize_inside(ctx.dir, &dst)?;
+        if let Some(own) = protected.check(&dst) {
+            return Err(Error::ManifestValidation(format!(
+                "{NAME}: `outputs: {parent_dest}` is a Protocol's {own}, and the step does not \
+                 write over a spec or a version log"
+            )));
+        }
+        if std::fs::symlink_metadata(&dst).is_ok_and(|m| m.file_type().is_dir())
+            && let Some(own) = protected.check_dir(&dst)
+        {
+            return Err(Error::ManifestValidation(format!(
+                "{NAME}: `outputs: {parent_dest}` holds a Protocol's {own}, and the step does not \
+                 write over a spec or a version log"
+            )));
+        }
+        if is_dir {
+            if let Some(own) = crate::protocol_files::dir_holds_protected(&src) {
+                return Err(Error::ManifestValidation(format!(
+                    "{NAME}: `outputs: {parent_dest}` holds a Protocol's {own}, and the step does \
+                     not write over a spec or a version log"
+                )));
+            }
+            let prefix = format!("{}/", normalize_declared_path(&entry.path));
+            for file in &entry.files {
+                let norm_file = normalize_declared_path(&file.path);
+                if let Some(sub_rel) = norm_file.strip_prefix(&prefix)
+                    && let Some(own) = protected.check(&dst.join(sub_rel))
+                {
+                    return Err(Error::ManifestValidation(format!(
+                        "{NAME}: `outputs: {parent_dest}` would write `{sub_rel}` over a \
+                         Protocol's {own}, and the step does not write over a spec or a version log"
+                    )));
+                }
+            }
+        }
         planned.push((src, dst, is_dir, entry.path.clone(), entry.files.clone()));
     }
 
