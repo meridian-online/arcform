@@ -365,6 +365,7 @@ pub(super) fn skip_leaf(
             packs: Vec::new(),
             child_run: None,
             block_info: None,
+            notes: Vec::new(),
         },
     );
 }
@@ -436,6 +437,7 @@ pub(super) fn run_block(
                     packs: Vec::new(),
                     child_run: None,
                     block_info: condition_block_info(sql_text, None),
+                    notes: Vec::new(),
                 },
             );
             return Err(err);
@@ -470,6 +472,7 @@ pub(super) fn run_block(
                 packs: Vec::new(),
                 child_run: None,
                 block_info: condition_block_info(sql_text, None),
+                notes: Vec::new(),
             },
         );
         for inner in block.steps.as_deref().unwrap_or_default() {
@@ -513,6 +516,7 @@ pub(super) fn run_block(
                     packs: Vec::new(),
                     child_run: None,
                     block_info: condition_block_info(sql_text, None),
+                    notes: Vec::new(),
                 },
             );
             return Err(err);
@@ -602,6 +606,7 @@ pub(super) fn run_block(
                     packs: Vec::new(),
                     child_run: None,
                     block_info: condition_block_info(sql_text, None),
+                    notes: Vec::new(),
                 },
             );
             return Err(err);
@@ -646,6 +651,7 @@ pub(super) fn run_block(
                     packs: Vec::new(),
                     child_run: None,
                     block_info: condition_block_info(sql_text, Some(false)),
+                    notes: Vec::new(),
                 },
             );
             return Err(err);
@@ -681,6 +687,7 @@ pub(super) fn run_block(
                 packs: Vec::new(),
                 child_run: None,
                 block_info: condition_block_info(sql_text, Some(false)),
+                notes: Vec::new(),
             },
         );
         for inner in block.steps.as_deref().unwrap_or_default() {
@@ -777,6 +784,7 @@ pub(super) fn run_block(
                     packs: Vec::new(),
                     child_run: None,
                     block_info: condition_block_info(sql_text, Some(true)),
+                    notes: Vec::new(),
                 },
             );
             return Err(err);
@@ -811,6 +819,7 @@ pub(super) fn run_block(
                     packs: Vec::new(),
                     child_run: None,
                     block_info: condition_block_info(sql_text, Some(true)),
+                    notes: Vec::new(),
                 },
             );
             return Err(err);
@@ -843,6 +852,7 @@ pub(super) fn run_block(
                 packs: Vec::new(),
                 child_run: None,
                 block_info: condition_block_info(sql_text, Some(true)),
+                notes: Vec::new(),
             },
         );
         return Err(err);
@@ -865,6 +875,7 @@ pub(super) fn run_block(
             packs: Vec::new(),
             child_run: None,
             block_info: condition_block_info(sql_text, Some(true)),
+            notes: Vec::new(),
         },
     );
     Ok(())
@@ -888,6 +899,7 @@ mod tests {
             packs: Vec::new(),
             child_run: None,
             block_info: None,
+            notes: Vec::new(),
         }
     }
 

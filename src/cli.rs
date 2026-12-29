@@ -486,9 +486,9 @@ pub enum Commands {
     /// Look inside a database other than the protocol's own, read-only: list its
     /// tables, describe one, and write a sample of one to Parquet.
     ///
-    /// Reaches PostgreSQL, MySQL, SQL Server, SQLite, DuckDB files and MongoDB. The
-    /// database is named either by a connection the protocol declares (`--connection`) or
-    /// by one handed over as JSON (`--connection-json`). It is always read-only, whatever
+    /// Reaches PostgreSQL, MySQL, SQL Server, BigQuery, SQLite, DuckDB files and MongoDB.
+    /// The database is named either by a connection the protocol declares (`--connection`)
+    /// or by one handed over as JSON (`--connection-json`). It is always read-only, whatever
     /// the connection's `read_only:` says. Each request stops after ten seconds unless
     /// `sample` or `query` is given another limit.
     Database {

@@ -84,6 +84,12 @@ name = "live_services"
 path = "tests/live_services.rs"
 required-features = ["cli"]
 
+# Against real cloud databases (BigQuery, Snowflake, Databricks); run by hand.
+[[test]]
+name = "cloud_databases"
+path = "tests/cloud_databases.rs"
+required-features = ["cli"]
+
 # These two set an environment variable for the whole process, so each has its own.
 [[test]]
 name = "history_author"

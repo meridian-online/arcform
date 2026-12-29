@@ -93,11 +93,9 @@ pub struct ConnectionDescriptor {
 /// Its `Debug` output names the variable and never shows the contents.
 #[derive(Clone, PartialEq, Eq)]
 pub struct PreludeTempFile {
-    /// Env var to bind to the written temp file path (for example
-    /// `GOOGLE_APPLICATION_CREDENTIALS`).
+    /// Env var to bind to the written temp file path.
     pub env_var: String,
-    /// File contents (for example raw BigQuery service-account JSON); callers write with
-    /// mode 0600 inside their temp dir.
+    /// File contents; callers write with mode 0600 inside their temp dir.
     pub contents: String,
 }
 
@@ -121,10 +119,9 @@ pub struct ConnectionPrelude {
     /// `LOAD`, `CREATE TEMP SECRET`, and `ATTACH` statements, in manifest connection order.
     pub attach_statements: Vec<String>,
     /// Environment variables callers must inject into the DuckDB process (for example
-    /// `MOTHERDUCK_TOKEN`, `GOOGLE_APPLICATION_CREDENTIALS`).
+    /// `MOTHERDUCK_TOKEN`).
     pub env_vars: BTreeMap<String, String>,
-    /// Temp files callers must materialise at mode 0600 before running the prelude (for
-    /// example raw BigQuery `service_account_json`).
+    /// Temp files callers must materialise at mode 0600 before running the prelude.
     pub temp_files: Vec<PreludeTempFile>,
     /// Extensions required by attached connections, for extension-guard vetting and pin
     /// checks.
@@ -299,7 +296,7 @@ fn ambient_setting_env_vars(conn_type: ConnectionType) -> &'static [&'static str
             "MYSQL_DATABASE",
             "MYSQL_USER",
         ],
-        ConnectionType::Bigquery => &["GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_CLOUD_PROJECT"],
+        ConnectionType::Bigquery => &["GOOGLE_CLOUD_PROJECT"],
         ConnectionType::Athena | ConnectionType::Redshift => &[
             "AWS_PROFILE",
             "AWS_REGION",
@@ -527,6 +524,12 @@ fn implicit_engine_connection(
         }
         ConnectionType::Bigquery => {
             conn.database = var("GOOGLE_CLOUD_PROJECT");
+            if env.contains_key("GOOGLE_APPLICATION_CREDENTIALS") {
+                conn.credentials.insert(
+                    "service_account_path".into(),
+                    "GOOGLE_APPLICATION_CREDENTIALS".into(),
+                );
+            }
             conn.database
                 .is_none()
                 .then(|| unset("the Google Cloud project", "GOOGLE_CLOUD_PROJECT"))
@@ -670,7 +673,7 @@ fn attach(
     let mut attach_target = String::new();
     let mut attach_options: Vec<String> = Vec::new();
     let mut env_vars: Vec<(String, String)> = Vec::new();
-    let mut temp_files: Vec<PreludeTempFile> = Vec::new();
+    let temp_files: Vec<PreludeTempFile> = Vec::new();
     let mut secrets: Vec<String> = Vec::new();
 
     // Validation refuses this; a hand-built connection must not slip past the token
@@ -940,18 +943,26 @@ fn attach(
             attach_target = conninfo(&pairs);
             attach_options.push("TYPE bigquery".into());
             one_of(&["service_account_path", "service_account_json"])?;
-            let key = "GOOGLE_APPLICATION_CREDENTIALS";
+            let scope = format!("bq://{project}");
             if let Some(path) = creds.get("service_account_path") {
-                env_vars.push((key.into(), path.clone()));
+                secret.push("TYPE bigquery".into());
+                push_param(&mut secret, "SCOPE", Some(&scope));
+                push_param(&mut secret, "SERVICE_ACCOUNT_PATH", Some(path));
             } else if let Some(json) = creds.get("service_account_json") {
+                secret.push("TYPE bigquery".into());
+                push_param(&mut secret, "SCOPE", Some(&scope));
                 if json.trim_start().starts_with('{') {
-                    temp_files.push(PreludeTempFile {
-                        env_var: key.into(),
-                        contents: json.clone(),
-                    });
+                    push_param(&mut secret, "SERVICE_ACCOUNT_JSON", Some(json));
                     secrets.push(json.clone());
+                    if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(json)
+                        && let Some(private_key) =
+                            parsed.get("private_key").and_then(|v| v.as_str())
+                        && !private_key.is_empty()
+                    {
+                        secrets.push(private_key.to_string());
+                    }
                 } else {
-                    env_vars.push((key.into(), json.clone()));
+                    push_param(&mut secret, "SERVICE_ACCOUNT_PATH", Some(json));
                 }
             }
         }
@@ -1137,8 +1148,14 @@ fn attach(
     ));
     // Drop the temporary secret as soon as the database is attached so step SQL cannot
     // reuse it to attach another host, keeping it only where the extension still looks it
-    // up after ATTACH (Snowflake's `snowflake_query` and DuckLake's scoped S3 reads).
-    if !secret.is_empty() && !matches!(kind, ConnectionType::Snowflake | ConnectionType::Ducklake) {
+    // up after ATTACH (Snowflake's `snowflake_query`, DuckLake's scoped S3 reads, and
+    // BigQuery's scoped storage/query calls).
+    if !secret.is_empty()
+        && !matches!(
+            kind,
+            ConnectionType::Snowflake | ConnectionType::Ducklake | ConnectionType::Bigquery
+        )
+    {
         statements.push(format!("DROP TEMP SECRET {secret_name};"));
     }
 
@@ -1459,7 +1476,7 @@ steps:
     }
 
     #[test]
-    fn bigquery_path_vs_raw_json_credential() {
+    fn a_bigquery_key_goes_into_a_scoped_secret() {
         let yaml = |slot: &str| {
             format!(
                 "name: shop
@@ -1486,17 +1503,13 @@ steps:
             p.attach_statements,
             [
                 "LOAD bigquery;",
+                "CREATE TEMP SECRET __arc_conn_bq (TYPE bigquery, SCOPE 'bq://my-proj', \
+                 SERVICE_ACCOUNT_PATH '/keys/sa.json');",
                 "ATTACH 'project=my-proj' AS \"bq\" (TYPE bigquery, READ_ONLY);",
             ]
         );
-        assert_eq!(
-            p.env_vars,
-            BTreeMap::from([(
-                "GOOGLE_APPLICATION_CREDENTIALS".to_string(),
-                "/keys/sa.json".to_string()
-            )])
-        );
-        assert!(p.temp_files.is_empty());
+        assert!(p.env_vars.is_empty(), "{:?}", p.env_vars);
+        assert!(p.temp_files.is_empty(), "{:?}", p.temp_files);
         assert_eq!(p.required_extensions[0].repository, "community");
 
         let json = r#"{"type":"service_account","private_key":"-----BEGIN KEY-----"}"#;
@@ -1507,15 +1520,56 @@ steps:
         )
         .expect("builds");
         assert_eq!(
-            p.temp_files,
-            [PreludeTempFile {
-                env_var: "GOOGLE_APPLICATION_CREDENTIALS".into(),
-                contents: json.into(),
-            }]
+            p.attach_statements,
+            [
+                "LOAD bigquery;",
+                &format!(
+                    "CREATE TEMP SECRET __arc_conn_bq (TYPE bigquery, SCOPE 'bq://my-proj', \
+                     SERVICE_ACCOUNT_JSON '{json}');"
+                ),
+                "ATTACH 'project=my-proj' AS \"bq\" (TYPE bigquery, READ_ONLY);",
+            ]
         );
         assert!(p.env_vars.is_empty(), "{:?}", p.env_vars);
-        assert_eq!(p.secret_values, [json]);
-        assert!(p.attach_statements.iter().all(|s| !s.contains("BEGIN KEY")));
+        assert!(p.temp_files.is_empty(), "{:?}", p.temp_files);
+        assert!(p.secret_values.contains(&json.to_string()));
+        assert!(p.secret_values.contains(&"-----BEGIN KEY-----".to_string()));
+        assert!(attaches(&p).iter().all(|s| !s.contains("BEGIN KEY")));
+
+        // Two BigQuery projects with different keys attach together in one process.
+        let two = "name: shop
+connections:
+  proj_a:
+    type: bigquery
+    database: alpha-proj
+    credentials:
+      service_account_path: KEY_A
+  proj_b:
+    type: bigquery
+    database: beta-proj
+    credentials:
+      service_account_json: KEY_B
+steps:
+  - name: a
+    sql: a.sql
+";
+        let p = prelude(
+            two,
+            &[("KEY_A", "/keys/a.json"), ("KEY_B", json)],
+            &strict(),
+        )
+        .expect("two bigquery projects attach together");
+        assert!(
+            p.attach_statements.iter().any(
+                |s| s.contains("SCOPE 'bq://alpha-proj'") && s.contains("SERVICE_ACCOUNT_PATH")
+            )
+        );
+        assert!(
+            p.attach_statements
+                .iter()
+                .any(|s| s.contains("SCOPE 'bq://beta-proj'") && s.contains("SERVICE_ACCOUNT_JSON"))
+        );
+        assert!(p.env_vars.is_empty() && p.temp_files.is_empty());
     }
 
     #[test]
@@ -1927,11 +1981,18 @@ steps:
             &strict(),
         )
         .expect("builds");
-        assert!(!p.temp_files.is_empty() && !p.secret_values.is_empty());
+        assert!(!p.secret_values.is_empty());
         let shown = format!("{p:?}");
         assert!(!shown.contains("s3cr3t"), "{shown}");
         assert!(shown.contains("MOTHERDUCK_TOKEN"), "keeps names: {shown}");
-        assert!(shown.contains("GOOGLE_APPLICATION_CREDENTIALS"), "{shown}");
+
+        let temp = PreludeTempFile {
+            env_var: "SECRET_FILE".into(),
+            contents: "top-s3cr3t".into(),
+        };
+        let shown_temp = format!("{temp:?}");
+        assert!(!shown_temp.contains("s3cr3t"), "{shown_temp}");
+        assert!(shown_temp.contains("SECRET_FILE"), "{shown_temp}");
     }
 
     #[test]

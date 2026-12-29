@@ -99,6 +99,7 @@ pub(crate) fn resolved_name(
         ConnectionType::Mssql => Kind::Mssql,
         ConnectionType::Sqlite => Kind::Sqlite,
         ConnectionType::Duckdb => Kind::Duckdb,
+        ConnectionType::Bigquery => Kind::Bigquery,
         _ => return None,
     };
     Some(resolve(kind, connection, table).map(|(schema, name)| TableRef::new(Some(&schema), &name)))
@@ -183,6 +184,15 @@ fn resolve(
                 ),
             )
         })?,
+        (None, Kind::Bigquery) => connection.schema.clone().ok_or_else(|| {
+            DatabaseError::new(
+                DatabaseErrorCode::Refused,
+                format!(
+                    "this connection sets no dataset (schema:), so name the table with its \
+                     dataset: dataset.{table}"
+                ),
+            )
+        })?,
     };
     if let Some(only) = only_schema(kind, connection.schema.as_deref(), &schema) {
         return Err(DatabaseError::new(
@@ -196,11 +206,13 @@ fn resolve(
     Ok((schema, table.name.clone()))
 }
 
-/// The one schema a connection can see, when `asked` is another: a PostgreSQL or SQL
-/// Server connection that sets `schema:` is attached to that schema alone. `None` when
-/// `asked` can be seen.
+/// The one schema a connection can see, when `asked` is another: a PostgreSQL, SQL
+/// Server or BigQuery connection that sets `schema:` is attached to that schema or
+/// dataset alone. `None` when `asked` can be seen.
 pub(super) fn only_schema<'a>(kind: Kind, set: Option<&'a str>, asked: &str) -> Option<&'a str> {
-    set.filter(|only| matches!(kind, Kind::Postgres | Kind::Mssql) && *only != asked)
+    set.filter(|only| {
+        matches!(kind, Kind::Postgres | Kind::Mssql | Kind::Bigquery) && *only != asked
+    })
 }
 
 /// The PostgreSQL schemas arc does not list: the server's own.
@@ -236,6 +248,7 @@ impl Attached {
             Kind::Mssql => self.mssql_list(clock)?,
             Kind::Sqlite => self.sqlite_list(clock)?,
             Kind::Duckdb => self.duckdb_list(clock)?,
+            Kind::Bigquery => self.bq_list(clock)?,
         };
         let mut by_table: BTreeMap<(String, String), Vec<(u64, String)>> = BTreeMap::new();
         for row in &columns {
@@ -313,8 +326,9 @@ impl Attached {
             Kind::Mssql => self.mssql_facts(clock, &schema, &name)?,
             Kind::Sqlite => self.sqlite_facts(clock, &schema, &name)?,
             Kind::Duckdb => self.duckdb_facts(clock, &schema, &name)?,
+            Kind::Bigquery => self.bq_facts(clock, &schema, &name)?,
         };
-        if self.kind != Kind::Duckdb {
+        if self.kind != Kind::Duckdb && (self.kind != Kind::Bigquery || facts.block_sample) {
             self.mark_as_text(clock, &mut facts)?;
         }
         Ok(facts)
@@ -457,6 +471,7 @@ impl Attached {
                     literal(&name)
                 ),
             )?),
+            Kind::Bigquery => self.bq_fills_itself(&clock, &schema, &name)?,
         };
         let unverified_references =
             self.kind == Kind::Mssql && !self.mssql_can_see_all_references(&clock)?;
@@ -551,6 +566,7 @@ impl Attached {
             Kind::Sqlite => ["char", "clob", "text"]
                 .iter()
                 .any(|word| ty.contains(word)),
+            Kind::Bigquery => ty == "string" || ty.starts_with("string("),
             Kind::Duckdb => true,
         }
     }

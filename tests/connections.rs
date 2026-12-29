@@ -681,13 +681,6 @@ fn refused_before_step_1(ty: &str, settings: &str, claims_2_0_0: bool, cause: &s
 #[test]
 fn a_community_extension_connection_is_refused_until_vetted() {
     refused_before_step_1(
-        "bigquery",
-        "    database: project\n",
-        false,
-        "connection 'wh' needs the bigquery extension from community, and bigquery is not on \
-         the vetted list as a community extension",
-    );
-    refused_before_step_1(
         "snowflake",
         "    host: account\n",
         false,
