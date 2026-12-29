@@ -378,7 +378,7 @@ fn newer_change_in(
 }
 
 /// The files under `extra.from` and the keys they go to.
-fn expand(extra: &ExtraFile) -> Result<Vec<(PathBuf, String)>> {
+pub(crate) fn expand(extra: &ExtraFile) -> Result<Vec<(PathBuf, String)>> {
     if !extra.from.is_dir() {
         let key = if extra.to.ends_with('/') {
             let name = extra

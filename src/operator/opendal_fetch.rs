@@ -146,6 +146,12 @@ impl Operator for OpendalFetch {
     #[cfg(feature = "opendal")]
     fn run(&self, with: &Value, ctx: &OpContext) -> Result<StepOutput> {
         let cfg = OpendalFetchConfig::parse(with)?;
+        let sidecar = format!("{}.arcmeta", cfg.to);
+        super::packaged_script::refuse_protected_writes(
+            "opendal_fetch",
+            &[("to", &cfg.to), ("to", &sidecar)],
+            ctx.dir,
+        )?;
         let out = ctx.dir.join(&cfg.to);
         if let Some(parent) = out.parent() {
             let _ = std::fs::create_dir_all(parent);

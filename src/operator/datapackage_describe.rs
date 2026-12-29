@@ -791,6 +791,11 @@ impl Operator for DatapackageDescribe {
 
     fn run(&self, with: &Value, ctx: &OpContext) -> Result<StepOutput> {
         let cfg = DatapackageDescribeConfig::parse(with)?;
+        super::packaged_script::refuse_protected_writes(
+            "datapackage_describe",
+            &[("out", &cfg.out)],
+            ctx.dir,
+        )?;
         let parquet = ctx.dir.join(&cfg.parquet);
         let overrides_path = ctx.dir.join(&cfg.overrides);
         let out = ctx.dir.join(&cfg.out);

@@ -17,7 +17,7 @@ use crate::engine::StepOutput;
 use crate::error::{Error, Result};
 
 use super::packaged_script::{
-    materialize_frozen_script_as, refuse_file_writes_outside, refuse_protected_writes,
+    materialize_frozen_script_as, refuse_file_writes_outside, refuse_protected_dir,
     refuse_unsafe_writes, uv_run_args, write_resolves_outside,
 };
 use super::process::{OutputMode, run_process};
@@ -191,7 +191,7 @@ pub(super) fn ydf_refuse_writes_outside(cfg: &YdfConfig, dir: &Path) -> Result<(
         if !crate::protocol_files::resolves_inside(dir, &at)? {
             return Err(write_resolves_outside("ydf", "model", model));
         }
-        refuse_protected_writes("ydf", &[("model", model)], dir)?;
+        refuse_protected_dir("ydf", "model", model, dir)?;
     }
     Ok(())
 }

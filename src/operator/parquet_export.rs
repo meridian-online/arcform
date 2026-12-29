@@ -429,6 +429,11 @@ impl Operator for ParquetExport {
 
     fn run(&self, with: &Value, ctx: &OpContext) -> Result<StepOutput> {
         let cfg = ParquetExportConfig::parse(with)?;
+        let mut writes = vec![("dest", cfg.dest.as_str())];
+        if let Some(out) = &cfg.descriptor_out {
+            writes.push(("descriptor_out", out.as_str()));
+        }
+        super::packaged_script::refuse_protected_writes("parquet_export", &writes, ctx.dir)?;
         let dest = ctx.dir.join(&cfg.dest);
         if let Some(parent) = dest.parent() {
             let _ = std::fs::create_dir_all(parent);

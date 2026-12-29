@@ -391,6 +391,7 @@ impl Operator for ArchiveCreate {
 
     fn run(&self, with: &Value, ctx: &OpContext) -> Result<StepOutput> {
         let cfg = ArchiveCreateConfig::parse(with)?;
+        super::packaged_script::refuse_protected_writes(NAME, &[("dest", &cfg.dest)], ctx.dir)?;
         let members = cfg.members(ctx.dir, ctx.parent_inputs)?;
         let format = cfg.format().expect("parse checked the ending");
         let dest = ready_dest(NAME, "dest", ctx.dir, &cfg.dest)?;
