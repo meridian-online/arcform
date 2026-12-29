@@ -4,12 +4,14 @@
 package.
 
 1. An #[ignore]d test runs only where a workflow asks for it with
-   `--include-ignored` (or `--ignored`). A new ignored test, a renamed module or
-   a moved file can leave a test that no job ever executes, and `cargo test`
-   reports it as `ignored`, which reads like a decision. This reads each Rust
-   file under src/ and tests/, finds every #[test] carrying #[ignore], works
-   out the name libtest gives it, and requires some `cargo test` command in
-   .github/workflows/ that runs ignored tests to select it: the right target
+   `cargo test ... -- --include-ignored` (or `--ignored`) or
+   `cargo nextest run ... --run-ignored all` (or `only`). A new ignored test,
+   a renamed module or a moved file can leave a test that no job ever executes,
+   and `cargo test` reports it as `ignored`, which reads like a decision. This
+   reads each Rust file under src/ and tests/, finds every #[test] carrying
+   #[ignore], works out the name libtest gives it, and requires some `cargo test`
+   or `cargo nextest run` command in .github/workflows/ that runs ignored tests
+   to select it: the right target
    (`--lib` for src/, `--test <name>` for the test target that compiles a file
    under tests/), a filter that matches, and the Cargo features its `#[cfg(...)]` gates need: those on the
    test, on its enclosing modules, on the file (`#![cfg(...)]`) and on the
@@ -499,6 +501,18 @@ CARGO_VALUE_FLAGS = {
     "--manifest-path", "--target-dir", "--target", "-j", "--jobs", "--profile",
     "--exclude", "--message-format", "--color", "--config", "-Z",
 }
+NEXTEST_VALUE_FLAGS = {
+    "--partition", "--no-tests", "--test-threads",
+    "--retries", "--flaky-result", "--max-fail", "--failure-output",
+    "--success-output", "--status-level", "--final-status-level",
+    "--show-progress", "--max-progress-running", "--message-format-version",
+    "--config-file", "--user-config-file", "--tool-config-file", "-P",
+    "--cargo-profile", "--build-jobs", "--cargo-message-format",
+    "--archive-file", "--archive-format", "--extract-to", "--cargo-metadata",
+    "--workspace-remap", "--binaries-metadata", "--target-dir-remap",
+    "--build-dir-remap", "--stress-count", "--stress-duration", "--debugger",
+    "--tracer", "-R", "--rerun",
+}
 HARNESS_VALUE_FLAGS = {"--skip", "--test-threads", "--format", "--color", "--logfile", "-Z", "--shuffle-seed"}
 
 
@@ -537,19 +551,23 @@ BEFORE_COMMAND = re.compile(r"[A-Za-z_]\w*=.*|!|if|then|else|do|time|exec|env|co
 
 
 def cargo_test_commands(text):
-    """The arguments of every `cargo test` the `run:` scripts of a workflow run,
-    each command of a line apart and its redirects left out. One that only builds or
-    lists tests runs none. A script that runs one is a Fault when a line of it leaves a
-    quote open or it holds a `<<`: telling quoted text over several lines, or a
-    heredoc's, from commands takes a shell, and passed over it would go unchecked."""
+    """The (runner, args) of every `cargo test` or `cargo nextest run` the `run:`
+    scripts of a workflow run, each command of a line apart and its redirects left
+    out. One that only builds or lists tests runs none. A script that runs one is a
+    Fault when a line of it leaves a quote open or it holds a `<<`: telling quoted
+    text over several lines, or a heredoc's, from commands takes a shell, and passed
+    over it would go unchecked."""
     cmds = []
     for script in run_scripts(text):
-        if not re.search(r"\bcargo\s+test\b", script):
+        if not re.search(r"\bcargo\s+(?:test|nextest\s+run)\b", script):
             continue
         if "<<" in script:
-            raise Fault("cannot read a `run:` that has both `cargo test` and `<<`: "
+            raise Fault("cannot read a `run:` that has both a cargo test/nextest command and `<<`: "
                         "give each a step of its own")
         for line in re.sub(r"\\\n\s*", " ", script).splitlines():
+            # GitHub Actions `${{ expr }}` substitutes before the shell runs and
+            # often contains spaces inside the braces; collapse it to one token.
+            line = re.sub(r"\$\{\{[^}]*\}\}", "__gha_expr__", line)
             lexer = shlex.shlex(line, posix=True, punctuation_chars=True)
             lexer.whitespace_split = True
             try:
@@ -572,7 +590,9 @@ def cargo_test_commands(text):
                 while words and BEFORE_COMMAND.fullmatch(words[0]):
                     words = words[1:]
                 if words[:2] == ["cargo", "test"] and not {"--list", "--no-run"} & set(words):
-                    cmds.append(words[2:])
+                    cmds.append(("cargo test", words[2:]))
+                elif words[:3] == ["cargo", "nextest", "run"] and not {"--list", "--no-run"} & set(words):
+                    cmds.append(("cargo nextest run", words[3:]))
     return cmds
 
 
@@ -610,10 +630,10 @@ def enabled_features(cmd, table):
     return on
 
 
-def parse_cargo_test(args):
-    """What one `cargo test` runs: targets (None for cargo's default set),
-    whether ignored tests run, the name filters, --exact, the --skip list and
-    the features it asks for."""
+def parse_cargo_test(args, is_nextest=False):
+    """What one `cargo test` or `cargo nextest run` runs: targets (None for
+    cargo's default set), whether ignored tests run, the name filters, --exact,
+    the --skip list and the features it asks for."""
     targets, filters, skips, features = set(), [], [], []
     explicit = False
     ignored = only_ignored = exact = all_features = False
@@ -623,6 +643,7 @@ def parse_cargo_test(args):
     except ValueError:
         split = len(args)
     pre, post = args[:split], args[split + 1:]
+    value_flags = CARGO_VALUE_FLAGS | NEXTEST_VALUE_FLAGS if is_nextest else CARGO_VALUE_FLAGS
     i = 0
     while i < len(pre):
         a = pre[i]
@@ -646,6 +667,18 @@ def parse_cargo_test(args):
             features += feature_names(a.split("=", 1)[1])
         elif a.startswith("-F") and not a.startswith("--"):
             features += feature_names(a[2:])
+        elif is_nextest and (a in ("-E", "--filterset") or a.startswith(("--filterset=", "-E"))):
+            raise Fault(
+                f"cannot read nextest filterset `{a}` in `cargo nextest run {' '.join(args)}`: "
+                "use plain name filters after `--` so wiring can verify every test"
+            )
+        elif is_nextest and (a == "--run-ignored" or a.startswith("--run-ignored=")):
+            val = pre[i + 1] if a == "--run-ignored" and i + 1 < len(pre) else a.split("=", 1)[-1]
+            if a == "--run-ignored":
+                i += 1
+            if val in ("all", "only"):
+                ignored = True
+                only_ignored = only_ignored or val == "only"
         elif a in ("--doc", "--examples", "--benches") or a.startswith(("--example=", "--bench=")):
             explicit = True  # none of the targets this check reads
         elif a in ("--example", "--bench"):
@@ -654,7 +687,7 @@ def parse_cargo_test(args):
             all_features = True
         elif a == "--no-default-features":
             default_features = False
-        elif a in CARGO_VALUE_FLAGS:
+        elif a in value_flags:
             i += 1
         elif a.startswith("-"):
             pass
@@ -823,10 +856,10 @@ def main():
         for wf in workflows:
             text = wf.read_text(encoding="utf-8")
             broken_runs += [f"{wf.relative_to(root).as_posix()}:{n}" for n in broken_run_lines(text)]
-            for args in cargo_test_commands(text):
-                cmd = parse_cargo_test(args)
+            for runner, args in cargo_test_commands(text):
+                cmd = parse_cargo_test(args, is_nextest=(runner == "cargo nextest run"))
                 cmd["on"] = enabled_features(cmd, feature_table)
-                cmd["workflow"], cmd["args"] = wf.relative_to(root).as_posix(), args
+                cmd["workflow"], cmd["runner"], cmd["args"] = wf.relative_to(root).as_posix(), runner, args
                 commands.append(cmd)
         sources = sorted(p for d in ("src", "tests") if (root / d).is_dir()
                          for p in (root / d).rglob("*.rs"))
@@ -880,7 +913,7 @@ def main():
             if not any(names_a_test(filt, cmd, target, mods, t)
                        and cfg_value(gate, True, cmd["on"]) is not False
                        for target, mods, gate, t in compiled):
-                problems.append(f"{cmd['workflow']}: the filter {filt} in `cargo test {' '.join(cmd['args'])}` "
+                problems.append(f"{cmd['workflow']}: the filter {filt} in `{cmd['runner']} {' '.join(cmd['args'])}` "
                                 "names no test the command runs, so it would pass having run none")
 
     ran = justified = 0
@@ -914,8 +947,9 @@ def main():
                     f"reason with \"{JUSTIFIED} <why>\"")
                 continue
             problems.append(
-                f"{label} is #[ignore]d and no workflow runs it: add `cargo test {how} -- --include-ignored "
-                f"<filter>` to the job that has what it needs, or start its reason with "
+                f"{label} is #[ignore]d and no workflow runs it: add `cargo nextest run {how} "
+                f"--run-ignored all -- <filter>` (or `cargo test {how} -- --include-ignored "
+                f"<filter>`) to the job that has what it needs, or start its reason with "
                 f"\"{JUSTIFIED} <why>\"")
 
     if include is None:

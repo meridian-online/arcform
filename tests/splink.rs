@@ -5,7 +5,7 @@
 //!
 //! It needs `uv` (Splink, DuckDB and pyarrow resolve on first use), so the test is
 //! `#[ignore]`d and fails without `uv` when asked for. CI runs it with
-//! `--include-ignored` in the job that installs `uv`.
+//! `--run-ignored all` in `test-uv-operators`.
 
 use std::path::Path;
 use std::process::Command;
@@ -69,8 +69,8 @@ fn write_parquet(path: &Path, values: &str) {
 }
 
 #[test]
-#[ignore = "needs `uv` and resolves Splink from the network: run under ci.yml's uv job, \
-            which passes --include-ignored"]
+#[ignore = "needs `uv` and resolves Splink from the network: run under ci.yml's \
+            test-uv-operators job, which passes --run-ignored all"]
 fn a_two_input_protocol_writes_the_scored_pairs() {
     require_uv();
     let tmp = tempfile::tempdir().unwrap();

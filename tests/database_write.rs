@@ -4,8 +4,8 @@
 //!
 //! Most tests write to a DuckDB file, which needs no extension. Those in [`sqlite`] write
 //! to a SQLite file, which needs DuckDB's `sqlite` extension already installed, so they
-//! are `#[ignore]`d for the default test step and run in CI's DuckDB step
-//! (`cargo test --workspace --test tools database_write:: -- --include-ignored`). Every
+//! are `#[ignore]`d for the default test step and run in CI's `test-duckdb-lineage` job
+//! (locally: `cargo test --workspace --test tools database_write:: -- --include-ignored`). Every
 //! test runs a SQL step, so each needs a DuckDB 2 `duckdb` CLI on PATH. The same step
 //! against a PostgreSQL and a MySQL server is in `tests/live_services.rs`.
 

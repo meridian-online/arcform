@@ -6,7 +6,7 @@
 
 Everything this operator does at run time needs `uv`, umap-learn and DuckDB. The
 `operators` job has none of them, and the end-to-end tests in `tests/umap_project.rs`
-run only in ci.yml's build job, which installs `uv`; a machine without it reports
+run only in ci.yml's test-uv-operators job, which installs `uv`; a machine without it reports
 them as ignored. That is why umap_project.py imports
 duckdb, numpy and umap INSIDE `main()` rather than at module scope: the decidable
 half above it — which column types can be placed on a map, how many features each

@@ -6,7 +6,7 @@
 //! once.
 //!
 //! The runs ask the DuckDB 2.0 command line `ARC_DUCKDB_RECORD_BIN` names when it is set,
-//! and the `duckdb` on PATH otherwise, as `ci.yml`'s build job and any `arc run` do.
+//! and the `duckdb` on PATH otherwise, as `ci.yml`'s `test-duckdb-lineage` job and any `arc run` do.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};

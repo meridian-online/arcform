@@ -29,7 +29,7 @@ a traceback of it is green everywhere else in this file. What a caller reads is 
 and an exit code.
 
 Run: `uv run operators/umap_project/test_umap_project_fit.py`. Needs `uv`; CI runs it in
-the `build` job, which installs `uv` for the operator suite anyway.
+the `test-uv-operators` job, which installs `uv` for the operator suite anyway.
 """
 from __future__ import annotations
 
