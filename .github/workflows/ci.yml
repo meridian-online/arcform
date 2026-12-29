@@ -93,6 +93,10 @@ jobs:
       # here with the standard library alone.
       - name: ydf tests
         run: python3 operators/ydf/test_ydf.py
+      # ydf_analyze.py is the same shape: its option and data refusals are tested here
+      # with the standard library alone.
+      - name: ydf_analyze tests
+        run: python3 operators/ydf_analyze/test_ydf_analyze.py
       # ydf_apply.py is the same shape: its refusals and its reading of a raw prediction
       # are tested here with the standard library alone.
       - name: ydf_apply tests
@@ -764,6 +768,9 @@ jobs:
 
       - name: ydf end to end
         run: uv run operators/ydf/test_ydf_e2e.py
+
+      - name: ydf_analyze end to end
+        run: uv run operators/ydf_analyze/test_ydf_analyze_e2e.py
 
       - name: ydf_apply end to end
         run: uv run operators/ydf_apply/test_ydf_apply_e2e.py

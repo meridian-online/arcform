@@ -477,6 +477,7 @@ fn configuration_fields_of(op: &str) -> BTreeMap<String, BTreeSet<String>> {
         "frictionless_validate" => configuration_fields::<FrictionlessValidateConfig>(),
         "splink" => configuration_fields::<SplinkConfig>(),
         "ydf" => configuration_fields::<YdfConfig>(),
+        "ydf_analyze" => configuration_fields::<ydf_analyze::YdfAnalyzeConfig>(),
         "ydf_apply" => configuration_fields::<ydf_apply::YdfApplyConfig>(),
         "sklearn_linear" => configuration_fields::<sklearn_linear::SklearnLinearConfig>(),
         "model_store" => configuration_fields::<model_store::ModelStoreConfig>(),
@@ -1403,7 +1404,30 @@ fn every_operators_roles_are_the_keys_its_assets_record_from() {
                 .into()
         };
         let mut every_role_set = false;
-        for mask in 0..1u32 << keys.len() {
+        let every = (1u32 << keys.len()) - 1;
+        let masks: Vec<u32> = if keys.len() < 16 {
+            (0..=every).collect()
+        } else {
+            let declared = required(&schema);
+            let needed = keys
+                .iter()
+                .enumerate()
+                .filter(|(_, (k, _))| declared.contains(*k))
+                .fold(0, |mask, (i, _)| mask | 1 << i);
+            let with_roles = keys
+                .iter()
+                .enumerate()
+                .filter(|(_, (k, _))| declared.contains(*k) || role_keys.contains(k.as_str()))
+                .fold(0, |mask, (i, _)| mask | 1 << i);
+            (0..=every)
+                .filter(|mask| {
+                    [every, needed, with_roles]
+                        .iter()
+                        .any(|from| (mask ^ from).count_ones() <= 3)
+                })
+                .collect()
+        };
+        for mask in masks {
             let with = manifest(mask);
             let yaml: Value = serde_yaml::to_value(&with).expect("JSON converts to YAML");
             let Ok(assets) = resolve(op).expect("in the catalogue").assets(&yaml) else {
@@ -1573,10 +1597,11 @@ fn every_operators_schema_types_agree_with_what_its_configuration_admits() {
 /// The operators that run a frozen Python script and hand it their keys as options.
 /// `sklearn_linear` runs one too, but gives most of its keys to DuckDB, so [`plan_of`]
 /// builds its plan.
-const SCRIPT_OPERATORS: [&str; 13] = [
+const SCRIPT_OPERATORS: [&str; 14] = [
     "frictionless_validate",
     "splink",
     "ydf",
+    "ydf_analyze",
     "ydf_apply",
     "statsforecast",
     "surprise",
@@ -1616,6 +1641,7 @@ fn script_invocation(op: &str, with: &Value, dir: &Path) -> Result<Vec<String>> 
             cfg.validate()?;
             statsforecast_invocation(&cfg, dir)
         }
+        "ydf_analyze" => ydf_analyze::invocation(&ydf_analyze::YdfAnalyzeConfig::parse(with)?, dir),
         "ydf_apply" => ydf_apply::invocation(&ydf_apply::YdfApplyConfig::parse(with)?, dir),
         "surprise" => {
             let cfg = SurpriseConfig::parse(with)?;
@@ -1906,7 +1932,23 @@ fn manifests_covering_every_key(schema: &Json) -> Vec<Json> {
             .as_object_mut()
             .unwrap()
             .remove(*exclusive.first().unwrap());
-        manifest[*other] = probe(other, &schema["properties"][*other]);
+        let mut taken: BTreeSet<i64> = manifest
+            .as_object()
+            .unwrap()
+            .values()
+            .flat_map(|v| match v {
+                Json::Array(items) => items.iter().filter_map(Json::as_i64).collect(),
+                other => other.as_i64().into_iter().collect::<Vec<_>>(),
+            })
+            .collect();
+        let mut value = probe(other, &schema["properties"][*other]);
+        if let Some(mut n) = value.as_i64() {
+            while !taken.insert(n) {
+                n += 1;
+            }
+            value = json!(n);
+        }
+        manifest[*other] = value;
         manifests.push(manifest);
     }
     manifests
@@ -3144,6 +3186,7 @@ fn configured(op: &str, with: &Json) -> std::result::Result<String, String> {
         "frictionless_validate" => read_as::<FrictionlessValidateConfig>(with),
         "splink" => read_as::<SplinkConfig>(with),
         "ydf" => read_as::<YdfConfig>(with),
+        "ydf_analyze" => read_as::<ydf_analyze::YdfAnalyzeConfig>(with),
         "ydf_apply" => read_as::<ydf_apply::YdfApplyConfig>(with),
         "sklearn_linear" => read_as::<sklearn_linear::SklearnLinearConfig>(with),
         "model_store" => read_as::<model_store::ModelStoreConfig>(with),

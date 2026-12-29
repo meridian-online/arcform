@@ -5401,6 +5401,29 @@
   {
    "aliases": [
     {
+     "word": "Calibrate probabilities"
+    },
+    {
+     "source": "scikit-learn",
+     "word": "CalibratedClassifierCV"
+    },
+    {
+     "word": "Platt scaling"
+    },
+    {
+     "word": "Probability calibration"
+    },
+    {
+     "word": "Rescale confidences"
+    }
+   ],
+   "long_name": "calibrate-confidence",
+   "sentence": "Turn a model's scores into calibrated probabilities by Platt scaling, fitting one logistic regression per class.",
+   "title": "Calibrate confidence"
+  },
+  {
+   "aliases": [
+    {
      "source": "scikit-learn",
      "word": "AgglomerativeClustering"
     },
@@ -7486,8 +7509,38 @@
    ],
    "kind": "operator",
    "long_name": "ydf",
-   "sentence": "Train a gradient boosted trees, random forest or CART model on a Parquet file with YDF and write its predictions, and the model when asked.",
+   "sentence": "Train a gradient boosted trees, random forest or CART model on a Parquet file with YDF, with optional tuning, feature selection and out-of-fold predictions, and write its predictions and model.",
    "title": "Train and apply a decision forest with YDF"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Explain model"
+    },
+    {
+     "word": "Feature importance"
+    },
+    {
+     "word": "Partial dependence"
+    },
+    {
+     "source": "YDF",
+     "word": "predict_shap"
+    },
+    {
+     "word": "SHAP"
+    },
+    {
+     "word": "Tree structure"
+    },
+    {
+     "word": "Variable importance"
+    }
+   ],
+   "kind": "operator",
+   "long_name": "ydf_analyze",
+   "sentence": "Explain a saved decision forest through variable importance, partial dependence, per-row SHAP values, or a readable tree structure.",
+   "title": "Explain a saved decision forest"
   },
   {
    "aliases": [

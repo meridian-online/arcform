@@ -57,10 +57,45 @@ def test(result):
 
 
 counts = [30, 14, 34, 45, 57, 20]
+
+# Platt scaling reference: binary (SVM score on two classes) and multi-class
+# (one-versus-rest logistic regression per class on SVM decision scores, normalised).
+bin_svm = make_pipeline(StandardScaler(), LinearSVC(tol=1e-10, max_iter=100_000)).fit(X[two], y[two])
+bin_scores = np.round(bin_svm.decision_function(X[two]), 6)
+platt_bin = LogisticRegression(C=np.inf, tol=1e-12, max_iter=100_000).fit(
+    bin_scores.reshape(-1, 1), (y[two] == 2).astype(int)
+)
+platt_bin_probs = platt_bin.predict_proba(bin_scores.reshape(-1, 1))[:, 1].tolist()
+
+# Slightly noisy multi-class scores so none of the three OvR fits separates completely.
+rng = np.random.default_rng(7)
+mc_scores = svm.decision_function(X) + rng.normal(0.0, 0.9, size=(len(X), 3))
+mc_scores = np.round(mc_scores, 6)
+write_csv(
+    "iris_scores.csv",
+    ["id", "species", "score_setosa", "score_versicolor", "score_virginica"],
+    [[i, SPECIES[c], *s] for i, (c, s) in enumerate(zip(y, mc_scores.tolist()))],
+)
+mc_raw = []
+for cls_idx in range(3):
+    cal = LogisticRegression(C=np.inf, tol=1e-12, max_iter=100_000).fit(
+        mc_scores[:, cls_idx].reshape(-1, 1), (y == cls_idx).astype(int)
+    )
+    mc_raw.append(cal.predict_proba(mc_scores[:, cls_idx].reshape(-1, 1))[:, 1])
+mc_raw = np.column_stack(mc_raw)
+mc_norm = mc_raw / mc_raw.sum(axis=1, keepdims=True)
+platt_mc_pred = [SPECIES[int(i)] for i in mc_norm.argmax(axis=1)]
+
 reference = {
     "linear": [float(ols.intercept_), *ols.coef_.tolist()],
     "logistic": [float(logit.intercept_[0]), *logit.coef_[0].tolist()],
     "logistic_probability": logit.predict_proba(X[two]).max(1).tolist(),
+    "platt_binary_scores": [float(s) for s in bin_scores],
+    "platt_binary_probability": [float(p) for p in platt_bin_probs],
+    "platt_multiclass_setosa": mc_norm[:, 0].tolist(),
+    "platt_multiclass_versicolor": mc_norm[:, 1].tolist(),
+    "platt_multiclass_virginica": mc_norm[:, 2].tolist(),
+    "platt_multiclass_prediction": platt_mc_pred,
     "naive_bayes": names[bayes.predict(X)].tolist(),
     "naive_bayes_probability": bayes.predict_proba(X).max(1).tolist(),
     "softmax": names[softmax.predict(X)].tolist(),
