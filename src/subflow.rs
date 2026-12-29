@@ -267,7 +267,15 @@ fn resolve_local_dir_and_manifest(
 }
 
 /// Derive a safe, collision-resistant directory key for a step's isolated subflow workspace.
+#[cfg(test)]
 pub(crate) fn step_workspace_key(step_name: &str) -> String {
+    step_workspace_key_for(step_name, step_name)
+}
+
+/// Derive a subflow workspace directory name using `step_name` for the readable slug prefix
+/// and `digest_key` for the trailing hash, so per-item workspaces inside a `for_each` block
+/// are isolated without placing item keys in directory names or published `log_path` values.
+pub(crate) fn step_workspace_key_for(step_name: &str, digest_key: &str) -> String {
     let mut slug = String::new();
     let mut prev_dash = false;
     for ch in step_name.chars() {
@@ -284,7 +292,7 @@ pub(crate) fn step_workspace_key(step_name: &str) -> String {
     }
     let slug = slug.trim_matches('-');
     let prefix = if slug.is_empty() { "step" } else { slug };
-    let digest = Sha256::digest(step_name.as_bytes());
+    let digest = Sha256::digest(digest_key.as_bytes());
     let hex12: String = digest[..6].iter().map(|b| format!("{b:02x}")).collect();
     format!("{prefix}-{hex12}")
 }

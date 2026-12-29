@@ -46,7 +46,7 @@ pub(crate) fn write_items_table(db: &Path, block: &Step, items: &[ItemState]) ->
             ),
         })?;
     }
-    let conn = duckdb::Connection::open(db).map_err(|e| Error::BlockFailed {
+    let conn = crate::scratch_duckdb::open(db).map_err(|e| Error::BlockFailed {
         step: block.name.clone(),
         reason: format!(
             "block '{}': could not open database {} to write items table: {e}",
@@ -241,7 +241,7 @@ pub(crate) fn read_table_items(
         step: block.name.clone(),
         reason: format!("block '{}': invalid list table name '{table}'", block.name),
     })?;
-    let conn = duckdb::Connection::open(db).map_err(|e| Error::BlockFailed {
+    let conn = crate::scratch_duckdb::open(db).map_err(|e| Error::BlockFailed {
         step: block.name.clone(),
         reason: format!(
             "block '{}': could not open database {} to read list table '{table}': {e}",
@@ -259,7 +259,7 @@ pub(crate) fn read_csv_items(
     display_name: &str,
     key: &str,
 ) -> Result<Vec<Item>> {
-    let conn = duckdb::Connection::open_in_memory().map_err(|e| Error::BlockFailed {
+    let conn = crate::scratch_duckdb::open_in_memory().map_err(|e| Error::BlockFailed {
         step: block.name.clone(),
         reason: format!(
             "block '{}': could not open DuckDB to read '{display_name}': {e}",
@@ -289,7 +289,7 @@ pub(crate) fn read_parquet_items_with_order(
     key: &str,
     order_by_key: bool,
 ) -> Result<Vec<Item>> {
-    let conn = duckdb::Connection::open_in_memory().map_err(|e| Error::BlockFailed {
+    let conn = crate::scratch_duckdb::open_in_memory().map_err(|e| Error::BlockFailed {
         step: block.name.clone(),
         reason: format!(
             "block '{}': could not open DuckDB to read '{display_name}': {e}",

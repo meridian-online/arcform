@@ -1622,16 +1622,22 @@ impl StepRun<'_> {
                         _ => None,
                     };
                     let delay = wait_before(policy, attempt, retry_after);
-                    if self
-                        .pipeline_timeout
-                        .is_some_and(|limit| outlasts(self.pipeline_start.elapsed(), delay, limit))
-                    {
-                        attempts_made = attempt - 1;
-                        last_error = Some(Error::PipelineTimeout {
-                            step: step.name.clone(),
-                            elapsed_sec: self.pipeline_start.elapsed().as_secs_f64(),
-                        });
-                        break;
+                    if let Some(limit) = self.pipeline_timeout {
+                        let elapsed = self.pipeline_start.elapsed();
+                        if outlasts(elapsed, delay, limit) {
+                            attempts_made = attempt - 1;
+                            // Only turn the failure into PipelineTimeout when the deadline
+                            // has actually elapsed; if time remains and only the retry
+                            // backoff would outlast it, keep the real step error so the
+                            // item records its failure and remaining items can continue.
+                            if elapsed >= limit {
+                                last_error = Some(Error::PipelineTimeout {
+                                    step: step.name.clone(),
+                                    elapsed_sec: elapsed.as_secs_f64(),
+                                });
+                            }
+                            break;
+                        }
                     }
                     std::thread::sleep(delay);
                 }

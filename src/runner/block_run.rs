@@ -980,16 +980,17 @@ fn read_table_list_items(
         ),
     })?;
     let parquet_path = tmp.path().join("list.parquet");
-    let sql_path = tmp.path().join("read_list.sql");
     let escaped = parquet_path.display().to_string().replace('\'', "''");
     let sql = format!("COPY ({query}) TO '{escaped}' (FORMAT PARQUET);\n");
-    std::fs::write(&sql_path, sql).map_err(|e| Error::BlockFailed {
-        step: block.name.clone(),
-        reason: format!(
-            "block '{}': could not write list query for '{table}': {e}",
-            block.name
-        ),
-    })?;
+    let sql_path = tmp
+        .write_private_file("read_list.sql", sql.as_bytes())
+        .map_err(|e| Error::BlockFailed {
+            step: block.name.clone(),
+            reason: format!(
+                "block '{}': could not write list query for '{table}': {e}",
+                block.name
+            ),
+        })?;
     let mut answer = None;
     run.engine
         .execute_sql(
@@ -1305,7 +1306,8 @@ fn run_list_block(
             }
             for table in &step_tables {
                 steps_writing_tables.insert(filled.name.clone());
-                let norm_lower = table.trim().to_lowercase();
+                let lower = table.trim().to_lowercase();
+                let norm_lower = lower.strip_prefix("main.").unwrap_or(&lower).to_string();
                 if norm_lower == items_table_lower {
                     let err = Error::BlockFailed {
                         step: block.name.clone(),
@@ -1353,6 +1355,7 @@ fn run_list_block(
     #[derive(Default)]
     struct InnerAgg {
         ran: usize,
+        skipped: usize,
         failed: usize,
         not_found: usize,
         attempts: u32,
@@ -1456,6 +1459,8 @@ fn run_list_block(
                     if step_res.files.is_empty() {
                         agg.has_non_file_outputs = true;
                     }
+                } else if step_res.entry.state == "skipped" {
+                    agg.skipped += 1;
                 }
                 if agg.first_start.is_none() {
                     agg.first_start = step_res.entry.start_sec;
@@ -1617,34 +1622,34 @@ fn run_list_block(
 
     // Record summary outcomes and state rows for each inner step.
     let leaves = run.manifest.leaves();
+    let mut inner_state_err: Option<Error> = None;
     for inner in inner_steps {
         let agg = inner_aggs.get(&inner.name).expect("seeded for each inner");
         let step_failed_all_not_found = all_not_found && agg.not_found > 0;
-        let state_str = if agg.failed > 0 || step_failed_all_not_found {
+        let interrupted_by_timeout = pipeline_timed_out.is_some() && agg.ran > 0;
+        // An inner step that neither ran nor genuinely skipped via preconditions (for
+        // example never reached because an earlier inner step failed for every item or
+        // the pipeline timed out before it) is not recorded as skipped.
+        if agg.ran == 0 && agg.skipped == 0 && agg.failed == 0 && !step_failed_all_not_found {
+            continue;
+        }
+        let mut state_str = if agg.failed > 0 || step_failed_all_not_found || interrupted_by_timeout
+        {
             "failed"
-        } else if agg.ran > 0 && !all_not_found {
+        } else if agg.ran > 0 {
             "success"
         } else {
             "skipped"
         };
-        if agg.ran > 0 {
-            progress.executed += 1;
-            if agg.failed == 0 && !all_not_found {
-                progress.succeeded += 1;
-                progress.live_stale.extend(downstream_for_step(
-                    &inner.name,
-                    &leaves,
-                    run.dir,
-                    run.asset_graph,
-                ));
-            }
-        } else {
-            progress.skipped += 1;
-        }
+        let mut step_error = agg.first_error.clone().or_else(|| {
+            step_failed_all_not_found
+                .then(|| agg.first_not_found_error.clone())
+                .flatten()
+        });
         // Record a summary state row under the inner step's plain name whenever its
         // per-item outputs changed, so downstream steps compared by `last_run_at` notice
-        // changes and skip when nothing changed.
-        if agg.failed == 0 && agg.ran > 0 && !all_not_found {
+        // changes and skip when nothing changed. Propagate any state backend error.
+        if state_str == "success" {
             let mut summary_buf = String::new();
             for (k, files) in &agg.item_file_hashes {
                 summary_buf.push_str(k);
@@ -1658,27 +1663,49 @@ fn run_list_block(
                 summary_buf.push('\n');
             }
             let summary_hash = crate::state::content_hash(summary_buf.as_bytes());
-            let prior_same = !agg.has_non_file_outputs
-                && !agg.item_file_hashes.is_empty()
-                && run
-                    .state
-                    .get_step_state(&inner.name)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|prev| {
+            let persist_res = (|| -> Result<()> {
+                let prior_same = if !agg.has_non_file_outputs && !agg.item_file_hashes.is_empty() {
+                    run.state.get_step_state(&inner.name)?.is_some_and(|prev| {
                         prev.status == StepStatus::Success && prev.artifact_hash == summary_hash
-                    });
-            if !prior_same || run.force {
-                let _ = run.state.record_step(
-                    &inner.name,
-                    RanWith {
-                        sql_hash: "list:inner",
-                        artifact_hash: &summary_hash,
-                        ..RanWith::default()
-                    },
-                    StepStatus::Success,
-                );
+                    })
+                } else {
+                    false
+                };
+                if !prior_same || run.force {
+                    run.state.record_step(
+                        &inner.name,
+                        RanWith {
+                            sql_hash: "list:inner",
+                            artifact_hash: &summary_hash,
+                            ..RanWith::default()
+                        },
+                        StepStatus::Success,
+                    )?;
+                }
+                Ok(())
+            })();
+            if let Err(err) = persist_res {
+                let err = run.scrubber.scrub_error(err);
+                state_str = "failed";
+                step_error = Some(step_error_text(&err, run.scrubber));
+                if inner_state_err.is_none() {
+                    inner_state_err = Some(err);
+                }
             }
+        }
+        if agg.ran > 0 {
+            progress.executed += 1;
+            if state_str == "success" {
+                progress.succeeded += 1;
+                progress.live_stale.extend(downstream_for_step(
+                    &inner.name,
+                    &leaves,
+                    run.dir,
+                    run.asset_graph,
+                ));
+            }
+        } else if state_str == "skipped" {
+            progress.skipped += 1;
         }
         run.stream.step(&inner.name, state_str);
         progress.step_outcomes.insert(
@@ -1687,11 +1714,7 @@ fn run_list_block(
                 state: state_str.to_string(),
                 attempts: agg.attempts,
                 skip_reason: None,
-                error: agg.first_error.clone().or_else(|| {
-                    step_failed_all_not_found
-                        .then(|| agg.first_not_found_error.clone())
-                        .flatten()
-                }),
+                error: step_error,
                 start_sec: agg.first_start,
                 duration_sec: (agg.ran > 0).then_some(agg.total_duration),
                 report: None,
@@ -1880,6 +1903,40 @@ fn run_list_block(
         return Err(err);
     }
 
+    if let Some(err) = inner_state_err {
+        let elapsed = block_start.elapsed();
+        println!(
+            "{}",
+            terminal::format_verb_line(
+                run.stdout_style,
+                VerbTone::Fail,
+                "Failed",
+                &block.name,
+                None,
+                Some(elapsed),
+            )
+        );
+        run.stream.step(&block.name, "failed");
+        progress.step_outcomes.insert(
+            block.name.clone(),
+            StepOutcome {
+                state: "failed".to_string(),
+                attempts: 1,
+                skip_reason: None,
+                error: Some(step_error_text(&err, run.scrubber)),
+                start_sec: Some(start_sec),
+                duration_sec: Some(elapsed.as_secs_f64()),
+                report: None,
+                check: None,
+                measure: None,
+                packs: Vec::new(),
+                child_run: None,
+                block_info,
+            },
+        );
+        return Err(err);
+    }
+
     // Record the block's state row (for every list block, conditional or plain) using a
     // content hash over `<block>_items` without `attempts` or `asked_at`. Updating the
     // row when that hash changes moves `last_run_at` so downstream readers of
@@ -1905,16 +1962,47 @@ fn run_list_block(
     } else {
         "list:done"
     };
-    let block_prior_same = run
-        .state
-        .get_step_state(&block.name)
-        .ok()
-        .flatten()
-        .is_some_and(|prev| {
+    let block_prior_same = match run.state.get_step_state(&block.name) {
+        Ok(prev) => prev.is_some_and(|prev| {
             prev.status == StepStatus::Success
                 && prev.sql_hash == block_sql_hash
                 && prev.artifact_hash == items_hash
-        });
+        }),
+        Err(err) => {
+            let err = run.scrubber.scrub_error(err);
+            let elapsed = block_start.elapsed();
+            println!(
+                "{}",
+                terminal::format_verb_line(
+                    run.stdout_style,
+                    VerbTone::Fail,
+                    "Failed",
+                    &block.name,
+                    None,
+                    Some(elapsed),
+                )
+            );
+            run.stream.step(&block.name, "failed");
+            progress.step_outcomes.insert(
+                block.name.clone(),
+                StepOutcome {
+                    state: "failed".to_string(),
+                    attempts: 1,
+                    skip_reason: None,
+                    error: Some(step_error_text(&err, run.scrubber)),
+                    start_sec: Some(start_sec),
+                    duration_sec: Some(elapsed.as_secs_f64()),
+                    report: None,
+                    check: None,
+                    measure: None,
+                    packs: Vec::new(),
+                    child_run: None,
+                    block_info,
+                },
+            );
+            return Err(err);
+        }
+    };
     if (!block_prior_same || run.force)
         && let Err(err) = run.state.record_step(
             &block.name,

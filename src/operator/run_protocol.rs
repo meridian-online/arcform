@@ -24,7 +24,8 @@ use crate::subflow::{
     MAX_SUBFLOW_DEPTH, ProtocolRef, SUBFLOW_DEPTH_ENV, SUBFLOW_STACK_ENV, canonicalize_inside,
     check_cycle_and_depth, hand_back_output_zero_copy, is_recorded_staged_entry,
     parse_protocol_ref, read_staged_inputs, remove_staged_path, resolve_protocol,
-    resolve_staged_input, step_workspace_key, sync_authored_files_excluding, write_staged_inputs,
+    resolve_staged_input, step_workspace_key_for, sync_authored_files_excluding,
+    write_staged_inputs,
 };
 
 const NAME: &str = "run_protocol";
@@ -288,7 +289,8 @@ impl Operator for RunProtocol {
 
         let resolved_inputs = resolve_parent_inputs(&cfg, &child_manifest, ctx)?;
 
-        let step_key = step_workspace_key(ctx.workspace_key.unwrap_or(ctx.step_name));
+        let step_key =
+            step_workspace_key_for(ctx.step_name, ctx.workspace_key.unwrap_or(ctx.step_name));
         let subflows_root = ctx.dir.join("build").join(".arcform").join("subflows");
         let _ = canonicalize_inside(ctx.dir, &subflows_root)?;
         let step_root = subflows_root.join(&step_key);

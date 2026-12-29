@@ -533,7 +533,7 @@ pub(crate) fn read_list(
         if !full.exists() {
             return Err(fail(format!("list file '{file}' was not found")));
         }
-        let ext = full
+        let ext = Path::new(file)
             .extension()
             .and_then(|e| e.to_str())
             .map(str::to_ascii_lowercase)
@@ -1808,13 +1808,17 @@ pub(crate) fn refuse_list_table_clashes(
     if list_blocks.is_empty() {
         return Ok(());
     }
+    let strip_main = |name: &str| {
+        let lower = name.trim().to_lowercase();
+        lower.strip_prefix("main.").unwrap_or(&lower).to_string()
+    };
     for leaf in manifest.leaves() {
         let Some(sa) = graph.steps.get(&leaf.name) else {
             continue;
         };
         for (block, reserved_table) in &list_blocks {
             if sa.produces.iter().any(|p| {
-                p == reserved_table
+                strip_main(p) == *reserved_table
                     && sa.declared_kind.get(p).copied().unwrap_or(AssetKind::Table)
                         == AssetKind::Table
             }) {
@@ -1830,7 +1834,7 @@ pub(crate) fn refuse_list_table_clashes(
             .filter(|b| b.for_each.is_some())
         {
             let own_table = items_table(&block.name).to_lowercase();
-            if sa.reads.contains(&own_table) {
+            if sa.reads.iter().any(|r| strip_main(r) == own_table) {
                 let display = items_table(&block.name);
                 return Err(Error::ManifestValidation(format!(
                     "step '{}' reads '{display}', which block '{}' writes only after its items \

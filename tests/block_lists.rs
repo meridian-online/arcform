@@ -2192,3 +2192,274 @@ steps:
         "pipeline timeout must not retry the timed-out item step"
     );
 }
+
+#[test]
+fn backoff_outlasting_pipeline_timeout_preserves_item_error_and_continues() {
+    let site = companies_site();
+    site.pages("/FAIL.csv", &[(500, "server boom")]);
+    site.pages("/GOOD.csv", &[(200, "ticker,price\nGOOD,42\n")]);
+    let manifest = format!(
+        r#"name: p
+db: build/p.duckdb
+timeout_sec: 3
+steps:
+  - name: items
+    for_each: {{ values: [FAIL, GOOD], key: ticker }}
+    steps:
+      - name: fetch
+        op: http_fetch@1
+        retry: {{ max_attempts: 3, backoff_sec: 10.0 }}
+        with: {{ url: "{site}/{{{{ticker}}}}.csv", out: "build/{{{{ticker}}}}.csv" }}
+"#,
+        site = site.url
+    );
+    let dir = folder(&[("arcform.yaml", &manifest)]);
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(2), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(
+        rows(
+            dir.path(),
+            "SELECT ticker, outcome, failed_step FROM items_items ORDER BY ticker"
+        ),
+        [["FAIL", "failed", "fetch"], ["GOOD", "done", "NULL"]]
+    );
+    assert_eq!(
+        rows(dir.path(), "SELECT outcome FROM _arcform_runs"),
+        [["failed"]]
+    );
+}
+
+#[test]
+fn two_step_block_with_prep_succeeding_before_all_not_found_records_prep_success() {
+    let site = companies_site();
+    site.pages("/A.csv", &[(404, "missing")]);
+    site.pages("/B.csv", &[(404, "missing")]);
+    let manifest = format!(
+        r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each:
+      values: [A, B]
+      key: ticker
+      not_found: [404]
+    steps:
+      - name: prep
+        command: 'echo "$ARC_ITEM_TICKER" > "build/$ARC_ITEM_TICKER_FILE.prep"'
+        produces: ["build/{{{{ticker}}}}.prep"]
+      - name: fetch
+        op: http_fetch@1
+        with: {{ url: "{site}/{{{{ticker}}}}.csv", out: "build/{{{{ticker}}}}.csv" }}
+"#,
+        site = site.url
+    );
+    let dir = folder(&[("arcform.yaml", &manifest)]);
+    let (code, stdout, stderr) = run(dir.path());
+    assert_ne!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let run_log = log(dir.path());
+    assert_eq!(entry(&run_log, "prep")["status"]["state"], "success");
+    assert_eq!(entry(&run_log, "fetch")["status"]["state"], "failed");
+    assert_eq!(entry(&run_log, "items")["status"]["state"], "failed");
+}
+
+#[test]
+fn staged_csv_input_from_extensionless_file_reads_as_csv() {
+    let ext_dir = tempfile::tempdir().unwrap();
+    let raw_file = ext_dir.path().join("export_001");
+    std::fs::write(&raw_file, "ticker\nACME\nAPEX\n").unwrap();
+
+    let yaml = r#"name: p
+db: build/p.duckdb
+inputs:
+  list:
+    path: inputs/list.csv
+steps:
+  - name: items
+    for_each: { file: inputs/list.csv, key: ticker }
+    steps:
+      - name: work
+        command: 'echo "$ARC_ITEM_TICKER" >> build/ran.txt'
+"#;
+    let dir = folder(&[("arcform.yaml", yaml)]);
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_arc"))
+        .current_dir(dir.path())
+        .env("ARCFORM_DB_DIR", std::env::temp_dir().join("arc-tests-db"))
+        .args(["run", "--input", &format!("list={}", raw_file.display())])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("build/ran.txt"))
+            .unwrap()
+            .lines()
+            .collect::<Vec<_>>(),
+        vec!["ACME", "APEX"]
+    );
+}
+
+#[test]
+fn run_protocol_in_list_keeps_item_key_out_of_subflow_log_path() {
+    let child_yaml = r#"name: child
+db: build/child.duckdb
+params:
+  k:
+    type: text
+    required: true
+steps:
+  - name: noop
+    command: 'true'
+"#;
+    let parent_yaml = r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each: { values: [CUSTOMER_SECRET_KEY], key: k }
+    steps:
+      - name: run_child
+        op: run_protocol@1
+        with:
+          protocol: ./child
+          params:
+            k: "{{k}}"
+"#;
+    let dir = folder(&[
+        ("arcform.yaml", parent_yaml),
+        ("child/arcform.yaml", child_yaml),
+    ]);
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let run_log = log(dir.path());
+    let log_path = entry(&run_log, "run_child")["child_run"]["log_path"]
+        .as_str()
+        .expect("child_run.log_path");
+    assert!(
+        !log_path.to_lowercase().contains("customer"),
+        "item key must never appear in subflow workspace or log_path: {log_path}"
+    );
+}
+
+#[test]
+fn main_prefix_table_clashes_are_refused() {
+    // 1. Operator writing `main.<block>_items` is refused.
+    let write_items = r#"name: p
+db: build/p.duckdb
+steps:
+  - name: seed
+    sql: seed.sql
+  - name: make_clash
+    op: convert_charset@1
+    with:
+      input: raw
+      output: main.parts_items
+      column: txt
+      from: utf-8
+      to: utf-8
+  - name: parts
+    for_each: { values: [a], key: part }
+    steps:
+      - name: work
+        command: "true"
+"#;
+    let dir1 = folder(&[
+        ("arcform.yaml", write_items),
+        (
+            "seed.sql",
+            "CREATE OR REPLACE TABLE raw AS SELECT 'hi' AS txt;",
+        ),
+    ]);
+    let (code, stdout, stderr) = run(dir1.path());
+    assert_ne!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let combined = format!("{stdout}\n{stderr}");
+    assert!(combined.contains("parts_items"), "{combined}");
+
+    // 2. Inner step reading `main.<block>_items` is refused.
+    let read_own = r#"name: p
+db: build/p.duckdb
+steps:
+  - name: parts
+    for_each: { values: [a], key: part }
+    steps:
+      - name: self_read
+        op: convert_charset@1
+        with:
+          input: main.parts_items
+          output: "out_{{part}}"
+          column: part
+          from: utf-8
+          to: utf-8
+"#;
+    let dir2 = folder(&[("arcform.yaml", read_own)]);
+    let (code, stdout, stderr) = run(dir2.path());
+    assert_ne!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let combined = format!("{stdout}\n{stderr}");
+    assert!(combined.contains("parts_items"), "{combined}");
+
+    // 3. Cross-item collision between `foo` and `main.foo` is refused before item 1.
+    let cross_item = r#"name: p
+db: build/p.duckdb
+steps:
+  - name: seed
+    sql: seed.sql
+  - name: parts
+    for_each:
+      key: part
+      values:
+        - { part: a, tbl: foo }
+        - { part: b, tbl: main.foo }
+    steps:
+      - name: write_tbl
+        op: convert_charset@1
+        with:
+          input: raw
+          output: "{{tbl}}"
+          column: txt
+          from: utf-8
+          to: utf-8
+"#;
+    let dir3 = folder(&[
+        ("arcform.yaml", cross_item),
+        (
+            "seed.sql",
+            "CREATE OR REPLACE TABLE raw AS SELECT 'hi' AS txt;",
+        ),
+    ]);
+    let (code, stdout, stderr) = run(dir3.path());
+    assert_ne!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let combined = format!("{stdout}\n{stderr}");
+    assert!(combined.contains("both write table"), "{combined}");
+}
+
+#[test]
+fn pipeline_timeout_during_pause_marks_interrupted_step_failed_not_success() {
+    let yaml = r#"name: p
+db: build/p.duckdb
+timeout_sec: 1
+steps:
+  - name: paused
+    for_each: { values: [A, B], key: ticker, pause_sec: 5 }
+    steps:
+      - name: work
+        command: 'echo "$ARC_ITEM_TICKER" > "build/$ARC_ITEM_TICKER_FILE.txt"'
+        produces: ["build/{{ticker}}.txt"]
+"#;
+    let dir = folder(&[("arcform.yaml", yaml)]);
+    let (code, stdout, stderr) = run(dir.path());
+    assert_ne!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let run_log = log(dir.path());
+    assert_eq!(entry(&run_log, "work")["status"]["state"], "failed");
+    assert_eq!(entry(&run_log, "paused")["status"]["state"], "failed");
+    assert_eq!(
+        rows(
+            dir.path(),
+            "SELECT count(*) FROM _arcform_state WHERE step_name = 'work'"
+        ),
+        [["0"]],
+        "interrupted inner step must not write a Success summary state row"
+    );
+}
