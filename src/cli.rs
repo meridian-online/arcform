@@ -535,8 +535,8 @@ pub struct DatabaseTarget {
 #[derive(Subcommand)]
 pub enum DatabaseCmd {
     /// List the database's tables and views, each with its column names and, where
-    /// the database keeps them, its row count and size. A PostgreSQL, MySQL or SQL Server count
-    /// is the server's estimate; a file's tables are counted.
+    /// the database keeps them, its row count and size. A PostgreSQL, MySQL, SQL Server
+    /// or BigQuery count is the server's estimate; a file's tables are counted.
     Tables {
         #[command(flatten)]
         target: DatabaseTarget,

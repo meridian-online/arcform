@@ -223,7 +223,108 @@ pub(super) fn bq_dry_run_on(
     parse_bq_dry_run_bytes(raw.as_deref())
 }
 
-/// Enforce `bytes_limit` before running a DuckDB-mode `SELECT` (`stmt`) against a DuckDB
+/// Map a DuckDB-mode dry-run error on `alias.dataset.table` to `Refused` when BigQuery
+/// rejects the unfiltered table scan because the table requires a partition filter.
+fn map_duckdb_dry_run_error(
+    err: DatabaseError,
+    alias: &str,
+    dataset: &str,
+    table: &str,
+) -> DatabaseError {
+    if err.code == DatabaseErrorCode::Failed
+        && err
+            .message
+            .to_ascii_lowercase()
+            .contains("without a filter")
+    {
+        return DatabaseError::new(
+            DatabaseErrorCode::Refused,
+            format!(
+                "arc cannot estimate BigQuery bytes for '{alias}.{dataset}.{table}' in \
+                 DuckDB mode because BigQuery requires a partition filter; use --in \
+                 database so your query's filter is part of the dry run"
+            ),
+        );
+    }
+    err
+}
+
+/// Look up BigQuery `(exact_table_name, table_type)` pairs for `names` in `project.dataset`
+/// on an already-attached DuckDB session, bounded by `clock`.
+fn bq_table_types_on(
+    conn: &duckdb::Connection,
+    alias: &str,
+    project: &str,
+    dataset: &str,
+    names: &[&str],
+    clock: &Clock,
+    secrets: &[String],
+) -> Result<Vec<(String, String)>, DatabaseError> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    };
+
+    if names.is_empty() {
+        return Ok(Vec::new());
+    }
+    if clock.is_cancelled() {
+        return Err(cancelled_error());
+    }
+    let Some(left) = clock.left() else {
+        return Err(time_limit());
+    };
+    let timeout_ms = u64::try_from(left.as_millis()).unwrap_or(u64::MAX).max(1);
+    let tables_view = bq_info_schema(project, dataset, "TABLES");
+    let list = names
+        .iter()
+        .map(|name| bq_literal(&name.to_ascii_lowercase()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let bq_sql = format!(
+        "SELECT table_name, table_type FROM {tables_view} \
+         WHERE LOWER(table_name) IN ({list})"
+    );
+    let call = format!(
+        "SELECT table_name::VARCHAR, table_type::VARCHAR FROM bigquery_query({}, {}, \
+         timeout_ms := {timeout_ms})",
+        literal(alias),
+        literal(&bq_sql)
+    );
+    let handle = conn.interrupt_handle();
+    let fired = Arc::new(AtomicBool::new(false));
+    let (done, wait) = mpsc::channel::<()>();
+    let watcher = {
+        let fired = Arc::clone(&fired);
+        std::thread::spawn(move || {
+            if wait.recv_timeout(left) == Err(mpsc::RecvTimeoutError::Timeout) {
+                fired.store(true, Ordering::SeqCst);
+                handle.interrupt();
+            }
+        })
+    };
+    let fetched = crate::sql_tree::on_deep_stack(|| -> duckdb::Result<Vec<(String, String)>> {
+        let mut q = conn.prepare(&call)?;
+        let rows = q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        rows.collect()
+    });
+    drop(done);
+    let _ = watcher.join();
+    fetched.map_err(|e| {
+        let msg = e.to_string();
+        if clock.is_cancelled() {
+            cancelled_error()
+        } else if fired.load(Ordering::SeqCst) || super::says_timed_out(&msg) {
+            time_limit()
+        } else {
+            super::failed(&msg, secrets)
+        }
+    })
+}
+
+/// Enforce `bytes_limit` and rewrite any referenced BigQuery views or external tables to
+/// `bigquery_query(...)` before running a DuckDB-mode `SELECT` (`stmt`) against a DuckDB
 /// session that has one or more BigQuery connections attached (and optionally the
 /// Protocol's database attached as `__arc_protocol`).
 ///
@@ -234,7 +335,10 @@ pub(super) fn bq_dry_run_on(
 /// - Sums `dry_run := true` estimates for every occurrence (not deduplicated) of a named
 ///   BigQuery table and returns `DatabaseErrorCode::ByteLimit` when the total exceeds
 ///   `bytes_limit`.
-pub(super) fn enforce_duckdb_bigquery_bytes(
+/// - Rewrites matched views, materialised views and external tables via
+///   [`rewrite_bigquery_views`] using `INFORMATION_SCHEMA.TABLES` on the already-attached
+///   session, leaving base tables unchanged.
+pub(super) fn prepare_duckdb_bigquery_query(
     conn: &duckdb::Connection,
     bq_conns: &BTreeMap<String, &Connection>,
     stmt: &str,
@@ -242,9 +346,9 @@ pub(super) fn enforce_duckdb_bigquery_bytes(
     clock: &Clock,
     bytes_limit: u64,
     secrets: &[String],
-) -> Result<(), DatabaseError> {
+) -> Result<String, DatabaseError> {
     if bq_conns.is_empty() {
-        return Ok(());
+        return Ok(stmt.to_string());
     }
     if protocol_attached {
         check_protocol_objects_over_bigquery(conn, stmt, bq_conns)?;
@@ -274,7 +378,7 @@ pub(super) fn enforce_duckdb_bigquery_bytes(
                 ),
             ));
         }
-        return Ok(());
+        return Ok(stmt.to_string());
     }
     // Fail closed per BigQuery connection: if a query mentions a second BigQuery alias
     // that produced zero resolved table references, refuse rather than silently skipping it.
@@ -297,13 +401,52 @@ pub(super) fn enforce_duckdb_bigquery_bytes(
             "SELECT * FROM {}",
             bq_table(&m.project, &m.dataset, &m.table)
         );
-        let estimated = bq_dry_run_on(conn, &m.alias, &dry_sql, clock, secrets)?;
+        let estimated = bq_dry_run_on(conn, &m.alias, &dry_sql, clock, secrets)
+            .map_err(|e| map_duckdb_dry_run_error(e, &m.alias, &m.dataset, &m.table))?;
         total_bytes = total_bytes.saturating_add(estimated);
         if total_bytes > bytes_limit {
             return Err(byte_limit_error(total_bytes, bytes_limit));
         }
     }
-    Ok(())
+    // Rewrite any referenced BigQuery views or external tables to `bigquery_query(...)`
+    // so DuckDB does not attempt to scan them through the Storage Read API.
+    let mut by_dataset: BTreeMap<(&str, &str, &str), Vec<&str>> = BTreeMap::new();
+    for m in &matches {
+        by_dataset
+            .entry((m.alias.as_str(), m.project.as_str(), m.dataset.as_str()))
+            .or_default()
+            .push(m.table.as_str());
+    }
+    let mut catalogue: BTreeMap<(String, String), Vec<(String, String)>> = BTreeMap::new();
+    for ((alias, project, dataset), names) in by_dataset {
+        match bq_table_types_on(conn, alias, project, dataset, &names, clock, secrets) {
+            Ok(found) if !found.is_empty() => {
+                let entry = catalogue
+                    .entry((alias.to_ascii_lowercase(), dataset.to_string()))
+                    .or_default();
+                for pair in found {
+                    if !entry.contains(&pair) {
+                        entry.push(pair);
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(err)
+                if matches!(
+                    err.code,
+                    DatabaseErrorCode::Cancelled | DatabaseErrorCode::TimeLimit
+                ) =>
+            {
+                return Err(err);
+            }
+            Err(_) => {}
+        }
+    }
+    if catalogue.is_empty() {
+        return Ok(stmt.to_string());
+    }
+    let (rewritten, _) = rewrite_bigquery_views(stmt, bq_conns, &catalogue);
+    Ok(rewritten)
 }
 
 /// Refuse if `stmt` references any view or macro in `__arc_protocol` whose definition
@@ -1503,6 +1646,16 @@ fn find_matched_refs_detailed(
                 RefOpener::None
             };
             if opener == RefOpener::None {
+                if i > 0
+                    && is_keyword(&tokens[i - 1], &["SUMMARIZE"])
+                    && let Some(first_name) = tokens[i].unquoted.as_deref()
+                    && let Some(&(orig_alias, _)) = bq_conns.get(&first_name.to_ascii_lowercase())
+                    && !unresolved
+                        .iter()
+                        .any(|u: &String| u.eq_ignore_ascii_case(orig_alias))
+                {
+                    unresolved.push(orig_alias.to_string());
+                }
                 update_from_stack(&mut from_stack, &tokens, i);
                 i += 1;
                 continue;
@@ -2089,6 +2242,53 @@ mod tests {
                 .unwrap_err();
         assert_eq!(err.code, DatabaseErrorCode::Refused);
         assert!(err.message.contains("rewritten_view"), "{}", err.message);
+
+        // `SUMMARIZE bq.sales.big` alongside a matched table marks `bq` unresolved so
+        // DuckDB-mode byte caps fail closed instead of scanning it unmetered.
+        let (sum_matches, sum_unresolved) = find_matched_refs_detailed(
+            "SELECT * FROM bq.sales.small JOIN (SUMMARIZE bq.sales.big) s ON true",
+            &bq_conns,
+        );
+        assert_eq!(sum_matches.len(), 1);
+        assert_eq!(sum_unresolved, vec!["bq"]);
+
+        // Partition-filter-required dry-run errors become Refused pointing at --in database,
+        // while other errors stay untouched.
+        let pf_err = map_duckdb_dry_run_error(
+            DatabaseError::new(
+                DatabaseErrorCode::Failed,
+                "Cannot query over table 'proj.logs.events' without a filter over column(s) 'day'",
+            ),
+            "bq",
+            "logs",
+            "events",
+        );
+        assert_eq!(pf_err.code, DatabaseErrorCode::Refused);
+        assert!(
+            pf_err.message.contains("partition filter"),
+            "{}",
+            pf_err.message
+        );
+        assert!(
+            pf_err.message.contains("--in database"),
+            "{}",
+            pf_err.message
+        );
+
+        let other_err = map_duckdb_dry_run_error(
+            DatabaseError::new(
+                DatabaseErrorCode::Failed,
+                "Not found: Table proj:logs.missing",
+            ),
+            "bq",
+            "logs",
+            "missing",
+        );
+        assert_eq!(other_err.code, DatabaseErrorCode::Failed);
+        assert_eq!(
+            map_duckdb_dry_run_error(time_limit(), "bq", "logs", "events").code,
+            DatabaseErrorCode::TimeLimit
+        );
         // Non-main schema views and macros are caught under both `<schema>.<name>` and
         // `__arc_protocol.<schema>.<name>`, without refusing unrelated catalogues.
         for query in [

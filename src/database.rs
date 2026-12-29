@@ -3,19 +3,20 @@
 //! `arc database`.
 //!
 //! One interface, [`Remote`], sits over every kind of database, so a caller does not
-//! know which route reaches it. PostgreSQL, MySQL, SQL Server, SQLite and DuckDB files
-//! are attached to a DuckDB that lives in memory inside arc's own process ([`Attached`]),
-//! under the connection's name and always `READ_ONLY`, whatever the connection's
-//! `read_only:` says. Nothing here writes to the database it reads.
+//! know which route reaches it. PostgreSQL, MySQL, SQL Server, BigQuery, SQLite and
+//! DuckDB files are attached to a DuckDB that lives in memory inside arc's own process
+//! ([`Attached`]), under the connection's name and always `READ_ONLY`, whatever the
+//! connection's `read_only:` says. Nothing here writes to the database it reads.
 //!
 //! Each request runs under a time limit ([`Limits::seconds`], ten seconds unless the
 //! caller asks for another). A server is told the limit itself, so that a statement
 //! which runs over is stopped there: PostgreSQL as its `statement_timeout`, MySQL as a
 //! `MAX_EXECUTION_TIME` hint on every query arc writes (the MySQL extension's own
-//! catalogue reads carry none), and SQL Server via `mssql_query_timeout`, refreshed
-//! before each statement. DuckDB is interrupted at the limit too, which is all that stops
-//! a read of a SQLite or DuckDB file. A message from the database is scrubbed of every
-//! credential the connection was given before it leaves this module.
+//! catalogue reads carry none), SQL Server via `mssql_query_timeout`, refreshed before
+//! each statement, and BigQuery via `timeout_ms` on each `bigquery_query` call. DuckDB
+//! is interrupted at the limit too, which is all that stops a read of a SQLite or DuckDB
+//! file. A message from the database is scrubbed of every credential the connection was
+//! given before it leaves this module.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -1118,9 +1119,9 @@ impl Attached {
             ),
             None => None,
         };
-        if self.kind == Kind::Bigquery {
+        let stmt = if self.kind == Kind::Bigquery {
             let bq_conns = BTreeMap::from([(self.alias.clone(), &self.connection)]);
-            if let Err(err) = bigquery::enforce_duckdb_bigquery_bytes(
+            match bigquery::prepare_duckdb_bigquery_query(
                 &self.conn,
                 &bq_conns,
                 &stmt,
@@ -1129,16 +1130,19 @@ impl Attached {
                 limits.bytes,
                 &self.secrets.borrow(),
             ) {
-                if err.code == DatabaseErrorCode::TimeLimit {
+                Ok(prepared) => prepared,
+                Err(err) if err.code == DatabaseErrorCode::TimeLimit => {
                     return Ok(Sample {
                         files: Vec::new(),
                         method: "duckdb".to_string(),
                         stopped_by: Some(Limit::Time),
                     });
                 }
-                return Err(err);
+                Err(err) => return Err(err),
             }
-        }
+        } else {
+            stmt
+        };
         let into = sample::prepare(into)?;
         let path = into.join("query.parquet");
         let rows_limit = limits.rows.max(1);
@@ -1446,14 +1450,15 @@ pub(super) fn query_duckdb_many(
         None => None,
     };
 
-    // Enforce the byte cap before running a DuckDB query that reads any BigQuery table.
+    // Enforce the byte cap and rewrite any referenced BigQuery views/external tables
+    // before running a DuckDB query that reads BigQuery.
     let bq_conns: BTreeMap<String, &Connection> = req
         .connections
         .iter()
         .filter(|(_, c)| c.r#type == ConnectionType::Bigquery)
         .map(|(name, c)| (name.clone(), c))
         .collect();
-    if let Err(err) = bigquery::enforce_duckdb_bigquery_bytes(
+    let stmt = match bigquery::prepare_duckdb_bigquery_query(
         &conn,
         &bq_conns,
         &stmt,
@@ -1462,11 +1467,10 @@ pub(super) fn query_duckdb_many(
         req.limits.bytes,
         &all_secrets,
     ) {
-        if err.code == DatabaseErrorCode::TimeLimit {
-            return Ok(time_stopped());
-        }
-        return Err(err);
-    }
+        Ok(prepared) => prepared,
+        Err(err) if err.code == DatabaseErrorCode::TimeLimit => return Ok(time_stopped()),
+        Err(err) => return Err(err),
+    };
 
     let into = sample::prepare(req.into)?;
     let path = into.join("query.parquet");

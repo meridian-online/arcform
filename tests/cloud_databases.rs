@@ -438,6 +438,41 @@ fn bigquery_is_browsed_joined_and_written() {
     assert_eq!(sample_json["method"], json!("limit"), "{sample_json}");
     assert_eq!(sample_json["files"][0]["rows"], json!(3), "{sample_json}");
 
+    // Query the same BigQuery view through `arc database query --in duckdb`: the byte cap
+    // dry-runs it and the DuckDB-mode view rewrite sends it via `bigquery_query(...)`.
+    let view_duckdb_dir = dir.join("view_duckdb_query");
+    let view_duckdb = run_arc(
+        dir,
+        &[
+            "database",
+            "query",
+            &format!("SELECT id, label FROM db.{dataset}.{view_name} WHERE id >= 2 ORDER BY id"),
+            "--in",
+            "duckdb",
+            "--connection-json",
+            &test_conn_json,
+            "--into",
+            view_duckdb_dir.to_str().unwrap(),
+            "--seconds",
+            "30",
+            "--json",
+        ],
+        &[("BQ_SA_PATH", &sa_path)],
+        None,
+    );
+    view_duckdb.ok(&project);
+    let view_duckdb_json = view_duckdb.json(&project);
+    assert_eq!(
+        view_duckdb_json["method"],
+        json!("duckdb"),
+        "{view_duckdb_json}"
+    );
+    assert_eq!(
+        view_duckdb_json["files"][0]["rows"],
+        json!(2),
+        "{view_duckdb_json}"
+    );
+
     // -----------------------------------------------------------------------
     // 4. Join `bigquery-public-data.samples.shakespeare` to a local table,
     //    AND read a BigQuery view directly in DuckDB SQL (recording run-log note)
