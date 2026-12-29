@@ -629,10 +629,17 @@ fn attach(
                 creds.insert(slot.as_str(), value.clone());
             }
             None => {
+                let advice = if kind == ConnectionType::Mssql {
+                    "set it".to_string()
+                } else {
+                    format!(
+                        "set it, or remove the slot to let the {type_name} extension use ambient \
+                         auth"
+                    )
+                };
                 return Err(format!(
                     "credentials.{slot} names {var}, which is set in neither dotenv: nor the \
-                     environment; set it, or remove the slot to let the {type_name} extension \
-                     use ambient auth"
+                     environment; {advice}"
                 ));
             }
         }
@@ -2600,6 +2607,14 @@ steps:
             "SET mssql_attach_validation_timeout = 4;"
         );
         assert_eq!(bounded.attach_statements[3], "SET mssql_query_timeout = 4;");
+
+        let unset_err = prelude(&yaml, &[("MS_USER", "arc")], &strict())
+            .expect_err("unset MS_PW must fail")
+            .to_string();
+        assert!(
+            unset_err.contains("MS_PW") && !unset_err.contains("ambient auth"),
+            "{unset_err}"
+        );
 
         let no_creds = with_connection(
             "  sqlsrv:\n    type: mssql\n    host: 127.0.0.1\n    database: arc_test\n",

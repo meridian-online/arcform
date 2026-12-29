@@ -842,9 +842,10 @@ impl Write<'_> {
         }
         if self.cfg.mode == Mode::Replace && destination.unverified_references {
             return Err(format!(
-                "{into} cannot be replaced: this SQL Server login lacks database-level \
-                 VIEW DEFINITION, so arc cannot verify that no other table points to its \
-                 rows; use mode: add_new or grant VIEW DEFINITION on the database"
+                "{into} cannot be replaced: this SQL Server login lacks unrestricted \
+                 database-level VIEW DEFINITION (or has an explicit DENY VIEW DEFINITION), \
+                 so arc cannot verify that no other table points to its rows; use \
+                 mode: add_new or grant unrestricted VIEW DEFINITION on the database"
             ));
         }
         if self.cfg.mode == Mode::Replace {
@@ -1392,26 +1393,12 @@ impl Write<'_> {
                          SELECT k.__arc_rn AS rn FROM @k AS k \
                          WHERE NOT EXISTS (SELECT 1 FROM {dest_table} AS t WHERE {predicates});"
                     );
-                    let kept: Vec<i64> = conn
-                        .prepare(&format!(
-                            "SELECT rn::BIGINT FROM mssql_scan('{}', '{}')",
-                            self.handed.name.replace('\'', "''"),
-                            tsql.replace('\'', "''")
-                        ))
-                        .and_then(|mut stmt| {
-                            stmt.query_map([], |row| row.get::<_, i64>(0))?
-                                .collect::<duckdb::Result<Vec<_>>>()
-                        })
-                        .map_err(|e| e.to_string())?;
-                    batch("CREATE OR REPLACE TEMP TABLE __arc_keep_rn (rn BIGINT);")?;
-                    if !kept.is_empty() {
-                        let mut insert_rn = conn
-                            .prepare("INSERT INTO temp.main.__arc_keep_rn VALUES (?)")
-                            .map_err(|e| e.to_string())?;
-                        for rn in kept {
-                            insert_rn.execute([rn]).map_err(|e| e.to_string())?;
-                        }
-                    }
+                    batch(&format!(
+                        "CREATE OR REPLACE TEMP TABLE __arc_keep_rn AS \
+                         SELECT rn::BIGINT AS rn FROM mssql_scan('{}', '{}');",
+                        self.handed.name.replace('\'', "''"),
+                        tsql.replace('\'', "''")
+                    ))?;
                     batch(&format!(
                         "CREATE OR REPLACE TEMP TABLE __arc_new_rows AS \
                          SELECT {select} FROM temp.main.__arc_rows_rn s \

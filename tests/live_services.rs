@@ -1870,6 +1870,13 @@ fn mssql_is_listed_described_and_sampled() {
              id BIGINT PRIMARY KEY, email NVARCHAR(80) UNIQUE, tier NVARCHAR(10))"
         ),
         &format!(
+            "CREATE UNIQUE NONCLUSTERED INDEX ix_customers_id_tier_disabled \
+             ON [{schema}].customers(id, tier)"
+        ),
+        &format!(
+            "ALTER INDEX ix_customers_id_tier_disabled ON [{schema}].customers DISABLE"
+        ),
+        &format!(
             "CREATE TABLE [{schema}].orders(\
              id BIGINT PRIMARY KEY, \
              customer_id BIGINT REFERENCES [{schema}].customers(id), \
@@ -2049,13 +2056,51 @@ fn mssql_is_listed_described_and_sampled() {
     assert_eq!(one(&odd["columns"], "name", "doc")["type"], "xml");
     assert_eq!(one(&odd["columns"], "name", "doc")["as_text"], true);
 
-    // Sample `orders` via TABLESAMPLE with matching `customers` parents.
+    // Sample `orders` with matching `customers` parents (deterministic row/join checks;
+    // random page draws may hit either `tablesample system` or the `limit` fallback).
     let into = tempfile::tempdir().unwrap();
     let dir = into.path().to_str().unwrap();
     let sample = server.arc(&["sample", &orders, "--into", dir]);
-    assert_eq!(sample["method"], "tablesample system", "{sample:#}");
+    assert_eq!(sample["stopped_by"], Value::Null, "{sample:#}");
+    assert!(
+        matches!(
+            sample["method"].as_str(),
+            Some("tablesample system" | "limit")
+        ),
+        "{sample:#}"
+    );
     assert_eq!(sample["files"].as_array().unwrap().len(), 2, "{sample:#}");
-    assert_sample_joins(&server, &sample, &orders, &customers);
+    let orders_file = one(&sample["files"], "table", &orders);
+    let customers_file = one(&sample["files"], "table", &customers);
+    assert_eq!(customers_file["parents_of"], orders);
+    let rows = orders_file["rows"].as_u64().unwrap();
+    assert!((1..=1000).contains(&rows), "{sample:#}");
+    let checked = server.duckdb(&format!(
+        "SELECT count(*), \
+                (SELECT count(*) FROM read_parquet('{}') o WHERE o.customer_id \
+                 NOT IN (SELECT id FROM read_parquet('{}'))), \
+                (SELECT count(*) FROM read_parquet('{}') c WHERE c.id \
+                 NOT IN (SELECT customer_id FROM read_parquet('{}'))) \
+         FROM read_parquet('{}')",
+        orders_file["path"].as_str().unwrap(),
+        customers_file["path"].as_str().unwrap(),
+        customers_file["path"].as_str().unwrap(),
+        orders_file["path"].as_str().unwrap(),
+        orders_file["path"].as_str().unwrap(),
+    ));
+    assert_eq!(checked, format!("{rows},0,0"), "{sample:#}");
+
+    // Sampling a view always uses the `limit` fallback.
+    let view_sample = server.arc(&[
+        "sample",
+        &format!("{schema}.\"Order Summary\""),
+        "--into",
+        dir,
+        "--rows",
+        "10",
+    ]);
+    assert_eq!(view_sample["method"], "limit", "{view_sample:#}");
+    assert_eq!(view_sample["files"][0]["rows"], 10, "{view_sample:#}");
 
     // Sample `[dbo].[Order Items]` (table name with space) and bring its `orders` parents.
     let items_sample = server.arc(&["sample", &items_ref, "--into", dir]);
@@ -2345,6 +2390,30 @@ fn mssql_is_replaced_added_to_and_refused() {
         server.query(&format!("SELECT COUNT(*) FROM dbo.{child_tbl}")),
         "1",
         "cascade child row must remain untouched"
+    );
+    // Even with database-level VIEW DEFINITION granted, an explicit DENY VIEW DEFINITION
+    // on the cascading child hides it from sys.foreign_keys and must still refuse replace.
+    server.execute(&[
+        &format!(
+            "GRANT VIEW DEFINITION ON DATABASE::[{}] TO [{writer}]",
+            setting("ARC_TEST_DATABASE")
+        ),
+        &format!("DENY VIEW DEFINITION ON dbo.{child_tbl} TO [{writer}]"),
+    ]);
+    let refused_denied = limited.run_fails_plain();
+    assert!(
+        refused_denied.contains("VIEW DEFINITION"),
+        "{refused_denied}"
+    );
+    assert_eq!(
+        server.query(&format!("SELECT COUNT(*) FROM dbo.{parent_tbl}")),
+        "1",
+        "parent row must remain untouched"
+    );
+    assert_eq!(
+        server.query(&format!("SELECT COUNT(*) FROM dbo.{child_tbl}")),
+        "1",
+        "cascade child row must remain untouched under DENY VIEW DEFINITION"
     );
     limited.write(
         "arcform.yaml",

@@ -121,6 +121,21 @@ pub(super) fn mssql_is_text_type(ty: &str) -> bool {
     )
 }
 
+/// Compute the `TABLESAMPLE (... PERCENT)` share for a SQL Server table, or `None` when
+/// block sampling does not apply (views, unknown row count, small tables where the
+/// oversampled percentage would reach 100%).
+fn mssql_block_sample_percent(
+    estimated_rows: Option<u64>,
+    block_sample: bool,
+    rows: u64,
+) -> Option<f64> {
+    estimated_rows
+        .filter(|estimate| block_sample && *estimate > rows)
+        .map(|estimate| rows as f64 * BLOCK_SAMPLE_MARGIN / estimate as f64 * 100.0)
+        .filter(|percent| *percent < 100.0)
+        .map(|percent| percent.max(0.000_001))
+}
+
 /// Whether a SQL Server type name holds a whole number (written unquoted in `IN (...)`).
 fn is_whole_number(type_name: &str) -> bool {
     matches!(
@@ -296,6 +311,7 @@ impl Attached {
                  ON c.object_id = ic.object_id AND c.column_id = ic.column_id \
                  WHERE i.object_id = {obj_id} \
                  AND (i.is_primary_key = 1 OR i.is_unique = 1) \
+                 AND i.is_disabled = 0 AND i.is_hypothetical = 0 \
                  AND i.has_filter = 0 AND ic.is_included_column = 0 AND ic.key_ordinal > 0"
             ),
         )?;
@@ -396,16 +412,37 @@ impl Attached {
         Ok(rows.iter().map(|row| text(row, 0)).collect())
     }
 
-    /// Whether the current SQL Server login holds database-level `VIEW DEFINITION`,
-    /// which is required to guarantee `sys.foreign_keys` exposes every referencing child
-    /// table across all schemas before allowing `mode: replace`.
+    /// Whether the current SQL Server login can reliably see every foreign key referencing
+    /// a table in the database: `sysadmin`, `db_owner`, or database-level `VIEW DEFINITION`
+    /// with no explicit `DENY VIEW DEFINITION` applying to the caller, `public`, any role
+    /// the caller belongs to, or an unresolvable principal.
     pub(super) fn mssql_can_see_all_references(
         &self,
         clock: &Clock,
     ) -> Result<bool, DatabaseError> {
         let rows = self.remote_rows(
             clock,
-            "SELECT CAST(HAS_PERMS_BY_NAME(QUOTENAME(DB_NAME()), 'DATABASE', 'VIEW DEFINITION') AS INT) AS ok",
+            "SELECT CASE \
+               WHEN IS_SRVROLEMEMBER('sysadmin') = 1 \
+                 OR IS_ROLEMEMBER('db_owner') = 1 \
+                 OR ( \
+                   HAS_PERMS_BY_NAME(QUOTENAME(DB_NAME()), 'DATABASE', 'VIEW DEFINITION') = 1 \
+                   AND NOT EXISTS ( \
+                     SELECT 1 \
+                     FROM sys.database_permissions p \
+                     LEFT JOIN sys.database_principals pr \
+                       ON pr.principal_id = p.grantee_principal_id \
+                     WHERE p.state = 'D' AND p.type = 'VW' \
+                       AND ( \
+                         p.grantee_principal_id = DATABASE_PRINCIPAL_ID() \
+                         OR p.grantee_principal_id = 0 \
+                         OR pr.principal_id IS NULL \
+                         OR (pr.type = 'R' AND ISNULL(IS_ROLEMEMBER(pr.name), 1) = 1) \
+                       ) \
+                   ) \
+                 ) \
+               THEN 1 ELSE 0 \
+             END AS ok",
         )?;
         Ok(rows.first().is_some_and(|row| text(row, 0) == "1"))
     }
@@ -469,13 +506,8 @@ impl Attached {
             mssql_ident(facts.schema()),
             mssql_ident(&facts.description.name)
         );
-        let share = facts
-            .estimated_rows
-            .filter(|estimate| facts.block_sample && *estimate > rows)
-            .map(|estimate| rows as f64 * BLOCK_SAMPLE_MARGIN / estimate as f64 * 100.0)
-            .filter(|percent| *percent < 100.0);
+        let share = mssql_block_sample_percent(facts.estimated_rows, facts.block_sample, rows);
         if let Some(percent) = share {
-            let percent = percent.max(0.000_001);
             let taken = self.copy_remote(
                 clock,
                 &format!(
@@ -585,5 +617,20 @@ mod tests {
             format_tsql_temporal("2026-03-01T12:30:00.123456+00", false),
             "2026-03-01T12:30:00.123456"
         );
+    }
+
+    #[test]
+    fn mssql_block_sample_percent_selects_or_falls_back() {
+        // Views, missing estimates, and tables small enough that 3x rows >= 100% fall back.
+        assert_eq!(mssql_block_sample_percent(Some(20_000), false, 1_000), None);
+        assert_eq!(mssql_block_sample_percent(None, true, 1_000), None);
+        assert_eq!(mssql_block_sample_percent(Some(1_000), true, 1_000), None);
+        assert_eq!(mssql_block_sample_percent(Some(2_500), true, 1_000), None);
+        // Large table picks a bounded percentage below 100%.
+        let pct = mssql_block_sample_percent(Some(20_000), true, 1_000).unwrap();
+        assert!((pct - 15.0).abs() < 1e-9, "{pct}");
+        // Huge table clamps to a positive floor rather than 0%.
+        let tiny = mssql_block_sample_percent(Some(u64::MAX), true, 1).unwrap();
+        assert_eq!(tiny, 0.000_001);
     }
 }

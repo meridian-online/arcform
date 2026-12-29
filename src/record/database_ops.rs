@@ -358,7 +358,8 @@ pub(super) fn check_query_in_database(
                     Err(err) => {
                         let msg = err.to_string();
                         let is_parse_or_empty = msg.contains("could not be read as")
-                            || msg.contains("holds no statement");
+                            || msg.contains("holds no statement")
+                            || msg.contains("which T-SQL does not support");
                         if !is_parse_or_empty && semantic_err.is_none() {
                             semantic_err = Some(err);
                         } else if first_err.is_none() {
@@ -394,4 +395,30 @@ pub(super) fn check_query_in_database(
 
 fn query_in_database_sql(recording: &Recording) -> String {
     recording.text("query").to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn offline_query_in_database_accepts_postgres_jsonb_delete_path_operator() {
+        let mut args = serde_json::Map::new();
+        args.insert("connection".to_string(), serde_json::json!("app_db"));
+        args.insert(
+            "query".to_string(),
+            serde_json::json!("SELECT payload #- '{a}' FROM records"),
+        );
+        check_query_in_database(&args, "recent", ManifestMode::Offline)
+            .expect("valid PostgreSQL #- operator must pass offline validation");
+
+        args.insert(
+            "query".to_string(),
+            serde_json::json!("DELETE FROM records"),
+        );
+        assert!(
+            check_query_in_database(&args, "recent", ManifestMode::Offline).is_err(),
+            "DELETE must still be refused offline"
+        );
+    }
 }

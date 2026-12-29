@@ -397,9 +397,20 @@ fn open_attached_with(
             format!("arc could not open the database: {reason}"),
         )
     })?;
-    attached.first_deadline.set(Some(
-        Instant::now() + Duration::from_secs(seconds).saturating_sub(tried),
-    ));
+    let remaining = Duration::from_secs(seconds).saturating_sub(tried);
+    if seconds > 0 && remaining.is_zero() {
+        return Err(time_limit());
+    }
+    attached
+        .first_deadline
+        .set(Some(Instant::now() + remaining));
+    if !remaining.is_zero() {
+        attached.statement_timeout_ms.set(
+            u64::try_from(remaining.as_millis())
+                .unwrap_or(u64::MAX)
+                .max(1),
+        );
+    }
     attached.attach()?;
     Ok(attached)
 }
@@ -1418,7 +1429,6 @@ fn says_timed_out(message: &str) -> bool {
         "statement timeout",
         "maximum statement execution time exceeded",
         "mssql query timed out",
-        "query timed out",
         "interrupted!",
     ]
     .iter()
@@ -1458,9 +1468,9 @@ fn classify(message: &str) -> DatabaseErrorCode {
         "which is set in neither",
     ]) {
         DatabaseErrorCode::SignIn
-    } else if says(&["unsupported startup parameter"]) {
-        // A connection pooler answered and refused the time limit arc sends with the
-        // connection: the server is there, whatever DuckDB's "unable to connect" says.
+    } else if says(&["unsupported startup parameter", "invalid object name"]) {
+        // A connection pooler that refused a startup parameter, or a server SQL error
+        // naming an unknown object, means the server answered cleanly.
         DatabaseErrorCode::Failed
     } else if says(&[
         "connection refused",
@@ -1586,6 +1596,14 @@ mod tests {
             (
                 "Invalid object name 'Query Timeout'.",
                 DatabaseErrorCode::Failed,
+            ),
+            (
+                "Invalid object name 'Query timed out'.",
+                DatabaseErrorCode::Failed,
+            ),
+            (
+                "IO Error: MSSQL query timed out after 2 seconds",
+                DatabaseErrorCode::TimeLimit,
             ),
             (
                 "mssql on DuckDB v2.0.1, osx_arm64: pinned 0000, and the installed file \
