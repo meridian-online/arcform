@@ -1,7 +1,7 @@
 //! Running one step of a Protocol: whether it is due, its attempts, and what the run records
 //! of it.
 
-use super::staleness::{Staleness, earlier_steps_to_rebaseline};
+use super::staleness::{Staleness, earlier_steps_to_rebaseline, rebaselined_input_hash};
 use super::*;
 
 /// What a run holds for each step.
@@ -1078,7 +1078,7 @@ impl StepRun<'_> {
                         ) else {
                             continue;
                         };
-                        let post_input = if cand.update_input_hash {
+                        let post_input = if let Some(snap) = &cand.input_hash {
                             match upstream_inputs(
                                 cand.step,
                                 &leaves,
@@ -1087,7 +1087,18 @@ impl StepRun<'_> {
                                 record_graph,
                                 self.all_produced,
                             ) {
-                                Ok(Some(inputs)) => Some(inputs.to_row()),
+                                Ok(Some(inputs)) => {
+                                    let Some(row) = rebaselined_input_hash(
+                                        step,
+                                        cand.step,
+                                        snap,
+                                        inputs,
+                                        record_graph,
+                                    ) else {
+                                        continue;
+                                    };
+                                    Some(row)
+                                }
                                 Ok(None) => continue,
                                 Err(err) => {
                                     return Err(self.fail_step_state(

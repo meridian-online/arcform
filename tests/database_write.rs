@@ -1115,6 +1115,83 @@ fn sql_read_insert_read_insert_skips_unchanged_and_reruns_on_external_change() {
     }
 }
 
+/// An unrelated later step that mutates a local table read by an earlier INSERT writer
+/// (`summary` -> `send` (INSERT) -> `mark` (UPDATE local table) -> `send2` (INSERT))
+/// must not block `send`'s `artifact_hash` from advancing past `send2`, nor absorb
+/// `mark`'s run into `send`'s `input_hash`.
+#[test]
+fn later_local_table_update_does_not_block_rebaseline_or_repeat_insert() {
+    let shop = Shop::with_manifest(
+        Kind::Duckdb,
+        "name: shop\nengine: duckdb\ndb: build/shop.duckdb\n\n\
+         connections:\n  app_db:\n    type: duckdb\n    path: data/app.duckdb\n    \
+         read_only: false\n\n\
+         steps:\n  - name: summary\n    sql: models/summary.sql\n  \
+         - name: send\n    sql: models/send.sql\n  \
+         - name: mark\n    sql: models/mark.sql\n  \
+         - name: send2\n    sql: models/send2.sql\n",
+    );
+    shop.app(
+        "CREATE TABLE app_db.main.history (region VARCHAR, amount INTEGER); \
+         CREATE TABLE app_db.main.audit (region VARCHAR, amount INTEGER);",
+    );
+    shop.rows(TWO);
+    std::fs::write(
+        shop.dir.join("models/send.sql"),
+        "INSERT INTO app_db.main.history SELECT region, amount FROM region_summary;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        shop.dir.join("models/mark.sql"),
+        "UPDATE region_summary SET amount = amount + 1;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        shop.dir.join("models/send2.sql"),
+        "INSERT INTO app_db.main.audit SELECT region, amount FROM region_summary;\n",
+    )
+    .unwrap();
+
+    let step_state = |log: &Value, name: &str| {
+        log["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == name)
+            .unwrap_or_else(|| panic!("no step {name} in {log}"))["status"]["state"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+
+    let (log1, _) = shop.run_log();
+    for s in ["summary", "send", "mark", "send2"] {
+        assert_eq!(step_state(&log1, s), "success", "{s}: {log1}");
+    }
+    assert_eq!(
+        shop.read("SELECT count(*)::INTEGER AS n FROM app_db.main.history"),
+        ["{'n': 2}"]
+    );
+    assert_eq!(
+        shop.read("SELECT count(*)::INTEGER AS n FROM app_db.main.audit"),
+        ["{'n': 2}"]
+    );
+
+    // Run 2 unchanged: every step skips and neither table gains rows.
+    let (log2, _) = shop.run_log();
+    for s in ["summary", "send", "mark", "send2"] {
+        assert_eq!(step_state(&log2, s), "skipped", "{s}: {log2}");
+    }
+    assert_eq!(
+        shop.read("SELECT count(*)::INTEGER AS n FROM app_db.main.history"),
+        ["{'n': 2}"]
+    );
+    assert_eq!(
+        shop.read("SELECT count(*)::INTEGER AS n FROM app_db.main.audit"),
+        ["{'n': 2}"]
+    );
+}
+
 /// A step reading a view stored in the local database file over a table that a later step
 /// mutates is not re-baselined, so it re-runs on the next run to pick up the new rows.
 #[test]
