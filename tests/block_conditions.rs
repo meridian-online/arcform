@@ -1512,6 +1512,110 @@ steps:
 }
 
 #[test]
+fn condition_in_protocol_with_check_keeps_reserved_measures_and_ordinary_table_apart() {
+    let make_dir = || {
+        folder(&[
+            (
+                "arcform.yaml",
+                r#"name: p
+db: build/p.duckdb
+params:
+  run_a:
+    type: string
+    default: "yes"
+  run_b:
+    type: string
+    default: "yes"
+steps:
+  - name: make_base
+    sql: make_base.sql
+  - name: check_base
+    check: check_base.sql
+    risk: base has negative ids
+  - name: gate_a
+    only_if: "SELECT getenv('ARC_PARAM_RUN_A') = 'yes'"
+    steps:
+      - name: make_a
+        sql: make_a.sql
+  - name: gate_b
+    only_if: "SELECT getenv('ARC_PARAM_RUN_B') = 'yes'"
+    steps:
+      - name: make_b
+        sql: make_b.sql
+  - name: gate_both
+    only_if: "SELECT EXISTS (SELECT 1 FROM measures WHERE name = 'table:a.row_count' AND value > 0) AND EXISTS (SELECT 1 FROM b)"
+    steps:
+      - name: after
+        sql: after.sql
+"#,
+            ),
+            (
+                "make_base.sql",
+                "CREATE OR REPLACE TABLE base AS SELECT 1 AS id;",
+            ),
+            ("check_base.sql", "SELECT * FROM base WHERE id < 0;"),
+            ("make_a.sql", "CREATE OR REPLACE TABLE a AS SELECT 1 AS id;"),
+            ("make_b.sql", "CREATE OR REPLACE TABLE b AS SELECT 1 AS id;"),
+            (
+                "after.sql",
+                "CREATE OR REPLACE TABLE out_t AS SELECT 1 AS ok;",
+            ),
+        ])
+    };
+
+    // 1. Both upstream blocks run: `gate_both` reads both `measures` and `b` and runs `after`.
+    let dir_yes = make_dir();
+    let (code, stdout, stderr) = run(dir_yes.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let l = log(dir_yes.path());
+    assert_eq!(entry(&l, "gate_both")["status"]["state"], "success", "{l}");
+    assert_eq!(entry(&l, "after")["status"]["state"], "success", "{l}");
+    assert_eq!(
+        rows(dir_yes.path(), "SELECT ok FROM out_t"),
+        vec![vec!["1"]]
+    );
+
+    // 2. The measure's upstream block says no: `gate_both` is `upstream_skipped` via
+    // `reads_measures` rather than running against an empty row in `measures`.
+    let dir_no_a = make_dir();
+    let (code, stdout, stderr) = run_params(dir_no_a.path(), &[("run_a", "no"), ("run_b", "yes")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let l = log(dir_no_a.path());
+    assert_eq!(entry(&l, "gate_both")["status"]["state"], "skipped", "{l}");
+    assert_eq!(
+        entry(&l, "gate_both")["status"]["skip_reason"],
+        "upstream_skipped",
+        "{l}"
+    );
+    assert_eq!(entry(&l, "after")["status"]["state"], "skipped", "{l}");
+    assert_eq!(
+        entry(&l, "after")["status"]["skip_reason"],
+        "upstream_skipped",
+        "{l}"
+    );
+
+    // 3. The ordinary table's upstream block says no while `a`'s measure ran: `b` stayed
+    // in `gate_both`'s asset reads, so `gate_both` is `upstream_skipped` instead of failing
+    // on a missing table `b`.
+    let dir_no_b = make_dir();
+    let (code, stdout, stderr) = run_params(dir_no_b.path(), &[("run_a", "yes"), ("run_b", "no")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let l = log(dir_no_b.path());
+    assert_eq!(entry(&l, "gate_both")["status"]["state"], "skipped", "{l}");
+    assert_eq!(
+        entry(&l, "gate_both")["status"]["skip_reason"],
+        "upstream_skipped",
+        "{l}"
+    );
+    assert_eq!(entry(&l, "after")["status"]["state"], "skipped", "{l}");
+    assert_eq!(
+        entry(&l, "after")["status"]["skip_reason"],
+        "upstream_skipped",
+        "{l}"
+    );
+}
+
+#[test]
 fn arc_test_fails_when_an_inline_check_is_skipped_by_a_no_condition() {
     let dir = folder(&[
         (
