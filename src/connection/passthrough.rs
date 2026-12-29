@@ -10,7 +10,9 @@
 
 use std::ops::ControlFlow;
 
-use sqlparser::ast::{Query, SetExpr, Statement, Visit, Visitor};
+use sqlparser::ast::{
+    Expr, ObjectName, Query, SelectItem, SetExpr, Statement, TableFactor, Visit, Visitor,
+};
 use sqlparser::dialect::Dialect;
 use sqlparser::keywords::Keyword;
 use sqlparser::tokenizer::{Location, Token, Tokenizer, Whitespace};
@@ -54,6 +56,23 @@ fn refuse_with_holds(step_name: &str, holds: &str, found: &str) -> Error {
     ))
 }
 
+/// Why [`extract_passthrough_select_classified`] refused a query in one dialect:
+/// either a dialect-specific syntax/token refusal (which another dialect may still
+/// accept in offline multi-dialect validation) or a semantic refusal (writes,
+/// multi-statement scripts, `CREATE TABLE`, `SELECT ... INTO`, or unplaceable cuts).
+pub(crate) enum PassthroughRejection {
+    DialectSyntax(Error),
+    Semantic(Error),
+}
+
+impl PassthroughRejection {
+    pub(crate) fn into_error(self) -> Error {
+        match self {
+            Self::DialectSyntax(e) | Self::Semantic(e) => e,
+        }
+    }
+}
+
 /// Read a passthrough step's SQL in `conn_type`'s dialect and return the one query it
 /// sends to the connection and the local table that query's result lands in.
 ///
@@ -68,6 +87,7 @@ pub(crate) fn extract_passthrough_query(
     conn_type: ConnectionType,
 ) -> Result<PassthroughQuery> {
     extract_passthrough_inner(sql, step_name, conn_type, true)
+        .map_err(PassthroughRejection::into_error)
 }
 
 /// Like [`extract_passthrough_query`], but admits only a single read-only query
@@ -80,6 +100,17 @@ pub(crate) fn extract_passthrough_select(
     conn_type: ConnectionType,
 ) -> Result<PassthroughQuery> {
     extract_passthrough_inner(sql, step_name, conn_type, false)
+        .map_err(PassthroughRejection::into_error)
+}
+
+/// Like [`extract_passthrough_select`], distinguishing dialect-specific syntax refusals
+/// from semantic refusals for offline multi-dialect validation.
+pub(crate) fn extract_passthrough_select_classified(
+    sql: &str,
+    step_name: &str,
+    conn_type: ConnectionType,
+) -> std::result::Result<PassthroughQuery, PassthroughRejection> {
+    extract_passthrough_inner(sql, step_name, conn_type, false)
 }
 
 fn extract_passthrough_inner(
@@ -87,7 +118,7 @@ fn extract_passthrough_inner(
     step_name: &str,
     conn_type: ConnectionType,
     allow_create_table: bool,
-) -> Result<PassthroughQuery> {
+) -> std::result::Result<PassthroughQuery, PassthroughRejection> {
     let holds = if allow_create_table {
         HOLDS
     } else {
@@ -97,17 +128,24 @@ fn extract_passthrough_inner(
     let sql = sql.strip_prefix('\u{feff}').unwrap_or(sql);
     let dialect = dialect_for_engine(conn_type.passthrough_dialect());
     let unreadable = |e: &dyn std::fmt::Display| {
-        refuse_here(&format!(
+        PassthroughRejection::DialectSyntax(refuse_here(&format!(
             "could not be read as {} SQL: {e}",
             conn_type.canonical_name()
-        ))
+        )))
     };
     let statements = parse_sql_guarded(dialect.as_ref(), sql).map_err(|e| unreadable(&e))?;
     let statement = match statements.as_slice() {
-        [] => return Err(refuse_here("holds no statement")),
+        [] => {
+            return Err(PassthroughRejection::DialectSyntax(refuse_here(
+                "holds no statement",
+            )));
+        }
         [one] => one,
         many => {
-            return Err(refuse_here(&format!("holds {} statements", many.len())));
+            return Err(PassthroughRejection::Semantic(refuse_here(&format!(
+                "holds {} statements",
+                many.len()
+            ))));
         }
     };
     let placed = placed_tokens(sql, dialect.as_ref());
@@ -120,15 +158,27 @@ fn extract_passthrough_inner(
 
     match statement {
         Statement::Query(query) => {
-            refuse_writes(step_name, holds, query)?;
+            refuse_writes(step_name, holds, query).map_err(PassthroughRejection::Semantic)?;
+            if conn_type == ConnectionType::Mssql
+                && let ControlFlow::Break(found) = query.visit(&mut FindMssqlReservedAlias)
+            {
+                return Err(PassthroughRejection::DialectSyntax(refuse_here(&found)));
+            }
             let Some(all_code) = placed.as_deref() else {
-                return Err(refuse_here(
+                return Err(PassthroughRejection::Semantic(refuse_here(
                     "holds a query whose ends arc could not place in the file",
-                ));
+                )));
             };
+            if conn_type == ConnectionType::Mssql
+                && let Err(found) = check_mssql_tokens(sql, dialect.as_ref(), all_code)
+            {
+                return Err(PassthroughRejection::DialectSyntax(refuse_here(&found)));
+            }
             let (code, leading_semi_end, trailing_semi_start) = trim_semicolons(all_code);
             let (Some(first), Some(last)) = (code.first(), code.last()) else {
-                return Err(refuse_here("holds no statement"));
+                return Err(PassthroughRejection::DialectSyntax(refuse_here(
+                    "holds no statement",
+                )));
             };
             let start = first.start;
             let end = last.end;
@@ -139,26 +189,28 @@ fn extract_passthrough_inner(
                 .flatten()
                 .filter(|slice| cut_matches(slice, query));
             let Some(slice) = slice else {
-                return Err(refuse_here(
+                return Err(PassthroughRejection::Semantic(refuse_here(
                     "holds a query whose ends arc could not place in the file",
-                ));
+                )));
             };
             Ok(PassthroughQuery {
                 target_table: step_name.to_string(),
                 remote_sql: slice.to_string(),
             })
         }
-        Statement::CreateTable(_) if !allow_create_table => Err(refuse_here(
-            "is a CREATE TABLE statement; give only the SELECT or WITH ... SELECT query, \
-             and arc lands its result under the step's name",
-        )),
+        Statement::CreateTable(_) if !allow_create_table => {
+            Err(PassthroughRejection::Semantic(refuse_here(
+                "is a CREATE TABLE statement; give only the SELECT or WITH ... SELECT query, \
+                 and arc lands its result under the step's name",
+            )))
+        }
         Statement::CreateTable(ct) => {
             let Some(query) = &ct.query else {
-                return Err(refuse(
+                return Err(PassthroughRejection::Semantic(refuse(
                     step_name,
                     "is a CREATE TABLE with no query, which creates an empty table on the \
                      connection",
-                ));
+                )));
             };
             let changed = if ct.temporary || ct.global.is_some() {
                 Some("TEMP, and a temporary table would not outlive the step")
@@ -172,43 +224,61 @@ fn extract_passthrough_inner(
                 None
             };
             if let Some(changed) = changed {
-                return Err(refuse(
+                return Err(PassthroughRejection::Semantic(refuse(
                     step_name,
                     &format!("is a CREATE TABLE ... AS with {changed}"),
-                ));
+                )));
             }
-            refuse_writes(step_name, HOLDS, query)?;
+            refuse_writes(step_name, HOLDS, query).map_err(PassthroughRejection::Semantic)?;
+            if conn_type == ConnectionType::Mssql
+                && let ControlFlow::Break(found) = query.visit(&mut FindMssqlReservedAlias)
+            {
+                return Err(PassthroughRejection::DialectSyntax(refuse_here(&found)));
+            }
             let Some(target) = ct.name.0.last().and_then(|part| part.as_ident()) else {
-                return Err(refuse(
+                return Err(PassthroughRejection::Semantic(refuse(
                     step_name,
                     "is a CREATE TABLE ... AS whose table name arc cannot read",
-                ));
+                )));
             };
-            let slice = placed.as_deref().and_then(|all_code| {
-                let (code, _, trailing_semi_start) = trim_semicolons(all_code);
-                let end = code.last()?.end;
-                if trailing_semi_start.is_some_and(|semi| end > semi) {
-                    return None;
-                }
-                let start = query_start(code)?;
-                sql.get(start..end)
-                    .filter(|slice| cut_matches(slice, query))
-            });
-            let Some(slice) = slice else {
-                return Err(refuse(
+            let Some(all_code) = placed.as_deref() else {
+                return Err(PassthroughRejection::Semantic(refuse(
                     step_name,
                     "is a CREATE TABLE ... AS whose query arc could not find in the file",
-                ));
+                )));
+            };
+            if conn_type == ConnectionType::Mssql
+                && let Err(found) = check_mssql_tokens(sql, dialect.as_ref(), all_code)
+            {
+                return Err(PassthroughRejection::DialectSyntax(refuse(
+                    step_name, &found,
+                )));
+            }
+            let slice = {
+                let (code, _, trailing_semi_start) = trim_semicolons(all_code);
+                let end = code.last().map(|t| t.end);
+                end.filter(|end| trailing_semi_start.is_none_or(|semi| *end <= semi))
+                    .and_then(|end| {
+                        let start = query_start(code)?;
+                        sql.get(start..end)
+                            .filter(|slice| cut_matches(slice, query))
+                    })
+            };
+            let Some(slice) = slice else {
+                return Err(PassthroughRejection::Semantic(refuse(
+                    step_name,
+                    "is a CREATE TABLE ... AS whose query arc could not find in the file",
+                )));
             };
             Ok(PassthroughQuery {
                 target_table: target.value.clone(),
                 remote_sql: slice.to_string(),
             })
         }
-        other => Err(refuse_here(&format!(
+        other => Err(PassthroughRejection::Semantic(refuse_here(&format!(
             "is {} statement",
             with_article(&statement_kind(other))
-        ))),
+        )))),
     }
 }
 
@@ -247,9 +317,24 @@ pub(crate) fn extract_single_select(
             if let ControlFlow::Break(found) = query.visit(&mut FindLock) {
                 return Err(format!("query {found}; only a read-only SELECT is allowed"));
             }
+            if conn_type == ConnectionType::Mssql
+                && let ControlFlow::Break(found) = query.visit(&mut FindMssqlReservedAlias)
+            {
+                return Err(format!("query {found}; only a read-only SELECT is allowed"));
+            }
+            if conn_type == ConnectionType::Mssql
+                && let ControlFlow::Break(found) = query.visit(&mut FindMssqlRemoteRowset)
+            {
+                return Err(format!("query {found}; only a read-only SELECT is allowed"));
+            }
             let Some(all_code) = placed_tokens(sql, dialect.as_ref()) else {
                 return Err("query ends could not be placed in the SQL text".to_string());
             };
+            if conn_type == ConnectionType::Mssql
+                && let Err(found) = check_mssql_tokens(sql, dialect.as_ref(), &all_code)
+            {
+                return Err(format!("query {found}; only a read-only SELECT is allowed"));
+            }
             let (code, leading_semi_end, trailing_semi_start) = trim_semicolons(&all_code);
             let (Some(first), Some(last)) = (code.first(), code.last()) else {
                 return Err("query holds no SQL statement".to_string());
@@ -317,6 +402,453 @@ impl Visitor for FindWrite {
             "holds a query that writes, with {}, on the connection",
             with_article(&statement_kind(statement))
         ))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TsqlRegionKind {
+    String,
+    DoubleQuoted,
+    BracketQuoted,
+    BlockComment,
+    LineComment,
+}
+
+/// Scan `sql` using T-SQL's own delimited-region rules (`'...'` / `N'...'` with `''`,
+/// `"..."` with `""`, `[...]` with `]]`, nested `/* ... */`, and `--` up to `\r`, `\n`,
+/// or EOF), returning `(kind, start_byte, end_byte)` for every region. `LineComment`
+/// ends before its `\r`/`\n` line terminator.
+fn scan_tsql_regions(
+    sql: &str,
+) -> std::result::Result<Vec<(TsqlRegionKind, usize, usize)>, String> {
+    let bytes = sql.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    let mut regions = Vec::new();
+    while i < len {
+        match bytes[i] {
+            b'N' | b'n' if i + 1 < len && bytes[i + 1] == b'\'' => {
+                let prev_ident = sql[..i]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '@' | '#' | '$'));
+                let start = if prev_ident { i + 1 } else { i };
+                i += 2;
+                let mut closed = false;
+                while i < len {
+                    if bytes[i] == b'\'' {
+                        if i + 1 < len && bytes[i + 1] == b'\'' {
+                            i += 2;
+                        } else {
+                            i += 1;
+                            closed = true;
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+                if !closed {
+                    return Err("has an unclosed string literal".to_string());
+                }
+                regions.push((TsqlRegionKind::String, start, i));
+            }
+            b'\'' => {
+                let start = i;
+                i += 1;
+                let mut closed = false;
+                while i < len {
+                    if bytes[i] == b'\'' {
+                        if i + 1 < len && bytes[i + 1] == b'\'' {
+                            i += 2;
+                        } else {
+                            i += 1;
+                            closed = true;
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+                if !closed {
+                    return Err("has an unclosed string literal".to_string());
+                }
+                regions.push((TsqlRegionKind::String, start, i));
+            }
+            b'"' => {
+                let start = i;
+                i += 1;
+                let mut closed = false;
+                while i < len {
+                    if bytes[i] == b'"' {
+                        if i + 1 < len && bytes[i + 1] == b'"' {
+                            i += 2;
+                        } else {
+                            i += 1;
+                            closed = true;
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+                if !closed {
+                    return Err("has an unclosed quoted identifier".to_string());
+                }
+                regions.push((TsqlRegionKind::DoubleQuoted, start, i));
+            }
+            b'[' => {
+                let start = i;
+                i += 1;
+                let mut closed = false;
+                while i < len {
+                    if bytes[i] == b']' {
+                        if i + 1 < len && bytes[i + 1] == b']' {
+                            i += 2;
+                        } else {
+                            i += 1;
+                            closed = true;
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+                if !closed {
+                    return Err("has an unclosed bracketed identifier".to_string());
+                }
+                regions.push((TsqlRegionKind::BracketQuoted, start, i));
+            }
+            b'/' if i + 1 < len && bytes[i + 1] == b'*' => {
+                let start = i;
+                i += 2;
+                let mut depth = 1usize;
+                while i < len && depth > 0 {
+                    if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+                        depth += 1;
+                        i += 2;
+                    } else if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
+                        depth -= 1;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                if depth != 0 {
+                    return Err("has an unclosed block comment".to_string());
+                }
+                regions.push((TsqlRegionKind::BlockComment, start, i));
+            }
+            b'-' if i + 1 < len && bytes[i + 1] == b'-' => {
+                let start = i;
+                i += 2;
+                while i < len && bytes[i] != b'\r' && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                let end = i;
+                if i < len && bytes[i] == b'\r' {
+                    i += 1;
+                    if i < len && bytes[i] == b'\n' {
+                        i += 1;
+                    }
+                } else if i < len && bytes[i] == b'\n' {
+                    i += 1;
+                }
+                regions.push((TsqlRegionKind::LineComment, start, end));
+            }
+            _ => i += 1,
+        }
+    }
+    Ok(regions)
+}
+
+/// Refuse SQL Server queries where `sqlparser` and T-SQL disagree on string, quoted
+/// identifier, or comment boundaries, or where `sqlparser` accepts non-T-SQL literal /
+/// operator tokens (`x'...'`, `$tag$...$tag$`, `#-`, etc.) that SQL Server would read
+/// differently and potentially execute as a second statement in the batch.
+fn check_mssql_tokens(
+    sql: &str,
+    dialect: &dyn Dialect,
+    tokens: &[PlacedToken],
+) -> std::result::Result<(), String> {
+    let tsql_regions = scan_tsql_regions(sql)?;
+    let offsets = ByteOffsets::new(sql);
+    let raw_tokens = Tokenizer::new(dialect, sql)
+        .tokenize_with_location()
+        .map_err(|e| format!("could not be tokenised as mssql SQL: {e}"))?;
+    let mut parser_regions = Vec::new();
+    for (idx, tok) in raw_tokens.iter().enumerate() {
+        let start = offsets.of(tok.span.start);
+        let end = offsets.of(tok.span.end);
+        match &tok.token {
+            Token::SingleQuotedString(_) | Token::NationalStringLiteral(_) => {
+                parser_regions.push((TsqlRegionKind::String, start, end));
+            }
+            Token::DoubleQuotedString(_) => {
+                parser_regions.push((TsqlRegionKind::DoubleQuoted, start, end));
+            }
+            Token::Word(w) => match w.quote_style {
+                Some('"') => parser_regions.push((TsqlRegionKind::DoubleQuoted, start, end)),
+                Some('[') => parser_regions.push((TsqlRegionKind::BracketQuoted, start, end)),
+                Some(q) => {
+                    return Err(format!(
+                        "uses a {q}-quoted identifier, which T-SQL does not support"
+                    ));
+                }
+                None => {
+                    if !w
+                        .value
+                        .chars()
+                        .all(|c| c.is_alphanumeric() || matches!(c, '_' | '@' | '#' | '$'))
+                    {
+                        return Err(format!(
+                            "uses an unquoted identifier '{}' outside T-SQL's identifier set",
+                            w.value
+                        ));
+                    }
+                }
+            },
+            Token::Whitespace(Whitespace::MultiLineComment(_)) => {
+                parser_regions.push((TsqlRegionKind::BlockComment, start, end));
+            }
+            Token::Whitespace(Whitespace::SingleLineComment { comment, .. }) => {
+                let raw = sql.get(start..end).unwrap_or_default();
+                let trimmed_end = if raw.ends_with("\r\n") {
+                    end - 2
+                } else if raw.ends_with('\n')
+                    || (raw.ends_with('\r')
+                        && matches!(
+                            raw_tokens.get(idx + 1).map(|t| &t.token),
+                            Some(Token::Whitespace(Whitespace::Newline))
+                        ))
+                {
+                    end - 1
+                } else {
+                    end
+                };
+                if sql
+                    .get(start..trimmed_end)
+                    .unwrap_or(comment.as_str())
+                    .contains('\r')
+                {
+                    return Err(
+                        "contains a bare carriage return inside a single-line comment, which ends \
+                         a T-SQL comment early"
+                            .to_string(),
+                    );
+                }
+                parser_regions.push((TsqlRegionKind::LineComment, start, trimmed_end));
+            }
+            Token::HashMinus => {
+                return Err("uses the `#-` operator, which T-SQL does not support".to_string());
+            }
+            _ => {}
+        }
+    }
+    for placed in tokens {
+        let forbidden = match &placed.token {
+            Token::HexStringLiteral(_) => {
+                let raw = sql.get(placed.start..placed.end).unwrap_or_default();
+                (!(raw.starts_with("0x") || raw.starts_with("0X")))
+                    .then_some("hex string literal (x'...')")
+            }
+            Token::DollarQuotedString(_) => Some("dollar-quoted string literal ($...$)"),
+            Token::EscapedStringLiteral(_) => Some("escaped string literal (E'...')"),
+            Token::UnicodeStringLiteral(_) => Some("unicode string literal (U&'...')"),
+            Token::SingleQuotedByteStringLiteral(_)
+            | Token::DoubleQuotedByteStringLiteral(_)
+            | Token::TripleSingleQuotedByteStringLiteral(_)
+            | Token::TripleDoubleQuotedByteStringLiteral(_) => Some("byte string literal"),
+            Token::SingleQuotedRawStringLiteral(_)
+            | Token::DoubleQuotedRawStringLiteral(_)
+            | Token::TripleSingleQuotedRawStringLiteral(_)
+            | Token::TripleDoubleQuotedRawStringLiteral(_) => Some("raw string literal"),
+            Token::TripleSingleQuotedString(_) | Token::TripleDoubleQuotedString(_) => {
+                Some("triple-quoted string literal")
+            }
+            _ => None,
+        };
+        if let Some(kind) = forbidden {
+            return Err(format!("uses a {kind}, which T-SQL does not support"));
+        }
+    }
+    if parser_regions != tsql_regions {
+        return Err(
+            "has string, quoted identifier, or comment boundaries that T-SQL and arc read \
+             differently"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// Visits every query inside a SQL Server `SELECT` and refuses unquoted aliases whose
+/// word is a T-SQL reserved statement keyword (such as `SHUTDOWN`), which sqlparser
+/// accepts as an implicit alias (`SELECT 1 SHUTDOWN`) while SQL Server executes as a
+/// second statement.
+struct FindMssqlReservedAlias;
+
+fn is_mssql_reserved_statement_word(word: &str) -> bool {
+    matches!(
+        word.to_ascii_uppercase().as_str(),
+        "ALTER"
+            | "BACKUP"
+            | "BEGIN"
+            | "BREAK"
+            | "BULK"
+            | "CHECKPOINT"
+            | "CLOSE"
+            | "COMMIT"
+            | "CONTINUE"
+            | "CREATE"
+            | "DBCC"
+            | "DEALLOCATE"
+            | "DECLARE"
+            | "DELETE"
+            | "DENY"
+            | "DROP"
+            | "DUMP"
+            | "EXEC"
+            | "EXECUTE"
+            | "FETCH"
+            | "GO"
+            | "GOTO"
+            | "GRANT"
+            | "IF"
+            | "INSERT"
+            | "KILL"
+            | "LOAD"
+            | "MERGE"
+            | "OPEN"
+            | "PRINT"
+            | "RAISERROR"
+            | "READTEXT"
+            | "RECONFIGURE"
+            | "RESTORE"
+            | "RETURN"
+            | "REVERT"
+            | "REVOKE"
+            | "ROLLBACK"
+            | "SAVE"
+            | "SETUSER"
+            | "SHUTDOWN"
+            | "TRUNCATE"
+            | "UPDATE"
+            | "UPDATETEXT"
+            | "USE"
+            | "WAITFOR"
+            | "WHILE"
+            | "WRITETEXT"
+    )
+}
+
+fn check_mssql_alias(alias: &sqlparser::ast::Ident) -> ControlFlow<String> {
+    if alias.quote_style.is_none() && is_mssql_reserved_statement_word(&alias.value) {
+        return ControlFlow::Break(format!(
+            "uses T-SQL reserved keyword '{}' as an unquoted alias",
+            alias.value
+        ));
+    }
+    ControlFlow::Continue(())
+}
+
+fn check_table_factor_alias(factor: &TableFactor) -> ControlFlow<String> {
+    let alias = match factor {
+        TableFactor::Table { alias, .. }
+        | TableFactor::Derived { alias, .. }
+        | TableFactor::TableFunction { alias, .. }
+        | TableFactor::UNNEST { alias, .. }
+        | TableFactor::JsonTable { alias, .. }
+        | TableFactor::OpenJsonTable { alias, .. }
+        | TableFactor::NestedJoin { alias, .. }
+        | TableFactor::Pivot { alias, .. }
+        | TableFactor::Unpivot { alias, .. }
+        | TableFactor::MatchRecognize { alias, .. }
+        | TableFactor::Function { alias, .. } => alias.as_ref(),
+        _ => None,
+    };
+    if let Some(alias) = alias {
+        check_mssql_alias(&alias.name)?;
+    }
+    ControlFlow::Continue(())
+}
+
+fn check_set_expr_mssql_aliases(body: &SetExpr) -> ControlFlow<String> {
+    match body {
+        SetExpr::Select(select) => {
+            for item in &select.projection {
+                if let SelectItem::ExprWithAlias { alias, .. } = item {
+                    check_mssql_alias(alias)?;
+                }
+            }
+            ControlFlow::Continue(())
+        }
+        SetExpr::SetOperation { left, right, .. } => {
+            check_set_expr_mssql_aliases(left)?;
+            check_set_expr_mssql_aliases(right)
+        }
+        _ => ControlFlow::Continue(()),
+    }
+}
+
+impl Visitor for FindMssqlReservedAlias {
+    type Break = String;
+
+    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<String> {
+        check_set_expr_mssql_aliases(&query.body)
+    }
+
+    fn pre_visit_table_factor(&mut self, table_factor: &TableFactor) -> ControlFlow<String> {
+        check_table_factor_alias(table_factor)
+    }
+}
+
+/// Visits every table factor and function call inside a SQL Server browsing `SELECT` and
+/// refuses T-SQL remote rowset functions (`OPENQUERY`, `OPENROWSET`, `OPENDATASOURCE`)
+/// that pass arbitrary SQL text to another server where arc cannot verify it is read-only.
+struct FindMssqlRemoteRowset;
+
+fn mssql_remote_rowset_name(name: &ObjectName) -> Option<String> {
+    let [part] = name.0.as_slice() else {
+        return None;
+    };
+    let ident = part.as_ident()?;
+    let upper = ident.value.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "OPENQUERY" | "OPENROWSET" | "OPENDATASOURCE"
+    )
+    .then_some(upper)
+}
+
+impl Visitor for FindMssqlRemoteRowset {
+    type Break = String;
+
+    fn pre_visit_table_factor(&mut self, table_factor: &TableFactor) -> ControlFlow<String> {
+        if let TableFactor::Table {
+            name,
+            args: Some(_),
+            ..
+        }
+        | TableFactor::Function { name, .. } = table_factor
+            && let Some(func) = mssql_remote_rowset_name(name)
+        {
+            return ControlFlow::Break(format!(
+                "calls {func}, which sends SQL on to another server that arc cannot check"
+            ));
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<String> {
+        if let Expr::Function(func) = expr
+            && let Some(name) = mssql_remote_rowset_name(&func.name)
+        {
+            return ControlFlow::Break(format!(
+                "calls {name}, which sends SQL on to another server that arc cannot check"
+            ));
+        }
+        ControlFlow::Continue(())
     }
 }
 
@@ -546,6 +1078,7 @@ fn passthrough_call(
     Some(match conn_type {
         ConnectionType::Postgres => format!("postgres_query({alias}, {sql})"),
         ConnectionType::Mysql => format!("mysql_query({alias}, {sql})"),
+        ConnectionType::Mssql => format!("mssql_scan({alias}, {sql})"),
         ConnectionType::Bigquery => format!("bigquery_query({alias}, {sql})"),
         // The snowflake extension takes the query first and names the secret, not the
         // attached database; the prelude names each connection's secret `__arc_conn_<name>`.
@@ -1400,6 +1933,174 @@ mod tests {
             assert!(
                 single_err.contains("could not be read"),
                 "{kind:?}: {single_err}"
+            );
+        }
+    }
+
+    #[test]
+    fn mssql_passthrough_uses_mssql_scan_and_reads_tsql_syntax() {
+        let query = extract(
+            "SELECT TOP 10 [id], [amount] FROM [dbo].[Order Items] WHERE [amount] > 5;",
+            ConnectionType::Mssql,
+        );
+        assert_eq!(
+            query.remote_sql,
+            "SELECT TOP 10 [id], [amount] FROM [dbo].[Order Items] WHERE [amount] > 5"
+        );
+        let rendered =
+            render_passthrough_sql("sqlsrv", ConnectionType::Mssql, &query, None).unwrap();
+        assert_eq!(
+            rendered,
+            "CREATE OR REPLACE TABLE \"recent_orders\" AS SELECT * FROM mssql_scan('sqlsrv', \
+             'SELECT TOP 10 [id], [amount] FROM [dbo].[Order Items] WHERE [amount] > 5');"
+        );
+        assert!(
+            refusal(
+                "SELECT * INTO [dbo].[copy] FROM [dbo].[Order Items];",
+                ConnectionType::Mssql
+            )
+            .contains("SELECT ... INTO")
+        );
+        assert!(
+            extract_single_select("DELETE FROM [dbo].[Order Items]", ConnectionType::Mssql)
+                .is_err()
+        );
+
+        // Trailing T-SQL statement after top-level `END` must be refused, while `CASE ... END` passes.
+        let end_bypass = "SELECT id FROM dbo.a END CONVERSATION \
+             '00000000-0000-0000-0000-000000000000' DELETE FROM dbo.orders";
+        assert!(
+            extract_single_select(end_bypass, ConnectionType::Mssql).is_err(),
+            "END CONVERSATION + DELETE must be refused in extract_single_select"
+        );
+        assert!(
+            extract_passthrough_query(end_bypass, "recent_orders", ConnectionType::Mssql).is_err(),
+            "END CONVERSATION + DELETE must be refused in extract_passthrough_query"
+        );
+
+        // Unquoted T-SQL reserved statement keyword parsed as implicit alias must be refused,
+        // including inside set operations (`UNION ALL`) and `CREATE TABLE ... AS`.
+        for bad in [
+            "SELECT 1 SHUTDOWN",
+            "SELECT id FROM dbo.orders SHUTDOWN",
+            "SELECT 1 AS a UNION ALL SELECT 2 SHUTDOWN",
+            "SELECT id FROM dbo.a UNION ALL SELECT id FROM dbo.b SHUTDOWN",
+            "CREATE TABLE out AS SELECT 1 SHUTDOWN",
+        ] {
+            assert!(
+                extract_single_select(bad, ConnectionType::Mssql).is_err(),
+                "{bad} must be refused in extract_single_select"
+            );
+            assert!(
+                extract_passthrough_query(bad, "recent_orders", ConnectionType::Mssql).is_err(),
+                "{bad} must be refused in extract_passthrough_query"
+            );
+        }
+
+        // Quoted `[SHUTDOWN]` alias, `CASE ... END`, and ordinary `UNION ALL` remain valid.
+        assert_eq!(
+            extract_single_select(
+                "SELECT CASE WHEN a = 1 THEN 2 END AS [SHUTDOWN] FROM dbo.t; -- trailing",
+                ConnectionType::Mssql
+            )
+            .expect("CASE ... END and bracketed alias must pass"),
+            "SELECT CASE WHEN a = 1 THEN 2 END AS [SHUTDOWN] FROM dbo.t"
+        );
+        assert_eq!(
+            extract_single_select(
+                "SELECT 1 AS a UNION ALL SELECT 2 AS [SHUTDOWN]",
+                ConnectionType::Mssql
+            )
+            .expect("UNION ALL with normal and bracketed aliases must pass"),
+            "SELECT 1 AS a UNION ALL SELECT 2 AS [SHUTDOWN]"
+        );
+
+        // Non-T-SQL literal tokens, bare `\r` in single-line comments, and `#/*` / `#--`
+        // lexer-desync patterns must be refused.
+        for bad in [
+            r"SELECT x'\' FROM (SELECT 1 AS x) q; DELETE FROM dbo.orders; --'",
+            "SELECT $1a$; DELETE FROM dbo.orders; SELECT $1a$",
+            r"CREATE TABLE out AS SELECT x'\' FROM (SELECT 1 AS x) q; DELETE FROM dbo.orders; --'",
+            "SELECT 1 --\r; DELETE FROM dbo.orders; SELECT 1 --\n AS a",
+            "CREATE TABLE out AS SELECT 1 --\r; DELETE FROM dbo.orders; SELECT 1 --\n AS a",
+            "SELECT #/*'*/ FROM (SELECT 1 AS #) q; DELETE FROM dbo.orders; --'",
+            "SELECT a #--'\n FROM (SELECT 1 AS a) q; DELETE FROM dbo.orders; --'",
+            "CREATE TABLE out AS SELECT #/*'*/ FROM (SELECT 1 AS #) q; DELETE FROM dbo.orders; --'",
+            "CREATE TABLE out AS SELECT a #--'\n FROM (SELECT 1 AS a) q; DELETE FROM dbo.orders; --'",
+        ] {
+            assert!(
+                extract_single_select(bad, ConnectionType::Mssql).is_err(),
+                "{bad:?} must be refused in extract_single_select"
+            );
+            assert!(
+                extract_passthrough_query(bad, "recent_orders", ConnectionType::Mssql).is_err(),
+                "{bad:?} must be refused in extract_passthrough_query"
+            );
+        }
+
+        // Valid T-SQL temp tables, comments, binary (`0x...`), money (`$1.50`),
+        // backslash-bearing `N'...'` / `n'...'` literals, and CRLF (`\r\n`) comments pass.
+        for (input, expected) in [
+            (
+                r"SELECT 0x0A, $1.50, N'C:\' AS p, n'hi' AS q",
+                r"SELECT 0x0A, $1.50, N'C:\' AS p, n'hi' AS q",
+            ),
+            ("SELECT 1 -- note\r\n AS a", "SELECT 1 -- note\r\n AS a"),
+            (
+                "SELECT /* a\rb */ 'c\rd' AS p",
+                "SELECT /* a\rb */ 'c\rd' AS p",
+            ),
+            (
+                "SELECT id FROM #t /* note */ WHERE id = 1 -- end",
+                "SELECT id FROM #t /* note */ WHERE id = 1",
+            ),
+            (
+                "SELECT id FROM ##global_t WHERE name = \"col\" AND [a]]b] = 1",
+                "SELECT id FROM ##global_t WHERE name = \"col\" AND [a]]b] = 1",
+            ),
+        ] {
+            assert_eq!(
+                extract_single_select(input, ConnectionType::Mssql)
+                    .expect("valid T-SQL must pass extract_single_select"),
+                expected
+            );
+            assert_eq!(extract(input, ConnectionType::Mssql).remote_sql, expected);
+        }
+
+        // Remote rowset functions (`OPENQUERY`, `OPENROWSET`, `OPENDATASOURCE`) can run
+        // arbitrary SQL on another server and must be refused in read-only browsing.
+        for remote in [
+            "SELECT * FROM OPENQUERY([linked_srv], 'SET NOCOUNT ON; DELETE FROM shop.dbo.orders; SELECT 1 AS ok')",
+            "WITH c AS (SELECT * FROM [OPENQUERY]([linked_srv], 'DELETE FROM t')) SELECT * FROM c",
+            "SELECT * FROM OPENROWSET('SQLNCLI', 'Server=x;', 'DELETE FROM t')",
+            "SELECT * FROM dbo.a JOIN OPENQUERY([linked_srv], 'DELETE FROM t') AS q ON 1 = 1",
+            "SELECT * FROM (dbo.a JOIN OPENQUERY([linked_srv], 'DELETE FROM t') AS q ON 1 = 1)",
+            "SELECT * FROM (OPENQUERY([linked_srv], 'DELETE FROM t') AS q JOIN dbo.a ON 1 = 1)",
+            "SELECT 1 AS a UNION ALL SELECT * FROM OPENQUERY([linked_srv], 'DELETE FROM t')",
+            "SELECT * FROM OPENQUERY([linked_srv], 'DELETE FROM t') UNION ALL SELECT 1 AS a",
+            "SELECT * FROM OPENQUERY([linked_srv], 'SET NOCOUNT ON; DELETE FROM shop.dbo.orders; SELECT 1 AS v, 2 AS k') AS q PIVOT (SUM(v) FOR k IN ([1], [2])) AS p",
+            "SELECT * FROM OPENQUERY([linked_srv], 'DELETE FROM t') AS q UNPIVOT (v FOR k IN (a, b)) AS u",
+            "SELECT OPENDATASOURCE('SQLNCLI', 'Data Source=x')",
+        ] {
+            let err = extract_single_select(remote, ConnectionType::Mssql)
+                .expect_err("remote rowset function must be refused");
+            assert!(
+                err.contains("another server"),
+                "expected remote-server refusal for {remote:?}, got: {err}"
+            );
+        }
+        for allowed in [
+            "SELECT * FROM dbo.my_function(1)",
+            "SELECT * FROM OPENJSON('[1,2]')",
+            "SELECT * FROM linked_srv.db.dbo.orders",
+            "SELECT * FROM dbo.OPENQUERY(1)",
+            "SELECT * FROM openquery.my_function(1)",
+            "SELECT * FROM dbo.sales PIVOT (SUM(amount) FOR region IN ([north], [south])) AS p",
+        ] {
+            assert_eq!(
+                extract_single_select(allowed, ConnectionType::Mssql)
+                    .unwrap_or_else(|e| panic!("{allowed} must pass: {e}")),
+                allowed
             );
         }
     }

@@ -1,6 +1,6 @@
 //! Protocols run against real services, through the real `arc` binary: PostgreSQL, MySQL,
-//! MongoDB, an S3-compatible store, an Azure Blob emulator, HDFS, FTP and SFTP servers, and
-//! an HTTP server that echoes what it is sent.
+//! SQL Server, MongoDB, an S3-compatible store, an Azure Blob emulator, HDFS, FTP and SFTP
+//! servers, and an HTTP server that echoes what it is sent.
 //!
 //! `scripts/test-services.sh up` starts them in Docker at the addresses in
 //! `tests/services/services.env`, which these tests read too. Each test is `#[ignore]`d with
@@ -170,6 +170,11 @@ fn a_connection_writes_joins_and_passes_through(kind: &str, schema: &str, greeti
     let (host, port) = at.split_once(':').unwrap();
     let orders = unique("orders");
     let password = setting("ARC_TEST_PASSWORD");
+    let options = if kind == "mssql" {
+        "    options:\n      trust_server_certificate: \"true\"\n"
+    } else {
+        ""
+    };
     let p = Protocol::new(&format!(
         "name: live
 connections:
@@ -179,7 +184,7 @@ connections:
     port: {port}
     database: {database}
     read_only: false
-    credentials:
+{options}    credentials:
       user: ARC_LIVE_USER
       password: ARC_LIVE_PASSWORD
 steps:
@@ -261,6 +266,81 @@ fn mysql_is_written_joined_and_queried() {
     );
 }
 
+#[test]
+#[ignore = "needs SQL Server: scripts/test-services.sh up"]
+fn mssql_is_joined_and_queried() {
+    a_connection_writes_joins_and_passes_through(
+        "mssql",
+        "dbo",
+        "SELECT TOP 1 N'O''Brien' AS name, N'a ''quoted'' note' AS note, CAST(1 AS INT) AS one;\n",
+    );
+
+    // Also verify reading a `[dbo].[Order Items]` table with an `IDENTITY` column via
+    // both direct DuckDB table access and T-SQL passthrough.
+    let server = Server::at("mssql");
+    let schema = unique("ms_join");
+    server.execute(&[
+        &format!("CREATE SCHEMA [{schema}]"),
+        &format!(
+            "CREATE TABLE [{schema}].[Order Items] (\
+             id INT IDENTITY(1,1) PRIMARY KEY, \
+             sku NVARCHAR(20) NOT NULL, \
+             qty INT NOT NULL)"
+        ),
+        &format!("INSERT INTO [{schema}].[Order Items] (sku, qty) VALUES (N'A1', 3), (N'B2', 5)"),
+    ]);
+    let p = Protocol::new(&format!(
+        "name: live
+connections:
+  app_db:
+    type: mssql
+    host: {host}
+    port: {port}
+    database: {database}
+    options:
+      trust_server_certificate: \"true\"
+    credentials:
+      user: ARC_LIVE_USER
+      password: ARC_LIVE_PASSWORD
+steps:
+  - name: direct
+    sql: direct.sql
+  - name: passed
+    sql: passed.sql
+    connection: app_db
+",
+        host = server.host,
+        port = server.port,
+        database = setting("ARC_TEST_DATABASE"),
+    ))
+    .env("ARC_LIVE_USER", setting("ARC_TEST_USER"))
+    .env("ARC_LIVE_PASSWORD", setting("ARC_TEST_PASSWORD"));
+    p.write(
+        "direct.sql",
+        &format!(
+            "CREATE OR REPLACE TABLE direct AS \
+             SELECT id, sku, qty FROM app_db.\"{schema}\".\"Order Items\" ORDER BY id;\n"
+        ),
+    );
+    p.write(
+        "passed.sql",
+        &format!("SELECT TOP 2 [id], [sku], [qty] FROM [{schema}].[Order Items] ORDER BY [id];\n"),
+    );
+    p.arc(&["run"]);
+    assert_eq!(
+        p.rows("SELECT id, sku, qty FROM direct ORDER BY id"),
+        json!([[1, "A1", 3], [2, "B2", 5]])
+    );
+    assert_eq!(
+        p.rows("SELECT id, sku, qty FROM passed ORDER BY id"),
+        json!([[1, "A1", 3], [2, "B2", 5]])
+    );
+    server.execute(&[
+        &format!("DROP TABLE [{schema}].[Order Items]"),
+        &format!("DROP SCHEMA [{schema}]"),
+    ]);
+}
+
 /// The `duckdb` on PATH, which the `arc database` tests set a server up with.
 fn real_duckdb() -> PathBuf {
     std::env::var_os("PATH")
@@ -294,19 +374,32 @@ impl Server {
     /// Run `sql` in a DuckDB that has the server attached read-write as `up`; what it
     /// printed, as CSV with no header.
     fn duckdb(&self, sql: &str) -> String {
-        let database = match self.kind {
-            "postgres" => "dbname",
-            _ => "database",
+        let attach = if self.kind == "mssql" {
+            format!(
+                "LOAD mssql; SET mssql_warn_non_utf8_collation = false; \
+                 ATTACH 'Server={},{};Database={};User Id={};Password={};TrustServerCertificate=yes' \
+                 AS up (TYPE mssql);",
+                self.host,
+                self.port,
+                setting("ARC_TEST_DATABASE"),
+                setting("ARC_TEST_USER"),
+                setting("ARC_TEST_PASSWORD"),
+            )
+        } else {
+            let database = match self.kind {
+                "postgres" => "dbname",
+                _ => "database",
+            };
+            format!(
+                "LOAD {kind}; ATTACH 'host={} port={} {database}={} user={} password={}' AS up (TYPE {kind});",
+                self.host,
+                self.port,
+                setting("ARC_TEST_DATABASE"),
+                setting("ARC_TEST_USER"),
+                setting("ARC_TEST_PASSWORD"),
+                kind = self.kind,
+            )
         };
-        let attach = format!(
-            "LOAD {kind}; ATTACH 'host={} port={} {database}={} user={} password={}' AS up (TYPE {kind});",
-            self.host,
-            self.port,
-            setting("ARC_TEST_DATABASE"),
-            setting("ARC_TEST_USER"),
-            setting("ARC_TEST_PASSWORD"),
-            kind = self.kind,
-        );
         let out = Command::new(real_duckdb())
             .args(["-no-init", "-csv", "-noheader", "-c"])
             .arg(format!("{attach}\n{sql}"))
@@ -325,11 +418,15 @@ impl Server {
         let calls: String = statements
             .iter()
             .map(|sql| {
-                format!(
-                    "CALL {}_execute('up', '{}');\n",
-                    self.kind,
-                    sql.replace('\'', "''")
-                )
+                if self.kind == "mssql" {
+                    format!("SELECT mssql_exec('up', '{}');\n", sql.replace('\'', "''"))
+                } else {
+                    format!(
+                        "CALL {}_execute('up', '{}');\n",
+                        self.kind,
+                        sql.replace('\'', "''")
+                    )
+                }
             })
             .collect();
         self.duckdb(&calls);
@@ -337,9 +434,16 @@ impl Server {
 
     /// What the server answers `sql` with, in its own SQL.
     fn query(&self, sql: &str) -> String {
+        let func = if self.kind == "mssql" {
+            "mssql_scan"
+        } else {
+            match self.kind {
+                "postgres" => "postgres_query",
+                _ => "mysql_query",
+            }
+        };
         self.duckdb(&format!(
-            "SELECT * FROM {}_query('up', '{}');",
-            self.kind,
+            "SELECT * FROM {func}('up', '{}');",
             sql.replace('\'', "''")
         ))
     }
@@ -347,14 +451,17 @@ impl Server {
     /// The `--connection-json` that names this server, signing in with the variables
     /// [`Server::arc`] sets.
     fn connection(&self) -> String {
-        json!({
+        let mut obj = json!({
             "type": self.kind,
             "host": self.host,
             "port": self.port.parse::<u16>().unwrap(),
             "database": setting("ARC_TEST_DATABASE"),
             "credentials": {"user": "ARC_LIVE_USER", "password": "ARC_LIVE_PASSWORD"},
-        })
-        .to_string()
+        });
+        if self.kind == "mssql" {
+            obj["options"] = json!({"trust_server_certificate": "true"});
+        }
+        obj.to_string()
     }
 
     /// `arc database <args> --connection-json <this server> --json` signed in as `user`:
@@ -1252,6 +1359,11 @@ steps:
 /// it with `database_write@1` to `into` on `server`. `rest` is the rest of the step's
 /// `with:`, each line indented by six spaces.
 fn sends_to(server: &Server, into: &str, rest: &str) -> String {
+    let options = if server.kind == "mssql" {
+        "    options:\n      trust_server_certificate: \"true\"\n"
+    } else {
+        ""
+    };
     format!(
         "name: live
 connections:
@@ -1261,7 +1373,7 @@ connections:
     port: {port}
     database: {database}
     read_only: false
-    credentials:
+{options}    credentials:
       user: ARC_LIVE_USER
       password: ARC_LIVE_PASSWORD
 steps:
@@ -1336,9 +1448,15 @@ fn a_database_is_replaced_added_to_and_refused(kind: &'static str, schema: &str,
     let made_report = report();
     assert_eq!(made_report["created"], true, "{made_report}");
     assert_eq!(made_report["inserted"], 2, "{made_report}");
+    let duck_lit = if kind == "mssql" { "N'🦆'" } else { "'🦆'" };
+    let amount_str = if kind == "mssql" {
+        "RTRIM(CAST(amount AS NCHAR(30)))"
+    } else {
+        "CAST(amount AS CHAR(30))"
+    };
     let kept = server.query(&format!(
-        "SELECT region, CAST(amount AS CHAR(30)) AS amount, {epoch} AS seen, \
-         CASE WHEN emoji = '🦆' THEN 'duck' ELSE emoji END AS emoji, \
+        "SELECT region, {amount_str} AS amount, {epoch} AS seen, \
+         CASE WHEN emoji = {duck_lit} THEN 'duck' ELSE emoji END AS emoji, \
          CASE WHEN blank = '' THEN 'empty' ELSE blank END AS blank, \
          CASE WHEN missing IS NULL THEN 'null' ELSE missing END AS missing \
          FROM {schema}.{made} ORDER BY region"
@@ -1391,6 +1509,7 @@ fn a_database_is_replaced_added_to_and_refused(kind: &'static str, schema: &str,
     // of the step, and one that may not be empty and has no default may not be.
     let serial = match kind {
         "postgres" => "id SERIAL PRIMARY KEY",
+        "mssql" => "id INT IDENTITY(1,1) PRIMARY KEY",
         _ => "id INT AUTO_INCREMENT PRIMARY KEY",
     };
     server.execute(&[&format!(
@@ -1820,6 +1939,875 @@ fn mysql_is_replaced_added_to_and_refused() {
         ),
         |id| format!("KILL {id}"),
     );
+}
+
+// `arc database` against a real SQL Server: row and byte estimates from `sys.partitions`
+// and `sys.allocation_units`, keys and triggers from `sys.*`, `[dbo].[Order Items]` with
+// an `IDENTITY` column, a sample by `TABLESAMPLE` with the parents its keys name, XML
+// marked `as_text`, a password of quote/semicolon/backslash, and a query stopped at its
+// time limit.
+#[test]
+#[ignore = "needs SQL Server: scripts/test-services.sh up"]
+fn mssql_is_listed_described_and_sampled() {
+    let server = Server::at("mssql");
+    let schema = unique("shop");
+    let reader = unique("reader");
+    let password = r#"it's;a"te\st"#;
+    let items_table = format!("Order Items {}", unique("ms"));
+    server.execute(&[
+        &format!("CREATE SCHEMA [{schema}]"),
+        &format!(
+            "CREATE TABLE [{schema}].customers(\
+             id BIGINT PRIMARY KEY, email NVARCHAR(80) UNIQUE, tier NVARCHAR(10))"
+        ),
+        &format!(
+            "CREATE UNIQUE NONCLUSTERED INDEX ix_customers_id_tier_disabled \
+             ON [{schema}].customers(id, tier)"
+        ),
+        &format!(
+            "ALTER INDEX ix_customers_id_tier_disabled ON [{schema}].customers DISABLE"
+        ),
+        &format!(
+            "CREATE TABLE [{schema}].orders(\
+             id BIGINT PRIMARY KEY, \
+             customer_id BIGINT REFERENCES [{schema}].customers(id), \
+             amount DECIMAL(12, 2))"
+        ),
+        &format!(
+            "CREATE TABLE [dbo].[{items_table}](\
+             id INT IDENTITY(1,1) PRIMARY KEY, \
+             order_id BIGINT REFERENCES [{schema}].orders(id), \
+             qty INT NOT NULL)"
+        ),
+        &format!(
+            "CREATE TRIGGER [{schema}].tr_orders_noop ON [{schema}].orders \
+             AFTER INSERT AS BEGIN SET NOCOUNT ON; END"
+        ),
+        &format!(
+            "CREATE TABLE [{schema}].odd(\
+             id UNIQUEIDENTIFIER PRIMARY KEY, \
+             doc XML, \
+             raw VARBINARY(16), \
+             seen DATETIMEOFFSET(6))"
+        ),
+        &format!(
+            "INSERT INTO [{schema}].odd VALUES \
+             ('6f1c1f0e-8a4f-4c3b-9d0a-1b2c3d4e5f60', '<a>1</a>', 0x00112233445566778899AABBCCDDEEFF, '2026-03-01 12:30:00+00:00'), \
+             ('6f1c1f0e-8a4f-4c3b-9d0a-1b2c3d4e5f61', NULL, NULL, NULL)"
+        ),
+        &format!(
+            "CREATE TABLE [{schema}].notes(\
+             id INT PRIMARY KEY, \
+             odd_id UNIQUEIDENTIFIER REFERENCES [{schema}].odd(id))"
+        ),
+        &format!(
+            "INSERT INTO [{schema}].notes VALUES \
+             (1, '6f1c1f0e-8a4f-4c3b-9d0a-1b2c3d4e5f60'), (2, NULL)"
+        ),
+        &format!(
+            "CREATE TABLE [{schema}].events(\
+             seen DATETIMEOFFSET(6) PRIMARY KEY, label NVARCHAR(30))"
+        ),
+        &format!(
+            "INSERT INTO [{schema}].events VALUES \
+             ('2026-03-01 12:30:00.123456+00:00', N'launch')"
+        ),
+        &format!(
+            "CREATE TABLE [{schema}].event_notes(\
+             id INT PRIMARY KEY, \
+             event_seen DATETIMEOFFSET(6) REFERENCES [{schema}].events(seen))"
+        ),
+        &format!(
+            "INSERT INTO [{schema}].event_notes VALUES \
+             (1, '2026-03-01 12:30:00.123456+00:00')"
+        ),
+        &format!(
+            "CREATE TABLE [{schema}].legacy_events(\
+             seen DATETIME PRIMARY KEY, label NVARCHAR(30))"
+        ),
+        &format!(
+            "INSERT INTO [{schema}].legacy_events VALUES \
+             ('2026-03-01T12:30:00.123', N'tick')"
+        ),
+        &format!(
+            "CREATE TABLE [{schema}].legacy_notes(\
+             id INT PRIMARY KEY, \
+             event_seen DATETIME REFERENCES [{schema}].legacy_events(seen))"
+        ),
+        &format!(
+            "INSERT INTO [{schema}].legacy_notes VALUES \
+             (1, '2026-03-01T12:30:00.123')"
+        ),
+        &format!(
+            "CREATE TABLE [dbo].[Parent {schema}](\
+             id INT PRIMARY KEY, label NVARCHAR(30))"
+        ),
+        &format!("INSERT INTO [dbo].[Parent {schema}] VALUES (1, N'outside')"),
+        &format!(
+            "CREATE TABLE [{schema}].cross_child(\
+             id INT PRIMARY KEY, \
+             parent_id INT REFERENCES [dbo].[Parent {schema}](id))"
+        ),
+        &format!("INSERT INTO [{schema}].cross_child VALUES (1, 1)"),
+        &format!(
+            "CREATE VIEW [{schema}].[Order Summary] AS \
+             SELECT customer_id, COUNT(*) AS n FROM [{schema}].orders GROUP BY customer_id"
+        ),
+        &format!(
+            "CREATE LOGIN [{reader}] WITH PASSWORD = N'{}', CHECK_POLICY = OFF, \
+             DEFAULT_DATABASE = [{}]",
+            password.replace('\'', "''"),
+            setting("ARC_TEST_DATABASE")
+        ),
+        &format!("CREATE USER [{reader}] FOR LOGIN [{reader}]"),
+        &format!("GRANT SELECT ON SCHEMA::[{schema}] TO [{reader}]"),
+        &format!("GRANT VIEW DEFINITION ON SCHEMA::[{schema}] TO [{reader}]"),
+    ]);
+    server.duckdb(&format!(
+        "INSERT INTO up.\"{schema}\".customers SELECT i, 'c' || i || '@example.com',
+         CASE WHEN i % 10 = 0 THEN NULL WHEN i % 2 = 0 THEN 'gold' ELSE 'basic' END
+         FROM range(1, 5001) t(i);
+         INSERT INTO up.\"{schema}\".orders SELECT i, 1 + (i * 7) % 5000, i * 1.5
+         FROM range(1, 20001) t(i);
+         INSERT INTO up.dbo.\"{items_table}\" (order_id, qty)
+         SELECT i, 1 + (i % 5) FROM range(1, 201) t(i);"
+    ));
+
+    let (orders, customers) = (format!("{schema}.orders"), format!("{schema}.customers"));
+    let items_ref = format!("dbo.\"{items_table}\"");
+
+    // `tables`: estimates from sys.partitions and sys.allocation_units, system schemas excluded.
+    let tables = server.arc(&["tables"]);
+    let listed = |sch: &str, name: &str| {
+        tables["tables"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["schema"] == sch && t["name"] == name)
+            .unwrap_or_else(|| panic!("no {sch}.{name} in {tables:#}"))
+    };
+    assert_eq!(listed(&schema, "orders")["estimated_rows"], 20_000);
+    assert_eq!(listed(&schema, "orders")["kind"], "table");
+    assert!(
+        listed(&schema, "orders")["estimated_bytes"]
+            .as_u64()
+            .unwrap()
+            > 100_000
+    );
+    assert_eq!(
+        listed(&schema, "orders")["columns"],
+        json!(["id", "customer_id", "amount"])
+    );
+    assert_eq!(listed(&schema, "Order Summary")["kind"], "view");
+    assert_eq!(
+        listed(&schema, "Order Summary")["estimated_rows"],
+        Value::Null
+    );
+    assert_eq!(listed("dbo", &items_table)["estimated_rows"], 200);
+    assert!(
+        tables["tables"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|t| t["schema"] != "sys" && t["schema"] != "INFORMATION_SCHEMA")
+    );
+
+    // `describe`: keys both ways, triggers, transactional, types, and `[dbo].[Order Items]`.
+    let described = server.arc(&["describe", &customers]);
+    assert_eq!(described["primary_key"], json!(["id"]));
+    assert_eq!(described["unique_keys"], json!([["email"]]));
+    assert_eq!(described["transactional"], true);
+    let link = json!({
+        "from": orders, "columns": ["customer_id"], "to": customers, "references": ["id"],
+    });
+    assert_eq!(described["referenced_by"], json!([link]));
+    let orders_desc = server.arc(&["describe", &orders]);
+    assert_eq!(orders_desc["foreign_keys"], json!([link]));
+    assert_eq!(orders_desc["triggers"], json!(["tr_orders_noop"]));
+    assert_eq!(one(&described["columns"], "name", "id")["nullable"], false);
+    assert_eq!(one(&described["columns"], "name", "tier")["nullable"], true);
+
+    let items_desc = server.arc(&["describe", &items_ref]);
+    assert_eq!(items_desc["primary_key"], json!(["id"]));
+    assert_eq!(
+        items_desc["foreign_keys"],
+        json!([{
+            "from": items_ref, "columns": ["order_id"],
+            "to": orders, "references": ["id"],
+        }])
+    );
+
+    // Types DuckDB reads as text: XML is marked `as_text: true`, UUID is not.
+    let odd = server.arc(&["describe", &format!("{schema}.odd")]);
+    assert_eq!(
+        one(&odd["columns"], "name", "id")["type"],
+        "uniqueidentifier"
+    );
+    assert_eq!(one(&odd["columns"], "name", "id")["as_text"], false);
+    assert_eq!(one(&odd["columns"], "name", "doc")["type"], "xml");
+    assert_eq!(one(&odd["columns"], "name", "doc")["as_text"], true);
+
+    // Sample `orders` with matching `customers` parents (deterministic row/join checks;
+    // random page draws may hit either `tablesample system` or the `limit` fallback).
+    let into = tempfile::tempdir().unwrap();
+    let dir = into.path().to_str().unwrap();
+    let sample = server.arc(&["sample", &orders, "--into", dir]);
+    assert_eq!(sample["stopped_by"], Value::Null, "{sample:#}");
+    assert!(
+        matches!(
+            sample["method"].as_str(),
+            Some("tablesample system" | "limit")
+        ),
+        "{sample:#}"
+    );
+    assert_eq!(sample["files"].as_array().unwrap().len(), 2, "{sample:#}");
+    let orders_file = one(&sample["files"], "table", &orders);
+    let customers_file = one(&sample["files"], "table", &customers);
+    assert_eq!(customers_file["parents_of"], orders);
+    let rows = orders_file["rows"].as_u64().unwrap();
+    assert!((1..=1000).contains(&rows), "{sample:#}");
+    let checked = server.duckdb(&format!(
+        "SELECT count(*), \
+                (SELECT count(*) FROM read_parquet('{}') o WHERE o.customer_id \
+                 NOT IN (SELECT id FROM read_parquet('{}'))), \
+                (SELECT count(*) FROM read_parquet('{}') c WHERE c.id \
+                 NOT IN (SELECT customer_id FROM read_parquet('{}'))) \
+         FROM read_parquet('{}')",
+        orders_file["path"].as_str().unwrap(),
+        customers_file["path"].as_str().unwrap(),
+        customers_file["path"].as_str().unwrap(),
+        orders_file["path"].as_str().unwrap(),
+        orders_file["path"].as_str().unwrap(),
+    ));
+    assert_eq!(checked, format!("{rows},0,0"), "{sample:#}");
+
+    // Sampling a view always uses the `limit` fallback.
+    let view_sample = server.arc(&[
+        "sample",
+        &format!("{schema}.\"Order Summary\""),
+        "--into",
+        dir,
+        "--rows",
+        "10",
+    ]);
+    assert_eq!(view_sample["method"], "limit", "{view_sample:#}");
+    assert_eq!(view_sample["files"][0]["rows"], 10, "{view_sample:#}");
+
+    // Sample `[dbo].[Order Items]` (table name with space) and bring its `orders` parents.
+    let items_sample = server.arc(&["sample", &items_ref, "--into", dir]);
+    assert_eq!(items_sample["files"][0]["rows"], 200, "{items_sample:#}");
+    let items_parents = one(&items_sample["files"], "table", &orders);
+    assert_eq!(items_parents["rows"], 200, "{items_sample:#}");
+
+    // UUID foreign key still finds its parent row.
+    let notes_sample = server.arc(&["sample", &format!("{schema}.notes"), "--into", dir]);
+    let odd_parents = one(&notes_sample["files"], "table", &format!("{schema}.odd"));
+    assert_eq!(odd_parents["rows"], 1, "{notes_sample:#}");
+
+    // DATETIMEOFFSET and legacy DATETIME (.123 tick) foreign keys both find their parent row.
+    let event_notes_sample =
+        server.arc(&["sample", &format!("{schema}.event_notes"), "--into", dir]);
+    let event_parents = one(
+        &event_notes_sample["files"],
+        "table",
+        &format!("{schema}.events"),
+    );
+    assert_eq!(event_parents["rows"], 1, "{event_notes_sample:#}");
+
+    let legacy_notes_sample =
+        server.arc(&["sample", &format!("{schema}.legacy_notes"), "--into", dir]);
+    let legacy_parents = one(
+        &legacy_notes_sample["files"],
+        "table",
+        &format!("{schema}.legacy_events"),
+    );
+    assert_eq!(legacy_parents["rows"], 1, "{legacy_notes_sample:#}");
+
+    // `query` in database mode supports T-SQL `ORDER BY` and `TOP`.
+    let q = server.arc(&[
+        "query",
+        &format!("SELECT id, email FROM [{schema}].customers ORDER BY id"),
+        "--into",
+        dir,
+        "--rows",
+        "5",
+    ]);
+    assert_eq!(q["files"][0]["rows"], 5, "{q:#}");
+
+    // Missing database is `not_found`; schema filter restricts `tables` and `describe`.
+    let with = |key: &str, value: &str, args: &[&str]| -> Value {
+        let mut connection: Value = serde_json::from_str(&server.connection()).unwrap();
+        connection[key] = json!(value);
+        let out = Command::new(env!("CARGO_BIN_EXE_arc"))
+            .arg("database")
+            .args(args)
+            .args(["--json", "--connection-json", &connection.to_string()])
+            .env("ARC_LIVE_USER", setting("ARC_TEST_USER"))
+            .env("ARC_LIVE_PASSWORD", setting("ARC_TEST_PASSWORD"))
+            .output()
+            .unwrap();
+        serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stderr)))
+    };
+    let missing_db = with("database", "no_such_database", &["tables"]);
+    assert_eq!(missing_db["error"], "not_found", "{missing_db:#}");
+    let listed_schema = with("schema", &schema, &["tables"]);
+    let schema_tables = listed_schema["tables"].as_array().unwrap();
+    assert!(
+        schema_tables.iter().all(|t| t["schema"] == schema.as_str()),
+        "{listed_schema:#}"
+    );
+    assert!(
+        schema_tables.iter().any(|t| t["name"] == "orders")
+            && schema_tables.iter().any(|t| t["name"] == "customers")
+            && schema_tables.iter().all(|t| t["name"] != items_table),
+        "{listed_schema:#}"
+    );
+    let other_schema = with("schema", &schema, &["describe", &items_ref]);
+    assert_eq!(other_schema["error"], "not_found", "{other_schema:#}");
+    assert!(
+        other_schema["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains(&schema),
+        "{other_schema:#}"
+    );
+    // Sampling under a schema-scoped connection must not follow a foreign key into another schema.
+    let scoped_sample = with(
+        "schema",
+        &schema,
+        &["sample", &format!("{schema}.cross_child"), "--into", dir],
+    );
+    assert_eq!(
+        scoped_sample["files"].as_array().unwrap().len(),
+        1,
+        "parent in dbo must not be sampled under schema filter: {scoped_sample:#}"
+    );
+    assert_eq!(
+        scoped_sample["files"][0]["table"],
+        format!("{schema}.cross_child")
+    );
+
+    // `arc database --connection` enforces the Protocol's `extensions:` pins before loading `mssql`.
+    let (duck_ver, duck_plat): (String, String) = {
+        let mem = duckdb::Connection::open_in_memory().unwrap();
+        let ver: String = mem.query_row("SELECT version()", [], |r| r.get(0)).unwrap();
+        let plat: String = mem
+            .query_row("SELECT platform FROM pragma_platform()", [], |r| r.get(0))
+            .unwrap();
+        (ver, plat)
+    };
+    let bogus_pin = "0".repeat(64);
+    let pinned_proto = Protocol::new(&format!(
+        "name: pinned_mssql
+extensions:
+  mssql:
+    {duck_ver}:
+      {duck_plat}: \"{bogus_pin}\"
+connections:
+  app_db:
+    type: mssql
+    host: {}
+    port: {}
+    database: {}
+    options:
+      trust_server_certificate: \"true\"
+    credentials:
+      user: ARC_LIVE_USER
+      password: ARC_LIVE_PASSWORD
+",
+        setting("ARC_TEST_HOST"),
+        setting("ARC_TEST_MSSQL_PORT"),
+        setting("ARC_TEST_DATABASE"),
+    ))
+    .env("ARC_LIVE_USER", setting("ARC_TEST_USER"))
+    .env("ARC_LIVE_PASSWORD", setting("ARC_TEST_PASSWORD"));
+    let pin_out = pinned_proto.spawn(&["database", "tables", "--connection", "app_db", "--json"]);
+    assert!(
+        !pin_out.status.success(),
+        "bogus mssql pin must be refused: {}",
+        String::from_utf8_lossy(&pin_out.stdout)
+    );
+    let pin_json: Value = serde_json::from_slice(&pin_out.stdout).unwrap_or_else(|e| {
+        panic!(
+            "{e}: stdout={} stderr={}",
+            String::from_utf8_lossy(&pin_out.stdout),
+            String::from_utf8_lossy(&pin_out.stderr)
+        )
+    });
+    assert_eq!(pin_json["error"], "refused", "{pin_json:#}");
+    assert!(
+        pin_json["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("pinned"),
+        "{pin_json:#}"
+    );
+
+    // Special-character password signs in; wrong password is `sign_in`.
+    let (ok, as_reader) = server.arc_as(&reader, password, &["describe", &orders]);
+    assert!(ok, "{as_reader:#}");
+    assert_eq!(as_reader["primary_key"], json!(["id"]));
+    let (ok, refused) = server.arc_as(&reader, "not-the-password", &["tables"]);
+    assert!(!ok);
+    assert_eq!(refused["error"], "sign_in", "{refused:#}");
+
+    // A slow query stops within the time limit, and the server stops running it.
+    let started = std::time::Instant::now();
+    let stopped = server.arc(&[
+        "query",
+        &format!(
+            "SELECT COUNT(*) AS c FROM [{schema}].orders a \
+             CROSS JOIN [{schema}].orders b CROSS JOIN [{schema}].orders c"
+        ),
+        "--into",
+        dir,
+        "--seconds",
+        "2",
+    ]);
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(15), "took {took:?}");
+    assert_eq!(stopped["stopped_by"], "time", "{stopped:#}");
+    assert_eq!(stopped["files"], json!([]));
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(
+        server.query(&format!(
+            "SELECT COUNT(*) FROM sys.dm_exec_requests r \
+             CROSS APPLY sys.dm_exec_sql_text(r.sql_handle) t \
+             WHERE r.session_id <> @@SPID AND t.text LIKE N'%{schema}%CROSS JOIN%'"
+        )),
+        "0",
+        "the server is still running the timed-out query"
+    );
+
+    server.execute(&[
+        &format!("DROP VIEW [{schema}].[Order Summary]"),
+        &format!("DROP TABLE [{schema}].cross_child"),
+        &format!("DROP TABLE [dbo].[Parent {schema}]"),
+        &format!("DROP TABLE [{schema}].legacy_notes"),
+        &format!("DROP TABLE [{schema}].legacy_events"),
+        &format!("DROP TABLE [{schema}].event_notes"),
+        &format!("DROP TABLE [{schema}].events"),
+        &format!("DROP TABLE [{schema}].notes"),
+        &format!("DROP TABLE [{schema}].odd"),
+        &format!("DROP TABLE [dbo].[{items_table}]"),
+        &format!("DROP TABLE [{schema}].orders"),
+        &format!("DROP TABLE [{schema}].customers"),
+        &format!("DROP USER [{reader}]"),
+        &format!("DROP LOGIN [{reader}]"),
+        &format!("DROP SCHEMA [{schema}]"),
+    ]);
+}
+
+#[test]
+#[ignore = "needs SQL Server: scripts/test-services.sh up"]
+fn mssql_is_replaced_added_to_and_refused() {
+    a_database_is_replaced_added_to_and_refused(
+        "mssql",
+        "dbo",
+        "DATEDIFF_BIG(SECOND, CAST('1970-01-01 00:00:00+00:00' AS DATETIMEOFFSET), seen)",
+    );
+
+    // A trigger holds the write at one row, after the old rows have been deleted; killing
+    // the session rolls back the transaction and leaves the old rows intact.
+    let server = Server::at("mssql");
+    let table = unique("held");
+    server.execute(&[
+        &format!("CREATE TABLE dbo.{table} (region NVARCHAR(50), amount INT)"),
+        &format!("INSERT INTO dbo.{table} VALUES (N'old', 1), (N'older', 2)"),
+        &format!(
+            "CREATE TRIGGER dbo.{table}_wait ON dbo.{table} AFTER INSERT AS \
+             BEGIN \
+               IF EXISTS (SELECT 1 FROM inserted WHERE region = N'held') \
+                 WAITFOR DELAY '00:01:00'; \
+             END"
+        ),
+    ]);
+    a_session_ended_part_way_leaves_the_old_rows(
+        "mssql",
+        "dbo",
+        &table,
+        "SELECT * FROM (VALUES ('north', 10), ('held', 20), ('south', 30)) AS t(region, amount)",
+        &format!(
+            "SELECT CAST(r.session_id AS VARCHAR(20)) AS sid \
+             FROM sys.dm_exec_requests r \
+             CROSS APPLY sys.dm_exec_sql_text(r.sql_handle) t \
+             WHERE r.wait_type = 'WAITFOR' AND r.session_id <> @@SPID \
+               AND t.text LIKE N'%{table}%'"
+        ),
+        |sid| format!("KILL {sid}"),
+    );
+    server.execute(&[&format!("DROP TABLE dbo.{table}")]);
+
+    // Restricted login without database-level VIEW DEFINITION: `mode: replace` must be
+    // refused so an unseen `ON DELETE CASCADE` child table cannot lose rows, while
+    // `mode: add_new` still succeeds.
+    let (parent_tbl, child_tbl, writer) = (unique("parent"), unique("child"), unique("writer"));
+    let writer_pw = "Writer-Pass-1!";
+    server.execute(&[
+        &format!("CREATE TABLE dbo.{parent_tbl} (id INT PRIMARY KEY, name NVARCHAR(50))"),
+        &format!("INSERT INTO dbo.{parent_tbl} VALUES (1, N'keep')"),
+        &format!(
+            "CREATE TABLE dbo.{child_tbl} (\
+             id INT PRIMARY KEY, \
+             parent_id INT REFERENCES dbo.{parent_tbl}(id) ON DELETE CASCADE)"
+        ),
+        &format!("INSERT INTO dbo.{child_tbl} VALUES (10, 1)"),
+        &format!(
+            "CREATE LOGIN [{writer}] WITH PASSWORD = N'{writer_pw}', CHECK_POLICY = OFF, \
+             DEFAULT_DATABASE = [{}]",
+            setting("ARC_TEST_DATABASE")
+        ),
+        &format!("CREATE USER [{writer}] FOR LOGIN [{writer}]"),
+        &format!("GRANT SELECT, INSERT, DELETE ON dbo.{parent_tbl} TO [{writer}]"),
+    ]);
+    let limited = Protocol::new(&sends_to(
+        &server,
+        &format!("dbo.{parent_tbl}"),
+        "      mode: replace\n      existing: true\n",
+    ))
+    .env("ARC_LIVE_USER", &writer)
+    .env("ARC_LIVE_PASSWORD", writer_pw);
+    limited.write(
+        "summary.sql",
+        "CREATE OR REPLACE TABLE region_summary AS SELECT 2 AS id, 'new' AS name;\n",
+    );
+    let refused_replace = limited.run_fails_plain();
+    assert!(
+        refused_replace.contains("VIEW DEFINITION"),
+        "{refused_replace}"
+    );
+    assert_eq!(
+        server.query(&format!("SELECT COUNT(*) FROM dbo.{child_tbl}")),
+        "1",
+        "cascade child row must remain untouched"
+    );
+    // Even with database-level VIEW DEFINITION granted (and even if added to db_owner),
+    // an explicit DENY VIEW DEFINITION or DENY CONTROL on the cascading child hides it
+    // from sys.foreign_keys and must still refuse replace.
+    server.execute(&[
+        &format!(
+            "GRANT VIEW DEFINITION ON DATABASE::[{}] TO [{writer}]",
+            setting("ARC_TEST_DATABASE")
+        ),
+        &format!("ALTER ROLE db_owner ADD MEMBER [{writer}]"),
+        &format!("DENY VIEW DEFINITION ON dbo.{child_tbl} TO [{writer}]"),
+    ]);
+    let refused_denied = limited.run_fails_plain();
+    assert!(
+        refused_denied.contains("VIEW DEFINITION"),
+        "{refused_denied}"
+    );
+    assert_eq!(
+        server.query(&format!("SELECT COUNT(*) FROM dbo.{parent_tbl}")),
+        "1",
+        "parent row must remain untouched"
+    );
+    assert_eq!(
+        server.query(&format!("SELECT COUNT(*) FROM dbo.{child_tbl}")),
+        "1",
+        "cascade child row must remain untouched under db_owner + DENY VIEW DEFINITION"
+    );
+    server.execute(&[
+        &format!("REVOKE VIEW DEFINITION ON dbo.{child_tbl} FROM [{writer}]"),
+        &format!("ALTER ROLE db_owner DROP MEMBER [{writer}]"),
+        &format!("DENY CONTROL ON dbo.{child_tbl} TO [{writer}]"),
+    ]);
+    let refused_control = limited.run_fails_plain();
+    assert!(
+        refused_control.contains("VIEW DEFINITION"),
+        "{refused_control}"
+    );
+    assert_eq!(
+        server.query(&format!("SELECT COUNT(*) FROM dbo.{parent_tbl}")),
+        "1",
+        "parent row must remain untouched under DENY CONTROL"
+    );
+    assert_eq!(
+        server.query(&format!("SELECT COUNT(*) FROM dbo.{child_tbl}")),
+        "1",
+        "cascade child row must remain untouched under DENY CONTROL"
+    );
+    limited.write(
+        "arcform.yaml",
+        &sends_to(
+            &server,
+            &format!("dbo.{parent_tbl}"),
+            "      mode: add_new\n      key: [id]\n      existing: true\n",
+        ),
+    );
+    limited.arc(&["run"]);
+    assert_eq!(
+        server.query(&format!(
+            "SELECT id, name FROM dbo.{parent_tbl} ORDER BY id"
+        )),
+        "1,keep\n2,new"
+    );
+    server.execute(&[
+        &format!("DROP TABLE dbo.{child_tbl}"),
+        &format!("DROP TABLE dbo.{parent_tbl}"),
+        &format!("DROP USER [{writer}]"),
+        &format!("DROP LOGIN [{writer}]"),
+    ]);
+
+    // Case-insensitive and fixed-width padded keys under SQL Server's column collation:
+    // duplicates under CI/padding are refused, and matching keys are recognised as already present.
+    let ci_tbl = unique("ci_keys");
+    server.execute(&[
+        &format!(
+            "CREATE TABLE dbo.{ci_tbl} (\
+             region NVARCHAR(50) COLLATE SQL_Latin1_General_CP1_CI_AS PRIMARY KEY, \
+             code CHAR(10) COLLATE SQL_Latin1_General_CP1_CI_AS NOT NULL, \
+             amount INT NOT NULL)"
+        ),
+        &format!("INSERT INTO dbo.{ci_tbl} VALUES (N'north', 'AB', 10)"),
+    ]);
+    let ci = Protocol::new(&sends_to(
+        &server,
+        &format!("dbo.{ci_tbl}"),
+        "      mode: add_new\n      key: [region, code]\n      existing: true\n",
+    ))
+    .env("ARC_LIVE_USER", setting("ARC_TEST_USER"))
+    .env("ARC_LIVE_PASSWORD", setting("ARC_TEST_PASSWORD"));
+    ci.write(
+        "summary.sql",
+        "CREATE OR REPLACE TABLE region_summary AS \
+         SELECT * FROM (VALUES ('North', 'ab', 1), ('north   ', 'AB   ', 2)) AS t(region, code, amount);\n",
+    );
+    let dup_err = ci.run_fails_plain();
+    assert!(dup_err.contains("appear more than once"), "{dup_err}");
+
+    ci.write(
+        "summary.sql",
+        "CREATE OR REPLACE TABLE region_summary AS \
+         SELECT * FROM (VALUES ('North', 'ab   ', 99), ('South', 'CD', 20)) AS t(region, code, amount);\n",
+    );
+    ci.arc(&["run"]);
+    assert_eq!(
+        server.query(&format!(
+            "SELECT region, RTRIM(code), amount FROM dbo.{ci_tbl} ORDER BY region"
+        )),
+        "north,AB,10\nSouth,CD,20"
+    );
+    // Running again adds 0 rows.
+    ci.arc(&["run"]);
+    let ci_newest = std::fs::read_dir(ci.path("build/.arcform/runs"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|x| x == "json"))
+        .max()
+        .expect("a run log");
+    let ci_log: Value = serde_json::from_slice(&std::fs::read(ci_newest).unwrap()).unwrap();
+    let ci_report = one(&ci_log["steps"], "name", "send")["report"].clone();
+    assert_eq!(ci_report["inserted"], 0, "{ci_report}");
+    assert_eq!(ci_report["already_present"], 2, "{ci_report}");
+    server.execute(&[&format!("DROP TABLE dbo.{ci_tbl}")]);
+
+    // System-versioned temporal table: `GENERATED ALWAYS AS ROW START`/`END` period
+    // columns fill themselves and may be omitted by the step.
+    let temporal = unique("temporal");
+    server.execute(&[&format!(
+        "CREATE TABLE dbo.{temporal} (\
+         id INT PRIMARY KEY, \
+         amount INT NOT NULL, \
+         valid_from DATETIME2 GENERATED ALWAYS AS ROW START NOT NULL, \
+         valid_to DATETIME2 GENERATED ALWAYS AS ROW END NOT NULL, \
+         PERIOD FOR SYSTEM_TIME (valid_from, valid_to)\
+         ) WITH (SYSTEM_VERSIONING = ON (HISTORY_TABLE = dbo.{temporal}_history))"
+    )]);
+    let temp_p = Protocol::new(&sends_to(
+        &server,
+        &format!("dbo.{temporal}"),
+        "      mode: replace\n      existing: true\n",
+    ))
+    .env("ARC_LIVE_USER", setting("ARC_TEST_USER"))
+    .env("ARC_LIVE_PASSWORD", setting("ARC_TEST_PASSWORD"));
+    temp_p.write(
+        "summary.sql",
+        "CREATE OR REPLACE TABLE region_summary AS \
+         SELECT * FROM (VALUES (1, 100), (2, 200)) AS t(id, amount);\n",
+    );
+    temp_p.arc(&["run"]);
+    assert_eq!(
+        server.query(&format!(
+            "SELECT id, amount FROM dbo.{temporal} ORDER BY id"
+        )),
+        "1,100\n2,200"
+    );
+    server.execute(&[
+        &format!("ALTER TABLE dbo.{temporal} SET (SYSTEM_VERSIONING = OFF)"),
+        &format!("DROP TABLE dbo.{temporal}"),
+        &format!("DROP TABLE dbo.{temporal}_history"),
+    ]);
+
+    // Composite key pairing a text column with TIMESTAMPTZ: creates the table on the
+    // first run and adds 0 rows on the second run.
+    let tz_tbl = unique("tz_key");
+    let tz_p = Protocol::new(&sends_to(
+        &server,
+        &format!("dbo.{tz_tbl}"),
+        "      mode: add_new\n      key: [region, seen]\n",
+    ))
+    .env("ARC_LIVE_USER", setting("ARC_TEST_USER"))
+    .env("ARC_LIVE_PASSWORD", setting("ARC_TEST_PASSWORD"));
+    tz_p.write(
+        "summary.sql",
+        "CREATE OR REPLACE TABLE region_summary AS \
+         SELECT * FROM (VALUES \
+           ('north', TIMESTAMPTZ '2026-03-01 12:30:00.123456+00', 10), \
+           ('south', TIMESTAMPTZ '2026-03-01 23:59:59+10', 20)) \
+         AS t(region, seen, amount);\n",
+    );
+    tz_p.arc(&["run"]);
+    tz_p.arc(&["run"]);
+    let tz_newest = std::fs::read_dir(tz_p.path("build/.arcform/runs"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|x| x == "json"))
+        .max()
+        .expect("a run log");
+    let tz_log: Value = serde_json::from_slice(&std::fs::read(tz_newest).unwrap()).unwrap();
+    let tz_report = one(&tz_log["steps"], "name", "send")["report"].clone();
+    assert_eq!(tz_report["inserted"], 0, "{tz_report}");
+    assert_eq!(tz_report["already_present"], 2, "{tz_report}");
+    server.execute(&[&format!("DROP TABLE dbo.{tz_tbl}")]);
+
+    // Existing table with a legacy `datetime` key paired with an integer (no text column),
+    // where the step holds microsecond timestamps: rounds through `datetime2` to match
+    // stored `datetime` ticks on repeat runs.
+    let dt_tbl = unique("dt_key");
+    server.execute(&[&format!(
+        "CREATE TABLE dbo.{dt_tbl} (id INT NOT NULL, seen DATETIME NOT NULL, amount INT NOT NULL)"
+    )]);
+    let dt_p = Protocol::new(&sends_to(
+        &server,
+        &format!("dbo.{dt_tbl}"),
+        "      mode: add_new\n      key: [id, seen]\n      existing: true\n",
+    ))
+    .env("ARC_LIVE_USER", setting("ARC_TEST_USER"))
+    .env("ARC_LIVE_PASSWORD", setting("ARC_TEST_PASSWORD"));
+    dt_p.write(
+        "summary.sql",
+        "CREATE OR REPLACE TABLE region_summary AS \
+         SELECT * FROM (VALUES \
+           (1, TIMESTAMP '2026-03-01 12:30:00.123456', 10)) \
+         AS t(id, seen, amount);\n",
+    );
+    dt_p.arc(&["run"]);
+    dt_p.arc(&["run"]);
+    let dt_newest = std::fs::read_dir(dt_p.path("build/.arcform/runs"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|x| x == "json"))
+        .max()
+        .expect("a run log");
+    let dt_log: Value = serde_json::from_slice(&std::fs::read(dt_newest).unwrap()).unwrap();
+    let dt_report = one(&dt_log["steps"], "name", "send")["report"].clone();
+    assert_eq!(dt_report["inserted"], 0, "{dt_report}");
+    assert_eq!(dt_report["already_present"], 1, "{dt_report}");
+    server.execute(&[&format!("DROP TABLE dbo.{dt_tbl}")]);
+
+    // User-defined alias type (`CREATE TYPE ... FROM nvarchar(50)`): `describe` reports
+    // `as_text: false` and `add_new` keyed on that alias adds only new rows.
+    let alias_ty = unique("region_name");
+    let alias_tbl = unique("alias_key");
+    server.execute(&[
+        &format!("CREATE TYPE dbo.{alias_ty} FROM NVARCHAR(50) NOT NULL"),
+        &format!(
+            "CREATE TABLE dbo.{alias_tbl} (region dbo.{alias_ty} PRIMARY KEY, amount INT NOT NULL)"
+        ),
+        &format!("INSERT INTO dbo.{alias_tbl} VALUES (N'north', 10)"),
+    ]);
+    let alias_desc = server.arc(&["describe", &format!("dbo.{alias_tbl}")]);
+    assert_eq!(
+        one(&alias_desc["columns"], "name", "region")["as_text"],
+        false,
+        "{alias_desc:#}"
+    );
+    let alias_p = Protocol::new(&sends_to(
+        &server,
+        &format!("dbo.{alias_tbl}"),
+        "      mode: add_new\n      key: [region]\n      existing: true\n",
+    ))
+    .env("ARC_LIVE_USER", setting("ARC_TEST_USER"))
+    .env("ARC_LIVE_PASSWORD", setting("ARC_TEST_PASSWORD"));
+    alias_p.write(
+        "summary.sql",
+        "CREATE OR REPLACE TABLE region_summary AS \
+         SELECT * FROM (VALUES ('North', 99), ('South', 20)) AS t(region, amount);\n",
+    );
+    alias_p.arc(&["run"]);
+    assert_eq!(
+        server.query(&format!(
+            "SELECT region, amount FROM dbo.{alias_tbl} ORDER BY region"
+        )),
+        "north,10\nSouth,20"
+    );
+    server.execute(&[
+        &format!("DROP TABLE dbo.{alias_tbl}"),
+        &format!("DROP TYPE dbo.{alias_ty}"),
+    ]);
+
+    // Legacy `ntext` key column: `NOT EXISTS` casts destination column to `nvarchar(max)`
+    // so SQL Server accepts `=`, and a repeat run adds 0 rows.
+    let ntext_tbl = unique("ntext_key");
+    server.execute(&[
+        &format!("CREATE TABLE dbo.{ntext_tbl} (region NTEXT NOT NULL, amount INT NOT NULL)"),
+        &format!("INSERT INTO dbo.{ntext_tbl} VALUES (N'north', 10)"),
+    ]);
+    let ntext_p = Protocol::new(&sends_to(
+        &server,
+        &format!("dbo.{ntext_tbl}"),
+        "      mode: add_new\n      key: [region]\n      existing: true\n",
+    ))
+    .env("ARC_LIVE_USER", setting("ARC_TEST_USER"))
+    .env("ARC_LIVE_PASSWORD", setting("ARC_TEST_PASSWORD"));
+    ntext_p.write(
+        "summary.sql",
+        "CREATE OR REPLACE TABLE region_summary AS \
+         SELECT * FROM (VALUES ('North', 99), ('South', 20)) AS t(region, amount);\n",
+    );
+    ntext_p.arc(&["run"]);
+    ntext_p.arc(&["run"]);
+    assert_eq!(
+        server.query(&format!(
+            "SELECT CAST(region AS NVARCHAR(50)) AS r, amount FROM dbo.{ntext_tbl} \
+             ORDER BY CAST(region AS NVARCHAR(50))"
+        )),
+        "north,10\nSouth,20"
+    );
+    server.execute(&[&format!("DROP TABLE dbo.{ntext_tbl}")]);
+
+    // Fixed-width `binary(8)` key: SQL Server zero-pads short values on storage, so a
+    // repeat run with a 1-byte blob key reports 0 inserted and 1 already present.
+    let bin_tbl = unique("bin_key");
+    server.execute(&[&format!(
+        "CREATE TABLE dbo.{bin_tbl} (k BINARY(8) PRIMARY KEY, amount INT NOT NULL)"
+    )]);
+    let bin_p = Protocol::new(&sends_to(
+        &server,
+        &format!("dbo.{bin_tbl}"),
+        "      mode: add_new\n      key: [k]\n      existing: true\n",
+    ))
+    .env("ARC_LIVE_USER", setting("ARC_TEST_USER"))
+    .env("ARC_LIVE_PASSWORD", setting("ARC_TEST_PASSWORD"));
+    bin_p.write(
+        "summary.sql",
+        "CREATE OR REPLACE TABLE region_summary AS SELECT '\\x01'::BLOB AS k, 42 AS amount;\n",
+    );
+    bin_p.arc(&["run"]);
+    bin_p.arc(&["run"]);
+    let bin_newest = std::fs::read_dir(bin_p.path("build/.arcform/runs"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|x| x == "json"))
+        .max()
+        .expect("a run log");
+    let bin_log: Value = serde_json::from_slice(&std::fs::read(bin_newest).unwrap()).unwrap();
+    let bin_report = one(&bin_log["steps"], "name", "send")["report"].clone();
+    assert_eq!(bin_report["inserted"], 0, "{bin_report}");
+    assert_eq!(bin_report["already_present"], 1, "{bin_report}");
+    server.execute(&[&format!("DROP TABLE dbo.{bin_tbl}")]);
 }
 
 // ---------------------------------------------------------------------------------------

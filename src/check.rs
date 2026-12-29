@@ -930,10 +930,12 @@ pub(crate) fn refuse_conditional_check_reads_outer(
         }
         let inner = block.steps.as_deref().unwrap_or_default();
         let mut earlier_steps: Vec<&crate::asset::StepAssets> = Vec::new();
+        let mut earlier_non_sql_steps: Vec<&crate::asset::StepAssets> = Vec::new();
         let mut earlier_sql_steps: Vec<&Step> = Vec::new();
         let mut earlier_measures: BTreeSet<&str> = BTreeSet::new();
         if let Some(sa) = placed.blocks.get(&block.name) {
             earlier_steps.push(sa);
+            earlier_non_sql_steps.push(sa);
         }
         for step in inner {
             if step.is_check() {
@@ -1013,28 +1015,6 @@ pub(crate) fn refuse_conditional_check_reads_outer(
                         } else {
                             Vec::new()
                         };
-                        let qualified_made_in_block = !exact_made_in_block
-                            && !matching_whole.is_empty()
-                            && matching_whole.iter().all(|name| {
-                                earlier_steps
-                                    .iter()
-                                    .any(|sa| sa.creates_or_contains(name, AssetKind::Table))
-                            });
-                        let made_in_block = exact_made_in_block || qualified_made_in_block;
-                        let partial_in_block = !made_in_block
-                            && matches!(read_kind, AssetKind::Pattern | AssetKind::Directory)
-                            && earlier_steps
-                                .iter()
-                                .any(|sa| !sa.creates_covered_by(asset, read_kind).is_empty());
-                        // Even when the block's own glob or folder covers the check's read,
-                        // refuse if an unconditional outer step or declared input also makes
-                        // a file the check reads: otherwise the block's condition would decide
-                        // whether that outer file is tested. For partial matches (block writes
-                        // only one file inside a glob/folder check), refuse if ANY step outside
-                        // this block also makes a covered file. Also check any qualified local
-                        // table names the check's SQL explicitly wrote so an outer
-                        // `raw.region_summary` is refused even when the block makes bare
-                        // `region_summary`.
                         let qualified_names: Vec<&str> = matching_whole
                             .iter()
                             .copied()
@@ -1056,6 +1036,47 @@ pub(crate) fn refuse_conditional_check_reads_outer(
                                 })
                                 .collect()
                         };
+                        let name_made_in_block = |name: &str| {
+                            let is_main_default =
+                                name.strip_prefix("main.") == Some(asset.as_str());
+                            earlier_steps
+                                .iter()
+                                .any(|sa| sa.creates_or_contains(name, AssetKind::Table))
+                                || earlier_whole_creates.contains(name)
+                                || (is_main_default
+                                    && (earlier_whole_creates.contains(asset.as_str())
+                                        || earlier_non_sql_steps.iter().any(|sa| {
+                                            sa.creates_or_contains(asset, AssetKind::Table)
+                                        })))
+                        };
+                        let all_qualified_made_in_block =
+                            qualified_names.iter().all(|name| name_made_in_block(name));
+                        let reads_bare = matching_whole.contains(&asset.as_str());
+                        let bare_made_in_block = !reads_bare
+                            || earlier_non_sql_steps
+                                .iter()
+                                .any(|sa| sa.creates_or_contains(asset, AssetKind::Table))
+                            || earlier_whole_creates.contains(asset.as_str())
+                            || earlier_whole_creates.contains(&format!("main.{asset}"));
+                        let made_in_block = if qualified_names.is_empty() {
+                            exact_made_in_block
+                        } else {
+                            all_qualified_made_in_block && bare_made_in_block
+                        };
+                        let partial_in_block = !made_in_block
+                            && matches!(read_kind, AssetKind::Pattern | AssetKind::Directory)
+                            && earlier_steps
+                                .iter()
+                                .any(|sa| !sa.creates_covered_by(asset, read_kind).is_empty());
+                        // Even when the block's own glob or folder covers the check's read,
+                        // refuse if an unconditional outer step or declared input also makes
+                        // a file the check reads: otherwise the block's condition would decide
+                        // whether that outer file is tested. For partial matches (block writes
+                        // only one file inside a glob/folder check), refuse if ANY step outside
+                        // this block also makes a covered file. Also check any qualified local
+                        // table names the check's SQL explicitly wrote so an outer
+                        // `raw.region_summary` is refused even when the block makes bare
+                        // `region_summary`.
                         let outer_overlaps = outer_creates_overlapping(
                             manifest,
                             graph,
@@ -1064,17 +1085,13 @@ pub(crate) fn refuse_conditional_check_reads_outer(
                             read_kind,
                             made_in_block,
                         ) || qualified_names.iter().any(|name| {
-                            let name_made_in_block = earlier_steps
-                                .iter()
-                                .any(|sa| sa.creates_or_contains(name, AssetKind::Table))
-                                || earlier_whole_creates.contains(*name);
                             outer_creates_overlapping(
                                 manifest,
                                 graph,
                                 &block.name,
                                 name,
                                 AssetKind::Table,
-                                name_made_in_block,
+                                name_made_in_block(name),
                             )
                         });
                         let allowed = (made_in_block || partial_in_block) && !outer_overlaps;
@@ -1158,6 +1175,8 @@ pub(crate) fn refuse_conditional_check_reads_outer(
             }
             if step.sql.is_some() {
                 earlier_sql_steps.push(step);
+            } else if let Some(sa) = graph.steps.get(&step.name) {
+                earlier_non_sql_steps.push(sa);
             }
             if let Some(sa) = graph.steps.get(&step.name) {
                 earlier_steps.push(sa);
@@ -3106,17 +3125,28 @@ mod tests {
             );
 
         // A conditional block creating bare `region_summary` via SQL and checking
-        // `raw.region_summary` produced by ANOTHER conditional block must still be refused
-        // (because this block did not create `raw.region_summary`).
+        // `raw.region_summary` produced by ANOTHER conditional block (whether via an
+        // operator or via SQL) must still be refused, even if the block mutates
+        // `raw.region_summary` in place with INSERT.
+        std::fs::write(
+            p.join("models/make_raw_sql.sql"),
+            "CREATE OR REPLACE TABLE raw.region_summary AS SELECT 'north' AS region, 10 AS amount;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            p.join("models/insert_raw_sql.sql"),
+            "INSERT INTO raw.region_summary VALUES ('south', 5);\n",
+        )
+        .unwrap();
         let cross_schema_sibling_yaml = "name: shop\nengine: duckdb\n\
-            steps:\n  - name: summary\n    sql: models/summary.sql\n  \
+            steps:\n  - name: seed\n    sql: models/raw_extra.sql\n  \
             - name: raw_branch\n    only_if: \"SELECT true\"\n    steps:\n      \
             - name: make_raw\n        op: encrypt_column@1\n        with:\n          \
-            input: region_summary\n          output: raw.region_summary\n          \
+            input: raw_extra\n          output: raw.region_summary\n          \
             column: region\n          key_env: ARC_ENC_KEY\n  \
             - name: inner_branch\n    only_if: \"SELECT false\"\n    steps:\n      \
             - name: make_bare\n        sql: models/summary.sql\n      \
-            - name: check_inner\n        check: checks/raw_check.sql\n        \
+            - name: check_inner\n        check: checks/raw_outer_check.sql\n        \
             risk: bad rows\n";
         let cross_schema_manifest = Manifest::from_yaml_str(cross_schema_sibling_yaml).unwrap();
         let cross_schema_graph = AssetGraph::build(&cross_schema_manifest, p);
@@ -3130,6 +3160,55 @@ mod tests {
         assert!(
             cross_err.contains("check 'check_inner' reads 'region_summary'"),
             "{cross_err}"
+        );
+
+        let mutate_raw_sibling_yaml = "name: shop\nengine: duckdb\n\
+            steps:\n  - name: seed\n    sql: models/raw_extra.sql\n  \
+            - name: raw_branch\n    only_if: \"SELECT true\"\n    steps:\n      \
+            - name: make_raw\n        op: encrypt_column@1\n        with:\n          \
+            input: raw_extra\n          output: raw.region_summary\n          \
+            column: region\n          key_env: ARC_ENC_KEY\n  \
+            - name: inner_branch\n    only_if: \"SELECT false\"\n    steps:\n      \
+            - name: make_bare\n        sql: models/summary.sql\n      \
+            - name: mutate_raw\n        sql: models/insert_raw_sql.sql\n      \
+            - name: check_inner\n        check: checks/raw_outer_check.sql\n        \
+            risk: bad rows\n";
+        let mutate_raw_manifest = Manifest::from_yaml_str(mutate_raw_sibling_yaml).unwrap();
+        let mutate_raw_graph = AssetGraph::build(&mutate_raw_manifest, p);
+        let mutate_err = refuse_conditional_check_reads_outer(
+            &mutate_raw_manifest,
+            p,
+            &mutate_raw_graph,
+        )
+        .expect_err(
+            "in-place INSERT into outer raw.region_summary must not satisfy conditional check",
+        )
+        .to_string();
+        assert!(
+            mutate_err.contains("check 'check_inner' reads 'region_summary'"),
+            "{mutate_err}"
+        );
+
+        let sql_sibling_yaml = "name: shop\nengine: duckdb\n\
+            steps:\n  - name: seed\n    sql: models/raw_extra.sql\n  \
+            - name: raw_branch\n    only_if: \"SELECT true\"\n    steps:\n      \
+            - name: make_raw_sql\n        sql: models/make_raw_sql.sql\n  \
+            - name: inner_branch\n    only_if: \"SELECT false\"\n    steps:\n      \
+            - name: make_bare\n        sql: models/summary.sql\n      \
+            - name: check_inner\n        check: checks/raw_outer_check.sql\n        \
+            risk: bad rows\n";
+        let sql_sibling_manifest = Manifest::from_yaml_str(sql_sibling_yaml).unwrap();
+        let sql_sibling_graph = AssetGraph::build(&sql_sibling_manifest, p);
+        let sql_sibling_err = refuse_conditional_check_reads_outer(
+            &sql_sibling_manifest,
+            p,
+            &sql_sibling_graph,
+        )
+        .expect_err("conditional check reading another conditional SQL block's raw.region_summary must be refused")
+        .to_string();
+        assert!(
+            sql_sibling_err.contains("check 'check_inner' reads 'region_summary'"),
+            "{sql_sibling_err}"
         );
     }
 }

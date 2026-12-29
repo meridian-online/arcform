@@ -1164,3 +1164,26 @@ fn what_arc_cannot_open_is_refused_without_repeating_a_secret() {
     assert_eq!(out.error()["error"], "unreachable", "{}", out.both());
     assert!(!shop.dir().join("shop.db").exists());
 }
+
+#[test]
+fn offline_missing_extension_reports_offline_failure() {
+    let shop = Shop {
+        root: tempfile::tempdir().unwrap(),
+    };
+    let scratch_home = tempfile::tempdir().unwrap();
+    // An empty file satisfies the local-file existence check so open reaches extension install.
+    std::fs::write(shop.dir().join("shop.db"), b"").unwrap();
+    let home = scratch_home.path().to_str().unwrap();
+    let out = shop.arc_under(
+        &[("HOME", home), ("ARCFORM_OFFLINE", "1")],
+        &["tables", "--json", "--connection-json", SQLITE],
+        "",
+    );
+    let error = out.error();
+    assert_eq!(error["error"], "failed", "{}", out.both());
+    let message = error["message"].as_str().unwrap();
+    assert!(
+        message.contains("ARCFORM_OFFLINE"),
+        "expected offline install error naming ARCFORM_OFFLINE, got: {message}"
+    );
+}

@@ -217,6 +217,7 @@ fn extension_for(kind: ConnectionType) -> Option<ExtensionSpec> {
             ext("postgres", "core", None, &["postgres", "postgres_scanner"])
         }
         ConnectionType::Mysql => ext("mysql", "core", None, &["mysql", "mysql_scanner"]),
+        ConnectionType::Mssql => ext("mssql", "community", None, &["mssql"]),
         ConnectionType::Sqlite => ext(
             "sqlite",
             "core",
@@ -275,6 +276,7 @@ pub(crate) fn ambient_secret_env_vars(conn_type: ConnectionType) -> &'static [&'
         ConnectionType::Sqlite
         | ConnectionType::Duckdb
         | ConnectionType::Bigquery
+        | ConnectionType::Mssql
         | ConnectionType::Mongodb => &[],
     }
 }
@@ -576,6 +578,7 @@ fn implicit_engine_connection(
         ConnectionType::Duckdb
         | ConnectionType::Ducklake
         | ConnectionType::Motherduck
+        | ConnectionType::Mssql
         | ConnectionType::Mongodb => Some(format!(
             "engine: {engine} has no settings arc can take from the environment; \
                  declare connections.{engine}"
@@ -628,10 +631,17 @@ fn attach(
                 creds.insert(slot.as_str(), value.clone());
             }
             None => {
+                let advice = if kind == ConnectionType::Mssql {
+                    "set it".to_string()
+                } else {
+                    format!(
+                        "set it, or remove the slot to let the {type_name} extension use ambient \
+                         auth"
+                    )
+                };
                 return Err(format!(
                     "credentials.{slot} names {var}, which is set in neither dotenv: nor the \
-                     environment; set it, or remove the slot to let the {type_name} extension \
-                     use ambient auth"
+                     environment; {advice}"
                 ));
             }
         }
@@ -667,6 +677,9 @@ fn attach(
     // check a motherduck connection makes.
     if motherduck_field(conn).is_some() {
         return Err(MOTHERDUCK_ELSEWHERE.into());
+    }
+    if let Some(reason) = super::apple_silicon_refusal(kind) {
+        return Err(reason);
     }
 
     match kind {
@@ -756,6 +769,74 @@ fn attach(
             if postgres && let Some(schema) = &conn.schema {
                 attach_options.push(format!("SCHEMA {}", sql_lit(schema)));
             }
+        }
+        ConnectionType::Mssql => {
+            let Some(host) = conn
+                .host
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+            else {
+                return Err("a mssql connection needs host: the server's address".into());
+            };
+            let Some(database) = conn
+                .database
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+            else {
+                return Err("a mssql connection needs database: the database to attach".into());
+            };
+            let encrypt = option("encrypt")
+                .map(|v| {
+                    super::parse_bool_option(v)
+                        .ok_or_else(|| "options.encrypt must be true or false".to_string())
+                })
+                .transpose()?;
+            let trust_cert = option("trust_server_certificate")
+                .map(|v| {
+                    super::parse_bool_option(v).ok_or_else(|| {
+                        "options.trust_server_certificate must be true or false".to_string()
+                    })
+                })
+                .transpose()?;
+            let user = creds.get("user").map(String::as_str);
+            let password = creds.get("password").map(String::as_str);
+            let missing: Vec<&str> = [("user", user), ("password", password)]
+                .into_iter()
+                .filter_map(|(slot, value)| value.is_none().then_some(slot))
+                .collect();
+            if !missing.is_empty() {
+                return Err(format!(
+                    "a mssql connection needs credentials.{} declared under credentials:",
+                    missing.join(" and credentials.")
+                ));
+            }
+            secret.push("TYPE mssql".into());
+            push_param(&mut secret, "HOST", Some(host));
+            if let Some(port) = conn.port {
+                secret.push(format!("PORT {port}"));
+            }
+            push_param(&mut secret, "DATABASE", Some(database));
+            push_param(&mut secret, "USER", user);
+            push_param(&mut secret, "PASSWORD", password);
+            if let Some(encrypt) = encrypt {
+                secret.push(format!("USE_ENCRYPT {encrypt}"));
+            }
+            if let Some(trust) = trust_cert {
+                secret.push(format!("TRUST_SERVER_CERTIFICATE {trust}"));
+            }
+            if let Some(schema) = &conn.schema {
+                push_param(&mut secret, "DEFAULT_SCHEMA", Some(schema));
+                push_param(
+                    &mut secret,
+                    "SCHEMA_FILTER",
+                    Some(&format!("^{}$", regex::escape(schema))),
+                );
+            }
+            secrets.extend(password.map(str::to_string));
+            attach_options.push("TYPE mssql".into());
+            attach_options.push(format!("SECRET {secret_name}"));
         }
         ConnectionType::Sqlite | ConnectionType::Duckdb => {
             let Some(path) = conn.path.as_deref() else {
@@ -1023,6 +1104,22 @@ fn attach(
     }
 
     let mut statements = Vec::new();
+    // Bound SQL Server connect, attach validation and query timeouts when a per-request
+    // limit is supplied (`arc database`); otherwise lift the mssql extension's 30-second
+    // default query timeout so arc's own step `timeout_sec:` is the one limit.
+    if kind == ConnectionType::Mssql {
+        if let Some(ms) = pg.statement_timeout_ms {
+            let secs = ms.div_ceil(1_000).clamp(1, i32::MAX as u64);
+            let connect_secs = secs.min(10);
+            statements.push(format!("SET mssql_connection_timeout = {connect_secs};"));
+            statements.push(format!(
+                "SET mssql_attach_validation_timeout = {connect_secs};"
+            ));
+            statements.push(format!("SET mssql_query_timeout = {secs};"));
+        } else {
+            statements.push("SET mssql_query_timeout = 0;".to_string());
+        }
+    }
     if !secret.is_empty() {
         statements.push(format!(
             "CREATE TEMP SECRET {secret_name} ({});",
@@ -1287,7 +1384,7 @@ steps:
         let err = prelude(POSTGRES_WITH_CREDENTIALS, &vars, &strict())
             .expect_err("a declared credential that is unset fails fast")
             .to_string();
-        for needle in ["app_db", "password", "PG_PASSWORD"] {
+        for needle in ["app_db", "password", "PG_PASSWORD", "ambient auth"] {
             assert!(err.contains(needle), "names {needle}: {err}");
         }
 
@@ -2463,5 +2560,107 @@ steps:
         assert!(reason(&p).contains("aws extension"), "{:?}", p.skipped);
         let p = prelude(&yaml, &[], &offline).expect("skips");
         assert!(reason(&p).contains("httpfs"), "{:?}", p.skipped);
+    }
+
+    #[test]
+    fn mssql_prelude_builds_secret_options_and_community_install() {
+        let yaml = with_connection(
+            "  sqlsrv:\n    type: mssql\n    host: 127.0.0.1\n    port: 14333\n    \
+             database: arc_test\n    schema: sales\n    options:\n      encrypt: \"true\"\n      \
+             trust_server_certificate: \"true\"\n    credentials:\n      user: MS_USER\n      \
+             password: MS_PW\n",
+        );
+        if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+            let err = prelude(
+                &yaml,
+                &[("MS_USER", "arc"), ("MS_PW", "s3cr'et")],
+                &strict(),
+            )
+            .expect_err("Intel Mac must refuse mssql")
+            .to_string();
+            assert!(err.contains("Apple silicon"), "{err}");
+            return;
+        }
+        let p = prelude(
+            &yaml,
+            &[("MS_USER", "arc"), ("MS_PW", "s3cr'et")],
+            &strict(),
+        )
+        .expect("builds");
+        assert_eq!(p.install_statements, ["INSTALL mssql FROM community;"]);
+        assert_eq!(
+            p.required_extensions
+                .iter()
+                .map(|r| (r.name.as_str(), r.repository.as_str()))
+                .collect::<Vec<_>>(),
+            [("mssql", "community")]
+        );
+        assert_eq!(p.attach_statements[0], "LOAD mssql;");
+        assert_eq!(p.attach_statements[1], "SET mssql_query_timeout = 0;");
+        assert!(
+            p.attach_statements[2].contains("TYPE mssql")
+                && p.attach_statements[2].contains("HOST '127.0.0.1'")
+                && p.attach_statements[2].contains("PORT 14333")
+                && p.attach_statements[2].contains("DATABASE 'arc_test'")
+                && p.attach_statements[2].contains("USER 'arc'")
+                && p.attach_statements[2].contains("PASSWORD 's3cr''et'")
+                && p.attach_statements[2].contains("USE_ENCRYPT true")
+                && p.attach_statements[2].contains("TRUST_SERVER_CERTIFICATE true")
+                && p.attach_statements[2].contains("DEFAULT_SCHEMA 'sales'")
+                && p.attach_statements[2].contains("SCHEMA_FILTER '^sales$'"),
+            "{}",
+            p.attach_statements[2]
+        );
+        assert_eq!(
+            p.attach_statements[3],
+            "ATTACH '' AS \"sqlsrv\" (TYPE mssql, SECRET __arc_conn_sqlsrv, READ_ONLY);"
+        );
+        assert_eq!(
+            p.attach_statements[4],
+            "DROP TEMP SECRET __arc_conn_sqlsrv;"
+        );
+        assert_eq!(p.secret_values, ["s3cr'et"]);
+
+        let manifest = load(&yaml).expect("manifest loads");
+        let bounded = connection_prelude_within(
+            &manifest,
+            Path::new(PROTOCOL_DIR),
+            &env(&[("MS_USER", "arc"), ("MS_PW", "s3cr'et")]),
+            &strict(),
+            PostgresSession {
+                statement_timeout_ms: Some(4_000),
+                application_name: None,
+            },
+        )
+        .expect("builds bounded prelude");
+        assert_eq!(bounded.attach_statements[0], "LOAD mssql;");
+        assert_eq!(
+            bounded.attach_statements[1],
+            "SET mssql_connection_timeout = 4;"
+        );
+        assert_eq!(
+            bounded.attach_statements[2],
+            "SET mssql_attach_validation_timeout = 4;"
+        );
+        assert_eq!(bounded.attach_statements[3], "SET mssql_query_timeout = 4;");
+
+        let unset_err = prelude(&yaml, &[("MS_USER", "arc")], &strict())
+            .expect_err("unset MS_PW must fail")
+            .to_string();
+        assert!(
+            unset_err.contains("MS_PW") && !unset_err.contains("ambient auth"),
+            "{unset_err}"
+        );
+
+        let no_creds = with_connection(
+            "  sqlsrv:\n    type: mssql\n    host: 127.0.0.1\n    database: arc_test\n",
+        );
+        let err = prelude(&no_creds, &[], &strict())
+            .expect_err("mssql without credentials must be refused")
+            .to_string();
+        assert!(
+            err.contains("credentials.user") && err.contains("credentials.password"),
+            "{err}"
+        );
     }
 }
