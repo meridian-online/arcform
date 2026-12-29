@@ -15,7 +15,7 @@
 //! One property is genuinely `uv`'s: that the step can import a third-party package
 //! the host `python3` does not have. That test is `#[ignore]`d, in this repo's
 //! convention for a test the routine gate cannot satisfy from its own tree — and
-//! `ci.yml`'s `build` job installs `uv` and runs this file with `--include-ignored`,
+//! `ci.yml`'s `test-uv-operators` job installs `uv` and runs this file with `--run-ignored all`,
 //! so it executes on every PR rather than waiting for a schedule. `require_uv`
 //! panics rather than skipping if it is missing at that point, so the gate cannot
 //! pass by running nothing.

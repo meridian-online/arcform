@@ -35,7 +35,7 @@ ONE PROCESS. `main()` is called with a patched `sys.argv`, as in
 `test_umap_project_fit.py`, so numba compiles UMAP once for all six fits.
 
 Run: `uv run operators/umap_project/test_umap_project_knobs.py`. Needs `uv`; CI runs it
-in the `build` job.
+in the `test-uv-operators` job.
 """
 from __future__ import annotations
 

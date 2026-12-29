@@ -1969,6 +1969,8 @@ NEXTEST_NON_FAIL_STATUS = {
     "START",
     "RETRY",
     "LEAK-PASS",
+    "TIMEOUT-PASS",
+    "XFAIL",
     "FLAKY",
     "Summary",
     "Cancelling",
@@ -1978,7 +1980,7 @@ NEXTEST_NON_FAIL_STATUS = {
     "Finished",
 }
 NEXTEST_STATUS_LINE = re.compile(
-    r"^\s*([A-Z][A-Z0-9_-]*|Summary)\s+\[\s*\d+(?:\.\d+)?s\]\s*(.*)$"
+    r"^\s*([A-Z][A-Z0-9_+ -]*?|Summary)\s+\[\s*\d+(?:\.\d+)?s\]\s*(.*)$"
 )
 NEXTEST_TEST_REST = re.compile(r"^(?:\(\d+/\d+\)\s+)?(\S+)\s+(\S+)\s*$")
 NEXTEST_STREAM_HEADER = re.compile(
@@ -2063,9 +2065,9 @@ def _parse_nextest_output(
                 ignored += int(sk.group(1))
             continue
 
-        stripped = line.strip()
+        rstripped = line.rstrip()
         if (
-            (stripped and set(stripped) <= {"─", "-"} and len(stripped) >= 6)
+            (rstripped and set(rstripped) <= {"─", "-"} and len(rstripped) >= 6)
             or line.startswith(("error:", "Cancelling"))
         ):
             current_test = None
@@ -2073,7 +2075,7 @@ def _parse_nextest_output(
             continue
 
         if m := NEXTEST_STATUS_LINE.match(line):
-            status, rest = m.group(1), m.group(2)
+            status, rest = m.group(1).strip(), m.group(2)
             current_test = None
             in_stream = False
             if status not in NEXTEST_NON_FAIL_STATUS:
@@ -2204,6 +2206,10 @@ class SuiteRun:
     # Number of doctests and bin unit tests Cargo reported running.
     doctests: int = 0
     bin_tests: int = 0
+    # True when cargo-nextest finished on its own, but every failed test was killed
+    # by nextest's per-test slow-timeout (distinct from `timed_out`, which means the
+    # outer wall-clock limit stopped the suite before it finished).
+    test_timed_out: bool = False
 
 
 def caller_home() -> Path:
@@ -2398,13 +2404,14 @@ def run_suite(root: Path, command: list[str], timeout: int | float) -> SuiteRun:
         n_sections,
         all_timed_out,
     ) = _parse_nextest_output(out)
+    test_timed_out = False
     if is_nextest:
         passed, failed, ignored = n_passed, n_failed, n_ignored
         names = n_names
         failed_target, doctests, bin_tests = n_target, 0, 0
         sections = n_sections
         if not compile_error and code != 0 and all_timed_out:
-            timed_out = True
+            test_timed_out = True
     else:
         passed = sum(int(m.group(1)) for m in TEST_RESULT.finditer(out))
         failed = sum(int(m.group(2)) for m in TEST_RESULT.finditer(out))
@@ -2430,6 +2437,7 @@ def run_suite(root: Path, command: list[str], timeout: int | float) -> SuiteRun:
         failing_target=failed_target,
         doctests=doctests,
         bin_tests=bin_tests,
+        test_timed_out=test_timed_out,
     )
 
 
@@ -3595,7 +3603,7 @@ def kill_cause(run: SuiteRun) -> str:
     timeout.  Only a test's kill says the suite holds the line; the report counts
     the three apart so a green earned by the type checker is not read as one
     earned by tests."""
-    if run.timed_out:
+    if run.timed_out or run.test_timed_out:
         return "timeout"
     if run.compile_error:
         return "compiler"
@@ -3603,7 +3611,7 @@ def kill_cause(run: SuiteRun) -> str:
 
 
 def classify(run: SuiteRun, operator: str = "") -> tuple[str, str]:
-    if run.timed_out:
+    if run.timed_out or run.test_timed_out:
         return "KILLED", "the suite timed out"
     if run.compile_error:
         if operator in SET_ASIDE_WHEN_REFUSED:

@@ -3272,13 +3272,14 @@ def _() -> None:
 
 @case("nextest output parsing reads 0.9.152 headers, ignores embedded libtest counts, and attributes TIMEOUT kills")
 def _() -> None:
-    # Real cargo-nextest 0.9.152 layout: embedded libtest `failures:` and
-    # `test result: FAILED.` appear inside stdout and must not shadow or double-count
-    # nextest's own Summary and FAIL lines.
+    # Real cargo-nextest 0.9.152 layout: embedded libtest `failures:`,
+    # `test result: FAILED.` and indented dashed dividers inside stdout must not
+    # shadow, truncate or double-count nextest's own Summary and status lines.
     out = (
-        "        FAIL [   0.012s] (1/2) arcform::cli alpha::first\n"
+        "        FAIL [   0.012s] (1/3) arcform::cli alpha::first\n"
         "  stdout ───\n\n"
         "    running 1 test\n"
+        "    ------------\n"
         "    test alpha::first ... FAILED\n\n"
         "    failures:\n"
         "        alpha::first\n\n"
@@ -3286,14 +3287,18 @@ def _() -> None:
         "  stderr ───\n\n"
         "    thread 'alpha::first' panicked at tests/cli.rs:10:5:\n"
         f"    {mc.PROBE_MESSAGE}\n\n"
-        "        FAIL [   0.008s] (2/2) arcform beta::second\n"
+        " FAIL + LEAK [   0.008s] (2/3) arcform beta::second\n"
         "  stderr ───\n\n"
         "    thread 'beta::second' panicked at src/lib.rs:9:1:\n"
         "    assertion `left == right` failed\n\n"
+        " ABORT SIG 6 [   0.005s] (3/3) arcform gamma::third\n"
+        "  stderr ───\n\n"
+        "    aborted\n\n"
         "────────────\n"
-        "     Summary [   0.045s] 10 tests run: 8 passed, 2 failed, 3 skipped\n"
-        "        FAIL [   0.012s] (1/2) arcform::cli alpha::first\n"
-        "        FAIL [   0.008s] (2/2) arcform beta::second\n"
+        "     Summary [   0.045s] 10 tests run: 7 passed, 3 failed, 3 skipped\n"
+        "        FAIL [   0.012s] (1/3) arcform::cli alpha::first\n"
+        " FAIL + LEAK [   0.008s] (2/3) arcform beta::second\n"
+        " ABORT SIG 6 [   0.005s] (3/3) arcform gamma::third\n"
         "error: test run failed\n"
     )
     run = mc.run_suite(
@@ -3302,19 +3307,23 @@ def _() -> None:
         30,
     )
     check("exit code", run.exit_code == 100, run.exit_code)
-    check("passed", run.passed == 8, run.passed)
-    check("failed not double-counted", run.failed == 2, run.failed)
+    check("passed", run.passed == 7, run.passed)
+    check("failed not double-counted", run.failed == 3, run.failed)
     check("skipped mapped to ignored", run.ignored == 3, run.ignored)
-    check("both failing names collected", run.failing_tests == ["alpha::first", "beta::second"], run.failing_tests)
+    check("all failing names collected", run.failing_tests == ["alpha::first", "beta::second", "gamma::third"], run.failing_tests)
     check("failing target", run.failing_target == ("test-name", "cli"), run.failing_target)
     check("probe detected", run.probe_fired, run.probe_fired)
-    check("first panic captured", mc.PROBE_MESSAGE in run.failure_output.get("alpha::first", ""), run.failure_output)
-    check("second panic captured", "assertion `left == right` failed" in run.failure_output.get("beta::second", ""), run.failure_output)
-    check("ordinary fail is killed by test", not run.timed_out and mc.kill_cause(run) == "test", (run.timed_out, mc.kill_cause(run)))
+    check("indented divider in stdout did not truncate stderr", mc.PROBE_MESSAGE in run.failure_output.get("alpha::first", ""), run.failure_output)
+    check("FAIL + LEAK panic captured", "assertion `left == right` failed" in run.failure_output.get("beta::second", ""), run.failure_output)
+    check("ABORT SIG output captured", "aborted" in run.failure_output.get("gamma::third", ""), run.failure_output)
+    check("ordinary fail is killed by test", not run.timed_out and not run.test_timed_out and mc.kill_cause(run) == "test", (run.timed_out, run.test_timed_out, mc.kill_cause(run)))
 
-    # A nextest slow-timeout kill (TIMEOUT with no ordinary FAIL) must report as timeout.
+    # A nextest slow-timeout kill (TIMEOUT with no ordinary FAIL) must report as
+    # timeout for mutants without masquerading as an outer --baseline-timeout hit.
     timeout_out = (
         "     TIMEOUT [ 600.001s] (1/1) arcform hung::infinite_loop\n"
+        "  stderr ───\n\n"
+        "    hung waiting on socket\n\n"
         "────────────\n"
         "     Summary [ 600.002s] 1 test run: 0 passed, 1 timed out, 0 skipped\n"
         "     TIMEOUT [ 600.001s] (1/1) arcform hung::infinite_loop\n"
@@ -3325,9 +3334,37 @@ def _() -> None:
         [sys.executable, "-c", f"import sys; sys.stdout.write({timeout_out!r}); sys.exit(100)"],
         30,
     )
-    check("timeout-only nextest run sets timed_out", trun.timed_out, trun)
+    check("timeout-only nextest run leaves outer timed_out false", not trun.timed_out, trun)
+    check("timeout-only nextest run sets test_timed_out", trun.test_timed_out, trun)
     check("timeout-only kill_cause is timeout", mc.kill_cause(trun) == "timeout", mc.kill_cause(trun))
     check("timeout-only classify says timed out", mc.classify(trun) == ("KILLED", "the suite timed out"), mc.classify(trun))
+    check("timeout-only baseline keeps failing test name and output",
+          trun.failing_tests == ["hung::infinite_loop"] and "hung waiting on socket" in trun.failure_output.get("hung::infinite_loop", ""),
+          (trun.failing_tests, trun.failure_output))
+
+    # Feed a per-test TIMEOUT through main()'s baseline path: must report the named
+    # hung test rather than blaming --baseline-timeout.
+    real_run_baseline = mc.run_baseline
+    try:
+        mc.run_baseline = lambda *_a, **_kw: (trun, ["cargo", "nextest", "run", "--workspace"])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            build_fixture_crate(root)
+            buf = io.StringIO()
+            old_cwd = Path.cwd()
+            try:
+                os.chdir(root)
+                with contextlib.redirect_stdout(buf):
+                    code = mc.main(["--base", "HEAD", "--quiet"])
+            finally:
+                os.chdir(old_cwd)
+            reported = buf.getvalue()
+            check("per-test timeout baseline exits 3", code == 3, (code, reported))
+            check("per-test timeout baseline names the hung test", "failing: hung::infinite_loop" in reported, reported)
+            check("per-test timeout baseline prints its output", "hung waiting on socket" in reported, reported)
+            check("per-test timeout baseline does not blame --baseline-timeout", "stopped at its" not in reported, reported)
+    finally:
+        mc.run_baseline = real_run_baseline
 
     # A mixed run with an ordinary FAIL plus a TIMEOUT still counts as killed by a test.
     mixed_out = (
@@ -3342,7 +3379,7 @@ def _() -> None:
         [sys.executable, "-c", f"import sys; sys.stdout.write({mixed_out!r}); sys.exit(100)"],
         30,
     )
-    check("mixed fail+timeout stays killed by test", not mrun.timed_out and mc.kill_cause(mrun) == "test", (mrun.timed_out, mc.kill_cause(mrun)))
+    check("mixed fail+timeout stays killed by test", not mrun.timed_out and not mrun.test_timed_out and mc.kill_cause(mrun) == "test", (mrun.timed_out, mrun.test_timed_out, mc.kill_cause(mrun)))
 
 
 @case("sharding splits candidates round-robin with no gaps or duplicates")

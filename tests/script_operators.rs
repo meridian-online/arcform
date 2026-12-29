@@ -5,7 +5,7 @@
 //! record being started: a script whose digest has changed starts nothing, a release too
 //! old to honour the pins is refused, and a timeout stops the R that uvr started.
 //!
-//! What only the real programs can show is `#[ignore]`d, and `ci.yml`'s `build` job
+//! What only the real programs can show is `#[ignore]`d, and `ci.yml`'s `test-uv-operators` job
 //! installs both and runs this file with `--include-ignored`.
 
 use std::path::Path;
