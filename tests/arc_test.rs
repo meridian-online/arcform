@@ -1085,6 +1085,7 @@ fn calls(log: &Path) -> String {
 }
 
 /// The orders a remote step's table fixture holds: two orders, totalling 5.
+#[cfg(unix)]
 const RECENT_ORDERS: &str = "id,amount\n1,10\n2,-5\n";
 
 // A step whose query runs on the Protocol's engine database, with no fixture, fails its

@@ -2,3 +2,7 @@
 # libpostal's C source (the `libpostal` feature) assigns one pointer type to another in a
 # function arc never calls. GCC 14 and later refuse that unless told otherwise.
 CFLAGS = "-Wno-incompatible-pointer-types"
+# MSVC's cl.exe rejects that GCC flag, so target-specific overrides clear it for cc-rs on
+# Windows MSVC targets.
+CFLAGS_x86_64_pc_windows_msvc = ""
+CFLAGS_aarch64_pc_windows_msvc = ""
