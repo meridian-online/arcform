@@ -102,6 +102,10 @@ pub struct StepAssets {
     /// Whether this check or measure step's parsed SQL reads arc's reserved `measures` or
     /// `measure_history` tables (which are left out of `reads` because no step makes them).
     pub(crate) reads_measures: bool,
+    /// Whether this SQL step contains unread statements, unread table-valued functions, or
+    /// dynamic SQL table calls (`query()`, `query_table()`, etc.), so its table-level reads
+    /// and writes on local database files are not complete.
+    pub(crate) has_opaque_sql: bool,
 }
 
 impl StepAssets {
@@ -738,6 +742,12 @@ impl AssetGraph {
                         step_assets.reads_whole_database |= sql_assets.reads_whole_database;
                         step_assets.has_unresolved_file_write |=
                             sql_assets.has_unresolved_file_write;
+                        step_assets.has_opaque_sql |= !step_sql.unread.is_empty()
+                            || !sql_assets.unread_table_functions.is_empty()
+                            || step_sql
+                                .statements
+                                .iter()
+                                .any(|stmt| stmt.dynamic_table_calls);
                         step_assets.mutates_local_database |= !step_sql.unread.is_empty()
                             || step_sql.statements.iter().any(|stmt| {
                                 stmt.dynamic_table_calls
@@ -1495,6 +1505,136 @@ impl AssetGraph {
             }
         }
         found
+    }
+
+    /// Whether `earlier` (running strictly before `writer` in `self.step_order`) should have
+    /// its recorded `artifact_hash` advanced after `writer` mutates one or more existing
+    /// local database files in place.
+    ///
+    /// Returns `true` only when `writer` has no opaque SQL, mutates at least one existing
+    /// local connection file that `earlier` hashes in `produced_artifact_hash` (either as an
+    /// external read or as an earlier write-only mutator), and for every such file `earlier`
+    /// either does not read the file at all (write-only earlier mutator) or is a non-opaque
+    /// SQL step without an explicit whole-file `depends_on:` whose `through_reads` tables in
+    /// that file are non-empty and completely disjoint from the tables `writer` writes in
+    /// that file (matched by canonical `(schema, table)` across all connection aliases that
+    /// point to the same file).
+    pub(crate) fn can_rebaseline_earlier_step(
+        &self,
+        writer: &Step,
+        earlier: &Step,
+        manifest: &Manifest,
+        earlier_produces_before: impl Fn(&str) -> bool,
+    ) -> bool {
+        let (Some(writer_pos), Some(earlier_pos)) = (
+            self.step_order.iter().position(|s| s == &writer.name),
+            self.step_order.iter().position(|s| s == &earlier.name),
+        ) else {
+            return false;
+        };
+        if earlier_pos >= writer_pos {
+            return false;
+        }
+        let (Some(wa), Some(ea)) = (self.steps.get(&writer.name), self.steps.get(&earlier.name))
+        else {
+            return false;
+        };
+        if wa.has_opaque_sql {
+            return false;
+        }
+        let mutated_files: Vec<&String> = wa
+            .changes
+            .iter()
+            .filter(|asset| wa.mutates_existing_file(asset))
+            .collect();
+        if mutated_files.is_empty() {
+            return false;
+        }
+
+        // Map each lowercased local connection file path to every alias pointing at it.
+        let mut file_aliases: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for (alias, target) in connection_catalog(manifest) {
+            if let ConnectionAssetTarget::LocalFile(path) = target {
+                file_aliases
+                    .entry(path.to_lowercase())
+                    .or_default()
+                    .insert(alias);
+            }
+        }
+
+        let explicit_depends: BTreeSet<String> = earlier
+            .depends_on
+            .iter()
+            .map(|d| normalize_fs_key(d))
+            .collect();
+
+        let mut touches_any = false;
+        for file in mutated_files {
+            let earlier_reads_external = ea.reads.contains(file)
+                && !ea.produces.contains(file)
+                && !earlier_produces_before(file);
+            let earlier_reads_and_mutates =
+                ea.reads.contains(file) && ea.mutates_existing_file(file);
+            let earlier_mutates_only = !ea.reads.contains(file) && ea.mutates_existing_file(file);
+            if !earlier_reads_external && !earlier_reads_and_mutates && !earlier_mutates_only {
+                continue;
+            }
+            touches_any = true;
+
+            let Some(aliases) = file_aliases.get(file) else {
+                return false;
+            };
+            let writer_tables: BTreeSet<(&str, &str)> = wa
+                .through_creates
+                .iter()
+                .chain(&wa.through_changes)
+                .chain(&wa.through_destroys)
+                .filter_map(|t| local_file_table_key(t, aliases))
+                .collect();
+            if writer_tables.is_empty() {
+                return false;
+            }
+            if earlier_mutates_only {
+                continue;
+            }
+
+            // `earlier` reads `file`: only safe to re-baseline when it is a fully parsed SQL
+            // step with no whole-file `depends_on:` and provably disjoint table reads.
+            if earlier.sql_file().is_none()
+                || ea.has_opaque_sql
+                || explicit_depends.contains(&normalize_fs_key(file))
+            {
+                return false;
+            }
+            let Some(read_raw) = ea.through_reads.get(file) else {
+                return false;
+            };
+            let read_tables: BTreeSet<(&str, &str)> = read_raw
+                .iter()
+                .filter_map(|t| local_file_table_key(t, aliases))
+                .collect();
+            if read_tables.is_empty() || !read_tables.is_disjoint(&writer_tables) {
+                return false;
+            }
+        }
+        touches_any
+    }
+}
+
+/// Canonical `(schema, table)` inside a local database file for a lowercased
+/// `<alias>.[<schema>.]<table>` reference whose leading alias is in `aliases`.
+/// Two-part names (`<alias>.<table>`) normalise to `("main", "<table>")`.
+fn local_file_table_key<'a>(
+    qualified: &'a str,
+    aliases: &BTreeSet<String>,
+) -> Option<(&'a str, &'a str)> {
+    let (alias, rest) = qualified.split_once('.')?;
+    if !aliases.contains(alias) {
+        return None;
+    }
+    match rest.rsplit_once('.') {
+        Some((schema, table)) => Some((schema, table)),
+        None => Some(("main", rest)),
     }
 }
 
@@ -4604,5 +4744,87 @@ steps:
         assert!(guarded_one.contains("t1"), "{guarded_one:?}");
         assert!(!guarded_one.contains("t2"), "{guarded_one:?}");
         crate::check::refuse_publish_before_error_check(&manifest_pub, &built_pub.graph).unwrap();
+
+        // Table-disjointness for post-write re-baselining:
+        // - disjoint tables (`orders` vs `summary`) -> eligible
+        // - same table with and without `main.` (`app_db.main.summary` vs `app_db.summary`) -> NOT eligible
+        // - same table across two aliases pointing to the same file -> NOT eligible
+        // - explicit whole-file `depends_on:` -> NOT eligible
+        let (_dir_rb, manifest_rb, built_rb) = built_graph(
+            "\
+name: rebaseline_check
+engine: duckdb
+connections:
+  app_ro:
+    type: duckdb
+    path: data/app.duckdb
+  app_rw:
+    type: duckdb
+    path: data/app.duckdb
+    read_only: false
+steps:
+  - name: read_orders
+    sql: read_orders.sql
+  - name: read_same_alias_diff_schema
+    sql: read_same_alias_diff_schema.sql
+  - name: read_same_other_alias
+    sql: read_same_other_alias.sql
+  - name: read_whole_file
+    sql: read_whole_file.sql
+    depends_on: [data/app.duckdb]
+  - name: send
+    op: database_write@1
+    with:
+      table: region_summary
+      connection: app_rw
+      into: summary
+      mode: replace
+",
+            &[
+                (
+                    "read_orders.sql",
+                    "CREATE TABLE region_summary AS SELECT * FROM app_ro.main.orders;\n",
+                ),
+                (
+                    "read_same_alias_diff_schema.sql",
+                    "CREATE TABLE s1 AS SELECT * FROM app_rw.main.summary;\n",
+                ),
+                (
+                    "read_same_other_alias.sql",
+                    "CREATE TABLE s2 AS SELECT * FROM app_ro.main.summary;\n",
+                ),
+                (
+                    "read_whole_file.sql",
+                    "CREATE TABLE s3 AS SELECT * FROM app_ro.main.orders;\n",
+                ),
+            ],
+        );
+        let leaves_rb = manifest_rb.leaves();
+        let step_by_name = |n: &str| leaves_rb.iter().copied().find(|s| s.name == n).unwrap();
+        let send_rb = step_by_name("send");
+        assert!(built_rb.graph.can_rebaseline_earlier_step(
+            send_rb,
+            step_by_name("read_orders"),
+            &manifest_rb,
+            |_| false,
+        ));
+        assert!(!built_rb.graph.can_rebaseline_earlier_step(
+            send_rb,
+            step_by_name("read_same_alias_diff_schema"),
+            &manifest_rb,
+            |_| false,
+        ));
+        assert!(!built_rb.graph.can_rebaseline_earlier_step(
+            send_rb,
+            step_by_name("read_same_other_alias"),
+            &manifest_rb,
+            |_| false,
+        ));
+        assert!(!built_rb.graph.can_rebaseline_earlier_step(
+            send_rb,
+            step_by_name("read_whole_file"),
+            &manifest_rb,
+            |_| false,
+        ));
     }
 }

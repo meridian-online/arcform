@@ -277,6 +277,12 @@ pub trait StateBackend {
     fn made_table(&self, _step_name: &str) -> Result<Option<MadeTable>> {
         Ok(None)
     }
+
+    /// Update only `artifact_hash` on an existing `success` row for `step_name`, leaving
+    /// `last_run_at`, `sql_hash`, `input_hash`, `made_table` and all other fields intact.
+    fn update_artifact_hash(&self, _step_name: &str, _artifact_hash: &str) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// DuckDB-backed state backend using the `duckdb` crate.
@@ -543,6 +549,17 @@ impl StateBackend for DuckDbStateBackend {
         // that was already there, which refuses the write and never loses a row.
         Ok(serde_json::from_str(&json).ok())
     }
+
+    fn update_artifact_hash(&self, step_name: &str, artifact_hash: &str) -> Result<()> {
+        let conn = self.open()?;
+        conn.execute(
+            "UPDATE _arcform_state SET artifact_hash = ?1 \
+             WHERE step_name = ?2 AND status = 'success'",
+            duckdb::params![artifact_hash, step_name],
+        )
+        .map_err(|e| Error::StateBackend(e.to_string()))?;
+        Ok(())
+    }
 }
 
 impl DuckDbStateBackend {
@@ -778,6 +795,15 @@ pub mod mock {
 
         fn made_table(&self, step_name: &str) -> Result<Option<MadeTable>> {
             Ok(self.made.borrow().get(step_name).cloned())
+        }
+
+        fn update_artifact_hash(&self, step_name: &str, artifact_hash: &str) -> Result<()> {
+            if let Some(state) = self.states.borrow_mut().get_mut(step_name)
+                && state.status == StepStatus::Success
+            {
+                state.artifact_hash = artifact_hash.to_string();
+            }
+            Ok(())
         }
 
         fn get_step_state(&self, step_name: &str) -> Result<Option<StepState>> {

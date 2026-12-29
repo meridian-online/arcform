@@ -816,6 +816,20 @@ fn read_write_then_read_again_reruns_later_step(kind: Kind) {
         rows(&[("north", 10), ("south", 20)])
     );
 
+    // An unchanged re-run skips `summary` (its baseline advanced past `send`'s disjoint
+    // table write); `send` still runs (`always_runs`).
+    let (log_unchanged, _) = shop.run_log();
+    assert_eq!(
+        step_state(&log_unchanged, "summary"),
+        "skipped",
+        "{log_unchanged}"
+    );
+    assert_eq!(
+        step_state(&log_unchanged, "send"),
+        "success",
+        "{log_unchanged}"
+    );
+
     // Add a new order in the database file outside the Protocol; the next run must pick
     // it up, write the updated summary, and re-run `after` with the new rows.
     shop.app("INSERT INTO app_db.main.orders VALUES ('west', 31);");
@@ -905,6 +919,99 @@ fn sql_read_write_then_read_same_database_file_passes_order_and_reruns_later_ste
     assert_eq!(
         shop.protocol_rows("SELECT region, amount FROM after_summary"),
         rows(&[("north", 10), ("south", 20), ("west", 31)])
+    );
+}
+
+/// An unchanged re-run of a SQL read -> INSERT -> read Protocol on one database file
+/// skips every step without repeating the INSERT, while an external edit to the source
+/// table re-runs the chain.
+#[test]
+fn sql_read_insert_then_read_skips_unchanged_and_reruns_on_external_change() {
+    let shop = Shop::with_manifest(
+        Kind::Duckdb,
+        "name: shop\nengine: duckdb\ndb: build/shop.duckdb\n\n\
+         connections:\n  app_db:\n    type: duckdb\n    path: data/app.duckdb\n    \
+         read_only: false\n\n\
+         steps:\n  - name: summary\n    sql: models/summary.sql\n  \
+         - name: send\n    sql: models/send.sql\n  \
+         - name: after\n    sql: models/after.sql\n",
+    );
+    shop.app(
+        "CREATE TABLE app_db.main.orders AS \
+         SELECT * FROM (VALUES ('north', 4), ('north', 6), ('south', 20)) AS t(region, amount); \
+         CREATE TABLE app_db.main.history (region VARCHAR, amount INTEGER);",
+    );
+    shop.model("SELECT region, sum(amount)::INTEGER AS amount FROM app_db.main.orders GROUP BY 1");
+    std::fs::write(
+        shop.dir.join("models/send.sql"),
+        "INSERT INTO app_db.main.history SELECT region, amount FROM region_summary;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        shop.dir.join("models/after.sql"),
+        "CREATE OR REPLACE TABLE after_history AS \
+         SELECT count(*)::INTEGER AS n FROM app_db.main.history;\n",
+    )
+    .unwrap();
+
+    let step_state = |log: &Value, name: &str| {
+        log["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == name)
+            .unwrap_or_else(|| panic!("no step {name} in {log}"))["status"]["state"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+
+    let (log1, _) = shop.run_log();
+    assert_eq!(step_state(&log1, "summary"), "success", "{log1}");
+    assert_eq!(step_state(&log1, "send"), "success", "{log1}");
+    assert_eq!(step_state(&log1, "after"), "success", "{log1}");
+    assert_eq!(
+        shop.read("SELECT count(*)::INTEGER AS n FROM app_db.main.history"),
+        ["{'n': 2}"]
+    );
+    assert_eq!(
+        shop.protocol_rows("SELECT n FROM after_history"),
+        ["{'n': 2}"]
+    );
+
+    // Run 2 with nothing changed: every step skips and the INSERT does not duplicate rows.
+    let (log2, _) = shop.run_log();
+    assert_eq!(step_state(&log2, "summary"), "skipped", "{log2}");
+    assert_eq!(step_state(&log2, "send"), "skipped", "{log2}");
+    assert_eq!(step_state(&log2, "after"), "skipped", "{log2}");
+    assert_eq!(
+        shop.read("SELECT count(*)::INTEGER AS n FROM app_db.main.history"),
+        ["{'n': 2}"]
+    );
+
+    // External edit to `orders`: the chain re-runs and `after` picks up the new rows.
+    shop.app("INSERT INTO app_db.main.orders VALUES ('west', 31);");
+    let (log3, _) = shop.run_log();
+    assert_eq!(step_state(&log3, "summary"), "success", "{log3}");
+    assert_eq!(step_state(&log3, "send"), "success", "{log3}");
+    assert_eq!(step_state(&log3, "after"), "success", "{log3}");
+    assert_eq!(
+        shop.read("SELECT count(*)::INTEGER AS n FROM app_db.main.history"),
+        ["{'n': 5}"]
+    );
+    assert_eq!(
+        shop.protocol_rows("SELECT n FROM after_history"),
+        ["{'n': 5}"]
+    );
+
+    // Run 4 with nothing changed again: every step skips cleanly.
+    let (log4, _) = shop.run_log();
+    assert_eq!(step_state(&log4, "summary"), "skipped", "{log4}");
+    assert_eq!(step_state(&log4, "send"), "skipped", "{log4}");
+    assert_eq!(step_state(&log4, "after"), "skipped", "{log4}");
+    assert_eq!(
+        shop.read("SELECT count(*)::INTEGER AS n FROM app_db.main.history"),
+        ["{'n': 5}"]
     );
 }
 

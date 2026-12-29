@@ -1577,7 +1577,7 @@ pub(super) fn is_hash_stale(
 /// `asset_graph.step_order` (falling back to `all_produced` when `step_order` does not
 /// list `step_name`). A step that only mutates an existing file after `step_name` does
 /// not own `asset` yet, so `step_name` still hashes it as an external input.
-fn is_produced_before_step(
+pub(super) fn is_produced_before_step(
     asset_graph: &AssetGraph,
     all_produced: &std::collections::HashSet<String>,
     step_name: &str,
@@ -1592,6 +1592,53 @@ fn is_produced_before_step(
         }),
         None => all_produced.contains(asset),
     }
+}
+
+/// Snapshot earlier steps whose recorded `artifact_hash` currently matches disk and whose
+/// use of any local database file `writer` mutates in place is provably disjoint from the
+/// tables `writer` writes (or is a write-only earlier mutator). Once `writer` succeeds,
+/// their `artifact_hash` is advanced to the post-write file so an unchanged re-run skips
+/// them without masking out-of-band edits to the file or to any other asset they read.
+pub(super) fn earlier_steps_to_rebaseline<'a>(
+    writer: &crate::manifest::Step,
+    leaves: &[&'a crate::manifest::Step],
+    manifest: &Manifest,
+    dir: &Path,
+    state: &dyn StateBackend,
+    asset_graph: &AssetGraph,
+    all_produced: &std::collections::HashSet<String>,
+) -> Result<Vec<&'a crate::manifest::Step>> {
+    let mut eligible = Vec::new();
+    for &earlier in leaves {
+        if earlier.name == writer.name {
+            break;
+        }
+        if !asset_graph.can_rebaseline_earlier_step(writer, earlier, manifest, |asset| {
+            is_produced_before_step(asset_graph, all_produced, &earlier.name, asset)
+        }) {
+            continue;
+        }
+        let Some(prior) = state.get_step_state(&earlier.name)? else {
+            continue;
+        };
+        if prior.status != StepStatus::Success
+            || prior.artifact_hash.is_empty()
+            || prior.artifact_hash == "MISSING"
+        {
+            continue;
+        }
+        let pre_hash = produced_artifact_hash(
+            earlier,
+            dir,
+            asset_graph,
+            all_produced,
+            Unreadable::for_step(earlier),
+        );
+        if pre_hash.as_deref() == Some(prior.artifact_hash.as_str()) {
+            eligible.push(earlier);
+        }
+    }
+    Ok(eligible)
 }
 
 /// Whether `step` has a read hashed by `produced_artifact_hash` (not produced by an
@@ -2340,8 +2387,9 @@ pub(super) fn missed_upstream(read: &UpstreamInputs, read_at: &str, now: &Upstre
 ///   read (such as a step writing one file into a read glob), those partial producers
 ///   enter by the read's content hash (with their latest run in `runs`) so unchanged
 ///   rewrites stay skipped.
-/// - otherwise, a FILE, DIRECTORY or PATTERN whose raw name is absent from `all_produced`
-///   and not under an earlier produced directory (for example a read fed only by partial
+/// - otherwise, a FILE, DIRECTORY or PATTERN whose raw name is not produced by an earlier
+///   step (falling back to `all_produced` when the step is absent from `step_order`) and
+///   not under an earlier produced directory (for example a read fed only by partial
 ///   producers, or a single file/pattern producer of the same kind spelled differently
 ///   such as `./build/out.csv` vs `build/out.csv`), with at most one exact producer, read
 ///   but not also written by this step, is already hashed on disk by

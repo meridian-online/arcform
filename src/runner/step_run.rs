@@ -1,7 +1,7 @@
 //! Running one step of a Protocol: whether it is due, its attempts, and what the run records
 //! of it.
 
-use super::staleness::Staleness;
+use super::staleness::{Staleness, earlier_steps_to_rebaseline, is_produced_before_step};
 use super::*;
 
 /// What a run holds for each step.
@@ -383,6 +383,23 @@ impl StepRun<'_> {
         // discarded pipeline-wide retry count).
         let step_start = Instant::now();
         let start_sec = step_start.duration_since(self.pipeline_start).as_secs_f64();
+
+        // Snapshot earlier steps that read disjoint tables of any local database file this
+        // step mutates in place (and currently match their recorded `artifact_hash`), so
+        // their baseline advances once this step succeeds without hiding external edits.
+        let leaves = self.manifest.leaves();
+        let rebaseline_candidates = match earlier_steps_to_rebaseline(
+            step,
+            &leaves,
+            self.manifest,
+            self.dir,
+            self.state,
+            self.asset_graph,
+            self.all_produced,
+        ) {
+            Ok(candidates) => candidates,
+            Err(err) => return Err(self.fail_step_state(step, progress, None, err)),
+        };
 
         // The attempts made, which `retry.on` can end before `max_attempts`.
         let mut attempts_made = 0;
@@ -1039,6 +1056,45 @@ impl StepRun<'_> {
                             }),
                             err,
                         ));
+                    }
+                    for &earlier in &rebaseline_candidates {
+                        if !record_graph.can_rebaseline_earlier_step(
+                            step,
+                            earlier,
+                            self.manifest,
+                            |asset| {
+                                is_produced_before_step(
+                                    record_graph,
+                                    self.all_produced,
+                                    &earlier.name,
+                                    asset,
+                                )
+                            },
+                        ) {
+                            continue;
+                        }
+                        if let Some(post_hash) = produced_artifact_hash(
+                            earlier,
+                            self.dir,
+                            record_graph,
+                            self.all_produced,
+                            Unreadable::for_step(earlier),
+                        ) && let Err(err) =
+                            self.state.update_artifact_hash(&earlier.name, &post_hash)
+                        {
+                            return Err(self.fail_step_state(
+                                step,
+                                progress,
+                                Some(ExecutedState {
+                                    attempts: attempt,
+                                    start_sec,
+                                    elapsed: step_start.elapsed(),
+                                    check: check_section.take(),
+                                    child_run: output.child_run,
+                                }),
+                                err,
+                            ));
+                        }
                     }
                     progress.succeeded += 1;
                     progress.live_stale.extend(downstream_for_step(
