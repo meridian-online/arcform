@@ -2866,4 +2866,45 @@ steps:
         "skipped",
         "path-shaped depends_on:[\"./raw\"] must stay a file read and skip"
     );
+
+    // A precondition-gated step with bare `depends_on: [raw]` that precedes a later
+    // unbounded `{{part}}` table writer in the same block must still skip on unchanged
+    // runs (never reading the later writer's timestamp).
+    let later_wild_yaml = r#"name: p
+db: build/p.duckdb
+steps:
+  - name: seed
+    sql: seed.sql
+  - name: work
+    for_each: { values: [out_a], key: part }
+    steps:
+      - name: early_gated
+        command: 'echo ran > "build/$ARC_ITEM_PART_FILE.txt"'
+        depends_on: [raw]
+        produces: ["build/{{part}}.txt"]
+        preconditions:
+          - command: 'test -f "build/$ARC_ITEM_PART_FILE.txt"'
+      - name: later_writer
+        op: convert_charset@1
+        with:
+          input: raw
+          output: "{{part}}"
+          column: txt
+"#;
+    let dir2 = folder(&[
+        ("arcform.yaml", later_wild_yaml),
+        (
+            "seed.sql",
+            "CREATE OR REPLACE TABLE raw AS SELECT 'hi' AS txt;",
+        ),
+    ]);
+    let (code, stdout, stderr) = run(dir2.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let (code, stdout, stderr) = run(dir2.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(
+        entry(&log(dir2.path()), "early_gated")["status"]["state"],
+        "skipped",
+        "earlier precondition-gated step must not read later unbounded writer's timestamp"
+    );
 }

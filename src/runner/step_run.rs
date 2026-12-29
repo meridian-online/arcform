@@ -2084,6 +2084,12 @@ fn collect_item_read_fingerprint(
 
     let mut reads: std::collections::BTreeMap<String, (AssetKind, bool)> =
         std::collections::BTreeMap::new();
+    let is_carried_script = step
+        .op
+        .as_deref()
+        .and_then(|op| op.split('@').next())
+        .map(str::trim)
+        .is_some_and(operator::pinned_script::runs_a_carried_script);
     if let Some(op_ref) = &step.op
         && let Ok(assets) = operator::assets_for(op_ref, step.with.as_ref())
     {
@@ -2093,35 +2099,46 @@ fn collect_item_read_fingerprint(
                 .get(&path)
                 .copied()
                 .unwrap_or_else(|| default_kind_for_declared_name(&path));
-            let has_sep = path.contains(['/', '\\']);
+            let may_be_table = is_carried_script && !path.contains(['/', '\\']);
             let key = match kind {
                 AssetKind::File | AssetKind::Directory | AssetKind::Pattern => {
                     crate::manifest::normalize_declared_path(&path)
                 }
                 _ => path,
             };
-            reads.entry(key).or_insert((kind, has_sep));
+            reads
+                .entry(key)
+                .and_modify(|(_, flag)| *flag |= may_be_table)
+                .or_insert((kind, may_be_table));
         }
     }
     for path in &step.depends_on {
         let kind = default_kind_for_declared_name(path);
-        let has_sep = path.contains(['/', '\\']);
+        let may_be_table = !path.contains(['/', '\\']);
         let key = match kind {
             AssetKind::File | AssetKind::Directory | AssetKind::Pattern => {
                 crate::manifest::normalize_declared_path(path)
             }
             _ => path.clone(),
         };
-        reads.entry(key).or_insert((kind, has_sep));
+        reads
+            .entry(key)
+            .and_modify(|(_, flag)| *flag |= may_be_table)
+            .or_insert((kind, may_be_table));
     }
 
+    let my_pos = asset_graph.step_order.iter().position(|s| s == &step.name);
     let table_producer_stamps = |table_name: &str| -> Option<String> {
         let read_key = strip_main(table_name);
         let mut stamps: Vec<String> = asset_graph
             .steps
             .iter()
             .filter_map(|(producer, sa)| {
-                if producer == &step.name {
+                let prod_pos = asset_graph.step_order.iter().position(|s| s == producer);
+                if my_pos
+                    .zip(prod_pos)
+                    .is_none_or(|(mine, theirs)| theirs >= mine)
+                {
                     return None;
                 }
                 let mut matched_exact = false;
@@ -2141,6 +2158,7 @@ fn collect_item_read_fingerprint(
                         matched_exact = true;
                     } else if prod_kind == AssetKind::Table
                         && p.contains('*')
+                        && (prod_key.contains('.') || !read_key.contains('.'))
                         && crate::asset_kind::component_patterns_meet(&prod_key, &read_key)
                     {
                         matched_pattern = true;
@@ -2179,11 +2197,11 @@ fn collect_item_read_fingerprint(
     };
 
     let mut out = Vec::with_capacity(reads.len());
-    for (asset, (kind, has_sep)) in reads {
+    for (asset, (kind, may_be_table)) in reads {
         let fp = match kind {
             AssetKind::File => match std::fs::read(dir.join(&asset)) {
                 Ok(b) => crate::state::content_hash(&b),
-                Err(_) if !has_sep => {
+                Err(_) if may_be_table => {
                     table_producer_stamps(&asset).unwrap_or_else(|| "<missing>".to_string())
                 }
                 Err(_) => "<missing>".to_string(),

@@ -1155,13 +1155,51 @@ impl AssetGraph {
             let lower = name.to_lowercase();
             lower.strip_prefix("main.").unwrap_or(&lower).to_string()
         };
-        let is_bare_file = |assets: &StepAssets, name: &str| {
-            assets.declared_kind.get(name) == Some(&AssetKind::File)
-                && assets
-                    .declared_case
-                    .get(name)
-                    .is_some_and(|raws| raws.iter().any(|r| !r.contains(['/', '\\'])))
-        };
+        let mut untyped_reads: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut untyped_produces: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let record_untyped =
+            |map: &mut BTreeMap<String, BTreeSet<String>>, step: &str, raw: &str| {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() && !trimmed.contains(['/', '\\']) {
+                    map.entry(step.to_string())
+                        .or_default()
+                        .insert(trimmed.to_lowercase());
+                }
+            };
+        for step in manifest.leaves() {
+            for dep in &step.depends_on {
+                record_untyped(&mut untyped_reads, &step.name, dep);
+            }
+            for prod in &step.produces {
+                record_untyped(&mut untyped_produces, &step.name, prod);
+            }
+            let is_carried = step
+                .op
+                .as_deref()
+                .and_then(|op| op.split('@').next())
+                .map(str::trim)
+                .is_some_and(crate::operator::pinned_script::runs_a_carried_script);
+            if is_carried && let Some(with) = step.with.as_ref().and_then(|v| v.as_mapping()) {
+                for (field, target) in [
+                    ("reads", &mut untyped_reads),
+                    ("produces", &mut untyped_produces),
+                ] {
+                    if let Some(seq) = with.get(field).and_then(|v| v.as_sequence()) {
+                        for item in seq {
+                            if let Some(raw) = item.as_str() {
+                                record_untyped(target, &step.name, raw);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for (asset_name, entry) in &manifest.assets {
+            record_untyped(&mut untyped_produces, &entry.produced_by, asset_name);
+            for dep in &entry.depends_on {
+                record_untyped(&mut untyped_reads, &entry.produced_by, dep);
+            }
+        }
         let made_by_name: BTreeSet<String> = self
             .steps
             .values()
@@ -1173,14 +1211,16 @@ impl AssetGraph {
             .collect();
         let made_tables_lower: BTreeSet<String> = self
             .steps
-            .values()
-            .flat_map(|assets| {
+            .iter()
+            .flat_map(|(step_name, assets)| {
+                let step_untyped = untyped_produces.get(step_name);
                 assets
                     .produces
                     .iter()
-                    .filter(|name| {
+                    .filter(move |name| {
                         assets.declared_kind.get(*name) == Some(&AssetKind::Table)
-                            || is_bare_file(assets, name)
+                            || (assets.declared_kind.get(*name) == Some(&AssetKind::File)
+                                && step_untyped.is_some_and(|set| set.contains(*name)))
                     })
                     .map(|name| strip_main(name))
             })
@@ -1300,11 +1340,16 @@ impl AssetGraph {
                     if made_by_name.contains(read) || made_by_name.contains(&norm) {
                         return None;
                     }
-                    // Bare separator-free `AssetKind::File` reads (e.g. `command:`
-                    // `depends_on: [clean_a]` or `uv@1` `reads: [clean_a]`) can name a
+                    // Bare untyped human declarations (e.g. `command:` `depends_on: [clean_a]`
+                    // or carried-script `reads: [clean_a]`, never proven filesystem reads
+                    // like SQL `read_csv('staging.csv')` or typed file operators) can name a
                     // per-item table; link them to matching `list_made_tables` patterns
                     // before falling through to file-pattern linking.
-                    if is_bare_file(assets, read) {
+                    if kind == AssetKind::File
+                        && untyped_reads
+                            .get(reader)
+                            .is_some_and(|set| set.contains(read))
+                    {
                         let read_key = strip_main(read);
                         if !made_tables_lower.contains(&read_key) {
                             let matched = match_table_patterns(&read_key);
@@ -5259,6 +5304,66 @@ steps:
         graph_cmd_produces
             .validate_order(&graph_cmd_produces.step_order)
             .expect("earlier command produces:[clean_a] must protect SQL read from later list");
+
+        // 11. Proven filesystem reads (such as SQL `read_csv('staging.csv')`) stay
+        //     `AssetKind::File` and are never rewritten to `list_made_tables` patterns
+        //     even when a list writes `staging.{{tbl}}` or `staging.c{{suffix}}`.
+        let graph_sql_file_after = build_graph(
+            r#"name: p
+steps:
+  - name: run_staging
+    for_each: { values: [a], key: tbl }
+    steps:
+      - name: make
+        op: convert_charset@1
+        with:
+          input: raw
+          output: "staging.{{tbl}}"
+          column: txt
+  - name: load_csv
+    sql: load_csv.sql
+"#,
+            &[(
+                "load_csv.sql",
+                "CREATE OR REPLACE TABLE loaded AS SELECT * FROM read_csv('staging.csv');",
+            )],
+        );
+        assert!(
+            graph_sql_file_after.steps["load_csv"]
+                .reads
+                .contains("staging.csv"),
+            "SQL read_csv('staging.csv') must remain a file read"
+        );
+        assert_eq!(
+            graph_sql_file_after.steps["load_csv"]
+                .declared_kind
+                .get("staging.csv"),
+            Some(&AssetKind::File)
+        );
+
+        let graph_sql_file_before = build_graph(
+            r#"name: p
+steps:
+  - name: load_csv
+    sql: load_csv.sql
+  - name: run_staging
+    for_each: { values: [sv], key: suffix }
+    steps:
+      - name: make
+        op: convert_charset@1
+        with:
+          input: raw
+          output: "staging.c{{suffix}}"
+          column: txt
+"#,
+            &[(
+                "load_csv.sql",
+                "CREATE OR REPLACE TABLE loaded AS SELECT * FROM read_csv('staging.csv');",
+            )],
+        );
+        graph_sql_file_before
+            .validate_order(&graph_sql_file_before.step_order)
+            .expect("SQL read_csv('staging.csv') before staging.c* list must stay a file read");
     }
 
     #[test]
