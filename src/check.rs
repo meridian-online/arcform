@@ -923,6 +923,7 @@ pub(crate) fn refuse_conditional_check_reads_outer(
     graph: &AssetGraph,
 ) -> Result<()> {
     let placed = placed_block_assets_from_env()?;
+    let connections = crate::connection::connection_catalog(manifest);
     let leaves = manifest.leaves();
     let all_measures: Vec<&Step> = leaves.iter().copied().filter(|s| s.is_measure()).collect();
     for block in manifest.blocks() {
@@ -931,14 +932,42 @@ pub(crate) fn refuse_conditional_check_reads_outer(
         }
         let inner = block.steps.as_deref().unwrap_or_default();
         let mut earlier_steps: Vec<&crate::asset::StepAssets> = Vec::new();
+        let mut earlier_non_sql_steps: Vec<&crate::asset::StepAssets> = Vec::new();
+        let mut earlier_sql_steps: Vec<&Step> = Vec::new();
         let mut earlier_measures: BTreeSet<&str> = BTreeSet::new();
         if let Some(sa) = placed.blocks.get(&block.name) {
             earlier_steps.push(sa);
+            earlier_non_sql_steps.push(sa);
         }
         for step in inner {
             if step.is_check() {
                 let check_assets = graph.steps.get(&step.name);
                 if let Some(check_assets) = check_assets {
+                    // Read the check's SQL once with schema qualifiers kept so we can
+                    // match an operator's `schema.table` (both inside this block and
+                    // outside it) only when the SQL actually names it.
+                    let whole_table_reads: Option<BTreeSet<String>> = check_assets
+                        .reads
+                        .iter()
+                        .any(|asset| {
+                            check_assets
+                                .declared_kind
+                                .get(asset)
+                                .copied()
+                                .unwrap_or(AssetKind::Table)
+                                == AssetKind::Table
+                        })
+                        .then(|| {
+                            step.sql_file()
+                                .and_then(|f| std::fs::read_to_string(dir.join(f)).ok())
+                                .map(|sql| {
+                                    crate::introspect::read_sql_whole_table_reads(
+                                        &sql,
+                                        &connections,
+                                    )
+                                })
+                        })
+                        .flatten();
                     for asset in &check_assets.reads {
                         let read_kind = check_assets
                             .declared_kind
@@ -966,9 +995,76 @@ pub(crate) fn refuse_conditional_check_reads_outer(
                             }
                             continue;
                         }
-                        let made_in_block = earlier_steps
+                        let exact_made_in_block = earlier_steps
                             .iter()
                             .any(|sa| sa.creates_or_contains(asset, read_kind));
+                        let matching_whole: Vec<&str> = if read_kind == AssetKind::Table {
+                            whole_table_reads
+                                .as_ref()
+                                .map(|whole| {
+                                    whole
+                                        .iter()
+                                        .filter(|name| {
+                                            *name == asset
+                                                || name
+                                                    .split_once('.')
+                                                    .is_some_and(|(_, bare)| bare == asset.as_str())
+                                        })
+                                        .map(String::as_str)
+                                        .collect()
+                                })
+                                .unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        };
+                        let qualified_names: Vec<&str> = matching_whole
+                            .iter()
+                            .copied()
+                            .filter(|name| *name != asset.as_str())
+                            .collect();
+                        let earlier_whole_creates: BTreeSet<String> = if qualified_names.is_empty()
+                        {
+                            BTreeSet::new()
+                        } else {
+                            earlier_sql_steps
+                                .iter()
+                                .filter_map(|prior| prior.sql_file())
+                                .filter_map(|f| std::fs::read_to_string(dir.join(f)).ok())
+                                .flat_map(|sql| {
+                                    crate::introspect::read_sql_whole_table_creates(
+                                        &sql,
+                                        &connections,
+                                    )
+                                })
+                                .collect()
+                        };
+                        let name_made_in_block = |name: &str| {
+                            let is_main_default =
+                                name.strip_prefix("main.") == Some(asset.as_str());
+                            earlier_steps
+                                .iter()
+                                .any(|sa| sa.creates_or_contains(name, AssetKind::Table))
+                                || earlier_whole_creates.contains(name)
+                                || (is_main_default
+                                    && (earlier_whole_creates.contains(asset.as_str())
+                                        || earlier_non_sql_steps.iter().any(|sa| {
+                                            sa.creates_or_contains(asset, AssetKind::Table)
+                                        })))
+                        };
+                        let all_qualified_made_in_block =
+                            qualified_names.iter().all(|name| name_made_in_block(name));
+                        let reads_bare = matching_whole.contains(&asset.as_str());
+                        let bare_made_in_block = !reads_bare
+                            || earlier_non_sql_steps
+                                .iter()
+                                .any(|sa| sa.creates_or_contains(asset, AssetKind::Table))
+                            || earlier_whole_creates.contains(asset.as_str())
+                            || earlier_whole_creates.contains(&format!("main.{asset}"));
+                        let made_in_block = if qualified_names.is_empty() {
+                            exact_made_in_block
+                        } else {
+                            all_qualified_made_in_block && bare_made_in_block
+                        };
                         let partial_in_block = !made_in_block
                             && matches!(read_kind, AssetKind::Pattern | AssetKind::Directory)
                             && earlier_steps
@@ -979,16 +1075,28 @@ pub(crate) fn refuse_conditional_check_reads_outer(
                         // a file the check reads: otherwise the block's condition would decide
                         // whether that outer file is tested. For partial matches (block writes
                         // only one file inside a glob/folder check), refuse if ANY step outside
-                        // this block also makes a covered file.
-                        let allowed = (made_in_block || partial_in_block)
-                            && !outer_creates_overlapping(
+                        // this block also makes a covered file. Also check any qualified local
+                        // table names the check's SQL explicitly wrote so an outer
+                        // `raw.region_summary` is refused even when the block makes bare
+                        // `region_summary`.
+                        let outer_overlaps = outer_creates_overlapping(
+                            manifest,
+                            graph,
+                            &block.name,
+                            asset,
+                            read_kind,
+                            made_in_block,
+                        ) || qualified_names.iter().any(|name| {
+                            outer_creates_overlapping(
                                 manifest,
                                 graph,
                                 &block.name,
-                                asset,
-                                read_kind,
-                                made_in_block,
-                            );
+                                name,
+                                AssetKind::Table,
+                                name_made_in_block(name),
+                            )
+                        });
+                        let allowed = (made_in_block || partial_in_block) && !outer_overlaps;
                         if !allowed {
                             return Err(Error::ManifestValidation(format!(
                                 "check '{}' reads '{asset}', which block '{}' doesn't make, so the \
@@ -1066,6 +1174,13 @@ pub(crate) fn refuse_conditional_check_reads_outer(
             }
             if step.is_measure() {
                 earlier_measures.insert(step.name.as_str());
+            }
+            let is_local_sql = step.sql.is_some()
+                && crate::connection::resolved_step_connection(manifest, step).is_none();
+            if is_local_sql {
+                earlier_sql_steps.push(step);
+            } else if let Some(sa) = graph.steps.get(&step.name) {
+                earlier_non_sql_steps.push(sa);
             }
             if let Some(sa) = graph.steps.get(&step.name) {
                 earlier_steps.push(sa);
@@ -1263,6 +1378,25 @@ fn query_at(text: &str, start: usize, end: usize) -> StepQuery {
     }
 }
 
+/// Local table names in `assets.creates` that match a SQL check's bare table read `bare`:
+/// either `bare` itself, or a schema-qualified local table (`schema.bare`) whose last
+/// segment equals `bare`.
+fn step_creates_local_table_named<'a>(
+    assets: &'a crate::asset::StepAssets,
+    bare: &'a str,
+) -> impl Iterator<Item = &'a str> {
+    assets.creates.iter().filter_map(move |created| {
+        if assets.declared_kind.get(created) != Some(&AssetKind::Table) {
+            return None;
+        }
+        let matches = created == bare
+            || created
+                .split_once('.')
+                .is_some_and(|(_, table)| table == bare);
+        matches.then_some(created.as_str())
+    })
+}
+
 /// True when a SQL step creates at least one remote URL output (such as `s3://`,
 /// `r2://`, `gs://`, or `azblob://`), excluding local `file://` URLs and remote
 /// connection tables.
@@ -1309,7 +1443,41 @@ pub(crate) fn refuse_publish_before_error_check(
         let Some(published) = step_assets.filter(|_| publishes_op || publishes_remote_sql) else {
             continue;
         };
-        let guarded: BTreeSet<String> = graph.upstream_assets(&published.reads);
+        let mut guarded: BTreeSet<String> = graph.upstream_assets(&published.reads);
+        // Operators record local tables as `schema.table` when written with a schema,
+        // while SQL steps and error checks record local tables by their bare last part
+        // (`Naming::table` drops the schema). Expand any schema-qualified local table in
+        // `guarded` to its bare name and follow producers running before `publish` until
+        // fixed point, so an in-place SQL change to an operator's `schema.table` (and its
+        // upstream inputs) is guarded without creating a false ordering dependency on
+        // `reads` or pulling in an unrelated later SQL table sharing the bare name.
+        let mut expanded = true;
+        while expanded {
+            expanded = false;
+            let bare_local_tables: Vec<String> = guarded
+                .iter()
+                .filter_map(|asset| {
+                    let (_, bare) = asset.split_once('.')?;
+                    let is_local_table = graph.steps.values().any(|s| {
+                        s.declared_kind.get(asset) == Some(&crate::asset_kind::AssetKind::Table)
+                    });
+                    is_local_table.then(|| bare.to_string())
+                })
+                .collect();
+            for bare in bare_local_tables {
+                expanded |= guarded.insert(bare);
+            }
+            for step in &steps[..at] {
+                let Some(step_assets) = graph.steps.get(&step.name) else {
+                    continue;
+                };
+                if step_assets.produces.iter().any(|a| guarded.contains(a)) {
+                    for read in &step_assets.reads {
+                        expanded |= guarded.insert(read.clone());
+                    }
+                }
+            }
+        }
         for check in steps[at + 1..]
             .iter()
             .filter(|s| s.is_check() && s.severity_or_default() == crate::manifest::Severity::Error)
@@ -1325,15 +1493,35 @@ pub(crate) fn refuse_publish_before_error_check(
                 conditional_block(check).filter(|block| conditional_block(publish) != Some(*block));
             // Made means created by a step of the block that runs before the check: a
             // step that adds rows to an outer table, or rebuilds it after the check, leaves
-            // the check testing what was published.
+            // the check testing what was published. Match schema-qualified local tables
+            // created by an operator against the bare name a SQL check records.
             let made_in_own_block = |asset: &String| {
                 own_block.is_some_and(|block| {
+                    let outer_creates_bare = steps[..at].iter().any(|s| {
+                        conditional_block(s) != Some(block)
+                            && graph
+                                .steps
+                                .get(&s.name)
+                                .is_some_and(|sa| sa.creates.contains(asset))
+                    });
                     steps
                         .iter()
                         .take_while(|s| s.name != check.name)
                         .filter(|s| conditional_block(s) == Some(block))
                         .filter_map(|s| graph.steps.get(&s.name))
-                        .any(|made| made.creates.contains(asset))
+                        .any(|made| {
+                            made.creates.contains(asset)
+                                || step_creates_local_table_named(made, asset).any(|created| {
+                                    guarded.contains(created)
+                                        || (!outer_creates_bare
+                                            && steps[..at].iter().any(|s| {
+                                                conditional_block(s) != Some(block)
+                                                    && graph.steps.get(&s.name).is_some_and(|sa| {
+                                                        sa.creates.contains(created)
+                                                    })
+                                            }))
+                                })
+                        })
                 })
             };
             if let Some(asset) = reads
@@ -2698,6 +2886,485 @@ mod tests {
         assert_eq!(
             named_table_measures("where name like 'table:inner_t.%'"),
             (vec!["inner_t"], false)
+        );
+    }
+
+    #[test]
+    fn publish_guard_follows_upstream_of_bare_sql_mutation_and_keeps_block_exemption() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        std::fs::create_dir_all(p.join("models")).unwrap();
+        std::fs::create_dir_all(p.join("checks")).unwrap();
+        std::fs::write(
+            p.join("models/raw_extra.sql"),
+            "CREATE OR REPLACE TABLE raw_extra AS SELECT 'north' AS region, 10 AS amount;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            p.join("models/summary.sql"),
+            "CREATE OR REPLACE TABLE region_summary AS SELECT 'south' AS region, 20 AS amount;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            p.join("models/append_extra.sql"),
+            "INSERT INTO staging.clean_regions SELECT * FROM raw_extra;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            p.join("checks/late_extra.sql"),
+            "SELECT region FROM raw_extra WHERE amount < 0;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            p.join("checks/clean_check.sql"),
+            "SELECT region FROM staging.clean_regions WHERE amount < 0;\n",
+        )
+        .unwrap();
+
+        // A SQL step changing `staging.clean_regions` in place records bare
+        // `clean_regions`: the publish guard follows its upstream `raw_extra` so a late
+        // check on `raw_extra` is refused.
+        let yaml = "name: shop\nengine: duckdb\n\
+            connections:\n  app_db:\n    type: duckdb\n    path: data/app.duckdb\n    \
+            read_only: false\n\
+            steps:\n  - name: raw\n    sql: models/raw_extra.sql\n  \
+            - name: summary\n    sql: models/summary.sql\n  \
+            - name: make_clean\n    op: encrypt_column@1\n    with:\n      \
+            input: region_summary\n      output: staging.clean_regions\n      \
+            column: region\n      key_env: ARC_ENC_KEY\n  \
+            - name: append_extra\n    sql: models/append_extra.sql\n  \
+            - name: send\n    op: database_write@1\n    with:\n      \
+            table: staging.clean_regions\n      connection: app_db\n      \
+            into: region_summary\n      mode: replace\n  \
+            - name: late_extra\n    check: checks/late_extra.sql\n    risk: bad extra rows\n";
+        let manifest = Manifest::from_yaml_str(yaml).unwrap();
+        let graph = AssetGraph::build(&manifest, p);
+        let err = refuse_publish_before_error_check(&manifest, &graph)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("step 'send' publishes before the error check 'late_extra'"),
+            "{err}"
+        );
+
+        // Two conditional blocks each creating `staging.clean_regions` with an operator:
+        // a check in the second block is exempt for what its own block creates, even
+        // though the check records bare `clean_regions`.
+        let blocks_yaml = "name: shop\nengine: duckdb\n\
+            connections:\n  app_db:\n    type: duckdb\n    path: data/app.duckdb\n    \
+            read_only: false\n\
+            steps:\n  - name: summary\n    sql: models/summary.sql\n  \
+            - name: first_branch\n    only_if: \"SELECT true\"\n    steps:\n      \
+            - name: make_first\n        op: encrypt_column@1\n        with:\n          \
+            input: region_summary\n          output: staging.clean_regions\n          \
+            column: region\n          key_env: ARC_ENC_KEY\n      \
+            - name: send_first\n        op: database_write@1\n        with:\n          \
+            table: staging.clean_regions\n          connection: app_db\n          \
+            into: region_summary\n          mode: replace\n  \
+            - name: second_branch\n    only_if: \"SELECT false\"\n    steps:\n      \
+            - name: make_second\n        op: encrypt_column@1\n        with:\n          \
+            input: region_summary\n          output: staging.clean_regions\n          \
+            column: region\n          key_env: ARC_ENC_KEY\n      \
+            - name: check_second\n        check: checks/clean_check.sql\n        \
+            risk: bad rows\n";
+        let blocks_manifest = Manifest::from_yaml_str(blocks_yaml).unwrap();
+        let blocks_graph = AssetGraph::build(&blocks_manifest, p);
+        refuse_publish_before_error_check(&blocks_manifest, &blocks_graph)
+            .expect("sibling block creating staging.clean_regions must keep its exemption");
+        refuse_conditional_check_reads_outer(&blocks_manifest, p, &blocks_graph)
+            .expect("conditional check reading its own block's staging.clean_regions must pass");
+
+        // Same sibling-block exemption when the first branch publishes via SQL COPY
+        // (which records bare `clean_regions` in `guarded` rather than `staging.clean_regions`).
+        std::fs::write(
+            p.join("models/copy_clean.sql"),
+            "COPY staging.clean_regions TO 's3://bucket/clean.parquet' (FORMAT PARQUET);\n",
+        )
+        .unwrap();
+        let copy_blocks_yaml = "name: shop\nengine: duckdb\n\
+            steps:\n  - name: summary\n    sql: models/summary.sql\n  \
+            - name: first_branch\n    only_if: \"SELECT true\"\n    steps:\n      \
+            - name: make_first\n        op: encrypt_column@1\n        with:\n          \
+            input: region_summary\n          output: staging.clean_regions\n          \
+            column: region\n          key_env: ARC_ENC_KEY\n      \
+            - name: copy_first\n        sql: models/copy_clean.sql\n  \
+            - name: second_branch\n    only_if: \"SELECT false\"\n    steps:\n      \
+            - name: make_second\n        op: encrypt_column@1\n        with:\n          \
+            input: region_summary\n          output: staging.clean_regions\n          \
+            column: region\n          key_env: ARC_ENC_KEY\n      \
+            - name: check_second\n        check: checks/clean_check.sql\n        \
+            risk: bad rows\n";
+        let copy_blocks_manifest = Manifest::from_yaml_str(copy_blocks_yaml).unwrap();
+        let copy_blocks_graph = AssetGraph::build(&copy_blocks_manifest, p);
+        refuse_publish_before_error_check(&copy_blocks_manifest, &copy_blocks_graph)
+            .expect("SQL COPY sibling branch must also preserve the own-block exemption");
+        refuse_conditional_check_reads_outer(&copy_blocks_manifest, p, &copy_blocks_graph)
+            .expect("conditional check on sibling branch's staging.clean_regions must pass");
+
+        // An operator creating `audit.region_summary` inside a conditional block must not
+        // exempt a late check on the outer `region_summary` that was published earlier,
+        // and the conditional check guard must refuse it as well.
+        std::fs::write(
+            p.join("checks/outer_summary.sql"),
+            "SELECT region FROM region_summary WHERE amount < 0;\n",
+        )
+        .unwrap();
+        let outer_yaml = "name: shop\nengine: duckdb\n\
+            connections:\n  app_db:\n    type: duckdb\n    path: data/app.duckdb\n    \
+            read_only: false\n\
+            steps:\n  - name: summary\n    sql: models/summary.sql\n  \
+            - name: send\n    op: database_write@1\n    with:\n      \
+            table: region_summary\n      connection: app_db\n      \
+            into: region_summary\n      mode: replace\n  \
+            - name: audit_block\n    only_if: \"SELECT true\"\n    steps:\n      \
+            - name: make_audit\n        op: encrypt_column@1\n        with:\n          \
+            input: region_summary\n          output: audit.region_summary\n          \
+            column: region\n          key_env: ARC_ENC_KEY\n      \
+            - name: late_outer\n        check: checks/outer_summary.sql\n        \
+            risk: bad outer rows\n";
+        let outer_manifest = Manifest::from_yaml_str(outer_yaml).unwrap();
+        let outer_graph = AssetGraph::build(&outer_manifest, p);
+        let err = refuse_publish_before_error_check(&outer_manifest, &outer_graph)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("step 'send' publishes before the error check 'late_outer'"),
+            "{err}"
+        );
+        let outer_err = refuse_conditional_check_reads_outer(&outer_manifest, p, &outer_graph)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            outer_err.contains("check 'late_outer' reads 'region_summary'"),
+            "{outer_err}"
+        );
+
+        // Even when no unconditional outer step creates bare `region_summary` (either
+        // another conditional block makes it, or no step makes it), an operator creating
+        // `audit.region_summary` in the block must not satisfy a check reading bare
+        // `region_summary`.
+        let bare_only_yaml = "name: shop\nengine: duckdb\n\
+            steps:\n  - name: first_branch\n    only_if: \"SELECT true\"\n    steps:\n      \
+            - name: make_plain\n        sql: models/summary.sql\n  \
+            - name: audit_block\n    only_if: \"SELECT false\"\n    steps:\n      \
+            - name: make_audit\n        op: encrypt_column@1\n        with:\n          \
+            input: region_summary\n          output: audit.region_summary\n          \
+            column: region\n          key_env: ARC_ENC_KEY\n      \
+            - name: late_outer\n        check: checks/outer_summary.sql\n        \
+            risk: bad outer rows\n";
+        let bare_only_manifest = Manifest::from_yaml_str(bare_only_yaml).unwrap();
+        let bare_only_graph = AssetGraph::build(&bare_only_manifest, p);
+        let bare_err =
+            refuse_conditional_check_reads_outer(&bare_only_manifest, p, &bare_only_graph)
+                .unwrap_err()
+                .to_string();
+        assert!(
+            bare_err.contains("check 'late_outer' reads 'region_summary'"),
+            "{bare_err}"
+        );
+
+        // Conversely, an unconditional outer operator creating `raw.region_summary` must
+        // not block a conditional block whose own SQL creates bare `region_summary` and
+        // checks `region_summary`.
+        let raw_outer_yaml = "name: shop\nengine: duckdb\n\
+            steps:\n  - name: seed\n    sql: models/raw_extra.sql\n  \
+            - name: make_raw\n    op: encrypt_column@1\n    with:\n      \
+            input: raw_extra\n      output: raw.region_summary\n      \
+            column: region\n      key_env: ARC_ENC_KEY\n  \
+            - name: inner_branch\n    only_if: \"SELECT true\"\n    steps:\n      \
+            - name: make_inner\n        sql: models/summary.sql\n      \
+            - name: check_inner\n        check: checks/outer_summary.sql\n        \
+            risk: bad inner rows\n";
+        let raw_outer_manifest = Manifest::from_yaml_str(raw_outer_yaml).unwrap();
+        let raw_outer_graph = AssetGraph::build(&raw_outer_manifest, p);
+        refuse_conditional_check_reads_outer(&raw_outer_manifest, p, &raw_outer_graph)
+            .expect("outer raw.region_summary must not clash with inner bare region_summary");
+
+        // Changing only that check's SQL to read the outer `raw.region_summary` explicitly
+        // must be refused even though the block creates bare `region_summary`.
+        std::fs::write(
+            p.join("checks/raw_outer_check.sql"),
+            "SELECT region FROM raw.region_summary WHERE amount < 0;\n",
+        )
+        .unwrap();
+        let raw_outer_read_yaml =
+            raw_outer_yaml.replace("checks/outer_summary.sql", "checks/raw_outer_check.sql");
+        let raw_outer_read_manifest = Manifest::from_yaml_str(&raw_outer_read_yaml).unwrap();
+        let raw_outer_read_graph = AssetGraph::build(&raw_outer_read_manifest, p);
+        let raw_err = refuse_conditional_check_reads_outer(
+            &raw_outer_read_manifest,
+            p,
+            &raw_outer_read_graph,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            raw_err.contains("check 'check_inner' reads 'region_summary'"),
+            "{raw_err}"
+        );
+
+        // Opposite conditional blocks where one creates `staging.clean_regions` with an
+        // operator and the other creates `staging.clean_regions` with SQL (recorded under
+        // bare `clean_regions`) and checks it must pass `refuse_conditional_check_reads_outer`.
+        std::fs::write(
+            p.join("models/make_staging_sql.sql"),
+            "CREATE OR REPLACE TABLE staging.clean_regions AS SELECT 'north' AS region, 10 AS amount;\n",
+        )
+        .unwrap();
+        let mixed_sibling_yaml = "name: shop\nengine: duckdb\n\
+            steps:\n  - name: summary\n    sql: models/summary.sql\n  \
+            - name: first_branch\n    only_if: \"SELECT true\"\n    steps:\n      \
+            - name: make_first\n        op: encrypt_column@1\n        with:\n          \
+            input: region_summary\n          output: staging.clean_regions\n          \
+            column: region\n          key_env: ARC_ENC_KEY\n  \
+            - name: second_branch\n    only_if: \"SELECT false\"\n    steps:\n      \
+            - name: make_second_sql\n        sql: models/make_staging_sql.sql\n      \
+            - name: check_second\n        check: checks/clean_check.sql\n        \
+            risk: bad rows\n";
+        let mixed_sibling_manifest = Manifest::from_yaml_str(mixed_sibling_yaml).unwrap();
+        let mixed_sibling_graph = AssetGraph::build(&mixed_sibling_manifest, p);
+        refuse_conditional_check_reads_outer(&mixed_sibling_manifest, p, &mixed_sibling_graph)
+            .expect(
+                "sibling conditional SQL and operator branches for staging.clean_regions must pass",
+            );
+
+        // A conditional block creating bare `region_summary` via SQL and checking
+        // `raw.region_summary` produced by ANOTHER conditional block (whether via an
+        // operator or via SQL) must still be refused, even if the block mutates
+        // `raw.region_summary` in place with INSERT.
+        std::fs::write(
+            p.join("models/make_raw_sql.sql"),
+            "CREATE OR REPLACE TABLE raw.region_summary AS SELECT 'north' AS region, 10 AS amount;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            p.join("models/insert_raw_sql.sql"),
+            "INSERT INTO raw.region_summary VALUES ('south', 5);\n",
+        )
+        .unwrap();
+        let cross_schema_sibling_yaml = "name: shop\nengine: duckdb\n\
+            steps:\n  - name: seed\n    sql: models/raw_extra.sql\n  \
+            - name: raw_branch\n    only_if: \"SELECT true\"\n    steps:\n      \
+            - name: make_raw\n        op: encrypt_column@1\n        with:\n          \
+            input: raw_extra\n          output: raw.region_summary\n          \
+            column: region\n          key_env: ARC_ENC_KEY\n  \
+            - name: inner_branch\n    only_if: \"SELECT false\"\n    steps:\n      \
+            - name: make_bare\n        sql: models/summary.sql\n      \
+            - name: check_inner\n        check: checks/raw_outer_check.sql\n        \
+            risk: bad rows\n";
+        let cross_schema_manifest = Manifest::from_yaml_str(cross_schema_sibling_yaml).unwrap();
+        let cross_schema_graph = AssetGraph::build(&cross_schema_manifest, p);
+        let cross_err = refuse_conditional_check_reads_outer(
+            &cross_schema_manifest,
+            p,
+            &cross_schema_graph,
+        )
+        .expect_err("conditional check reading another conditional block's raw.region_summary must be refused")
+        .to_string();
+        assert!(
+            cross_err.contains("check 'check_inner' reads 'region_summary'"),
+            "{cross_err}"
+        );
+
+        let mutate_raw_sibling_yaml = "name: shop\nengine: duckdb\n\
+            steps:\n  - name: seed\n    sql: models/raw_extra.sql\n  \
+            - name: raw_branch\n    only_if: \"SELECT true\"\n    steps:\n      \
+            - name: make_raw\n        op: encrypt_column@1\n        with:\n          \
+            input: raw_extra\n          output: raw.region_summary\n          \
+            column: region\n          key_env: ARC_ENC_KEY\n  \
+            - name: inner_branch\n    only_if: \"SELECT false\"\n    steps:\n      \
+            - name: make_bare\n        sql: models/summary.sql\n      \
+            - name: mutate_raw\n        sql: models/insert_raw_sql.sql\n      \
+            - name: check_inner\n        check: checks/raw_outer_check.sql\n        \
+            risk: bad rows\n";
+        let mutate_raw_manifest = Manifest::from_yaml_str(mutate_raw_sibling_yaml).unwrap();
+        let mutate_raw_graph = AssetGraph::build(&mutate_raw_manifest, p);
+        let mutate_err = refuse_conditional_check_reads_outer(
+            &mutate_raw_manifest,
+            p,
+            &mutate_raw_graph,
+        )
+        .expect_err(
+            "in-place INSERT into outer raw.region_summary must not satisfy conditional check",
+        )
+        .to_string();
+        assert!(
+            mutate_err.contains("check 'check_inner' reads 'region_summary'"),
+            "{mutate_err}"
+        );
+
+        let sql_sibling_yaml = "name: shop\nengine: duckdb\n\
+            steps:\n  - name: seed\n    sql: models/raw_extra.sql\n  \
+            - name: raw_branch\n    only_if: \"SELECT true\"\n    steps:\n      \
+            - name: make_raw_sql\n        sql: models/make_raw_sql.sql\n  \
+            - name: inner_branch\n    only_if: \"SELECT false\"\n    steps:\n      \
+            - name: make_bare\n        sql: models/summary.sql\n      \
+            - name: check_inner\n        check: checks/raw_outer_check.sql\n        \
+            risk: bad rows\n";
+        let sql_sibling_manifest = Manifest::from_yaml_str(sql_sibling_yaml).unwrap();
+        let sql_sibling_graph = AssetGraph::build(&sql_sibling_manifest, p);
+        let sql_sibling_err = refuse_conditional_check_reads_outer(
+            &sql_sibling_manifest,
+            p,
+            &sql_sibling_graph,
+        )
+        .expect_err("conditional check reading another conditional SQL block's raw.region_summary must be refused")
+        .to_string();
+        assert!(
+            sql_sibling_err.contains("check 'check_inner' reads 'region_summary'"),
+            "{sql_sibling_err}"
+        );
+
+        // Passthrough SQL steps always land in local `main.<target_table>`, so:
+        // (a) a bare SELECT passthrough step checked as `main.<step>` inside the same
+        // conditional block must pass; and
+        // (b) a passthrough `CREATE TABLE raw.region_summary AS SELECT ...` step (which
+        // lands as `main.region_summary`, not `raw.region_summary`) must NOT satisfy a
+        // check reading another conditional block's `raw.region_summary`.
+        std::fs::write(
+            p.join("models/passthrough_select.sql"),
+            "SELECT region, amount FROM remote_orders;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            p.join("checks/main_passthrough_check.sql"),
+            "SELECT region FROM main.pull_orders WHERE amount < 0;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            p.join("models/passthrough_create_raw.sql"),
+            "CREATE TABLE raw.region_summary AS SELECT region, amount FROM remote_orders;\n",
+        )
+        .unwrap();
+        let passthrough_main_yaml = "name: shop\nengine: duckdb\n\
+            connections:\n  warehouse:\n    type: postgres\n    host: db.example\n    \
+            database: app\n\
+            steps:\n  - name: pull_branch\n    only_if: \"SELECT true\"\n    steps:\n      \
+            - name: pull_orders\n        connection: warehouse\n        \
+            sql: models/passthrough_select.sql\n      \
+            - name: check_pull\n        check: checks/main_passthrough_check.sql\n        \
+            risk: bad rows\n";
+        let passthrough_main_manifest = Manifest::from_yaml_str(passthrough_main_yaml).unwrap();
+        let passthrough_main_graph = AssetGraph::build(&passthrough_main_manifest, p);
+        refuse_conditional_check_reads_outer(
+            &passthrough_main_manifest,
+            p,
+            &passthrough_main_graph,
+        )
+        .expect("check reading main.<step> after bare SELECT passthrough step must pass");
+
+        let passthrough_raw_yaml = "name: shop\nengine: duckdb\n\
+            connections:\n  warehouse:\n    type: postgres\n    host: db.example\n    \
+            database: app\n\
+            steps:\n  - name: seed\n    sql: models/raw_extra.sql\n  \
+            - name: raw_branch\n    only_if: \"SELECT true\"\n    steps:\n      \
+            - name: make_raw\n        op: encrypt_column@1\n        with:\n          \
+            input: raw_extra\n          output: raw.region_summary\n          \
+            column: region\n          key_env: ARC_ENC_KEY\n  \
+            - name: inner_branch\n    only_if: \"SELECT false\"\n    steps:\n      \
+            - name: pull_raw\n        connection: warehouse\n        \
+            sql: models/passthrough_create_raw.sql\n      \
+            - name: check_inner\n        check: checks/raw_outer_check.sql\n        \
+            risk: bad rows\n";
+        let passthrough_raw_manifest = Manifest::from_yaml_str(passthrough_raw_yaml).unwrap();
+        let passthrough_raw_graph = AssetGraph::build(&passthrough_raw_manifest, p);
+        let passthrough_raw_err = refuse_conditional_check_reads_outer(
+            &passthrough_raw_manifest,
+            p,
+            &passthrough_raw_graph,
+        )
+        .expect_err("passthrough CREATE TABLE raw.region_summary lands in main, not raw")
+        .to_string();
+        assert!(
+            passthrough_raw_err.contains("check 'check_inner' reads 'region_summary'"),
+            "{passthrough_raw_err}"
+        );
+
+        // Checks that read both bare `region_summary` and `staging.region_summary` require
+        // BOTH to be created in the conditional block: creating bare `region_summary` (via
+        // bare SQL, `main.region_summary` SQL, or a passthrough step) plus
+        // `staging.region_summary` must pass, while creating only `staging.region_summary`
+        // must be refused. Also a check reading `main.region_summary` after bare SQL
+        // creation must pass.
+        std::fs::write(
+            p.join("models/make_staging_region.sql"),
+            "CREATE OR REPLACE TABLE staging.region_summary AS SELECT 'north' AS region, 10 AS amount;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            p.join("models/make_main_region.sql"),
+            "CREATE OR REPLACE TABLE main.region_summary AS SELECT 'north' AS region, 10 AS amount;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            p.join("checks/join_bare_and_staging.sql"),
+            "SELECT a.region FROM region_summary a JOIN staging.region_summary b \
+             ON a.region = b.region WHERE a.amount < 0;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            p.join("checks/main_region_check.sql"),
+            "SELECT region FROM main.region_summary WHERE amount < 0;\n",
+        )
+        .unwrap();
+
+        let join_bare_sql_yaml = "name: shop\nengine: duckdb\n\
+            steps:\n  - name: b\n    only_if: \"SELECT true\"\n    steps:\n      \
+            - name: make_bare\n        sql: models/summary.sql\n      \
+            - name: make_staging\n        sql: models/make_staging_region.sql\n      \
+            - name: check_join\n        check: checks/join_bare_and_staging.sql\n        \
+            risk: bad rows\n";
+        let m = Manifest::from_yaml_str(join_bare_sql_yaml).unwrap();
+        let g = AssetGraph::build(&m, p);
+        refuse_conditional_check_reads_outer(&m, p, &g)
+            .expect("block creating bare and staging.region_summary via SQL must pass join check");
+
+        let join_main_sql_yaml =
+            join_bare_sql_yaml.replace("models/summary.sql", "models/make_main_region.sql");
+        let m = Manifest::from_yaml_str(&join_main_sql_yaml).unwrap();
+        let g = AssetGraph::build(&m, p);
+        refuse_conditional_check_reads_outer(&m, p, &g).expect(
+            "block creating main.region_summary and staging.region_summary must pass join check",
+        );
+
+        let join_passthrough_yaml = "name: shop\nengine: duckdb\n\
+            connections:\n  warehouse:\n    type: postgres\n    host: db.example\n    \
+            database: app\n\
+            steps:\n  - name: b\n    only_if: \"SELECT true\"\n    steps:\n      \
+            - name: region_summary\n        connection: warehouse\n        \
+            sql: models/passthrough_select.sql\n      \
+            - name: make_staging\n        sql: models/make_staging_region.sql\n      \
+            - name: check_join\n        check: checks/join_bare_and_staging.sql\n        \
+            risk: bad rows\n";
+        let m = Manifest::from_yaml_str(join_passthrough_yaml).unwrap();
+        let g = AssetGraph::build(&m, p);
+        refuse_conditional_check_reads_outer(&m, p, &g)
+            .expect("block creating region_summary via passthrough and staging.region_summary must pass join check");
+
+        let join_missing_bare_yaml = "name: shop\nengine: duckdb\n\
+            steps:\n  - name: b\n    only_if: \"SELECT true\"\n    steps:\n      \
+            - name: make_staging\n        sql: models/make_staging_region.sql\n      \
+            - name: check_join\n        check: checks/join_bare_and_staging.sql\n        \
+            risk: bad rows\n";
+        let m = Manifest::from_yaml_str(join_missing_bare_yaml).unwrap();
+        let g = AssetGraph::build(&m, p);
+        let missing_bare_err = refuse_conditional_check_reads_outer(&m, p, &g)
+            .expect_err("block creating only staging.region_summary must refuse join reading bare region_summary")
+            .to_string();
+        assert!(
+            missing_bare_err.contains("check 'check_join' reads 'region_summary'"),
+            "{missing_bare_err}"
+        );
+
+        let main_from_bare_sql_yaml = "name: shop\nengine: duckdb\n\
+            steps:\n  - name: b\n    only_if: \"SELECT true\"\n    steps:\n      \
+            - name: make_bare\n        sql: models/summary.sql\n      \
+            - name: check_main\n        check: checks/main_region_check.sql\n        \
+            risk: bad rows\n";
+        let m = Manifest::from_yaml_str(main_from_bare_sql_yaml).unwrap();
+        let g = AssetGraph::build(&m, p);
+        refuse_conditional_check_reads_outer(&m, p, &g).expect(
+            "block creating bare region_summary via SQL must pass check on main.region_summary",
         );
     }
 }

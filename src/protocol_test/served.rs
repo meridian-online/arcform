@@ -43,7 +43,8 @@ pub(crate) struct Placed {
     /// says what the lake holds, or is another table's data, which makes no step downstream
     /// of the published tables.
     pub table: Option<String>,
-    /// Whether it describes or holds tables other than the ones this Protocol publishes.
+    /// Whether it describes tables other than the ones this Protocol publishes (such as a
+    /// `lake_descriptor` bundle), marking steps reading it as `shared`.
     pub others: bool,
 }
 
@@ -63,7 +64,8 @@ pub(crate) struct Judged {
     /// The lines of the manifest that define those steps, 1-based and inclusive. `None`
     /// when one cannot be told from its neighbours, so the manifest counts whole.
     pub lines: Option<Vec<(usize, usize)>>,
-    /// Whether it reads anything beyond its tables and its Protocol's folder.
+    /// Whether it reads anything shared beyond served tables of the lake and its Protocol's
+    /// folder.
     pub shared: bool,
 }
 
@@ -90,6 +92,9 @@ struct Standing {
     shared: bool,
     /// The steps it reads from, by position.
     needs: BTreeSet<usize>,
+    /// Replaced steps (such as a placed fetch of another table's copy) whose manifest lines
+    /// still date findings without running or blocking downstream steps.
+    dated_by: BTreeSet<usize>,
     /// The statements making what the graph does not follow, which any later step may use.
     unseen: String,
 }
@@ -182,6 +187,7 @@ fn makes_the_unseen(step: &Step, sql: Option<&StepSql>, dir: &Path) -> String {
 fn inherit(standing: &mut Standing, why: &mut Vec<String>, before: &[Standing], maker: usize) {
     let earlier = &before[maker];
     standing.needs.insert(maker);
+    standing.dated_by.extend(earlier.dated_by.iter().copied());
     standing.tables.extend(earlier.tables.iter().cloned());
     standing.files.extend(earlier.files.iter().cloned());
     standing.shared |= earlier.shared;
@@ -303,6 +309,15 @@ fn standings(
                 if let Some(p) = given.get(&name) {
                     standing.tables.extend(p.table.clone());
                     standing.shared |= p.others;
+                    if p.table.is_none() {
+                        standing
+                            .dated_by
+                            .extend(makers_of(&makers, &name).into_iter().filter(|maker| {
+                                manifest
+                                    .block_of(&steps[*maker].name)
+                                    .is_none_or(|b| b.name != block.name)
+                            }));
+                    }
                     if let Err(reason) = &p.file {
                         why.push(reason.clone());
                     }
@@ -377,6 +392,9 @@ fn standings(
             if let Some(p) = given.get(&name) {
                 standing.tables.extend(p.table.clone());
                 standing.shared |= p.others;
+                if p.table.is_none() {
+                    standing.dated_by.extend(makers_of(&makers, &name));
+                }
                 if let Err(reason) = &p.file {
                     why.push(reason.clone());
                 }
@@ -661,6 +679,10 @@ pub(crate) fn run_over_served(
             {
                 through.extend(with_needs(&standings, *unseen));
             }
+            let mut line_steps = through.clone();
+            for step in &through {
+                line_steps.extend(&standings[*step].dated_by);
+            }
             Judged {
                 step: steps[at].name.clone(),
                 detail,
@@ -670,7 +692,7 @@ pub(crate) fn run_over_served(
                     .iter()
                     .flat_map(|step| standings[*step].files.iter().cloned())
                     .collect(),
-                lines: through.iter().map(|step| defined[*step]).collect(),
+                lines: line_steps.iter().map(|step| defined[*step]).collect(),
                 shared: through.iter().any(|step| standings[*step].shared),
             }
         };

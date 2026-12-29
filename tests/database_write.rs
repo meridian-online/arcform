@@ -1030,6 +1030,245 @@ fn a_key_that_is_not_a_column_is_refused() {
     assert_eq!(report["inserted"], 2, "{report}");
 }
 
+/// A table created with an uppercase schema spelling (`MAIN.region_summary`) is recorded
+/// under the catalogue's spelling (`main.region_summary`), so the next run recognises
+/// its own table instead of refusing it.
+fn uppercase_schema_is_recognised_on_next_run(kind: Kind) {
+    let kind_name = kind.name();
+    let shop = Shop::with_manifest(
+        kind,
+        &format!(
+            "name: shop\nengine: duckdb\ndb: build/shop.duckdb\n\n\
+             connections:\n  app_db:\n    type: {kind_name}\n    path: data/app.{kind_name}\n    \
+             read_only: false\n\n\
+             steps:\n  - name: summary\n    sql: models/summary.sql\n  \
+             - name: send\n    op: database_write@1\n    with:\n      table: region_summary\n      \
+             connection: app_db\n      into: MAIN.region_summary\n      mode: replace\n"
+        ),
+    );
+    let (report, _) = shop.run();
+    assert_eq!(report["created"], true, "{report}");
+    assert_eq!(report["into"], "main.region_summary", "{report}");
+
+    shop.rows(THREE);
+    let (report, _) = shop.run();
+    assert_eq!(report["created"], false, "{report}");
+    assert_eq!(report["deleted"], 2, "{report}");
+    assert_eq!(report["inserted"], 3, "{report}");
+}
+
+#[test]
+fn created_table_with_uppercase_schema_is_recognised_on_next_run() {
+    uppercase_schema_is_recognised_on_next_run(Kind::Duckdb);
+}
+
+/// A view defined through `.read` over another connection is still sent: the runner
+/// reloads persistent views from the Protocol database once the `.read` step has run.
+#[test]
+fn a_view_defined_through_dot_read_over_another_connection_is_sent() {
+    let shop = Shop::with_manifest(
+        Kind::Duckdb,
+        "name: shop\nengine: duckdb\ndb: build/shop.duckdb\n\n\
+         connections:\n  app_db:\n    type: duckdb\n    path: data/app.duckdb\n    \
+         read_only: false\n  up:\n    type: duckdb\n    path: data/up.duckdb\n\n\
+         steps:\n  - name: summary\n    sql: models/summary.sql\n  \
+         - name: send\n    op: database_write@1\n    with:\n      table: region_summary\n      \
+         connection: app_db\n      into: region_summary\n      mode: replace\n",
+    );
+    shop.open(&shop.dir.join("data/up.duckdb"))
+        .execute_batch(
+            "CREATE TABLE app_db.main.regions AS \
+             SELECT * FROM (VALUES ('north', 10), ('south', 20)) AS t(region, amount);",
+        )
+        .unwrap();
+    std::fs::write(
+        shop.dir.join("models/view_body.sql"),
+        "CREATE OR REPLACE VIEW region_summary AS SELECT * FROM up.main.regions;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        shop.dir.join("models/summary.sql"),
+        ".read models/view_body.sql\n",
+    )
+    .unwrap();
+    let (report, _) = shop.run();
+    assert_eq!(report["inserted"], 2, "{report}");
+    assert_eq!(shop.summary(), rows(&[("north", 10), ("south", 20)]));
+}
+
+/// A connection-qualified `table:` (`up.regions`) is tracked on that connection in the
+/// asset graph so an error check placed after `database_write` is refused as too late.
+#[test]
+fn a_connection_qualified_table_is_guarded_by_an_error_check() {
+    let shop = Shop::with_manifest(
+        Kind::Duckdb,
+        "name: shop\nengine: duckdb\ndb: build/shop.duckdb\n\n\
+         connections:\n  app_db:\n    type: duckdb\n    path: data/app.duckdb\n    \
+         read_only: false\n  up:\n    type: duckdb\n    path: data/up.duckdb\n\n\
+         steps:\n  - name: send\n    op: database_write@1\n    with:\n      table: up.regions\n      \
+         connection: app_db\n      into: region_summary\n      mode: replace\n  \
+         - name: late_check\n    check: checks/late.sql\n    risk: bad rows sent\n",
+    );
+    std::fs::create_dir_all(shop.dir.join("checks")).unwrap();
+    std::fs::write(
+        shop.dir.join("checks/late.sql"),
+        "SELECT region FROM up.regions WHERE amount < 0;\n",
+    )
+    .unwrap();
+    let said = shop.run_fails();
+    assert!(
+        said.contains("step 'send' publishes before the error check 'late_check'"),
+        "{said}"
+    );
+}
+
+/// A table produced by another operator as `schema.table` is matched in the asset graph
+/// when `database_write` reads `schema.table`, so placing `database_write` before that
+/// operator is refused as a dependency order violation.
+#[test]
+fn an_operator_table_with_a_schema_is_ordered_before_database_write() {
+    let shop = Shop::with_manifest(
+        Kind::Duckdb,
+        "name: shop\nengine: duckdb\ndb: build/shop.duckdb\n\n\
+         connections:\n  app_db:\n    type: duckdb\n    path: data/app.duckdb\n    \
+         read_only: false\n\n\
+         steps:\n  - name: send\n    op: database_write@1\n    with:\n      \
+         table: staging.clean_regions\n      connection: app_db\n      \
+         into: region_summary\n      mode: replace\n  \
+         - name: make_clean\n    op: encrypt_column@1\n    with:\n      \
+         input: region_summary\n      output: staging.clean_regions\n      \
+         column: region\n      key_env: ARC_ENC_KEY\n",
+    );
+    let said = shop.run_fails();
+    assert!(
+        said.contains("staging.clean_regions") && said.contains("make_clean"),
+        "{said}"
+    );
+}
+
+/// An error check placed after `database_write` still guards a `schema.table` produced
+/// by an earlier operator, even though the SQL check records the bare table name.
+#[test]
+fn an_error_check_guards_database_write_of_an_operator_table_with_a_schema() {
+    let shop = Shop::with_manifest(
+        Kind::Duckdb,
+        "name: shop\nengine: duckdb\ndb: build/shop.duckdb\n\n\
+         connections:\n  app_db:\n    type: duckdb\n    path: data/app.duckdb\n    \
+         read_only: false\n\n\
+         steps:\n  - name: summary\n    sql: models/summary.sql\n  \
+         - name: make_clean\n    op: encrypt_column@1\n    with:\n      \
+         input: region_summary\n      output: staging.clean_regions\n      \
+         column: region\n      key_env: ARC_ENC_KEY\n  \
+         - name: send\n    op: database_write@1\n    with:\n      \
+         table: staging.clean_regions\n      connection: app_db\n      \
+         into: region_summary\n      mode: replace\n  \
+         - name: late_check\n    check: checks/late.sql\n    risk: bad rows sent\n",
+    );
+    std::fs::create_dir_all(shop.dir.join("checks")).unwrap();
+    std::fs::write(
+        shop.dir.join("checks/late.sql"),
+        "SELECT region FROM staging.clean_regions WHERE amount < 0;\n",
+    )
+    .unwrap();
+    let said = shop.run_fails();
+    assert!(
+        said.contains("step 'send' publishes before the error check 'late_check'"),
+        "{said}"
+    );
+}
+
+/// Keeping the qualified read `staging.clean_regions` when an operator makes it does not
+/// add a false ordering dependency on an unrelated later SQL step that creates bare
+/// `clean_regions` in another schema.
+#[test]
+fn a_later_sql_table_sharing_the_bare_name_of_a_qualified_operator_table_is_allowed() {
+    let shop = Shop::with_manifest(
+        Kind::Duckdb,
+        "name: shop\nengine: duckdb\ndb: build/shop.duckdb\n\n\
+         connections:\n  app_db:\n    type: duckdb\n    path: data/app.duckdb\n    \
+         read_only: false\n\n\
+         steps:\n  - name: summary\n    sql: models/summary.sql\n  \
+         - name: make_clean\n    op: encrypt_column@1\n    with:\n      \
+         input: region_summary\n      output: staging.clean_regions\n      \
+         column: region\n      key_env: ARC_ENC_KEY\n  \
+         - name: send\n    op: database_write@1\n    with:\n      \
+         table: staging.clean_regions\n      connection: app_db\n      \
+         into: region_summary\n      mode: replace\n  \
+         - name: later\n    sql: models/later.sql\n",
+    );
+    std::fs::write(
+        shop.dir.join("models/later.sql"),
+        "CREATE OR REPLACE TABLE clean_regions AS SELECT * FROM staging.clean_regions;\n",
+    )
+    .unwrap();
+    let (code, stdout, stderr) = shop.arc(&["protocol", "read", "--json"]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+}
+
+/// A Unix DuckDB path carrying a colon is still treated as a local file and refused when
+/// it names one of the Protocol's declared inputs.
+#[cfg(unix)]
+#[test]
+fn a_colon_in_a_unix_duckdb_path_still_runs_the_input_check() {
+    let shop = Shop::with_manifest(
+        Kind::Duckdb,
+        "name: shop\nengine: duckdb\ndb: build/shop.duckdb\n\n\
+         inputs:\n  theirs:\n    path: data/2026:01.duckdb\n\n\
+         connections:\n  app:\n    type: duckdb\n    path: data/2026:01.duckdb\n    \
+         read_only: false\n\n\
+         steps:\n  - name: summary\n    sql: models/summary.sql\n  \
+         - name: send\n    op: database_write@1\n    with:\n      table: region_summary\n      \
+         connection: app\n      into: region_summary\n      mode: replace\n",
+    );
+    let file = shop.dir.join("data/2026:01.duckdb");
+    shop.open(&file)
+        .execute_batch("CREATE TABLE app_db.main.kept (x INTEGER);")
+        .unwrap();
+    let said = shop.run_fails();
+    assert!(
+        said.contains("which is the declared input inputs.theirs"),
+        "{said}"
+    );
+}
+
+/// A command-only Protocol whose only connection use is `database_write` does not need
+/// the DuckDB command under `arc run --no-publish`, which skips the publishing step.
+#[test]
+fn command_only_protocol_with_database_write_runs_under_no_publish_without_duckdb_cli() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("shop");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("arcform.yaml"),
+        "name: shop\n\
+         connections:\n  app_db:\n    type: duckdb\n    path: data/app.duckdb\n    \
+         read_only: false\n\
+         steps:\n  - name: mark\n    command: echo ran > marked.txt\n    \
+         produces: [marked.txt]\n  \
+         - name: send\n    op: database_write@1\n    with:\n      table: region_summary\n      \
+         connection: app_db\n      into: region_summary\n      mode: replace\n",
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_arc"))
+        .current_dir(&dir)
+        .env("ARCFORM_HISTORY_DIR", dir.join("../history"))
+        .env("ARCFORM_DB_DIR", dir.join("../arc-db"))
+        .env("ARC_DUCKDB_BIN", dir.join("no-such-duckdb"))
+        .env_remove("ARC_PUBLISH")
+        .env_remove("ARC_TARGET")
+        .args(["run", "--no-publish"])
+        .output()
+        .expect("spawn arc");
+    let stdout = common::strip_ansi(&String::from_utf8_lossy(&out.stdout));
+    let stderr = common::strip_ansi(&String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(dir.join("marked.txt").exists(), "command step must run");
+}
+
 /// The same step against a SQLite file.
 mod sqlite {
     use super::*;
@@ -1062,6 +1301,82 @@ mod sqlite {
     #[ignore = "needs DuckDB's sqlite extension"]
     fn a_new_column_is_added_to_a_table_the_step_made() {
         new_column_is_added(Kind::Sqlite);
+    }
+
+    #[test]
+    #[ignore = "needs DuckDB's sqlite extension"]
+    fn created_table_with_uppercase_schema_is_recognised_on_next_run() {
+        uppercase_schema_is_recognised_on_next_run(Kind::Sqlite);
+    }
+
+    /// Run SQLite DDL directly against `shop.file()` via Python's built-in `sqlite3`
+    /// module (DuckDB's SQLite extension has no `sqlite_execute` for triggers or
+    /// `ON CONFLICT` clauses).
+    fn sqlite_exec(shop: &Shop, sql: &str) {
+        let program = if cfg!(windows) { "python" } else { "python3" };
+        let out = Command::new(program)
+            .args([
+                "-c",
+                "import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); c.executescript(sys.argv[2]); c.close()",
+            ])
+            .arg(shop.file())
+            .arg(sql)
+            .output()
+            .expect("run python sqlite3");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// A trigger that drops inserted rows during a replace is caught before COMMIT and
+    /// rolled back so the old rows remain untouched.
+    #[test]
+    #[ignore = "needs DuckDB's sqlite extension"]
+    fn a_trigger_dropping_rows_rolls_back_replace() {
+        let shop = Shop::new(Kind::Sqlite, REPLACE_EXISTING);
+        sqlite_exec(
+            &shop,
+            "CREATE TABLE region_summary (region TEXT, amount INTEGER);
+             INSERT INTO region_summary VALUES ('old', 1);
+             CREATE TRIGGER drop_south AFTER INSERT ON region_summary
+             WHEN NEW.region = 'south' BEGIN
+               DELETE FROM region_summary WHERE region = 'south';
+             END;",
+        );
+        let said = shop.run_fails();
+        assert!(
+            said.contains("failed and was undone") && said.contains("ended with 1 row(s) after 2"),
+            "{said}"
+        );
+        assert_eq!(shop.summary(), rows(&[("old", 1)]));
+    }
+
+    /// A SQLite column declared `UNIQUE ON CONFLICT REPLACE` cannot silently delete an
+    /// existing row during `add_new`: the row-count check rolls the transaction back.
+    #[test]
+    #[ignore = "needs DuckDB's sqlite extension"]
+    fn unique_on_conflict_replace_rolls_back_add_new() {
+        let shop = Shop::new(
+            Kind::Sqlite,
+            "      mode: add_new\n      key: [region]\n      existing: true\n",
+        );
+        sqlite_exec(
+            &shop,
+            "CREATE TABLE region_summary
+             (region TEXT PRIMARY KEY, amount INTEGER UNIQUE ON CONFLICT REPLACE);
+             INSERT INTO region_summary VALUES ('old', 10);",
+        );
+        // `north` is a new key, but its amount (10) collides with `old` under ON CONFLICT REPLACE.
+        shop.rows("('north', 10)");
+        let said = shop.run_fails();
+        assert!(
+            said.contains("failed and was undone")
+                && said.contains("ended with 1 row(s) instead of 2"),
+            "{said}"
+        );
+        assert_eq!(shop.summary(), rows(&[("old", 10)]));
     }
 
     /// A column SQLite fills by itself may be left out of the step; one it does not

@@ -446,6 +446,7 @@ impl StepRun<'_> {
             // Compute step timeout per attempt, clamped to remaining pipeline time.
             // Recomputed each iteration so backoff sleep, prior attempts and remote
             // read probes are accounted for.
+            let attempt_start = Instant::now();
             let step_timeout = {
                 let step_t = step.timeout_sec.map(Duration::from_secs_f64);
                 if let Some(pt) = self.pipeline_timeout {
@@ -653,7 +654,7 @@ impl StepRun<'_> {
                     result
                 })
             } else if step.op.is_some() {
-                self.execute_op_once(step, step_timeout, None, progress)
+                self.execute_op_once(step, step_timeout, attempt_start, None, progress)
             } else if step.command.is_some() {
                 self.execute_command_once(step, capture_stdout, step_timeout, progress)
             } else {
@@ -1270,6 +1271,7 @@ impl StepRun<'_> {
         &mut self,
         step: &crate::manifest::Step,
         step_timeout: Option<Duration>,
+        attempt_start: Instant,
         workspace_key: Option<&str>,
         progress: &Progress,
     ) -> Result<StepOutput> {
@@ -1328,6 +1330,7 @@ impl StepRun<'_> {
                         let attaches = self.session.for_operator(
                             self.manifest,
                             &uses,
+                            self.db_path,
                             self.engine,
                             self.extensions,
                         )?;
@@ -1350,7 +1353,8 @@ impl StepRun<'_> {
                     db_path: self.db_path,
                     env: op_env,
                     dotenv: self.dotenv_vars,
-                    timeout: step_timeout,
+                    timeout: step_timeout
+                        .map(|limit| limit.saturating_sub(attempt_start.elapsed())),
                     cache: self.fetch_cache,
                     packs,
                     step_name: &step.name,
@@ -1644,6 +1648,7 @@ impl StepRun<'_> {
                 progress.total_retries += 1;
             }
 
+            let attempt_start = Instant::now();
             let (step_timeout, clamped_by_pipeline) = {
                 let step_t = step.timeout_sec.map(Duration::from_secs_f64);
                 if let Some(pt) = self.pipeline_timeout {
@@ -1659,7 +1664,13 @@ impl StepRun<'_> {
             };
 
             let result = if step.op.is_some() {
-                self.execute_op_once(step, step_timeout, Some(&state_key), progress)
+                self.execute_op_once(
+                    step,
+                    step_timeout,
+                    attempt_start,
+                    Some(&state_key),
+                    progress,
+                )
             } else if step.command.is_some() {
                 self.execute_command_once(step, capture_stdout, step_timeout, progress)
             } else {
