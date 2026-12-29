@@ -1045,16 +1045,13 @@ pub(crate) fn refuse_conditional_check_reads_outer(
                             .iter()
                             .filter(|name| **name != asset.as_str())
                             .any(|name| {
-                                let name_made_in_block = earlier_steps
-                                    .iter()
-                                    .any(|sa| sa.creates_or_contains(name, AssetKind::Table));
                                 outer_creates_overlapping(
                                     manifest,
                                     graph,
                                     &block.name,
                                     name,
                                     AssetKind::Table,
-                                    name_made_in_block,
+                                    made_in_block,
                                 )
                             });
                         let allowed = (made_in_block || partial_in_block) && !outer_overlaps;
@@ -3056,5 +3053,30 @@ mod tests {
             raw_err.contains("check 'check_inner' reads 'region_summary'"),
             "{raw_err}"
         );
+
+        // Opposite conditional blocks where one creates `staging.clean_regions` with an
+        // operator and the other creates `staging.clean_regions` with SQL (recorded under
+        // bare `clean_regions`) and checks it must pass `refuse_conditional_check_reads_outer`.
+        std::fs::write(
+            p.join("models/make_staging_sql.sql"),
+            "CREATE OR REPLACE TABLE staging.clean_regions AS SELECT 'north' AS region, 10 AS amount;\n",
+        )
+        .unwrap();
+        let mixed_sibling_yaml = "name: shop\nengine: duckdb\n\
+            steps:\n  - name: summary\n    sql: models/summary.sql\n  \
+            - name: first_branch\n    only_if: \"SELECT true\"\n    steps:\n      \
+            - name: make_first\n        op: encrypt_column@1\n        with:\n          \
+            input: region_summary\n          output: staging.clean_regions\n          \
+            column: region\n          key_env: ARC_ENC_KEY\n  \
+            - name: second_branch\n    only_if: \"SELECT false\"\n    steps:\n      \
+            - name: make_second_sql\n        sql: models/make_staging_sql.sql\n      \
+            - name: check_second\n        check: checks/clean_check.sql\n        \
+            risk: bad rows\n";
+        let mixed_sibling_manifest = Manifest::from_yaml_str(mixed_sibling_yaml).unwrap();
+        let mixed_sibling_graph = AssetGraph::build(&mixed_sibling_manifest, p);
+        refuse_conditional_check_reads_outer(&mixed_sibling_manifest, p, &mixed_sibling_graph)
+            .expect(
+                "sibling conditional SQL and operator branches for staging.clean_regions must pass",
+            );
     }
 }
