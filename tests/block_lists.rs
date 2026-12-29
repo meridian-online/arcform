@@ -5630,6 +5630,7 @@ steps:
 #[test]
 fn killed_run_partway_through_list_still_allows_cleaning_rewritten_first_item_folder() {
     let site = companies_site();
+    site.page("/BOLT.csv", 200, "ticker,price\nBOLT,40\n");
     let manifest_for = |values: &str, version: &str, url: &str| {
         format!(
             r#"name: p
@@ -5647,18 +5648,21 @@ steps:
 "#
         )
     };
-    let dir = folder(&[("arcform.yaml", &manifest_for("ACME, APEX", "v1", &site.url))]);
+    let dir = folder(&[(
+        "arcform.yaml",
+        &manifest_for("ACME, APEX, BOLT", "v1", &site.url),
+    )]);
     let (code, stdout, stderr) = run(dir.path());
     assert_eq!(code, Some(0), "run 1: stdout:\n{stdout}\nstderr:\n{stderr}");
 
-    // Run 2: ACME rewrites its folder to v2 and finishes cleanly, then APEX stalls on
-    // fetch and we kill the process part-way through the list.
+    // Run 2: ACME rewrites its folder to v2 and finishes cleanly; APEX rewrites its folder
+    // to v2 and then stalls on fetch, where we kill the process mid-item.
     let stall_site = Site::start();
     stall_site.page("/ACME.csv", 200, "ticker,price\nACME,11\n");
     stall_site.stall("/APEX.csv");
     std::fs::write(
         dir.path().join("arcform.yaml"),
-        manifest_for("ACME, APEX", "v2", &stall_site.url),
+        manifest_for("ACME, APEX, BOLT", "v2", &stall_site.url),
     )
     .unwrap();
     let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_arc"))
@@ -5687,20 +5691,27 @@ steps:
             .trim(),
         "v2"
     );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("build/dir_APEX/a.txt"))
+            .unwrap()
+            .trim(),
+        "v2"
+    );
 
     // Run 3 completes with v2 against the healthy site.
     std::fs::write(
         dir.path().join("arcform.yaml"),
-        manifest_for("ACME, APEX", "v2", &site.url),
+        manifest_for("ACME, APEX, BOLT", "v2", &site.url),
     )
     .unwrap();
     let (code, stdout, stderr) = run(dir.path());
     assert_eq!(code, Some(0), "run 3: stdout:\n{stdout}\nstderr:\n{stderr}");
 
-    // Run 4 drops ACME; ACME's folder must be removed cleanly (not mistaken for user-edited).
+    // Run 4 drops both ACME (finished before kill) and APEX (in-flight when killed); both
+    // rewritten folders must be removed cleanly (neither mistaken for user-edited).
     std::fs::write(
         dir.path().join("arcform.yaml"),
-        manifest_for("APEX", "v2", &site.url),
+        manifest_for("BOLT", "v2", &site.url),
     )
     .unwrap();
     let (code, stdout, stderr) = run(dir.path());
@@ -5709,7 +5720,11 @@ steps:
         !dir.path().join("build/dir_ACME").exists(),
         "ACME folder rewritten before mid-run kill must be cleaned up when ACME leaves"
     );
-    assert!(dir.path().join("build/dir_APEX/a.txt").exists());
+    assert!(
+        !dir.path().join("build/dir_APEX").exists(),
+        "APEX folder rewritten by in-flight item before kill must be cleaned up when APEX leaves"
+    );
+    assert!(dir.path().join("build/dir_BOLT/a.txt").exists());
 }
 
 #[test]
@@ -5788,4 +5803,63 @@ steps:
     assert_eq!(code, Some(0), "run 3: stdout:\n{stdout}\nstderr:\n{stderr}");
     assert!(!dir.path().join("build/dir_ACME").exists());
     assert!(dir.path().join("build/dir_APEX/b.txt").exists());
+}
+
+#[test]
+fn inner_folder_declared_before_outer_folder_cleans_up_cleanly_and_preserves_inner_when_outer_dirty()
+ {
+    let manifest_for = |values: &str| {
+        format!(
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each: {{ values: [{values}], key: ticker }}
+    steps:
+      - name: fetch_raw
+        command: 'mkdir -p "build/$ARC_ITEM_TICKER_FILE/raw" && echo raw > "build/$ARC_ITEM_TICKER_FILE/raw/a.csv"'
+        produces: ["build/{{{{ticker}}}}/raw/"]
+      - name: make_report
+        command: 'echo rep > "build/$ARC_ITEM_TICKER_FILE/report.txt"'
+        produces: ["build/{{{{ticker}}}}/"]
+"#
+        )
+    };
+    // Case 1: clean drop removes outer folder before inner folder without hash mismatch.
+    let dir1 = folder(&[("arcform.yaml", &manifest_for("ACME, APEX"))]);
+    let (code, stdout, stderr) = run(dir1.path());
+    assert_eq!(code, Some(0), "run 1: stdout:\n{stdout}\nstderr:\n{stderr}");
+    std::fs::write(dir1.path().join("arcform.yaml"), manifest_for("APEX")).unwrap();
+    let (code, stdout, stderr) = run(dir1.path());
+    assert_eq!(code, Some(0), "run 2: stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(!dir1.path().join("build/ACME").exists());
+    assert!(dir1.path().join("build/APEX/raw/a.csv").exists());
+
+    // Case 2: user file in outer folder refuses outer deletion AND preserves inner `raw/`,
+    // so deleting only the user file allows the next run to clean up the whole outer folder.
+    let dir2 = folder(&[("arcform.yaml", &manifest_for("ACME, APEX"))]);
+    let (code, stdout, stderr) = run(dir2.path());
+    assert_eq!(
+        code,
+        Some(0),
+        "dirty run 1: stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    std::fs::write(dir2.path().join("build/ACME/user.txt"), "keep").unwrap();
+    std::fs::write(dir2.path().join("arcform.yaml"), manifest_for("APEX")).unwrap();
+    let (code, _stdout, stderr) = run(dir2.path());
+    assert_ne!(code, Some(0), "dirty run 2 must refuse: {stderr}");
+    assert!(dir2.path().join("build/ACME/user.txt").exists());
+    assert!(
+        dir2.path().join("build/ACME/raw/a.csv").exists(),
+        "inner folder inside refused outer folder must be preserved"
+    );
+
+    std::fs::remove_file(dir2.path().join("build/ACME/user.txt")).unwrap();
+    let (code, stdout, stderr) = run(dir2.path());
+    assert_eq!(
+        code,
+        Some(0),
+        "dirty run 3: stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(!dir2.path().join("build/ACME").exists());
 }

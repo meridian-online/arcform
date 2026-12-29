@@ -2077,9 +2077,59 @@ fn run_list_block(
                     }
                 }
             }
+            let step_ran = step_res.entry.attempts > 0;
+            let step_succeeded = step_res.error.is_none();
             owned_item_files.extend(step_res.files.owned_slice().iter().cloned());
             item_files.extend(step_res.files.into_vec());
             this_item_steps.push(step_res.entry);
+
+            // Checkpoint in-flight directory outputs between inner steps when an
+            // all-`not_found` rollback is already impossible, so a kill during a later
+            // inner step (such as a stalled fetch) never leaves a rewritten folder
+            // looking user-edited on the next run.
+            if step_ran
+                && step_succeeded
+                && (counts.done > 0 || counts.failed > 0 || list.not_found.is_empty())
+                && owned_item_files.iter().any(|f| f.is_dir)
+            {
+                let in_flight_recs: Vec<RecordedOutput> = owned_item_files
+                    .iter()
+                    .map(|f| {
+                        let hash = if f.is_dir {
+                            hash_dir_for_cleanup(&run.dir.join(&f.path))
+                                .unwrap_or_else(|| f.hash.clone())
+                        } else {
+                            String::new()
+                        };
+                        RecordedOutput {
+                            path: crate::manifest::normalize_declared_path(&f.path),
+                            kind: if f.is_dir {
+                                RecordedKind::Dir
+                            } else {
+                                RecordedKind::File
+                            },
+                            hash,
+                        }
+                    })
+                    .collect();
+                persist_list_outputs_checkpoint(
+                    run.state,
+                    &outputs_state_key,
+                    &next_outputs,
+                    &prior_outputs,
+                    &pending_not_found_cleanups,
+                    &pending_moved_files,
+                    &pending_moved_hashes,
+                    Some(InFlightCheckpoint {
+                        item_key: &rec_key,
+                        recs: &in_flight_recs,
+                        step_keys: &item_step_keys,
+                        prior_dirty_dirs: &prior_dirty_dirs,
+                        dir: run.dir,
+                    }),
+                    run.scrubber,
+                );
+            }
 
             if let Some(err) = step_res.error {
                 if step_res.not_found {
@@ -2438,49 +2488,21 @@ fn run_list_block(
         // through the list never leaves folders arc already rewrote looking like
         // user-edited folders on the next run. Untouched items and uncleaned moved or
         // `not_found` outputs stay in the checkpoint until end-of-block cleanup removes them.
-        if (counts.done > 0 || counts.failed > 0) && outcome != "not_run" {
-            let mut checkpoint = next_outputs.clone();
-            for (old_key, old) in &prior_outputs {
-                checkpoint
-                    .entry(old_key.clone())
-                    .or_insert_with(|| old.clone());
-            }
-            for (nf_key, files, step_keys) in &pending_not_found_cleanups {
-                let entry = checkpoint.entry(nf_key.clone()).or_default();
-                for rec in files {
-                    retain_recorded_output(entry, rec.clone(), run.scrubber);
-                }
-                for sk in step_keys {
-                    if !entry.step_keys.contains(sk) {
-                        entry.step_keys.push(sk.clone());
-                    }
-                }
-            }
-            for (moved_key, old) in &pending_moved_files {
-                let entry = checkpoint.entry(moved_key.clone()).or_default();
-                retain_recorded_output(entry, old.clone(), run.scrubber);
-            }
-            for (moved_key, old_h) in &pending_moved_hashes {
-                let entry = checkpoint.entry(moved_key.clone()).or_default();
-                if !entry
-                    .file_hashes
-                    .iter()
-                    .any(|e| e.path_hash == old_h.path_hash)
-                {
-                    entry.file_hashes.push(old_h.clone());
-                }
-            }
-            if let Ok(json) = serde_json::to_string(&checkpoint) {
-                let _ = run.state.record_step(
-                    &outputs_state_key,
-                    RanWith {
-                        sql_hash: "list:outputs",
-                        artifact_hash: &json,
-                        ..RanWith::default()
-                    },
-                    StepStatus::Success,
-                );
-            }
+        if (counts.done > 0 || counts.failed > 0 || list.not_found.is_empty())
+            && item_ran_a_step
+            && outcome != "not_run"
+        {
+            persist_list_outputs_checkpoint(
+                run.state,
+                &outputs_state_key,
+                &next_outputs,
+                &prior_outputs,
+                &pending_not_found_cleanups,
+                &pending_moved_files,
+                &pending_moved_hashes,
+                None,
+                run.scrubber,
+            );
         }
 
         if pipeline_timed_out.is_none()
@@ -2629,7 +2651,14 @@ fn run_list_block(
             }
         }
         let mut created_sorted = all_nf_created_outputs;
-        created_sorted.sort_by_key(|r| matches!(r.kind, RecordedKind::File));
+        created_sorted.sort_by_key(|r| {
+            let norm = crate::manifest::normalize_declared_path(&r.path);
+            (
+                matches!(r.kind, RecordedKind::File),
+                norm.split('/').count(),
+                norm.len(),
+            )
+        });
         for rec in created_sorted {
             if let Err(e) =
                 remove_recorded_output(run.dir, &block.name, &rec.path, rec.kind, &rec.hash)
@@ -2854,39 +2883,39 @@ fn run_list_block(
                 })
             };
 
+            // Remove folders before files, and outer folders before nested inner folders,
+            // so removing an inner folder or child file never alters a recorded outer
+            // folder's hash before the outer folder is verified and removed.
+            candidates.sort_by_key(|(_, rec, _)| {
+                let norm = crate::manifest::normalize_declared_path(&rec.path);
+                (
+                    matches!(rec.kind, RecordedKind::File),
+                    norm.split('/').count(),
+                    norm.len(),
+                )
+            });
+
             let mut first_cleanup_err: Option<Error> = None;
             let mut refused_dirs: Vec<String> = Vec::new();
-            for want_dir in [true, false] {
-                for (owner_key, rec, hashed) in &candidates {
-                    if matches!(rec.kind, RecordedKind::Dir) != want_dir {
-                        continue;
-                    }
-                    if is_protected(&rec.path, rec.kind) {
-                        continue;
-                    }
-                    if !want_dir && is_inside_refused_dir(&rec.path, &refused_dirs) {
-                        retain_entry(&mut next_outputs, owner_key, rec, hashed.as_ref());
-                        continue;
-                    }
-                    match remove_recorded_output(
-                        run.dir,
-                        &block.name,
-                        &rec.path,
-                        rec.kind,
-                        &rec.hash,
-                    ) {
-                        Ok(true) => removed_any_output = true,
-                        Ok(false) => {}
-                        Err(err) => {
-                            if first_cleanup_err.is_none() {
-                                first_cleanup_err = Some(err);
-                            }
-                            if want_dir {
-                                refused_dirs
-                                    .push(crate::manifest::normalize_declared_path(&rec.path));
-                            }
-                            retain_entry(&mut next_outputs, owner_key, rec, hashed.as_ref());
+            for (owner_key, rec, hashed) in &candidates {
+                if is_protected(&rec.path, rec.kind) {
+                    continue;
+                }
+                if is_inside_refused_dir(&rec.path, &refused_dirs) {
+                    retain_entry(&mut next_outputs, owner_key, rec, hashed.as_ref());
+                    continue;
+                }
+                match remove_recorded_output(run.dir, &block.name, &rec.path, rec.kind, &rec.hash) {
+                    Ok(true) => removed_any_output = true,
+                    Ok(false) => {}
+                    Err(err) => {
+                        if first_cleanup_err.is_none() {
+                            first_cleanup_err = Some(err);
                         }
+                        if matches!(rec.kind, RecordedKind::Dir) {
+                            refused_dirs.push(crate::manifest::normalize_declared_path(&rec.path));
+                        }
+                        retain_entry(&mut next_outputs, owner_key, rec, hashed.as_ref());
                     }
                 }
             }
@@ -3575,6 +3604,127 @@ struct RecordedItemOutputs {
     /// ownership before deleting).
     file_hashes: Vec<RecordedHashedOutput>,
     step_keys: Vec<String>,
+}
+
+/// In-flight item outputs merged into a mid-item `list_outputs:<block>` checkpoint.
+struct InFlightCheckpoint<'a> {
+    item_key: &'a str,
+    recs: &'a [RecordedOutput],
+    step_keys: &'a [String],
+    prior_dirty_dirs: &'a std::collections::BTreeSet<String>,
+    dir: &'a Path,
+}
+
+/// Persist a `list_outputs:<block>` checkpoint combining finished items, untouched prior
+/// items, pending uncleaned outputs, and (optionally) the current in-flight item's
+/// freshly hashed outputs while keeping pre-existing `prior_dirty_dirs` hashes intact.
+#[allow(clippy::too_many_arguments)]
+fn persist_list_outputs_checkpoint(
+    state: &dyn crate::state::StateBackend,
+    outputs_state_key: &str,
+    next_outputs: &std::collections::BTreeMap<String, RecordedItemOutputs>,
+    prior_outputs: &std::collections::BTreeMap<String, RecordedItemOutputs>,
+    pending_not_found_cleanups: &[(String, Vec<RecordedOutput>, Vec<String>)],
+    pending_moved_files: &[(String, RecordedOutput)],
+    pending_moved_hashes: &[(String, RecordedHashedOutput)],
+    in_flight: Option<InFlightCheckpoint<'_>>,
+    scrubber: &crate::secrets::SecretScrubber,
+) {
+    let mut checkpoint = next_outputs.clone();
+    for (old_key, old) in prior_outputs {
+        checkpoint
+            .entry(old_key.clone())
+            .or_insert_with(|| old.clone());
+    }
+    if let Some(InFlightCheckpoint {
+        item_key,
+        recs,
+        step_keys,
+        prior_dirty_dirs,
+        dir,
+    }) = in_flight
+    {
+        let same_path = |a: &str, b: &str| {
+            a == b || (a.eq_ignore_ascii_case(b) && same_file_on_disk(&dir.join(a), &dir.join(b)))
+        };
+        let is_dirty = |path: &str| {
+            prior_dirty_dirs.contains(path) || prior_dirty_dirs.iter().any(|d| same_path(d, path))
+        };
+        let entry = checkpoint.entry(item_key.to_string()).or_default();
+        for rec in recs {
+            let dirty_dir = matches!(rec.kind, RecordedKind::Dir) && is_dirty(&rec.path);
+            if scrubber.path_contains_secret(&rec.path) {
+                let marker = crate::state::content_hash(rec.path.as_bytes());
+                let h = RecordedHashedOutput {
+                    path_hash: marker,
+                    kind: rec.kind,
+                    hash: rec.hash.clone(),
+                };
+                if let Some(existing) = entry
+                    .file_hashes
+                    .iter_mut()
+                    .find(|e| e.path_hash == h.path_hash)
+                {
+                    if !dirty_dir {
+                        *existing = h;
+                    }
+                } else if !dirty_dir {
+                    entry.file_hashes.push(h);
+                }
+            } else if let Some(existing) = entry
+                .files
+                .iter_mut()
+                .find(|e| same_path(&e.path, &rec.path))
+            {
+                if !dirty_dir {
+                    *existing = rec.clone();
+                }
+            } else if !dirty_dir {
+                entry.files.push(rec.clone());
+            }
+        }
+        for sk in step_keys {
+            if !entry.step_keys.contains(sk) {
+                entry.step_keys.push(sk.clone());
+            }
+        }
+    }
+    for (nf_key, files, step_keys) in pending_not_found_cleanups {
+        let entry = checkpoint.entry(nf_key.clone()).or_default();
+        for rec in files {
+            retain_recorded_output(entry, rec.clone(), scrubber);
+        }
+        for sk in step_keys {
+            if !entry.step_keys.contains(sk) {
+                entry.step_keys.push(sk.clone());
+            }
+        }
+    }
+    for (moved_key, old) in pending_moved_files {
+        let entry = checkpoint.entry(moved_key.clone()).or_default();
+        retain_recorded_output(entry, old.clone(), scrubber);
+    }
+    for (moved_key, old_h) in pending_moved_hashes {
+        let entry = checkpoint.entry(moved_key.clone()).or_default();
+        if !entry
+            .file_hashes
+            .iter()
+            .any(|e| e.path_hash == old_h.path_hash)
+        {
+            entry.file_hashes.push(old_h.clone());
+        }
+    }
+    if let Ok(json) = serde_json::to_string(&checkpoint) {
+        let _ = state.record_step(
+            outputs_state_key,
+            RanWith {
+                sql_hash: "list:outputs",
+                artifact_hash: &json,
+                ..RanWith::default()
+            },
+            StepStatus::Success,
+        );
+    }
 }
 
 /// Record `rec` into `target`, storing a path-hash marker instead of the plain path
