@@ -1117,10 +1117,15 @@ impl AssetGraph {
                                 // matching non-main schema-qualified reads (e.g. `staging.foo`).
                                 let same_schema_scope =
                                     made_key.contains('.') || !read_key.contains('.');
-                                // A bare `*` table pattern (e.g. `output: "{{tbl}}"`) matches
-                                // every table name, so only link it to readers after the writer
+                                // Any table pattern whose table-name segment is solely `*`
+                                // (such as `*`, `**`, `staging.*`, or `*.*`) matches every
+                                // table in scope, so only link it to readers after the writer
                                 // rather than rejecting earlier reads of pre-existing tables.
-                                let allowed_order = made_key != "*"
+                                let unbounded_table = made_key
+                                    .rsplit('.')
+                                    .next()
+                                    .is_some_and(|seg| seg.bytes().all(|b| b == b'*'));
+                                let allowed_order = !unbounded_table
                                     || reader_pos
                                         .zip(step_pos.get(writer.as_str()).copied())
                                         .is_some_and(|(r, w)| r > w);
@@ -1165,8 +1170,9 @@ impl AssetGraph {
                     };
                     let matched: Vec<(&String, &String)> = list_made
                         .iter()
-                        .filter(|(made, (writer, read_from, _block_name))| {
+                        .filter(|(made, (writer, read_from, block_name))| {
                             writer != reader
+                                && reader != block_name
                                 && read_from.as_deref() != Some(norm.as_str())
                                 && crate::block::may_meet(made, read, folder)
                         })
@@ -4636,7 +4642,66 @@ steps:
             "schema-qualified pattern must still link matching schema reads"
         );
 
-        // 5. Out-of-order step BEFORE the block reading `clean_a` remains refused.
+        // 5. Schema-qualified unbounded wildcard (`staging.{{tbl}}` -> `staging.*`)
+        //    does not reject an earlier read of `staging.preexisting`, while linking
+        //    downstream reads of `staging.made_a`.
+        let graph_schema_wild = build_graph(
+            r#"name: p
+steps:
+  - name: read_earlier_staging
+    op: convert_charset@1
+    with:
+      input: staging.preexisting
+      output: earlier_copy
+      column: txt
+  - name: run_staging_wild
+    for_each: { values: [made_a], key: tbl }
+    steps:
+      - name: make
+        op: convert_charset@1
+        with:
+          input: raw
+          output: "staging.{{tbl}}"
+          column: txt
+  - name: after_staging_wild
+    op: convert_charset@1
+    with:
+      input: staging.made_a
+      output: final_staging
+      column: txt
+"#,
+            &[],
+        );
+        graph_schema_wild
+            .validate_order(&graph_schema_wild.step_order)
+            .expect("staging.* must not reject earlier read of staging.preexisting");
+        assert!(
+            graph_schema_wild
+                .downstream_steps(&["make".to_string()])
+                .contains(&"after_staging_wild".to_string()),
+            "downstream reader of staging.made_a must link to staging.*"
+        );
+
+        // 6. The block's own `only_if:` reading a file matching its inner step's file
+        //    pattern (`build/clean_*.csv`) is not linked to its own inner step.
+        let graph_only_if_file = build_graph(
+            r#"name: p
+steps:
+  - name: gated_files
+    only_if: "SELECT count(*) > 0 FROM read_csv('build/clean_flag.csv')"
+    for_each: { values: [a], key: part }
+    steps:
+      - name: write_clean
+        command: 'echo "$ARC_ITEM_PART" > "build/clean_$ARC_ITEM_PART_FILE.csv"'
+        produces: ["build/clean_{{part}}.csv"]
+"#,
+            &[],
+        );
+        graph_only_if_file
+            .validate_order(&graph_only_if_file.step_order)
+            .expect("block's own only_if file read must not link to its inner step");
+
+        // 7. Out-of-order step BEFORE the block reading `clean_a` remains refused.
         let graph5 = build_graph(
             r#"name: p
 steps:
