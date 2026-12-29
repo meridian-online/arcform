@@ -920,14 +920,20 @@ enum ExtraCheck {
     Hypergeometric,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Support {
+    /// Continuous distribution evaluated directly on `CAST(x AS DOUBLE)`.
+    Continuous,
+    /// Discrete distribution whose `stochastic` PDF/CDF takes `DOUBLE` (floored).
+    DiscreteDouble,
+    /// Discrete distribution whose `stochastic` PDF/CDF takes `BIGINT` (floored and cast).
+    DiscreteInt,
+}
+
 struct DistSpec {
     name: &'static str,
     params: &'static [ParamSpec],
-    /// Whether the distribution is discrete (so `cdf` floors `x` and `density` returns
-    /// `0.0` for non-integer finite inputs instead of interpolating or rounding).
-    discrete: bool,
-    /// Whether `density`/`cdf` casts the floored input column `x` to `BIGINT` instead of `DOUBLE`.
-    int_input: bool,
+    support: Support,
     extra: ExtraCheck,
 }
 
@@ -939,23 +945,25 @@ const fn cont(name: &'static str, params: &'static [ParamSpec], extra: ExtraChec
     DistSpec {
         name,
         params,
-        discrete: false,
-        int_input: false,
+        support: Support::Continuous,
         extra,
     }
 }
 
-const fn disc(
-    name: &'static str,
-    params: &'static [ParamSpec],
-    int_input: bool,
-    extra: ExtraCheck,
-) -> DistSpec {
+const fn disc(name: &'static str, params: &'static [ParamSpec], extra: ExtraCheck) -> DistSpec {
     DistSpec {
         name,
         params,
-        discrete: true,
-        int_input,
+        support: Support::DiscreteDouble,
+        extra,
+    }
+}
+
+const fn disc_int(name: &'static str, params: &'static [ParamSpec], extra: ExtraCheck) -> DistSpec {
+    DistSpec {
+        name,
+        params,
+        support: Support::DiscreteInt,
         extra,
     }
 }
@@ -969,7 +977,6 @@ const DISTRIBUTIONS: &[DistSpec] = &[
     disc(
         "bernoulli",
         &[p("prob", ParamKind::ProbClosed)],
-        false,
         ExtraCheck::None,
     ),
     cont(
@@ -986,7 +993,6 @@ const DISTRIBUTIONS: &[DistSpec] = &[
             p("trials", ParamKind::PosInt),
             p("prob", ParamKind::ProbClosed),
         ],
-        false,
         ExtraCheck::None,
     ),
     cont(
@@ -1031,7 +1037,6 @@ const DISTRIBUTIONS: &[DistSpec] = &[
     disc(
         "geometric",
         &[p("prob", ParamKind::ProbOpenZero)],
-        false,
         ExtraCheck::None,
     ),
     disc(
@@ -1041,7 +1046,6 @@ const DISTRIBUTIONS: &[DistSpec] = &[
             p("draws", ParamKind::NonNegInt),
             p("population", ParamKind::PosInt),
         ],
-        false,
         ExtraCheck::Hypergeometric,
     ),
     cont(
@@ -1103,7 +1107,6 @@ const DISTRIBUTIONS: &[DistSpec] = &[
             p("successes", ParamKind::PosInt),
             p("prob", ParamKind::ProbOpenZero),
         ],
-        false,
         ExtraCheck::None,
     ),
     cont(
@@ -1156,7 +1159,6 @@ const DISTRIBUTIONS: &[DistSpec] = &[
     disc(
         "poisson",
         &[p("rate", ParamKind::Positive)],
-        false,
         ExtraCheck::None,
     ),
     cont(
@@ -1187,13 +1189,12 @@ const DISTRIBUTIONS: &[DistSpec] = &[
         ],
         ExtraCheck::Triangular,
     ),
-    disc(
+    disc_int(
         "uniform_int",
         &[
             p("min", ParamKind::WholeReal),
             p("max", ParamKind::WholeReal),
         ],
-        true,
         ExtraCheck::FirstLeSecond,
     ),
     cont(
@@ -1411,6 +1412,12 @@ fn evaluate_distribution_checks(
         }
         ExtraCheck::Hypergeometric => {
             let (successes, draws, population) = (values[0], values[1], values[2]);
+            if population > u32::MAX as f64 {
+                return Err(refused(format!(
+                    "`parameters.population` of `{EVALUATE_DISTRIBUTION}` for `{dist_name}` must be at most {}, not {population}",
+                    u32::MAX
+                )));
+            }
             if successes > population {
                 return Err(refused(format!(
                     "`parameters` of `{EVALUATE_DISTRIBUTION}` for `{dist_name}` requires `successes` ({successes}) <= `population` ({population})"
@@ -1458,28 +1465,32 @@ fn evaluate_distribution_sql(recording: &Recording) -> String {
 
     let value_expr = if function != "sample" {
         let col = recording.column("column");
-        let floored_arg = if spec.int_input {
-            format!("CAST(floor(CAST({col} AS DOUBLE)) AS BIGINT)")
-        } else {
-            format!("floor(CAST({col} AS DOUBLE))")
+        let discrete_arg = match spec.support {
+            Support::Continuous => None,
+            Support::DiscreteDouble => Some(format!("floor(CAST({col} AS DOUBLE))")),
+            Support::DiscreteInt => Some(format!("CAST(floor(CAST({col} AS DOUBLE)) AS BIGINT)")),
         };
-        if spec.discrete && function == "cdf" {
-            // Discrete CDF P(X <= x) evaluates at floor(x) so fractional inputs
-            // neither round up on BIGINT cast nor interpolate between integers.
-            args.push(floored_arg);
-            format!("dist_{dist_name}_{suffix}({})", args.join(", "))
-        } else if spec.discrete && function == "density" {
-            // Discrete PMF is 0 at non-integer finite points, preserving NULLs.
-            args.push(floored_arg);
-            format!(
-                "CASE WHEN {col} IS NULL THEN NULL \
-                 WHEN isfinite(CAST({col} AS DOUBLE)) AND CAST({col} AS DOUBLE) = floor(CAST({col} AS DOUBLE)) \
-                 THEN dist_{dist_name}_{suffix}({}) ELSE 0.0 END",
-                args.join(", ")
-            )
-        } else {
-            args.push(format!("CAST({col} AS DOUBLE)"));
-            format!("dist_{dist_name}_{suffix}({})", args.join(", "))
+        match (discrete_arg, function) {
+            (Some(floored_arg), "cdf") => {
+                // Discrete CDF P(X <= x) evaluates at floor(x) so fractional inputs
+                // neither round up on BIGINT cast nor interpolate between integers.
+                args.push(floored_arg);
+                format!("dist_{dist_name}_{suffix}({})", args.join(", "))
+            }
+            (Some(floored_arg), "density") => {
+                // Discrete PMF is 0 at non-integer finite points, preserving NULLs.
+                args.push(floored_arg);
+                format!(
+                    "CASE WHEN {col} IS NULL THEN NULL \
+                     WHEN isfinite(CAST({col} AS DOUBLE)) AND CAST({col} AS DOUBLE) = floor(CAST({col} AS DOUBLE)) \
+                     THEN dist_{dist_name}_{suffix}({}) ELSE 0.0 END",
+                    args.join(", ")
+                )
+            }
+            _ => {
+                args.push(format!("CAST({col} AS DOUBLE)"));
+                format!("dist_{dist_name}_{suffix}({})", args.join(", "))
+            }
         }
     } else {
         format!("dist_{dist_name}_{suffix}({})", args.join(", "))
@@ -2390,7 +2401,8 @@ mod tests {
             serde_json::json!({"distribution": "triangular", "function": "density", "column": "x", "parameters": {"lower": 2, "mode": 1.5, "upper": 1}}),
             serde_json::json!({"distribution": "triangular", "function": "density", "column": "x", "parameters": {"lower": 0, "mode": -0.1, "upper": 1}}),
             serde_json::json!({"distribution": "triangular", "function": "density", "column": "x", "parameters": {"lower": 0, "mode": 1.1, "upper": 1}}),
-            // ExtraCheck::Hypergeometric: successes > pop, draws > pop
+            // ExtraCheck::Hypergeometric: population > u32::MAX, successes > pop, draws > pop
+            serde_json::json!({"distribution": "hypergeometric", "function": "density", "column": "x", "parameters": {"successes": 10, "draws": 5, "population": 4_294_967_296_u64}}),
             serde_json::json!({"distribution": "hypergeometric", "function": "density", "column": "x", "parameters": {"successes": 6, "draws": 3, "population": 5}}),
             serde_json::json!({"distribution": "hypergeometric", "function": "density", "column": "x", "parameters": {"successes": 3, "draws": 6, "population": 5}}),
         ] {
@@ -2409,6 +2421,7 @@ mod tests {
             serde_json::json!({"distribution": "binomial", "function": "density", "column": "x", "parameters": {"trials": 1, "prob": 0.5}}),
             serde_json::json!({"distribution": "hypergeometric", "function": "density", "column": "x", "parameters": {"successes": 0, "draws": 5, "population": 5}}),
             serde_json::json!({"distribution": "hypergeometric", "function": "density", "column": "x", "parameters": {"successes": 5, "draws": 5, "population": 5}}),
+            serde_json::json!({"distribution": "hypergeometric", "function": "density", "column": "x", "parameters": {"successes": 10, "draws": 5, "population": 4_294_967_295_u64}}),
             serde_json::json!({"distribution": "uniform_int", "function": "density", "column": "x", "parameters": {"min": 3, "max": 3}}),
             serde_json::json!({"distribution": "triangular", "function": "density", "column": "x", "parameters": {"lower": 0, "mode": 0, "upper": 1}}),
             serde_json::json!({"distribution": "triangular", "function": "density", "column": "x", "parameters": {"lower": 0, "mode": 1, "upper": 1}}),
@@ -2422,9 +2435,22 @@ mod tests {
 
     #[test]
     fn evaluate_distribution_sql_covers_continuous_discrete_and_sampling() {
+        const EXPECTED_DISCRETE: &[&str] = &[
+            "bernoulli",
+            "binomial",
+            "geometric",
+            "hypergeometric",
+            "negative_binomial",
+            "poisson",
+            "uniform_int",
+        ];
+        const EXPECTED_INT_INPUT: &[&str] = &["uniform_int"];
+        assert_eq!(DISTRIBUTIONS.len(), 34);
+
         let r = reads_map(&[("table", "src")]);
 
-        // Check every distribution's discrete and int_input SQL shape.
+        // Check every distribution's continuous vs discrete SQL shape against the
+        // independent expected sets above (not against `spec.support`).
         for spec in DISTRIBUTIONS {
             assert_eq!(find_distribution(spec.name).name, spec.name);
             let params = sample_params_for(spec);
@@ -2461,7 +2487,7 @@ mod tests {
                 spec.name
             );
 
-            if spec.discrete {
+            if EXPECTED_DISCRETE.contains(&spec.name) {
                 assert!(
                     pdf_sql.contains("CASE WHEN x IS NULL THEN NULL"),
                     "discrete pdf must guard fractional inputs for {}",
@@ -2472,7 +2498,7 @@ mod tests {
                     "discrete cdf must floor x for {}",
                     spec.name
                 );
-                if spec.int_input {
+                if EXPECTED_INT_INPUT.contains(&spec.name) {
                     assert!(
                         cdf_sql.contains("CAST(floor(CAST(x AS DOUBLE)) AS BIGINT)"),
                         "int_input discrete cdf must cast floored x to BIGINT for {}",
