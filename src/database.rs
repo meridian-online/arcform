@@ -1700,6 +1700,51 @@ mod tests {
         .err()
         .expect("exhausted probe budget must return TimeLimit");
         assert_eq!(err.code, DatabaseErrorCode::TimeLimit);
+
+        // When time remains after the probe, open keeps the remaining budget for both
+        // the server statement timeout and the first request's deadline.
+        let before = Instant::now();
+        let attached = open_attached_with_probe(
+            "db",
+            &conn,
+            HashMap::new(),
+            dir.path(),
+            10,
+            None,
+            crate::engine::ExtensionPins::new(),
+            |_, _, _| {
+                std::thread::sleep(Duration::from_millis(120));
+                Ok(())
+            },
+        )
+        .expect("open with remaining budget must succeed");
+        let timeout_ms = attached.statement_timeout_ms.get();
+        assert!(
+            (2_000..=9_950).contains(&timeout_ms),
+            "expected remaining statement timeout between 2000ms and 9950ms, got {timeout_ms}ms"
+        );
+        let deadline = attached
+            .first_deadline
+            .get()
+            .expect("first_deadline must be set on open");
+        assert!(
+            deadline > before + Duration::from_secs(2),
+            "first_deadline must carry the remaining time budget"
+        );
+
+        // Zero-second requests still clamp the server statement timeout to at least 1ms.
+        let unbounded = open_attached_with_probe(
+            "db",
+            &conn,
+            HashMap::new(),
+            dir.path(),
+            0,
+            None,
+            crate::engine::ExtensionPins::new(),
+            |_, _, _| Ok(()),
+        )
+        .expect("zero-second open must succeed");
+        assert_eq!(unbounded.statement_timeout_ms.get(), 1);
     }
 
     #[test]
