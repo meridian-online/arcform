@@ -649,6 +649,11 @@ pub struct StepEntry {
     /// On a block's own entry: its condition, list, counts, items and tries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub block_info: Option<BlockInfo>,
+    /// Advisory notes recorded while running this step (for instance when a BigQuery
+    /// view or external table named in DuckDB SQL was read whole through `bigquery_query`
+    /// so its filters were not applied in BigQuery). Omitted when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
 }
 
 /// A resolved `op:` reference.
@@ -1029,6 +1034,8 @@ pub struct StepOutcome {
     pub child_run: Option<ChildRunInfo>,
     /// On a block's own entry: its condition, list, counts, items and tries.
     pub block_info: Option<BlockInfo>,
+    /// Advisory notes recorded while running this step; empty when none apply.
+    pub notes: Vec<String>,
 }
 
 /// What a run records of the DuckDB its SQL steps ran on: [`EngineInfo`]'s `duckdb_cli`,
@@ -2218,6 +2225,7 @@ fn build_step(
         packs: Vec::new(),
         child_run: None,
         block_info: None,
+        notes: Vec::new(),
     });
 
     // Effective retry policy: a step override wins, else the manifest default.
@@ -2288,6 +2296,7 @@ fn build_step(
             .map(|(name, _)| name.to_string()),
         block: manifest.block_of(&step.name).map(|b| b.name.clone()),
         block_info,
+        notes: outcome.notes,
     }
 }
 
@@ -2717,6 +2726,7 @@ steps:
                 packs: Vec::new(),
                 child_run: None,
                 block_info: None,
+                notes: Vec::new(),
             },
         );
         let assets = build_assets(&manifest, p, &graph, &outcomes, None);
@@ -2843,6 +2853,7 @@ steps:
             packs,
             child_run: None,
             block_info: None,
+            notes: Vec::new(),
         };
 
         let with = HashMap::from([("export".to_string(), outcome(vec![usage.clone()]))]);
@@ -3792,6 +3803,7 @@ steps:
                 connection: None,
                 block: None,
                 block_info: None,
+                notes: Vec::new(),
             };
         let make_contract = |proto: &str, steps: Vec<StepEntry>| Contract {
             contract_version: CONTRACT_VERSION.to_string(),
@@ -4050,6 +4062,7 @@ steps:
                     connection: Some("pg".to_string()),
                     block: None,
                     block_info: None,
+                    notes: Vec::new(),
                 },
                 StepEntry {
                     name: "postgres_check".to_string(),
@@ -4087,6 +4100,7 @@ steps:
                     connection: None,
                     block: None,
                     block_info: None,
+                    notes: Vec::new(),
                 },
                 StepEntry {
                     name: "fetch_op".to_string(),
@@ -4141,6 +4155,7 @@ steps:
                     connection: None,
                     block: None,
                     block_info: None,
+                    notes: Vec::new(),
                 },
             ],
             outputs: Vec::new(),
@@ -4443,6 +4458,7 @@ steps:
                 packs: Vec::new(),
                 child_run: None,
                 block_info: None,
+                notes: Vec::new(),
             },
         );
         success_outcomes.insert(
@@ -4460,6 +4476,7 @@ steps:
                 packs: Vec::new(),
                 child_run: Some(success_child.clone()),
                 block_info: None,
+                notes: Vec::new(),
             },
         );
         success_outcomes.insert(
@@ -4477,6 +4494,7 @@ steps:
                 packs: Vec::new(),
                 child_run: None,
                 block_info: None,
+                notes: Vec::new(),
             },
         );
 
@@ -4564,6 +4582,7 @@ steps:
                 packs: Vec::new(),
                 child_run: Some(failed_child.clone()),
                 block_info: None,
+                notes: Vec::new(),
             },
         );
         let fail_contract = build_contract(ContractInputs {

@@ -335,6 +335,10 @@ pub(super) fn public_record(
     const PUBLISHED_RUN_ERROR: &str = "the run failed; the local run log holds the error message";
     /// What the published copy says in place of a failed step's error.
     const PUBLISHED_STEP_ERROR: &str = "the step failed; the local run log holds the error message";
+    /// What the published copy says in place of a failed BigQuery view-lookup note so
+    /// raw error text or local paths under `$HOME` never leak into a public run log.
+    const PUBLISHED_BQ_VIEW_LOOKUP_NOTE: &str = "could not check whether BigQuery tables are views or external tables; \
+         the local run log holds the error message";
 
     /// SQL text and command lines give way to their SHA-256, and a parameter that
     /// came from a dotenv file gives up its value: none of them belongs in a public
@@ -403,6 +407,17 @@ pub(super) fn public_record(
                     "error".to_string(),
                     serde_json::Value::String(PUBLISHED_STEP_ERROR.to_string()),
                 );
+            }
+            if let Some(notes) = step.get_mut("notes").and_then(|n| n.as_array_mut()) {
+                for note in notes {
+                    if note
+                        .as_str()
+                        .is_some_and(|s| s.starts_with("could not check whether BigQuery tables"))
+                    {
+                        *note =
+                            serde_json::Value::String(PUBLISHED_BQ_VIEW_LOOKUP_NOTE.to_string());
+                    }
+                }
             }
             if let Some(check) = step.get_mut("check").and_then(|c| c.as_object_mut()) {
                 scrub_check(check);
@@ -672,5 +687,44 @@ mod tests {
             std::slice::from_ref(&below_min),
         )
         .unwrap();
+    }
+
+    #[cfg(feature = "http-fetch")]
+    #[test]
+    fn public_record_redacts_failed_bigquery_view_lookup_notes_and_keeps_static_notes() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = home_prefixes()
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| "/Users/example".to_string());
+        let secret = "super_secret_token_value";
+        let static_note = "BigQuery view 'bq.sales.v' was read whole through bigquery_query(); \
+                           filters in this step were not applied in BigQuery";
+        let probe_err_note = format!(
+            "could not check whether BigQuery tables on 'bq' are views or external tables \
+             (running SQL as written): failed reading {home}/.duckdb/ext with {secret}"
+        );
+        let raw = serde_json::to_vec(&serde_json::json!({
+            "run": { "outcome": "success" },
+            "steps": [{
+                "name": "s",
+                "status": { "state": "success" },
+                "notes": [static_note, probe_err_note]
+            }]
+        }))
+        .unwrap();
+
+        let published = public_record(&raw, dir.path(), &[secret.to_string()], false)
+            .expect("redacted cleanly");
+        let text = String::from_utf8(published).unwrap();
+        assert!(!text.contains(secret), "{text}");
+        assert!(!text.contains(&home), "{text}");
+        let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(parsed["steps"][0]["notes"][0], static_note);
+        assert_eq!(
+            parsed["steps"][0]["notes"][1],
+            "could not check whether BigQuery tables are views or external tables; \
+             the local run log holds the error message"
+        );
     }
 }

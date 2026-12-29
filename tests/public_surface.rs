@@ -281,7 +281,7 @@ const WORDS_EXPORTED: [(&str, &str); 8] = [
 
 /// Every module file in the crate. Frozen so a new one cannot be added without
 /// passing under the checks below.
-const MODULE_FILES: [&str; 238] = [
+const MODULE_FILES: [&str; 240] = [
     "asset.rs",
     "asset_kind.rs",
     // Who made a version, and the configuration file that names the explorer.
@@ -317,6 +317,9 @@ const MODULE_FILES: [&str; 238] = [
     // `arc database`: opens a database other than the Protocol's own, read-only, behind
     // one interface. Private to the crate.
     "database.rs",
+    // Google BigQuery specifics for `arc database` and SQL view rewriting: catalogue
+    // queries, dry-run byte budgets, sampling and quoting. Private to the crate.
+    "database/bigquery.rs",
     // What each kind of database says of its tables, keys and kept statistics. Private
     // to the crate.
     "database/catalog.rs",

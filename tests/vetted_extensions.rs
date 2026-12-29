@@ -2608,8 +2608,8 @@ fn held_entries() -> Vec<Entry> {
 fn the_page_and_the_list_arc_holds_are_the_same_list() {
     let page = page_entries();
     let held = held_entries();
-    assert_eq!(page.len(), 19, "nineteen rows on the page: {page:?}");
-    assert_eq!(held.len(), 19, "nineteen entries arc holds: {held:?}");
+    assert_eq!(page.len(), 20, "twenty rows on the page: {page:?}");
+    assert_eq!(held.len(), 20, "twenty entries arc holds: {held:?}");
     let page: BTreeSet<Entry> = page.into_iter().collect();
     let held: BTreeSet<Entry> = held.into_iter().collect();
     assert_eq!(

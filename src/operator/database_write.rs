@@ -15,16 +15,16 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 use serde_yaml::Value;
 
 use crate::asset_kind::AssetKind;
 use crate::connection::{Connection, ConnectionType};
-use crate::database::{Destination, TableRef};
+use crate::database::{Destination, TableRef, bq_ident, bq_literal, bq_table};
 use crate::engine::StepOutput;
 use crate::error::{Error, Result};
 use crate::operator::column_transform::{validate_column_name, validate_table_ref};
@@ -319,6 +319,13 @@ pub(crate) fn address(
                     canonical(&dir.join(path)).display()
                 )
             });
+        }
+        ConnectionType::Bigquery => {
+            let project = connection
+                .database
+                .as_deref()
+                .filter(|v| !v.trim().is_empty())?;
+            return Some(format!("bigquery:///{project}"));
         }
         _ => return None,
     };
@@ -808,7 +815,7 @@ impl Write<'_> {
         let Some(resolved) = crate::database::resolved_name(connection, &asked) else {
             return Err(Stop::Failed(format!(
                 "connection '{name}' is a {} database, which {NAME} cannot write to: it \
-                 writes to postgres, mysql, mssql, sqlite, duckdb and mongodb connections",
+                 writes to postgres, mysql, mssql, sqlite, duckdb, bigquery and mongodb connections",
                 connection.r#type.canonical_name()
             )));
         };
@@ -1097,10 +1104,10 @@ impl Write<'_> {
         )
     }
 
-    /// Where the write takes the step's rows from. An `add_new` reads them once, here,
-    /// into a table of the write's own, and checks, compares and inserts that one
-    /// reading: a view need not give the same rows twice. A `replace` reads them once
-    /// as it is, in its insert.
+    /// Where the write takes the step's rows from. An `add_new` or a BigQuery write reads
+    /// them once, here, into a table of the write's own, and checks, compares, counts and
+    /// inserts that one reading: a view need not give the same rows twice. A local or
+    /// PostgreSQL/MySQL `replace` reads them once as it is, in its insert.
     fn rows(
         &self,
         conn: &duckdb::Connection,
@@ -1112,7 +1119,9 @@ impl Write<'_> {
             .collect::<Vec<_>>()
             .join(", ");
         let read = format!("SELECT {select} FROM ({})", preview_table(&self.cfg.table));
-        if self.cfg.mode != Mode::AddNew {
+        if self.cfg.mode != Mode::AddNew
+            && self.handed.connection.r#type != ConnectionType::Bigquery
+        {
             return Ok(format!("({read})"));
         }
         conn.execute_batch(&format!("CREATE OR REPLACE TEMP TABLE {STAGED} AS {read};"))
@@ -1132,13 +1141,14 @@ impl Write<'_> {
                 .ceil() as u64)
                 .max(1)
         });
-        let attached = crate::database::open_before_write(
+        let attached = crate::database::open_before_write_offline(
             &self.handed.name,
             &self.handed.connection,
             &self.handed.env,
             self.ctx.dir,
             seconds,
             self.handed.extensions.clone(),
+            self.ctx.offline,
         )
         .map_err(|e| e.message)?;
         attached.destination(table, seconds).map_err(|e| e.message)
@@ -1293,11 +1303,18 @@ impl Write<'_> {
             ));
         }
         if self.cfg.mode == Mode::Replace && destination.unverified_references {
+            if self.handed.connection.r#type == ConnectionType::Mssql {
+                return Err(format!(
+                    "{into} cannot be replaced: this SQL Server login lacks unrestricted \
+                     database-level VIEW DEFINITION (or has an explicit DENY VIEW DEFINITION), \
+                     so arc cannot verify that no other table points to its rows; use \
+                     mode: add_new or grant unrestricted VIEW DEFINITION on the database"
+                ));
+            }
             return Err(format!(
-                "{into} cannot be replaced: this SQL Server login lacks unrestricted \
-                 database-level VIEW DEFINITION (or has an explicit DENY VIEW DEFINITION), \
-                 so arc cannot verify that no other table points to its rows; use \
-                 mode: add_new or grant unrestricted VIEW DEFINITION on the database"
+                "{into} cannot be replaced: arc could not read the table's foreign-key \
+                 constraints, so it cannot verify that no other table points to its rows; \
+                 use mode: add_new or grant read access to INFORMATION_SCHEMA constraints"
             ));
         }
         if self.cfg.mode == Mode::Replace {
@@ -1725,6 +1742,7 @@ impl Write<'_> {
                  which {NAME} cannot do"
             ));
         }
+        crate::connection::check_bigquery_prelude_overlap(&self.handed.sources, prelude)?;
         // MySQL's settings come last: its extension has to be loaded to know them.
         let settings = crate::database::settings_before_write(&self.handed.connection);
         for statement in prelude
@@ -1924,6 +1942,9 @@ impl Write<'_> {
         rows: &str,
         keys: &CheckedKeys,
     ) -> std::result::Result<Report, Stop> {
+        if self.handed.connection.r#type == ConnectionType::Bigquery {
+            return self.write_bigquery(conn, plan, rows);
+        }
         let mysql = self.handed.connection.r#type == ConnectionType::Mysql;
         let sqlite = self.handed.connection.r#type == ConnectionType::Sqlite;
         // Verify row counts before COMMIT whenever the destination has triggers (which
@@ -2313,6 +2334,431 @@ impl Write<'_> {
             recorded_address: plan.address.is_some(),
         })
     }
+
+    /// Write to BigQuery through an expiring staging table (`_arcform_stage_<nonce>`) in
+    /// the destination's dataset, then apply it atomically via one `bigquery_execute`
+    /// script: `CREATE TABLE ... AS`, `BEGIN TRANSACTION; DELETE ...; INSERT ...; COMMIT
+    /// TRANSACTION;`, or an insert-only `MERGE`.
+    fn write_bigquery(
+        &self,
+        conn: &duckdb::Connection,
+        plan: &Plan,
+        rows: &str,
+    ) -> std::result::Result<Report, Stop> {
+        static STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+        let project = self
+            .handed
+            .connection
+            .database
+            .as_deref()
+            .filter(|v| !v.trim().is_empty())
+            .ok_or_else(|| {
+                Stop::Failed(
+                    "a bigquery connection needs database: the Google Cloud project".to_string(),
+                )
+            })?;
+        let dataset = plan
+            .into
+            .schema
+            .as_deref()
+            .filter(|v| !v.trim().is_empty())
+            .ok_or_else(|| {
+                Stop::Failed("a bigquery destination needs a dataset (schema)".to_string())
+            })?;
+        let alias = &self.handed.name;
+        let dest_bq = bq_table(project, dataset, &plan.into.name);
+
+        let unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let stage_name = format!("_arcform_stage_{unix}_{}_{seq}", std::process::id());
+        let stage_duckdb = format!("{}.{}.{}", ident(alias), ident(dataset), ident(&stage_name));
+        let stage_bq = bq_table(project, dataset, &stage_name);
+
+        let sql_lit = |value: &str| format!("'{}'", value.replace('\'', "''"));
+        let timeout_arg = |settling: bool| -> String {
+            if settling {
+                String::new()
+            } else if let Some(deadline) = self.deadline {
+                let left_ms = deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis()
+                    .max(1);
+                format!(", timeout_ms := {left_ms}")
+            } else {
+                String::new()
+            }
+        };
+        let applying_destination = std::cell::Cell::new(false);
+        let uncertain_ddl = std::cell::Cell::new(false);
+        let bq_exec = |sql: &str,
+                       settling: bool,
+                       is_destination: bool|
+         -> std::result::Result<usize, String> {
+            if !settling {
+                self.in_time()?;
+            }
+            let call = format!(
+                "SELECT COALESCE(num_dml_affected_rows, 0)::BIGINT \
+                 FROM bigquery_execute({}, {}{})",
+                sql_lit(alias),
+                sql_lit(sql),
+                timeout_arg(settling)
+            );
+            if is_destination {
+                applying_destination.set(true);
+            }
+            let affected: i64 = conn
+                .query_row(&call, [], |row| row.get(0))
+                .map_err(|e| e.to_string())?;
+            if is_destination {
+                applying_destination.set(false);
+            }
+            Ok(usize::try_from(affected.max(0)).unwrap_or(0))
+        };
+
+        let select_duckdb = plan
+            .source
+            .iter()
+            .map(|(column, _)| ident(column))
+            .collect::<Vec<_>>()
+            .join(", ");
+
+        // `Write::rows` already materialised the step's table once into `temp.main.__arc_rows`
+        // for BigQuery, so every read below sees one consistent snapshot.
+        self.in_time()?;
+        let offered: usize = conn
+            .query_row(&format!("SELECT count(*) FROM {rows}"), [], |row| {
+                row.get(0)
+            })
+            .map_err(|e| e.to_string())?;
+
+        let cleanup_stage = || {
+            self.settling.store(true, Ordering::SeqCst);
+            let _ = bq_exec(&format!("DROP TABLE IF EXISTS {stage_bq}"), true, false);
+        };
+
+        // 1. Create the empty staging table with DuckDB's type mapping, set its 1-day
+        //    expiry before loading rows, then stream the step's rows into it.
+        self.in_time()?;
+        if let Err(e) = conn.execute(
+            &format!("CREATE TABLE {stage_duckdb} AS SELECT {select_duckdb} FROM {rows} s LIMIT 0"),
+            [],
+        ) {
+            cleanup_stage();
+            return Err(Stop::Failed(format!(
+                "the write to {} failed before touching it: {e}",
+                plan.into
+            )));
+        }
+
+        let mut altered_columns: Vec<(String, String)> = Vec::new();
+        let outcome = (|| -> std::result::Result<(usize, usize), String> {
+            bq_exec(
+                &format!(
+                    "ALTER TABLE {stage_bq} SET OPTIONS(\
+                     expiration_timestamp = TIMESTAMP_ADD(CURRENT_TIMESTAMP(), INTERVAL 1 DAY))"
+                ),
+                false,
+                false,
+            )?;
+            let staged = if offered > 0 {
+                self.in_time()?;
+                conn.execute(
+                    &format!("INSERT INTO {stage_duckdb} SELECT {select_duckdb} FROM {rows} s"),
+                    [],
+                )
+                .map_err(|e| e.to_string())?
+            } else {
+                0
+            };
+
+            // 2. Add any new columns to a table this step made, reading the exact BigQuery
+            //    data_type from the staging table's INFORMATION_SCHEMA.
+            if !plan.add.is_empty() {
+                self.in_time()?;
+                let info_cols = format!(
+                    "{}.{}.INFORMATION_SCHEMA.COLUMNS",
+                    bq_ident(project),
+                    bq_ident(dataset)
+                );
+                let type_query = format!(
+                    "SELECT column_name, data_type FROM {info_cols} WHERE table_name = {}",
+                    bq_literal(&stage_name)
+                );
+                let mut stmt = conn
+                    .prepare(&format!(
+                        "SELECT column_name::VARCHAR, data_type::VARCHAR \
+                         FROM bigquery_query({}, {}{})",
+                        sql_lit(alias),
+                        sql_lit(&type_query),
+                        timeout_arg(false)
+                    ))
+                    .map_err(|e| e.to_string())?;
+                let stage_types: BTreeMap<String, String> = stmt
+                    .query_map([], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?.to_lowercase(),
+                            row.get::<_, String>(1)?,
+                        ))
+                    })
+                    .map_err(|e| e.to_string())?
+                    .collect::<duckdb::Result<_>>()
+                    .map_err(|e| e.to_string())?;
+                for (column, ty) in &plan.add {
+                    let bq_type = stage_types.get(&column.to_lowercase()).ok_or_else(|| {
+                        format!(
+                            "could not determine BigQuery column type for added column \
+                                 '{column}'"
+                        )
+                    })?;
+                    if let Err(msg) = bq_exec(
+                        &format!(
+                            "ALTER TABLE {dest_bq} ADD COLUMN {} {bq_type}",
+                            bq_ident(column)
+                        ),
+                        false,
+                        false,
+                    ) {
+                        if !is_confirmed_bq_rejection(&msg) {
+                            // BigQuery DDL commits outside a transaction; probe whether
+                            // this column landed on the server before classifying.
+                            self.settling.store(true, Ordering::SeqCst);
+                            let check_sql = format!(
+                                "SELECT COUNT(*) AS n FROM {info_cols} \
+                                 WHERE table_name = {} AND LOWER(column_name) = {}",
+                                bq_literal(&plan.into.name),
+                                bq_literal(&column.to_lowercase())
+                            );
+                            let probe: std::result::Result<i64, _> = conn.query_row(
+                                &format!(
+                                    "SELECT n::BIGINT FROM bigquery_query({}, {})",
+                                    sql_lit(alias),
+                                    sql_lit(&check_sql)
+                                ),
+                                [],
+                                |row| row.get(0),
+                            );
+                            match probe {
+                                Ok(n) if n > 0 => {
+                                    altered_columns.push((column.clone(), ty.clone()));
+                                }
+                                Ok(_) => {}
+                                Err(_) => {
+                                    uncertain_ddl.set(true);
+                                    return Err(format!("while adding column '{column}': {msg}"));
+                                }
+                            }
+                        }
+                        return Err(msg);
+                    }
+                    altered_columns.push((column.clone(), ty.clone()));
+                }
+            }
+
+            // 3. Apply the staging table to the destination atomically in one script.
+            let bq_dest_cols = plan
+                .columns
+                .iter()
+                .map(|c| bq_ident(c))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let bq_src_cols = plan
+                .source
+                .iter()
+                .map(|(c, _)| bq_ident(c))
+                .collect::<Vec<_>>()
+                .join(", ");
+
+            if plan.create {
+                bq_exec(
+                    &format!("CREATE TABLE {dest_bq} AS SELECT {bq_src_cols} FROM {stage_bq}"),
+                    false,
+                    true,
+                )?;
+                Ok((0, staged))
+            } else if self.cfg.mode == Mode::Replace {
+                self.in_time()?;
+                let count_sql = format!("SELECT COUNT(*) AS n FROM {dest_bq}");
+                let existing_rows: i64 = conn
+                    .query_row(
+                        &format!(
+                            "SELECT n::BIGINT FROM bigquery_query({}, {}{})",
+                            sql_lit(alias),
+                            sql_lit(&count_sql),
+                            timeout_arg(false)
+                        ),
+                        [],
+                        |row| row.get(0),
+                    )
+                    .map_err(|e| e.to_string())?;
+                let deleted = usize::try_from(existing_rows.max(0)).unwrap_or(0);
+                let script = format!(
+                    "BEGIN TRANSACTION; \
+                     DELETE FROM {dest_bq} WHERE TRUE; \
+                     INSERT INTO {dest_bq} ({bq_dest_cols}) \
+                     SELECT {bq_src_cols} FROM {stage_bq}; \
+                     COMMIT TRANSACTION;"
+                );
+                bq_exec(&script, false, true)?;
+                Ok((deleted, staged))
+            } else if staged == 0 {
+                Ok((0, 0))
+            } else {
+                let on_clause = self
+                    .cfg
+                    .key
+                    .iter()
+                    .map(|key_col| {
+                        let dest_key = bq_ident(plan.their_name(key_col));
+                        let src_key = plan
+                            .source
+                            .iter()
+                            .find(|(ours, _)| same_name(ours, key_col))
+                            .map_or(key_col.as_str(), |(ours, _)| ours.as_str());
+                        format!("T.{dest_key} = S.{}", bq_ident(src_key))
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" AND ");
+                let bq_src_vals = plan
+                    .source
+                    .iter()
+                    .map(|(c, _)| format!("S.{}", bq_ident(c)))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let merge_sql = format!(
+                    "MERGE INTO {dest_bq} AS T \
+                     USING {stage_bq} AS S \
+                     ON {on_clause} \
+                     WHEN NOT MATCHED THEN \
+                       INSERT ({bq_dest_cols}) \
+                       VALUES ({bq_src_vals})"
+                );
+                let inserted = bq_exec(&merge_sql, false, true)?;
+                Ok((0, inserted))
+            }
+        })();
+
+        cleanup_stage();
+
+        let (deleted, inserted) = outcome.map_err(|message| {
+            let into = &plan.into;
+            if !altered_columns.is_empty() {
+                self.remember_added_columns(plan, into, &altered_columns);
+            }
+            let altered_names: Vec<&str> =
+                altered_columns.iter().map(|(c, _)| c.as_str()).collect();
+            classify_bq_write_error(
+                &into.to_string(),
+                &altered_names,
+                applying_destination.get(),
+                uncertain_ddl.get(),
+                &message,
+            )
+        })?;
+
+        Ok(Report {
+            into: plan.into.clone(),
+            created: plan.create,
+            deleted,
+            inserted,
+            already_present: if self.cfg.mode == Mode::AddNew && !plan.create {
+                offered.saturating_sub(inserted)
+            } else {
+                0
+            },
+            added_columns: plan.add.iter().map(|(column, _)| column.clone()).collect(),
+            recorded_address: plan.address.is_some(),
+        })
+    }
+}
+
+/// Whether `message` is an authoritative BigQuery SQL/job error confirming the statement
+/// or multi-statement transaction was rejected and rolled back (as opposed to a timeout,
+/// DuckDB interrupt, or lost transport reply where the server-side job may still commit).
+fn is_confirmed_bq_rejection(message: &str) -> bool {
+    let lower = message.to_lowercase();
+    let ambiguous = [
+        "interrupted",
+        "timed out",
+        "timeout_ms",
+        "timeout expired",
+        "request timeout",
+        "operation timeout",
+        "deadline exceeded",
+        "connection reset",
+        "broken pipe",
+        "unexpected eof",
+        "eof detected",
+        "premature eof",
+        "could not connect",
+        "network is unreachable",
+        "network error",
+        "transport error",
+        "out of time",
+        "time limit ran out",
+    ];
+    if ambiguous.iter().any(|s| lower.contains(s)) {
+        return false;
+    }
+    let confirmed = [
+        "query error:",
+        "required field",
+        "cannot be null",
+        "already exists",
+        "not found:",
+        "access denied",
+        "permission denied",
+        "invalid query",
+        "syntax error",
+        "does not match",
+        "unrecognized name",
+        "no matching signature",
+        "cannot coerce",
+        "duplicate",
+        "constraint",
+    ];
+    confirmed.iter().any(|s| lower.contains(s))
+}
+
+/// Classify a BigQuery write failure as `Stop::Unsure`, `Stop::Left`, or `Stop::Failed`.
+/// An explicit `uncertain_ddl` flag (set when an `ALTER TABLE` probe itself fails) always
+/// yields `Stop::Unsure` without running `is_confirmed_bq_rejection` over the formatted
+/// message, so column names containing rejection keywords cannot flip uncertainty.
+fn classify_bq_write_error(
+    into: &str,
+    altered_names: &[&str],
+    applying_destination: bool,
+    uncertain_ddl: bool,
+    message: &str,
+) -> Stop {
+    if uncertain_ddl || (applying_destination && !is_confirmed_bq_rejection(message)) {
+        let suffix = if altered_names.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " (added column(s) {} remain on {into})",
+                list(altered_names)
+            )
+        };
+        return Stop::Unsure(format!(
+            "the write to {into} was sent, and BigQuery did not confirm it kept it, \
+             so look at {into} before running this again{suffix}: {message}"
+        ));
+    }
+    if !altered_names.is_empty() {
+        return Stop::Left(format!(
+            "the write to {into} failed and its rows were undone: {message}. Added \
+             column(s) {} remain on {into}",
+            list(altered_names)
+        ));
+    }
+    Stop::Failed(format!(
+        "the write to {into} failed and was undone, so it holds what it held before: \
+         {message}"
+    ))
 }
 
 /// Verify that a SQL Server collation name contains only safe identifier characters.
@@ -2603,6 +3049,15 @@ mod tests {
             at("type: postgres\nhost: h\ndatabase: d\npath: data/app.duckdb\n").as_deref(),
             Some("postgres://h:5432/d")
         );
+        // BigQuery is addressed by its Google Cloud project (`database:`).
+        assert_eq!(
+            at("type: bigquery\ndatabase: proj-a\n").as_deref(),
+            Some("bigquery:///proj-a")
+        );
+        assert_ne!(
+            at("type: bigquery\ndatabase: proj-a\n"),
+            at("type: bigquery\ndatabase: proj-b\n")
+        );
     }
 
     /// What the connection leaves to the client's environment is part of where it
@@ -2642,7 +3097,7 @@ mod tests {
             "type: mysql\nhost: ''\ndatabase: d\n",
             "type: mysql\nhost: localhost\ndatabase: d\n",
             "type: mysql\nhost: LOCALHOST\nport: 3307\ndatabase: d\n",
-            "type: bigquery\ndatabase: sales\n",
+            "type: bigquery\n",
         ] {
             assert_eq!(address(&connection(partly), dir, none), None, "{partly}");
         }
@@ -2803,6 +3258,30 @@ mod tests {
         assert!(matches!(
             stop_to_error("send", failed(), str::to_string),
             Error::StepFailed { .. }
+        ));
+    }
+
+    #[test]
+    fn bigquery_rejection_classification_separates_confirmed_and_unconfirmed_errors() {
+        assert!(is_confirmed_bq_rejection(
+            "Binder Error: Query execution failed: Query error: Required field label cannot be null"
+        ));
+        assert!(is_confirmed_bq_rejection(
+            "Binder Error: Query execution failed: Query error: Required field network_id cannot be null"
+        ));
+        assert!(is_confirmed_bq_rejection(
+            "Query error: Table geofence: Access Denied"
+        ));
+        assert!(is_confirmed_bq_rejection(
+            "Access Denied: Table proj:ds.tbl: Permission denied"
+        ));
+        assert!(!is_confirmed_bq_rejection("INTERRUPT Error: Interrupted!"));
+        assert!(!is_confirmed_bq_rejection(
+            "BigQuery query timed out after timeout_ms"
+        ));
+        assert!(!is_confirmed_bq_rejection("Deadline Exceeded"));
+        assert!(!is_confirmed_bq_rejection(
+            "HTTP transport error: connection reset by peer"
         ));
     }
 
@@ -3135,5 +3614,79 @@ mod tests {
                 "prices": ["19.95", "20.00"],
             })
         );
+    }
+
+    #[test]
+    fn bigquery_write_error_classification_honours_uncertain_ddl_over_column_names() {
+        // Column names containing confirmed-rejection words (`duplicate`, `constraint`)
+        // must not flip an uncertain ALTER TABLE probe failure into Failed/Left.
+        match classify_bq_write_error(
+            "ds.orders",
+            &[],
+            false,
+            true,
+            "while adding column 'duplicate_count': IO Error: HTTP 503 Service Unavailable",
+        ) {
+            Stop::Unsure(msg) => {
+                assert!(msg.contains("did not confirm"), "{msg}");
+                assert!(!msg.contains("remain on"), "{msg}");
+            }
+            other => panic!("expected Stop::Unsure, got {other:?}"),
+        }
+
+        // Uncertain DDL with earlier added columns includes the remaining-columns suffix.
+        match classify_bq_write_error(
+            "ds.orders",
+            &["first_col"],
+            false,
+            true,
+            "while adding column 'constraint_id': Connection closed",
+        ) {
+            Stop::Unsure(msg) => {
+                assert!(
+                    msg.contains("added column(s) first_col remain on ds.orders"),
+                    "{msg}"
+                );
+            }
+            other => panic!("expected Stop::Unsure, got {other:?}"),
+        }
+
+        // Destination apply with an ambiguous transport error is Unsure; with a confirmed
+        // BigQuery rejection it is Failed (or Left when earlier columns landed).
+        match classify_bq_write_error("ds.orders", &[], true, false, "IO Error: HTTP 503") {
+            Stop::Unsure(_) => {}
+            other => panic!("expected Stop::Unsure, got {other:?}"),
+        }
+        match classify_bq_write_error(
+            "ds.orders",
+            &[],
+            true,
+            false,
+            "Query Error: Required field label cannot be null",
+        ) {
+            Stop::Failed(msg) => assert!(msg.contains("was undone"), "{msg}"),
+            other => panic!("expected Stop::Failed, got {other:?}"),
+        }
+        match classify_bq_write_error(
+            "ds.orders",
+            &["extra"],
+            true,
+            false,
+            "Query Error: Required field label cannot be null",
+        ) {
+            Stop::Left(msg) => {
+                assert!(
+                    msg.contains("Added column(s) extra remain on ds.orders"),
+                    "{msg}"
+                );
+            }
+            other => panic!("expected Stop::Left, got {other:?}"),
+        }
+
+        // Pre-destination failure (not applying destination, not uncertain DDL) is Failed.
+        match classify_bq_write_error("ds.orders", &[], false, false, "IO Error: HTTP 503") {
+            Stop::Failed(_) => {}
+            other => panic!("expected Stop::Failed, got {other:?}"),
+        }
     }
 }

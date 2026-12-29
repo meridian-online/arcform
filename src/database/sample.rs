@@ -26,6 +26,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+use super::bigquery::{bq_ident, bq_parent_literal, bq_table};
 use super::catalog::{Facts, my_ident, my_literal, only_schema, pg_literal};
 use super::mssql::{format_tsql_temporal, mssql_ident, mssql_literal};
 use super::{
@@ -54,6 +55,13 @@ struct Link {
     references: Vec<String>,
 }
 
+/// One parent-table fetch driven by a child sample file, under a shared byte budget.
+struct ParentFetch<'a> {
+    child: &'a Path,
+    file: &'a Path,
+    limits: &'a Limits,
+}
+
 impl Attached {
     pub(super) fn sample_into(
         &self,
@@ -68,16 +76,22 @@ impl Attached {
             method: String::new(),
             stopped_by: None,
         };
-        let stopped = |mut sample: Sample| {
-            sample.stopped_by = Some(Limit::Time);
+        let stopped = |mut sample: Sample, limit: Limit| {
+            sample.stopped_by = Some(limit);
             Ok(sample)
         };
+        let mut bytes_used = 0u64;
         // The limit running out stops a sample wherever it is, even before its first
         // file. Any other failure here, a table that is not there among them, is an
         // error, and nothing has been made for it.
         let facts = match self.within(&clock).and_then(|()| self.facts(&clock, table)) {
             Ok(facts) => facts,
-            Err(e) if e.code == DatabaseErrorCode::TimeLimit => return stopped(sample),
+            Err(e) if e.code == DatabaseErrorCode::TimeLimit => {
+                return stopped(sample, Limit::Time);
+            }
+            Err(e) if e.code == DatabaseErrorCode::ByteLimit => {
+                return stopped(sample, Limit::Bytes);
+            }
             Err(e) => return Err(e),
         };
         let into = prepare(into)?;
@@ -88,7 +102,7 @@ impl Attached {
         let path = into.join(names.next(facts.schema(), &facts.description.name));
         match self
             .within(&clock)
-            .and_then(|()| self.take(&clock, &facts, limits, &path))
+            .and_then(|()| self.take(&clock, &facts, limits, &path, &mut bytes_used))
         {
             Ok((rows, method)) => {
                 sample.method = method.to_string();
@@ -101,7 +115,12 @@ impl Attached {
                     references: Vec::new(),
                 });
             }
-            Err(e) if e.code == DatabaseErrorCode::TimeLimit => return stopped(sample),
+            Err(e) if e.code == DatabaseErrorCode::TimeLimit => {
+                return stopped(sample, Limit::Time);
+            }
+            Err(e) if e.code == DatabaseErrorCode::ByteLimit => {
+                return stopped(sample, Limit::Bytes);
+            }
             Err(e) => return Err(e),
         }
 
@@ -109,7 +128,12 @@ impl Attached {
         for other in also {
             let other = match self.within(&clock).and_then(|()| self.facts(&clock, other)) {
                 Ok(other) => other,
-                Err(e) if e.code == DatabaseErrorCode::TimeLimit => return stopped(sample),
+                Err(e) if e.code == DatabaseErrorCode::TimeLimit => {
+                    return stopped(sample, Limit::Time);
+                }
+                Err(e) if e.code == DatabaseErrorCode::ByteLimit => {
+                    return stopped(sample, Limit::Bytes);
+                }
                 Err(e) => return Err(e),
             };
             if let Some(link) = candidate_link(&facts, &other)
@@ -121,17 +145,26 @@ impl Attached {
 
         for link in links {
             let parent_schema = link.parent.schema.as_deref().unwrap_or(facts.schema());
-            if self.kind == Kind::Mssql
+            if matches!(self.kind, Kind::Mssql | Kind::Bigquery)
                 && only_schema(self.kind, self.connection.schema.as_deref(), parent_schema)
                     .is_some()
             {
                 continue;
             }
             let file = into.join(names.next(parent_schema, &link.parent.name));
-            match self
-                .within(&clock)
-                .and_then(|()| self.take_parents(&clock, &facts, &link, &path, &file, limits))
-            {
+            match self.within(&clock).and_then(|()| {
+                self.take_parents(
+                    &clock,
+                    &facts,
+                    &link,
+                    &ParentFetch {
+                        child: &path,
+                        file: &file,
+                        limits,
+                    },
+                    &mut bytes_used,
+                )
+            }) {
                 Ok(Some(rows)) => sample.files.push(SampleFile {
                     table: link.parent.to_string(),
                     path: file,
@@ -142,7 +175,12 @@ impl Attached {
                 }),
                 // The sample holds no key for this parent.
                 Ok(None) => {}
-                Err(e) if e.code == DatabaseErrorCode::TimeLimit => return stopped(sample),
+                Err(e) if e.code == DatabaseErrorCode::TimeLimit => {
+                    return stopped(sample, Limit::Time);
+                }
+                Err(e) if e.code == DatabaseErrorCode::ByteLimit => {
+                    return stopped(sample, Limit::Bytes);
+                }
                 // A parent the reader may not read is left out: see the module's notes.
                 Err(e) => without_parent(e)?,
             }
@@ -158,6 +196,7 @@ impl Attached {
         facts: &Facts,
         limits: &Limits,
         path: &Path,
+        bytes_used: &mut u64,
     ) -> Result<(u64, &'static str), DatabaseError> {
         let rows = limits.rows.max(1);
         let (schema, name) = (facts.schema(), facts.description.name.as_str());
@@ -200,6 +239,7 @@ impl Attached {
             }
             Kind::Mysql => self.take_mysql(clock, facts, rows, path),
             Kind::Mssql => self.take_mssql(clock, facts, rows, path),
+            Kind::Bigquery => self.take_bigquery(clock, facts, limits, path, bytes_used),
         }
     }
 
@@ -273,10 +313,14 @@ impl Attached {
         clock: &Clock,
         facts: &Facts,
         link: &Link,
-        child: &Path,
-        file: &Path,
-        limits: &Limits,
+        fetch: &ParentFetch<'_>,
+        bytes_used: &mut u64,
     ) -> Result<Option<u64>, DatabaseError> {
+        let ParentFetch {
+            child,
+            file,
+            limits,
+        } = *fetch;
         let schema = match &link.parent.schema {
             Some(schema) => schema.as_str(),
             None => facts.schema(),
@@ -318,7 +362,7 @@ impl Attached {
                 )?
             }
             // The server is sent the keys themselves, so that it reads only their rows.
-            Kind::Postgres | Kind::Mysql | Kind::Mssql => {
+            Kind::Postgres | Kind::Mysql | Kind::Mssql | Kind::Bigquery => {
                 // Which keys the sample holds as bytes. Those are read as hexadecimal,
                 // since their text form is not what a server reads back; `hex` takes no
                 // UUID, date or decimal, so it is written for those columns alone.
@@ -377,6 +421,16 @@ impl Attached {
                             } else {
                                 my_literal(value)
                             }
+                        }
+                        Kind::Bigquery => {
+                            let bq_type = facts
+                                .description
+                                .columns
+                                .iter()
+                                .find(|c| c.name == column)
+                                .map(|c| c.r#type.as_str());
+                            let is_whole = facts.whole_numbers.contains(column) && whole(value);
+                            bq_parent_literal(value, bq_type, duck_ty, is_whole)
                         }
                         Kind::Mssql => {
                             if is_bytes {
@@ -489,6 +543,7 @@ impl Attached {
                     }
                 } else {
                     let mysql = kind == Kind::Mysql;
+                    let bigquery = kind == Kind::Bigquery;
                     let written: Vec<String> = values
                         .iter()
                         .map(|key| {
@@ -511,21 +566,28 @@ impl Attached {
                             format!("{}.{}", my_ident(schema), my_ident(&link.parent.name)),
                             link.references.iter().map(|c| my_ident(c)).collect(),
                         )
+                    } else if bigquery {
+                        let project = self.bq_project()?;
+                        (
+                            bq_table(project, schema, &link.parent.name),
+                            link.references.iter().map(|c| bq_ident(c)).collect(),
+                        )
                     } else {
                         (
                             format!("{}.{}", ident(schema), ident(&link.parent.name)),
                             from(&link.references),
                         )
                     };
-                    self.copy_remote(
-                        clock,
-                        &format!(
-                            "SELECT * FROM {table} WHERE {} IN ({})",
-                            row(references),
-                            written.join(", ")
-                        ),
-                        file,
-                    )?
+                    let sql = format!(
+                        "SELECT * FROM {table} WHERE {} IN ({})",
+                        row(references),
+                        written.join(", ")
+                    );
+                    if bigquery {
+                        self.bq_copy_budgeted(clock, &sql, file, limits.bytes, bytes_used)?
+                    } else {
+                        self.copy_remote(clock, &sql, file)?
+                    }
                 }
             }
         };
@@ -733,9 +795,14 @@ fn without_parent(error: DatabaseError) -> Result<(), DatabaseError> {
         "permission denied",
         "command denied",
         "permission was denied",
+        "access denied",
     ]);
-    let gone = (says(&["relation \"", "table"]) && says(&["does not exist", "doesn't exist"]))
-        || says(&["invalid object name"]);
+    let gone = says(&[
+        "not found: table",
+        "not found: dataset",
+        "invalid object name",
+    ]) || (says(&["relation \"", "table"])
+        && says(&["does not exist", "doesn't exist"]));
     if forbidden || gone {
         Ok(())
     } else {
@@ -827,6 +894,7 @@ mod tests {
             estimated_rows: None,
             block_sample: false,
             whole_numbers: BTreeSet::new(),
+            constraints_unverified: false,
         }
     }
 

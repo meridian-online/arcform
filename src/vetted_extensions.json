@@ -1,8 +1,16 @@
 {
-  "registry_commit": "ea433252e23b",
-  "probed": "2026-12-23",
+  "registry_commit": "e13b63f7cbed",
+  "probed": "2026-12-29",
   "platforms": ["linux_amd64", "osx_arm64"],
   "extensions": [
+    {
+      "name": "bigquery",
+      "source": "community",
+      "licence": "MIT",
+      "repository": "hafenkran/duckdb-bigquery",
+      "duckdb_versions": ["v2.0.1"],
+      "proof": "browse, estimate, sample, join and transactionally write tables in Google BigQuery"
+    },
     {
       "name": "finetype",
       "source": "community",
