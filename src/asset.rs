@@ -4698,7 +4698,7 @@ steps:
   - name: inspect_list
     sql: inspect.sql
   - name: clean_parts
-    for_each: { table: clean_list, key: part }
+    for_each: { table: main.clean_list, key: part }
     steps:
       - name: clean
         op: convert_charset@1

@@ -3407,5 +3407,25 @@ with:
             );
             assert!(leaves_the_folder(non_http_escape), "{non_http_escape}");
         }
+
+        // Non-path top-level string settings (such as `opendal_fetch.from`) must never be
+        // path_safe-encoded even when they are non-HTTP schemes and partial placeholders,
+        // and unrelated operators must return no entries from `filled_non_asset_local_paths`.
+        let od: Step = serde_yaml::from_str(
+            r#"name: fetch
+op: opendal_fetch@1
+with:
+  from: "s3://bucket/{{name}}.csv"
+  to: "build/{{name}}.csv"
+  catalog: "../{{name}}"
+"#,
+        )
+        .unwrap();
+        let filled_od = fill(&od, &slash_item).unwrap();
+        assert_eq!(
+            filled_od.with.as_ref().unwrap()["from"].as_str(),
+            Some("s3://bucket/a/b.csv")
+        );
+        assert!(filled_non_asset_local_paths(&od, &filled_od).is_empty());
     }
 }
