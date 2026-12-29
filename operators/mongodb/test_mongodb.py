@@ -650,6 +650,27 @@ class PipelineOrderAndSignalTests(unittest.TestCase):
         self.assertEqual(match["created"]["$gte"], "DECODED_DATE(2026-05-01T00:00:00Z)")
         self.assertEqual(match["pattern"], "DECODED_RE(^B)")
 
+    def test_nesting_past_depth_limit_infers_json(self) -> None:
+        def wrap(leaf: object) -> dict:
+            val: object = leaf
+            for _ in range(mongodb.MAX_SCHEMA_DEPTH):
+                val = {"k": val}
+            return {"deep": val}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_obj = os.path.join(tmp, "deep_obj.jsonl")
+            _, col_obj = mongodb._write_jsonl_atomic_core([wrap({"leaf": 1})], out_obj)
+            self.assertEqual(len(col_obj), 1)
+            self.assertTrue(col_obj[0][1].endswith("JSON" + ")" * mongodb.MAX_SCHEMA_DEPTH), col_obj)
+
+            out_scalar = os.path.join(tmp, "deep_scalar.jsonl")
+            _, col_scalar = mongodb._write_jsonl_atomic_core([wrap(5)], out_scalar)
+            self.assertEqual(len(col_scalar), 1)
+            self.assertTrue(
+                col_scalar[0][1].endswith("JSON" + ")" * mongodb.MAX_SCHEMA_DEPTH),
+                col_scalar,
+            )
+
 
 class FakeOperationFailure(Exception):
     def __init__(self, message: str, code: int) -> None:

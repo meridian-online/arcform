@@ -597,6 +597,8 @@ class _BsonTypeNode:
     def to_duckdb_type(self, top_level: bool = False) -> str:
         if not self.kinds:
             return "VARCHAR"
+        if "mixed" in self.kinds:
+            return "JSON"
         if self.kinds == {"bool"}:
             return "BOOLEAN"
         if self.kinds == {"int"}:
