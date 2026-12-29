@@ -1369,8 +1369,9 @@ pub(crate) fn refuse_publish_before_error_check(
                         .any(|made| {
                             made.creates.contains(asset)
                                 || made.creates.iter().any(|created| {
-                                    made.declared_kind.get(created)
-                                        == Some(&crate::asset_kind::AssetKind::Table)
+                                    guarded.contains(created)
+                                        && made.declared_kind.get(created)
+                                            == Some(&crate::asset_kind::AssetKind::Table)
                                         && created
                                             .split_once('.')
                                             .is_some_and(|(_, bare)| bare == asset.as_str())
@@ -2825,5 +2826,35 @@ mod tests {
         let blocks_graph = AssetGraph::build(&blocks_manifest, p);
         refuse_publish_before_error_check(&blocks_manifest, &blocks_graph)
             .expect("sibling block creating staging.clean_regions must keep its exemption");
+
+        // An operator creating `audit.region_summary` inside a conditional block must not
+        // exempt a late check on the outer `region_summary` that was published earlier.
+        std::fs::write(
+            p.join("checks/outer_summary.sql"),
+            "SELECT region FROM region_summary WHERE amount < 0;\n",
+        )
+        .unwrap();
+        let outer_yaml = "name: shop\nengine: duckdb\n\
+            connections:\n  app_db:\n    type: duckdb\n    path: data/app.duckdb\n    \
+            read_only: false\n\
+            steps:\n  - name: summary\n    sql: models/summary.sql\n  \
+            - name: send\n    op: database_write@1\n    with:\n      \
+            table: region_summary\n      connection: app_db\n      \
+            into: region_summary\n      mode: replace\n  \
+            - name: audit_block\n    only_if: \"SELECT true\"\n    steps:\n      \
+            - name: make_audit\n        op: encrypt_column@1\n        with:\n          \
+            input: region_summary\n          output: audit.region_summary\n          \
+            column: region\n          key_env: ARC_ENC_KEY\n      \
+            - name: late_outer\n        check: checks/outer_summary.sql\n        \
+            risk: bad outer rows\n";
+        let outer_manifest = Manifest::from_yaml_str(outer_yaml).unwrap();
+        let outer_graph = AssetGraph::build(&outer_manifest, p);
+        let err = refuse_publish_before_error_check(&outer_manifest, &outer_graph)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("step 'send' publishes before the error check 'late_outer'"),
+            "{err}"
+        );
     }
 }
