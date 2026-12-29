@@ -356,40 +356,244 @@ impl Visitor for FindWrite {
     }
 }
 
-/// Refuse tokens that `sqlparser` lexes as a single literal or comment across delimiters
-/// T-SQL does not share (such as `x'...'` hex literals, `$tag$...$tag$` dollar-quoted
-/// strings, escaped/raw/byte/triple-quoted string literals, or bare `\r` inside a `--`
-/// single-line comment). On SQL Server those delimiters can close early and let a second
-/// T-SQL statement run in the batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TsqlRegionKind {
+    String,
+    DoubleQuoted,
+    BracketQuoted,
+    BlockComment,
+    LineComment,
+}
+
+/// Scan `sql` using T-SQL's own delimited-region rules (`'...'` / `N'...'` with `''`,
+/// `"..."` with `""`, `[...]` with `]]`, nested `/* ... */`, and `--` up to `\r`, `\n`,
+/// or EOF), returning `(kind, start_byte, end_byte)` for every region. `LineComment`
+/// ends before its `\r`/`\n` line terminator.
+fn scan_tsql_regions(
+    sql: &str,
+) -> std::result::Result<Vec<(TsqlRegionKind, usize, usize)>, String> {
+    let bytes = sql.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    let mut regions = Vec::new();
+    while i < len {
+        match bytes[i] {
+            b'N' | b'n' if i + 1 < len && bytes[i + 1] == b'\'' => {
+                let prev_ident = sql[..i]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '@' | '#' | '$'));
+                let start = if prev_ident { i + 1 } else { i };
+                i += 2;
+                let mut closed = false;
+                while i < len {
+                    if bytes[i] == b'\'' {
+                        if i + 1 < len && bytes[i + 1] == b'\'' {
+                            i += 2;
+                        } else {
+                            i += 1;
+                            closed = true;
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+                if !closed {
+                    return Err("has an unclosed string literal".to_string());
+                }
+                regions.push((TsqlRegionKind::String, start, i));
+            }
+            b'\'' => {
+                let start = i;
+                i += 1;
+                let mut closed = false;
+                while i < len {
+                    if bytes[i] == b'\'' {
+                        if i + 1 < len && bytes[i + 1] == b'\'' {
+                            i += 2;
+                        } else {
+                            i += 1;
+                            closed = true;
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+                if !closed {
+                    return Err("has an unclosed string literal".to_string());
+                }
+                regions.push((TsqlRegionKind::String, start, i));
+            }
+            b'"' => {
+                let start = i;
+                i += 1;
+                let mut closed = false;
+                while i < len {
+                    if bytes[i] == b'"' {
+                        if i + 1 < len && bytes[i + 1] == b'"' {
+                            i += 2;
+                        } else {
+                            i += 1;
+                            closed = true;
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+                if !closed {
+                    return Err("has an unclosed quoted identifier".to_string());
+                }
+                regions.push((TsqlRegionKind::DoubleQuoted, start, i));
+            }
+            b'[' => {
+                let start = i;
+                i += 1;
+                let mut closed = false;
+                while i < len {
+                    if bytes[i] == b']' {
+                        if i + 1 < len && bytes[i + 1] == b']' {
+                            i += 2;
+                        } else {
+                            i += 1;
+                            closed = true;
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+                if !closed {
+                    return Err("has an unclosed bracketed identifier".to_string());
+                }
+                regions.push((TsqlRegionKind::BracketQuoted, start, i));
+            }
+            b'/' if i + 1 < len && bytes[i + 1] == b'*' => {
+                let start = i;
+                i += 2;
+                let mut depth = 1usize;
+                while i < len && depth > 0 {
+                    if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+                        depth += 1;
+                        i += 2;
+                    } else if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
+                        depth -= 1;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                if depth != 0 {
+                    return Err("has an unclosed block comment".to_string());
+                }
+                regions.push((TsqlRegionKind::BlockComment, start, i));
+            }
+            b'-' if i + 1 < len && bytes[i + 1] == b'-' => {
+                let start = i;
+                i += 2;
+                while i < len && bytes[i] != b'\r' && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                let end = i;
+                if i < len && bytes[i] == b'\r' {
+                    i += 1;
+                    if i < len && bytes[i] == b'\n' {
+                        i += 1;
+                    }
+                } else if i < len && bytes[i] == b'\n' {
+                    i += 1;
+                }
+                regions.push((TsqlRegionKind::LineComment, start, end));
+            }
+            _ => i += 1,
+        }
+    }
+    Ok(regions)
+}
+
+/// Refuse SQL Server queries where `sqlparser` and T-SQL disagree on string, quoted
+/// identifier, or comment boundaries, or where `sqlparser` accepts non-T-SQL literal /
+/// operator tokens (`x'...'`, `$tag$...$tag$`, `#-`, etc.) that SQL Server would read
+/// differently and potentially execute as a second statement in the batch.
 fn check_mssql_tokens(
     sql: &str,
     dialect: &dyn Dialect,
     tokens: &[PlacedToken],
 ) -> std::result::Result<(), String> {
+    let tsql_regions = scan_tsql_regions(sql)?;
+    let offsets = ByteOffsets::new(sql);
     let raw_tokens = Tokenizer::new(dialect, sql)
         .tokenize_with_location()
         .map_err(|e| format!("could not be tokenised as mssql SQL: {e}"))?;
+    let mut parser_regions = Vec::new();
     for (idx, tok) in raw_tokens.iter().enumerate() {
-        if let Token::Whitespace(Whitespace::SingleLineComment { comment, .. }) = &tok.token {
-            let body = if let Some(stripped) = comment.strip_suffix("\r\n") {
-                stripped
-            } else if let Some(stripped) = comment.strip_suffix('\r')
-                && matches!(
-                    raw_tokens.get(idx + 1).map(|t| &t.token),
-                    Some(Token::Whitespace(Whitespace::Newline))
-                )
-            {
-                stripped
-            } else {
-                comment.as_str()
-            };
-            if body.contains('\r') {
-                return Err(
-                    "contains a bare carriage return inside a single-line comment, which ends a \
-                     T-SQL comment early"
-                        .to_string(),
-                );
+        let start = offsets.of(tok.span.start);
+        let end = offsets.of(tok.span.end);
+        match &tok.token {
+            Token::SingleQuotedString(_) | Token::NationalStringLiteral(_) => {
+                parser_regions.push((TsqlRegionKind::String, start, end));
             }
+            Token::DoubleQuotedString(_) => {
+                parser_regions.push((TsqlRegionKind::DoubleQuoted, start, end));
+            }
+            Token::Word(w) => match w.quote_style {
+                Some('"') => parser_regions.push((TsqlRegionKind::DoubleQuoted, start, end)),
+                Some('[') => parser_regions.push((TsqlRegionKind::BracketQuoted, start, end)),
+                Some(q) => {
+                    return Err(format!(
+                        "uses a {q}-quoted identifier, which T-SQL does not support"
+                    ));
+                }
+                None => {
+                    if !w
+                        .value
+                        .chars()
+                        .all(|c| c.is_alphanumeric() || matches!(c, '_' | '@' | '#' | '$'))
+                    {
+                        return Err(format!(
+                            "uses an unquoted identifier '{}' outside T-SQL's identifier set",
+                            w.value
+                        ));
+                    }
+                }
+            },
+            Token::Whitespace(Whitespace::MultiLineComment(_)) => {
+                parser_regions.push((TsqlRegionKind::BlockComment, start, end));
+            }
+            Token::Whitespace(Whitespace::SingleLineComment { comment, .. }) => {
+                let raw = sql.get(start..end).unwrap_or_default();
+                let trimmed_end = if raw.ends_with("\r\n") {
+                    end - 2
+                } else if raw.ends_with('\n')
+                    || (raw.ends_with('\r')
+                        && matches!(
+                            raw_tokens.get(idx + 1).map(|t| &t.token),
+                            Some(Token::Whitespace(Whitespace::Newline))
+                        ))
+                {
+                    end - 1
+                } else {
+                    end
+                };
+                if sql
+                    .get(start..trimmed_end)
+                    .unwrap_or(comment.as_str())
+                    .contains('\r')
+                {
+                    return Err(
+                        "contains a bare carriage return inside a single-line comment, which ends \
+                         a T-SQL comment early"
+                            .to_string(),
+                    );
+                }
+                parser_regions.push((TsqlRegionKind::LineComment, start, trimmed_end));
+            }
+            Token::HashMinus => {
+                return Err("uses the `#-` operator, which T-SQL does not support".to_string());
+            }
+            _ => {}
         }
     }
     for placed in tokens {
@@ -418,6 +622,13 @@ fn check_mssql_tokens(
         if let Some(kind) = forbidden {
             return Err(format!("uses a {kind}, which T-SQL does not support"));
         }
+    }
+    if parser_regions != tsql_regions {
+        return Err(
+            "has string, quoted identifier, or comment boundaries that T-SQL and arc read \
+             differently"
+                .to_string(),
+        );
     }
     Ok(())
 }
@@ -1706,14 +1917,18 @@ mod tests {
             "SELECT 1 AS a UNION ALL SELECT 2 AS [SHUTDOWN]"
         );
 
-        // Non-T-SQL literal tokens and bare `\r` in single-line comments that sqlparser
-        // lexes differently from SQL Server must be refused.
+        // Non-T-SQL literal tokens, bare `\r` in single-line comments, and `#/*` / `#--`
+        // lexer-desync patterns must be refused.
         for bad in [
             r"SELECT x'\' FROM (SELECT 1 AS x) q; DELETE FROM dbo.orders; --'",
             "SELECT $1a$; DELETE FROM dbo.orders; SELECT $1a$",
             r"CREATE TABLE out AS SELECT x'\' FROM (SELECT 1 AS x) q; DELETE FROM dbo.orders; --'",
             "SELECT 1 --\r; DELETE FROM dbo.orders; SELECT 1 --\n AS a",
             "CREATE TABLE out AS SELECT 1 --\r; DELETE FROM dbo.orders; SELECT 1 --\n AS a",
+            "SELECT #/*'*/ FROM (SELECT 1 AS #) q; DELETE FROM dbo.orders; --'",
+            "SELECT a #--'\n FROM (SELECT 1 AS a) q; DELETE FROM dbo.orders; --'",
+            "CREATE TABLE out AS SELECT #/*'*/ FROM (SELECT 1 AS #) q; DELETE FROM dbo.orders; --'",
+            "CREATE TABLE out AS SELECT a #--'\n FROM (SELECT 1 AS a) q; DELETE FROM dbo.orders; --'",
         ] {
             assert!(
                 extract_single_select(bad, ConnectionType::Mssql).is_err(),
@@ -1725,22 +1940,33 @@ mod tests {
             );
         }
 
-        // Valid T-SQL binary (`0x...`), money (`$1.50`), backslash-bearing `N'...'`
-        // literals, and CRLF (`\r\n`) single-line comments pass unchanged.
-        for valid_tsql in [
-            r"SELECT 0x0A, $1.50, N'C:\' AS p",
-            "SELECT 1 -- note\r\n AS a",
-            "SELECT /* a\rb */ 'c\rd' AS p",
+        // Valid T-SQL temp tables, comments, binary (`0x...`), money (`$1.50`),
+        // backslash-bearing `N'...'` / `n'...'` literals, and CRLF (`\r\n`) comments pass.
+        for (input, expected) in [
+            (
+                r"SELECT 0x0A, $1.50, N'C:\' AS p, n'hi' AS q",
+                r"SELECT 0x0A, $1.50, N'C:\' AS p, n'hi' AS q",
+            ),
+            ("SELECT 1 -- note\r\n AS a", "SELECT 1 -- note\r\n AS a"),
+            (
+                "SELECT /* a\rb */ 'c\rd' AS p",
+                "SELECT /* a\rb */ 'c\rd' AS p",
+            ),
+            (
+                "SELECT id FROM #t /* note */ WHERE id = 1 -- end",
+                "SELECT id FROM #t /* note */ WHERE id = 1",
+            ),
+            (
+                "SELECT id FROM ##global_t WHERE name = \"col\" AND [a]]b] = 1",
+                "SELECT id FROM ##global_t WHERE name = \"col\" AND [a]]b] = 1",
+            ),
         ] {
             assert_eq!(
-                extract_single_select(valid_tsql, ConnectionType::Mssql)
+                extract_single_select(input, ConnectionType::Mssql)
                     .expect("valid T-SQL must pass extract_single_select"),
-                valid_tsql
+                expected
             );
-            assert_eq!(
-                extract(valid_tsql, ConnectionType::Mssql).remote_sql,
-                valid_tsql
-            );
+            assert_eq!(extract(input, ConnectionType::Mssql).remote_sql, expected);
         }
     }
 }
