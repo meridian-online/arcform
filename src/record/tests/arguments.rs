@@ -156,7 +156,7 @@ fn object_value_and_typed_arguments_admit_and_refuse() {
     }
 
     let typed = typed_arguments(
-        EVALUATE_DISTRIBUTION,
+        stats_ops::EVALUATE_DISTRIBUTION,
         arguments(serde_json::json!({
             "distribution": "normal",
             "function": "density",
@@ -172,7 +172,7 @@ fn object_value_and_typed_arguments_admit_and_refuse() {
     assert_eq!(typed["distribution"], serde_json::json!("normal"));
 
     let err = typed_arguments(
-        EVALUATE_DISTRIBUTION,
+        stats_ops::EVALUATE_DISTRIBUTION,
         arguments(serde_json::json!({
             "parameters": "[1, 2]"
         })),

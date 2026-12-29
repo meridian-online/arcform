@@ -187,7 +187,7 @@ fn arg_u64(arguments: &serde_json::Map<String, serde_json::Value>, key: &str, de
 /// Acklam's rational approximation to the inverse standard normal CDF
 /// $\Phi^{-1}(p)$ for $0 < p < 1$ (relative error below $1.15 \times 10^{-9}$).
 fn normal_quantile(p: f64) -> f64 {
-    debug_assert!(p > 0.0 && p < 1.0);
+    assert!(p > 0.0 && p < 1.0);
     const A: [f64; 6] = [
         -3.969_683_028_665_376e1,
         2.209_460_984_245_205e2,
@@ -2121,24 +2121,27 @@ mod tests {
 
     #[test]
     fn operations_metadata_and_schemas_are_complete() {
-        assert_eq!(OPERATIONS.len(), 3);
-
-        let fs = &OPERATIONS[0];
+        let fs = &FIT_SURVIVAL_OP;
         assert_eq!(fs.long_name, FIT_SURVIVAL);
         assert_eq!(fs.stage, Stage::Model);
         assert!(!fs.summary.is_empty());
-        assert_eq!(fs.reads.len(), 1);
+        assert_eq!(fs.reads.len(), 2);
         assert_eq!(fs.reads[0].name, "table");
         assert_eq!(fs.reads[0].kind, "table");
         assert!(!fs.reads[0].list);
         assert!(fs.reads[0].required);
+        assert_eq!(fs.reads[1].name, "column");
+        assert_eq!(fs.reads[1].kind, "column");
+        assert!(!fs.reads[1].list);
+        assert!(!fs.reads[1].required);
+        assert_eq!(fs.reads[1].of, Some("table"));
         assert_eq!(fs.writes.len(), 1);
         assert!(fs.checks.is_some());
         let fs_schema = (fs.parameters)();
         assert_eq!(fs_schema["additionalProperties"], false);
         assert_eq!(fs_schema["properties"]["time_column"]["x-kind"], "column");
 
-        let ed = &OPERATIONS[1];
+        let ed = &EVALUATE_DISTRIBUTION_OP;
         assert_eq!(ed.long_name, EVALUATE_DISTRIBUTION);
         assert_eq!(ed.stage, Stage::Model);
         assert!(!ed.summary.is_empty());
@@ -2164,14 +2167,15 @@ mod tests {
         assert_eq!(ed_schema["additionalProperties"], false);
         assert_eq!(ed_schema["properties"]["into"]["x-new"], true);
 
-        let dens = &OPERATIONS[2];
+        let dens = &ESTIMATE_DENSITY_OP;
         assert_eq!(dens.long_name, ESTIMATE_DENSITY);
         assert_eq!(dens.stage, Stage::Model);
         assert!(!dens.summary.is_empty());
-        assert_eq!(dens.reads.len(), 2);
-        assert_eq!(dens.reads[1].name, "queries");
-        assert_eq!(dens.reads[1].kind, "table");
-        assert!(!dens.reads[1].description.is_empty());
+        assert_eq!(dens.reads.len(), 3);
+        assert_eq!(dens.reads[1].name, "column");
+        assert_eq!(dens.reads[2].name, "queries");
+        assert_eq!(dens.reads[2].kind, "table");
+        assert!(!dens.reads[2].description.is_empty());
         assert!(dens.checks.is_some());
         assert!(dens.reads_checks.is_some());
         let dens_schema = (dens.parameters)();
@@ -2276,7 +2280,7 @@ mod tests {
         let r = reads_map(&[("table", "src")]);
         let km_a = args(serde_json::json!({"time_column": "t", "event_column": "ev"}));
         let km_sql = fit_survival_sql(&rec("km", "src", &r, &km_a));
-        assert!(km_sql.contains("\"t\" IS NOT NULL AND \"ev\" IS NOT NULL"));
+        assert!(km_sql.contains("t IS NOT NULL AND ev IS NOT NULL"));
         assert!(!km_sql.contains("PARTITION BY __arc_g"));
 
         let km_ga = args(serde_json::json!({
@@ -2285,7 +2289,7 @@ mod tests {
             "group_column": "arm",
         }));
         let km_g_sql = fit_survival_sql(&rec("km_g", "src", &r, &km_ga));
-        assert!(km_g_sql.contains("\"arm\" IS NOT NULL"));
+        assert!(km_g_sql.contains("arm IS NOT NULL"));
         assert!(km_g_sql.contains("PARTITION BY __arc_g"));
         assert!(km_g_sql.contains("has no events"));
 
@@ -2299,7 +2303,7 @@ mod tests {
         let cox1_sql = fit_survival_sql(&rec("c1", "src", &r, &cox1_a));
         assert!(cox1_sql.contains("abs(m[3])"));
         assert!(cox1_sql.contains("abs(step * delta[1])"));
-        assert!(cox1_sql.contains("generate_series"));
+        assert!(cox1_sql.contains("unnest(range(0, d))"));
         assert!(cox1_sql.contains("1.26551223"));
 
         let cox2_a = args(serde_json::json!({
@@ -2312,7 +2316,8 @@ mod tests {
         let cox2_sql = fit_survival_sql(&rec("c2", "src", &r, &cox2_a));
         assert!(cox2_sql.contains("greatest(abs(m[5]), abs(m[10]))"));
         assert!(cox2_sql.contains("greatest(abs(step * delta[1]), abs(step * delta[2]))"));
-        assert!(!cox2_sql.contains("generate_series"));
+        assert!(!cox2_sql.contains("unnest(range(0, d))"));
+        assert!(cox2_sql.contains("0.0::DOUBLE AS a, CAST(d AS DOUBLE) AS mult"));
     }
 
     #[test]
@@ -2458,36 +2463,39 @@ mod tests {
 
             if spec.discrete {
                 assert!(
-                    pdf_sql.contains("CASE WHEN \"x\" IS NULL THEN NULL"),
+                    pdf_sql.contains("CASE WHEN x IS NULL THEN NULL"),
                     "discrete pdf must guard fractional inputs for {}",
                     spec.name
                 );
                 assert!(
-                    cdf_sql.contains("floor(CAST(\"x\" AS DOUBLE))"),
+                    cdf_sql.contains("floor(CAST(x AS DOUBLE))"),
                     "discrete cdf must floor x for {}",
                     spec.name
                 );
                 if spec.int_input {
                     assert!(
-                        cdf_sql.contains("CAST(floor(CAST(\"x\" AS DOUBLE)) AS BIGINT)"),
+                        cdf_sql.contains("CAST(floor(CAST(x AS DOUBLE)) AS BIGINT)"),
                         "int_input discrete cdf must cast floored x to BIGINT for {}",
                         spec.name
                     );
                 } else {
                     assert!(
-                        !cdf_sql.contains("CAST(floor(CAST(\"x\" AS DOUBLE)) AS BIGINT)"),
+                        !cdf_sql.contains("CAST(floor(CAST(x AS DOUBLE)) AS BIGINT)"),
                         "double-input discrete cdf must not cast x to BIGINT for {}",
                         spec.name
                     );
                 }
             } else {
                 assert!(
-                    !pdf_sql.contains("floor(") && !pdf_sql.contains("CASE WHEN"),
+                    pdf_sql.contains(", CAST(x AS DOUBLE)) AS __arc_val")
+                        && !pdf_sql.contains("floor(")
+                        && !pdf_sql.contains("CASE WHEN x IS NULL"),
                     "continuous pdf must not floor x for {}",
                     spec.name
                 );
                 assert!(
-                    !cdf_sql.contains("floor("),
+                    cdf_sql.contains(", CAST(x AS DOUBLE)) AS __arc_val")
+                        && !cdf_sql.contains("floor("),
                     "continuous cdf must not floor x for {}",
                     spec.name
                 );
@@ -2664,8 +2672,8 @@ mod tests {
                 "bandwidth_rule": "silverman",
             })),
         ));
-        assert!(q_sql.contains("\"qx\" IS NOT NULL"));
-        assert!(q_sql.contains("0.75"));
+        assert!(q_sql.contains("qx IS NOT NULL"));
+        assert!(q_sql.contains("CAST(3 AS DOUBLE) / 4.0"));
 
         let scott_sql = estimate_density_sql(&rec(
             "d_s",
@@ -2677,8 +2685,8 @@ mod tests {
                 "bandwidth_rule": "scott",
             })),
         ));
-        assert!(scott_sql.contains("generate_series"));
-        assert!(!scott_sql.contains("0.75"));
+        assert!(scott_sql.contains("range(0, 5) AS _(i)"));
+        assert!(!scott_sql.contains("/ 4.0"));
 
         let tree_sql = estimate_density_sql(&rec(
             "d_t",
