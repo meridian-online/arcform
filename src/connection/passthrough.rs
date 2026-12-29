@@ -132,7 +132,7 @@ fn extract_passthrough_inner(
                 ));
             };
             if conn_type == ConnectionType::Mssql
-                && let Err(found) = check_mssql_tokens(sql, all_code)
+                && let Err(found) = check_mssql_tokens(sql, dialect.as_ref(), all_code)
             {
                 return Err(refuse_here(&found));
             }
@@ -206,7 +206,7 @@ fn extract_passthrough_inner(
                 ));
             };
             if conn_type == ConnectionType::Mssql
-                && let Err(found) = check_mssql_tokens(sql, all_code)
+                && let Err(found) = check_mssql_tokens(sql, dialect.as_ref(), all_code)
             {
                 return Err(refuse(step_name, &found));
             }
@@ -282,7 +282,7 @@ pub(crate) fn extract_single_select(
                 return Err("query ends could not be placed in the SQL text".to_string());
             };
             if conn_type == ConnectionType::Mssql
-                && let Err(found) = check_mssql_tokens(sql, &all_code)
+                && let Err(found) = check_mssql_tokens(sql, dialect.as_ref(), &all_code)
             {
                 return Err(format!("query {found}; only a read-only SELECT is allowed"));
             }
@@ -356,11 +356,42 @@ impl Visitor for FindWrite {
     }
 }
 
-/// Refuse tokens that `sqlparser` lexes as a single literal across delimiters T-SQL does
-/// not have (such as `x'...'` hex literals, `$tag$...$tag$` dollar-quoted strings, or
-/// escaped/raw/byte/triple-quoted string literals). On SQL Server those delimiters can
-/// close early and let a second T-SQL statement run in the batch.
-fn check_mssql_tokens(sql: &str, tokens: &[PlacedToken]) -> std::result::Result<(), String> {
+/// Refuse tokens that `sqlparser` lexes as a single literal or comment across delimiters
+/// T-SQL does not share (such as `x'...'` hex literals, `$tag$...$tag$` dollar-quoted
+/// strings, escaped/raw/byte/triple-quoted string literals, or bare `\r` inside a `--`
+/// single-line comment). On SQL Server those delimiters can close early and let a second
+/// T-SQL statement run in the batch.
+fn check_mssql_tokens(
+    sql: &str,
+    dialect: &dyn Dialect,
+    tokens: &[PlacedToken],
+) -> std::result::Result<(), String> {
+    let raw_tokens = Tokenizer::new(dialect, sql)
+        .tokenize_with_location()
+        .map_err(|e| format!("could not be tokenised as mssql SQL: {e}"))?;
+    for (idx, tok) in raw_tokens.iter().enumerate() {
+        if let Token::Whitespace(Whitespace::SingleLineComment { comment, .. }) = &tok.token {
+            let body = if let Some(stripped) = comment.strip_suffix("\r\n") {
+                stripped
+            } else if let Some(stripped) = comment.strip_suffix('\r')
+                && matches!(
+                    raw_tokens.get(idx + 1).map(|t| &t.token),
+                    Some(Token::Whitespace(Whitespace::Newline))
+                )
+            {
+                stripped
+            } else {
+                comment.as_str()
+            };
+            if body.contains('\r') {
+                return Err(
+                    "contains a bare carriage return inside a single-line comment, which ends a \
+                     T-SQL comment early"
+                        .to_string(),
+                );
+            }
+        }
+    }
     for placed in tokens {
         let forbidden = match &placed.token {
             Token::HexStringLiteral(_) => {
@@ -1675,32 +1706,41 @@ mod tests {
             "SELECT 1 AS a UNION ALL SELECT 2 AS [SHUTDOWN]"
         );
 
-        // Non-T-SQL literal tokens that sqlparser lexes differently from SQL Server must be refused.
+        // Non-T-SQL literal tokens and bare `\r` in single-line comments that sqlparser
+        // lexes differently from SQL Server must be refused.
         for bad in [
             r"SELECT x'\' FROM (SELECT 1 AS x) q; DELETE FROM dbo.orders; --'",
             "SELECT $1a$; DELETE FROM dbo.orders; SELECT $1a$",
             r"CREATE TABLE out AS SELECT x'\' FROM (SELECT 1 AS x) q; DELETE FROM dbo.orders; --'",
+            "SELECT 1 --\r; DELETE FROM dbo.orders; SELECT 1 --\n AS a",
+            "CREATE TABLE out AS SELECT 1 --\r; DELETE FROM dbo.orders; SELECT 1 --\n AS a",
         ] {
             assert!(
                 extract_single_select(bad, ConnectionType::Mssql).is_err(),
-                "{bad} must be refused in extract_single_select"
+                "{bad:?} must be refused in extract_single_select"
             );
             assert!(
                 extract_passthrough_query(bad, "recent_orders", ConnectionType::Mssql).is_err(),
-                "{bad} must be refused in extract_passthrough_query"
+                "{bad:?} must be refused in extract_passthrough_query"
             );
         }
 
-        // Valid T-SQL binary (`0x...`), money (`$1.50`), and backslash-bearing `N'...'` literals pass.
-        let valid_tsql = r"SELECT 0x0A, $1.50, N'C:\' AS p";
-        assert_eq!(
-            extract_single_select(valid_tsql, ConnectionType::Mssql)
-                .expect("valid T-SQL literals must pass extract_single_select"),
-            valid_tsql
-        );
-        assert_eq!(
-            extract(valid_tsql, ConnectionType::Mssql).remote_sql,
-            valid_tsql
-        );
+        // Valid T-SQL binary (`0x...`), money (`$1.50`), backslash-bearing `N'...'`
+        // literals, and CRLF (`\r\n`) single-line comments pass unchanged.
+        for valid_tsql in [
+            r"SELECT 0x0A, $1.50, N'C:\' AS p",
+            "SELECT 1 -- note\r\n AS a",
+            "SELECT /* a\rb */ 'c\rd' AS p",
+        ] {
+            assert_eq!(
+                extract_single_select(valid_tsql, ConnectionType::Mssql)
+                    .expect("valid T-SQL must pass extract_single_select"),
+                valid_tsql
+            );
+            assert_eq!(
+                extract(valid_tsql, ConnectionType::Mssql).remote_sql,
+                valid_tsql
+            );
+        }
     }
 }
