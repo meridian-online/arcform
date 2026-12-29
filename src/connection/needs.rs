@@ -508,6 +508,7 @@ pub(crate) fn step_reaches_via_definitions(
             ),
             ConnectionType::Postgres
             | ConnectionType::Mysql
+            | ConnectionType::Mssql
             | ConnectionType::Bigquery
             | ConnectionType::Snowflake
             | ConnectionType::Athena
