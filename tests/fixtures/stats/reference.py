@@ -392,7 +392,7 @@ def main() -> None:
             "x": [2, 2.7, 4, 6],
             "p": ps3,
             "density": [float(stats.hypergeom.pmf(v, 20, 7, 12)) for v in [2, 2.7, 4, 6]],
-            "cdf": [float(stats.hypergeom.cdf(v, 20, 7, 12)) for v in [2, 2.7, 4, 6]],
+            "cdf": [float(stats.hypergeom.cdf(math.floor(v), 20, 7, 12)) for v in [2, 2.7, 4, 6]],
             "quantile": [float(stats.hypergeom.ppf(q, 20, 7, 12)) for q in ps3],
         },
         "inverse_chi_squared": {
@@ -548,7 +548,7 @@ def main() -> None:
         "distributions_extended": distributions_extended,
         "density": density,
     }
-    (HERE / "reference.json").write_text(json.dumps(payload, indent=2) + "\n")
+    (HERE / "reference.json").write_text(json.dumps(payload, indent=2, allow_nan=False) + "\n")
     print(f"Wrote {HERE / 'rossi.csv'} and {HERE / 'reference.json'}")
 
 
