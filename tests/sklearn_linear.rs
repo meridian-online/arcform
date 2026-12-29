@@ -3,7 +3,7 @@
 //! the answers with scikit-learn's own, which `tests/fixtures/ml/reference.py` writes.
 //!
 //! It needs `uv`, which resolves scikit-learn on first use, so each test is `#[ignore]`d
-//! and CI runs them with `--include-ignored` in the job that installs `uv`.
+//! and CI runs them with `--run-ignored all` in `test-uv-operators`.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -31,19 +31,25 @@ impl Protocol {
         Protocol { _root: root, dir }
     }
 
-    /// Whether `arc <args>` succeeds, and all it prints.
-    fn arc(&self, args: &[&str]) -> (bool, String) {
+    /// Run `arc <args>` and return `(succeeded, stdout, stderr)`.
+    fn run_arc(&self, args: &[&str]) -> (bool, String, String) {
         let out = Command::new(env!("CARGO_BIN_EXE_arc"))
             .current_dir(&self.dir)
             .env("ARCFORM_HISTORY_DIR", self.dir.join("../history"))
             .args(args)
             .output()
             .expect("spawn arc");
-        let said = [out.stdout, out.stderr].concat();
         (
             out.status.success(),
-            String::from_utf8_lossy(&said).into_owned(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
         )
+    }
+
+    /// Whether `arc <args>` succeeds, and all it prints.
+    fn arc(&self, args: &[&str]) -> (bool, String) {
+        let (ok, stdout, stderr) = self.run_arc(args);
+        (ok, format!("{stdout}{stderr}"))
     }
 
     fn ok(&self, args: &[&str]) {
@@ -88,8 +94,8 @@ fn train(name: &str, table: &str, target: &str, features: &str, algorithm: &str)
 const FEATURES: &str = "sepal_length, sepal_width, petal_length, petal_width";
 
 #[test]
-#[ignore = "needs `uv` and resolves scikit-learn from the network: run under ci.yml's uv \
-            job, which passes --include-ignored"]
+#[ignore = "needs `uv` and resolves scikit-learn from the network: run under ci.yml's \
+            test-uv-operators job, which passes --run-ignored all"]
 fn both_models_predict_iris_as_scikit_learn_does() {
     let p = Protocol::new(
         "CREATE OR REPLACE TABLE iris AS FROM 'iris.csv' ORDER BY id;\n",
@@ -164,8 +170,8 @@ fn both_models_predict_iris_as_scikit_learn_does() {
 /// Two classes, whose model scikit-learn holds as one row, on more rows than one DuckDB
 /// vector, with a feature that never varies, one far from zero, and names that need quoting.
 #[test]
-#[ignore = "needs `uv` and resolves scikit-learn from the network: run under ci.yml's uv \
-            job, which passes --include-ignored"]
+#[ignore = "needs `uv` and resolves scikit-learn from the network: run under ci.yml's \
+            test-uv-operators job, which passes --run-ignored all"]
 fn two_classes_train_on_a_table_of_awkward_columns() {
     let columns = "'the size', year, same";
     let p = Protocol::new(
@@ -215,8 +221,8 @@ fn two_classes_train_on_a_table_of_awkward_columns() {
 /// What only the script can find stops the step with the script's own message, and an
 /// earlier model stays.
 #[test]
-#[ignore = "needs `uv` and resolves scikit-learn from the network: run under ci.yml's uv \
-            job, which passes --include-ignored"]
+#[ignore = "needs `uv` and resolves scikit-learn from the network: run under ci.yml's \
+            test-uv-operators job, which passes --run-ignored all"]
 fn a_feature_too_large_to_scale_fails_the_step_and_keeps_the_earlier_model() {
     let p = Protocol::new(
         "CREATE OR REPLACE TABLE t AS SELECT 1e200 * (i % 2) AS x, i % 2 AS y FROM range(50) r(i);\n\
@@ -227,4 +233,58 @@ fn a_feature_too_large_to_scale_fails_the_step_and_keeps_the_earlier_model() {
     assert!(!ok, "{said}");
     assert!(said.contains("too large to scale"), "{said}");
     assert_eq!(p.column::<String>("SELECT was FROM model"), ["kept"]);
+}
+
+/// Training that hits `MAX_ITER` before settling still writes the model table and warns
+/// on standard error. More features than rows puts `LinearSVC` on its dual solver, where
+/// duplicate rows with opposite labels and very weak regularisation exhaust all iterations
+/// in a few milliseconds.
+#[test]
+#[ignore = "needs `uv` and resolves scikit-learn from the network: run under ci.yml's uv \
+            job, which passes --include-ignored"]
+fn training_that_stops_before_settling_warns_on_stderr_and_writes_the_model() {
+    let p = Protocol::new(
+        "CREATE OR REPLACE TABLE t (y VARCHAR, a DOUBLE, b DOUBLE, c DOUBLE, d DOUBLE, e DOUBLE);\n\
+         INSERT INTO t VALUES\n\
+           ('a', 0, 0, 0, 0, 0),\n\
+           ('b', 0, 0, 0, 0, 0),\n\
+           ('a', 1, 1, 1, 1, 1),\n\
+           ('b', 1, 1, 1, 1, 1);\n",
+        &format!(
+            "{}      regularisation: 1e-6\n",
+            train("model", "t", "y", "a, b, c, d, e", "linear_svm")
+        ),
+    );
+    let (ok, stdout, stderr) = p.run_arc(&["run"]);
+    assert!(ok, "arc run failed:\nstdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        stderr.contains(
+            "sklearn_linear: training stopped before it settled; raise regularisation if the predictions are poor"
+        ),
+        "expected convergence warning on stderr:\n{stderr}"
+    );
+    assert_eq!(
+        p.column::<String>(
+            "SELECT concat_ws(' ', algorithm, target, class, coalesce(feature, '-'), parameter, library) \
+             FROM model ORDER BY class, feature NULLS FIRST"
+        ),
+        [
+            "linear_svm y a - intercept scikit-learn",
+            "linear_svm y a a coefficient scikit-learn",
+            "linear_svm y a b coefficient scikit-learn",
+            "linear_svm y a c coefficient scikit-learn",
+            "linear_svm y a d coefficient scikit-learn",
+            "linear_svm y a e coefficient scikit-learn",
+            "linear_svm y b - intercept scikit-learn",
+            "linear_svm y b a coefficient scikit-learn",
+            "linear_svm y b b coefficient scikit-learn",
+            "linear_svm y b c coefficient scikit-learn",
+            "linear_svm y b d coefficient scikit-learn",
+            "linear_svm y b e coefficient scikit-learn",
+        ]
+    );
+    assert_eq!(
+        p.column::<i64>("SELECT count(*) FROM model WHERE isfinite(value)"),
+        [12]
+    );
 }

@@ -7,7 +7,15 @@
 #   "pandas==3.1.2",
 #   "pyarrow==26.0.1",
 #   "scipy==1.18.1",
+#   "joblib==1.6.0",
+#   "cloudpickle==3.1.3",
+#   "narwhals==2.31.0",
+#   "packaging==26.4",
+#   "prettytable==3.19.0",
+#   "python-dateutil==4.0.0",
 #   "threadpoolctl==3.8.0",
+#   "tzdata==2026.6",
+#   "wcwidth==0.9.6",
 # ]
 # ///
 """Run sklearn_mlp.py end to end on tables scikit-learn ships, and hold its networks to the

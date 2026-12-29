@@ -4,7 +4,7 @@
 //!
 //! The test that opens a SQLite file needs DuckDB's `sqlite` extension already
 //! installed, so it is `#[ignore]`d for the default test step and runs in CI's
-//! DuckDB step (`cargo test --workspace --test tools database_operations:: -- --include-ignored`).
+//! `test-duckdb-lineage` job (locally: `cargo test --workspace --test tools database_operations:: -- --include-ignored`).
 //! A companion test runs both operations end-to-end against a DuckDB file
 //! connection with no extension needed.
 

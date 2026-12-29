@@ -143,7 +143,7 @@ const QUERY_IN_DATABASE: &str = "query-in-database";
 /// `evtx_read` and the `opendal_*` operators,
 /// `libpostal` only running `parse_international_address`, and `reduce-columns` only
 /// running `reduce_columns`.
-const OPERATORS: [&str; 47] = [
+const OPERATORS: [&str; 48] = [
     "parquet_export",
     "archive_extract",
     "datapackage_describe",
@@ -187,6 +187,7 @@ const OPERATORS: [&str; 47] = [
     "stata_write",
     "google_sheets_write",
     "database_write",
+    "mongodb_read",
     "image_embed",
     "analyse_text",
     "find_topics",
@@ -199,7 +200,7 @@ const OPERATORS: [&str; 47] = [
 const INTERNAL_OPERATORS: [&str; 3] = ["html_link_discover", "ducklake_write", "lake_descriptor"];
 
 /// Explorer-facing operators listed in `arc operation list`, in catalogue order.
-const EXPLORER_OPERATORS: [&str; 44] = [
+const EXPLORER_OPERATORS: [&str; 45] = [
     "parquet_export",
     "http_fetch",
     "opendal_fetch",
@@ -241,6 +242,7 @@ const EXPLORER_OPERATORS: [&str; 44] = [
     "stata_write",
     "google_sheets_write",
     "database_write",
+    "mongodb_read",
     "image_embed",
     "analyse_text",
     "find_topics",

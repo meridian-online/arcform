@@ -25,8 +25,8 @@
 //! recorded steps.
 //!
 //! The reading asks a DuckDB 2.0 command line, named by `ARC_DUCKDB_RECORD_BIN`, so the
-//! test is `#[ignore]`d and an ordinary run skips it; `ci.yml`'s build job runs it on the
-//! v2.0.0 release command line with `--include-ignored`.
+//! test is `#[ignore]`d and an ordinary run skips it; `ci.yml`'s `test-duckdb-lineage` job runs it on the
+//! v2.0.1 release command line with `--run-ignored all`.
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
@@ -220,8 +220,8 @@ fn show(reading: Option<&Reading>) -> String {
 }
 
 #[test]
-#[ignore = "needs the DuckDB 2.0 build ARC_DUCKDB_RECORD_BIN names; ci.yml's build job \
-            runs it on the v2.0.1 release CLI with --include-ignored"]
+#[ignore = "needs the DuckDB 2.0 build ARC_DUCKDB_RECORD_BIN names; ci.yml's test-duckdb-lineage job \
+            runs it on the v2.0.1 release CLI with --run-ignored all"]
 fn duckdbs_parse_reads_every_statement_of_every_sql_file_in_the_repo() {
     let duckdb = duckdb();
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -310,8 +310,8 @@ fn duckdbs_parse_reads_every_statement_of_every_sql_file_in_the_repo() {
 }
 
 #[test]
-#[ignore = "needs the DuckDB 2.0 build ARC_DUCKDB_RECORD_BIN names; ci.yml's build job \
-            runs it on the v2.0.1 release CLI with --include-ignored"]
+#[ignore = "needs the DuckDB 2.0 build ARC_DUCKDB_RECORD_BIN names; ci.yml's test-duckdb-lineage job \
+            runs it on the v2.0.1 release CLI with --run-ignored all"]
 fn bare_quoted_reads_agree_under_both_readers() {
     use arcform::spec::{ReadOptions, read_protocol};
 
@@ -501,8 +501,8 @@ fn join_tables_fixture_matches_operation_model_and_reads_under_fallback() {
 }
 
 #[test]
-#[ignore = "needs the DuckDB 2.0 build ARC_DUCKDB_RECORD_BIN names; ci.yml's build job \
-            runs it on the v2.0.1 release CLI with --include-ignored"]
+#[ignore = "needs the DuckDB 2.0 build ARC_DUCKDB_RECORD_BIN names; ci.yml's test-duckdb-lineage job \
+            runs it on the v2.0.1 release CLI with --run-ignored all"]
 fn join_tables_step_agrees_under_both_readers() {
     use arcform::spec::{ReadOptions, read_protocol};
 

@@ -5,6 +5,8 @@
 #   "numpy==2.5.5",
 #   "pyarrow==26.0.1",
 #   "scipy==1.18.1",
+#   "joblib==1.6.0",
+#   "cloudpickle==3.1.3",
 # ]
 # ///
 """Run surprise_ratings.py end to end over a public ratings table: `uv run operators/surprise/test_surprise_e2e.py`."""

@@ -1,4 +1,8 @@
 [env]
 # libpostal's C source (the `libpostal` feature) assigns one pointer type to another in a
-# function arc never calls. GCC 14 and later refuse that unless told otherwise.
-CFLAGS = "-Wno-incompatible-pointer-types"
+# function arc never calls. GCC 14 and later refuse that unless told otherwise. Scoped by
+# target rather than global `CFLAGS` so cc-rs does not pass a GCC flag to MSVC's cl.exe.
+CFLAGS_x86_64_unknown_linux_gnu = "-Wno-incompatible-pointer-types"
+CFLAGS_aarch64_unknown_linux_gnu = "-Wno-incompatible-pointer-types"
+CFLAGS_x86_64_apple_darwin = "-Wno-incompatible-pointer-types"
+CFLAGS_aarch64_apple_darwin = "-Wno-incompatible-pointer-types"

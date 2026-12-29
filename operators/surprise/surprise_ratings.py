@@ -5,6 +5,8 @@
 #   "numpy==2.5.5",
 #   "pyarrow==26.0.1",
 #   "scipy==1.18.1",
+#   "joblib==1.6.0",
+#   "cloudpickle==3.1.3",
 # ]
 # ///
 """surprise -- arcform operator `surprise@1`: predict ratings and recommend items.

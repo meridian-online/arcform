@@ -3186,7 +3186,9 @@ mod tests {
 def _() -> None:
     lib = CRATE_LIB + (
         "\n#[cfg(test)]\nmod broken {\n    #[test]\n"
-        "    fn this_test_fails_on_purpose() {\n        assert_eq!(1, 2);\n    }\n}\n"
+        "    fn this_test_fails_on_purpose() {\n        assert_eq!(1, 2);\n    }\n"
+        "    #[test]\n"
+        "    fn second_test_also_fails() {\n        assert_eq!(3, 4);\n    }\n}\n"
     )
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -3194,8 +3196,10 @@ def _() -> None:
         code, out = run_gate(root, "--quiet")
         check("exit 3", code == 3, f"exit {code}\n{out[-2000:]}")
         check("says why", "not green before any mutation" in out, out[-1500:])
-        check("names the test", "failing: broken::this_test_fails_on_purpose" in out, out[-1500:])
-        check("repeats its panic", "assertion `left == right` failed" in out, out[-1500:])
+        check("names first test", "failing: broken::this_test_fails_on_purpose" in out, out[-1500:])
+        check("names second test", "failing: broken::second_test_also_fails" in out, out[-1500:])
+        check("repeats first panic", "left: 1" in out and "right: 2" in out, out[-1500:])
+        check("repeats second panic", "left: 3" in out and "right: 4" in out, out[-1500:])
 
 
 @case("END TO END: a baseline stopped at its limit says so, and does not blame a test")
@@ -3264,6 +3268,281 @@ def _() -> None:
             check("does not call the suite red", "not green" not in out.getvalue(), out.getvalue())
     finally:
         mc.run_suite = real
+
+
+@case("nextest output parsing reads 0.9.152 headers, ignores embedded libtest counts, and attributes TIMEOUT kills")
+def _() -> None:
+    # Real cargo-nextest 0.9.152 layout: embedded libtest `failures:`,
+    # `test result: FAILED.` and indented dashed dividers inside stdout must not
+    # shadow, truncate or double-count nextest's own Summary and status lines.
+    out = (
+        "        FAIL [   0.012s] (1/3) arcform::cli alpha::first\n"
+        "  stdout ───\n\n"
+        "    running 1 test\n"
+        "    ------------\n"
+        "    test alpha::first ... FAILED\n\n"
+        "    failures:\n"
+        "        alpha::first\n\n"
+        "    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured\n\n"
+        "  stderr ───\n\n"
+        "    thread 'alpha::first' panicked at tests/cli.rs:10:5:\n"
+        f"    {mc.PROBE_MESSAGE}\n\n"
+        " FAIL + LEAK [   0.008s] (2/3) arcform beta::second\n"
+        "  stderr ───\n\n"
+        "    thread 'beta::second' panicked at src/lib.rs:9:1:\n"
+        "    assertion `left == right` failed\n\n"
+        " ABORT SIG 6 [   0.005s] (3/3) arcform gamma::third\n"
+        "  stderr ───\n\n"
+        "    aborted\n\n"
+        "────────────\n"
+        "     Summary [   0.045s] 10 tests run: 7 passed, 3 failed, 3 skipped\n"
+        "        FAIL [   0.012s] (1/3) arcform::cli alpha::first\n"
+        " FAIL + LEAK [   0.008s] (2/3) arcform beta::second\n"
+        " ABORT SIG 6 [   0.005s] (3/3) arcform gamma::third\n"
+        "error: test run failed\n"
+    )
+    run = mc.run_suite(
+        Path.cwd(),
+        [sys.executable, "-c", f"import sys; sys.stdout.write({out!r}); sys.exit(100)"],
+        30,
+    )
+    check("exit code", run.exit_code == 100, run.exit_code)
+    check("passed", run.passed == 7, run.passed)
+    check("failed not double-counted", run.failed == 3, run.failed)
+    check("skipped mapped to ignored", run.ignored == 3, run.ignored)
+    check("all failing names collected", run.failing_tests == ["alpha::first", "beta::second", "gamma::third"], run.failing_tests)
+    check("failing target", run.failing_target == ("test-name", "cli"), run.failing_target)
+    check("probe detected", run.probe_fired, run.probe_fired)
+    check("indented divider in stdout did not truncate stderr", mc.PROBE_MESSAGE in run.failure_output.get("alpha::first", ""), run.failure_output)
+    check("FAIL + LEAK panic captured", "assertion `left == right` failed" in run.failure_output.get("beta::second", ""), run.failure_output)
+    check("ABORT SIG output captured", "aborted" in run.failure_output.get("gamma::third", ""), run.failure_output)
+    check("ordinary fail is killed by test", not run.timed_out and not run.test_timed_out and mc.kill_cause(run) == "test", (run.timed_out, run.test_timed_out, mc.kill_cause(run)))
+
+    # A nextest slow-timeout kill (TIMEOUT with no ordinary FAIL) must report as
+    # timeout for mutants without masquerading as an outer --baseline-timeout hit.
+    timeout_out = (
+        "     TIMEOUT [ 600.001s] (1/1) arcform hung::infinite_loop\n"
+        "  stderr ───\n\n"
+        "    hung waiting on socket\n\n"
+        "────────────\n"
+        "     Summary [ 600.002s] 1 test run: 0 passed, 1 timed out, 0 skipped\n"
+        "     TIMEOUT [ 600.001s] (1/1) arcform hung::infinite_loop\n"
+        "error: test run failed\n"
+    )
+    trun = mc.run_suite(
+        Path.cwd(),
+        [sys.executable, "-c", f"import sys; sys.stdout.write({timeout_out!r}); sys.exit(100)"],
+        30,
+    )
+    check("timeout-only nextest run leaves outer timed_out false", not trun.timed_out, trun)
+    check("timeout-only nextest run sets test_timed_out", trun.test_timed_out, trun)
+    check("timeout-only kill_cause is timeout", mc.kill_cause(trun) == "timeout", mc.kill_cause(trun))
+    check("timeout-only classify says timed out", mc.classify(trun) == ("KILLED", "the suite timed out"), mc.classify(trun))
+    check("timeout-only baseline keeps failing test name and output",
+          trun.failing_tests == ["hung::infinite_loop"] and "hung waiting on socket" in trun.failure_output.get("hung::infinite_loop", ""),
+          (trun.failing_tests, trun.failure_output))
+
+    # Feed a per-test TIMEOUT through main()'s baseline path: must report the named
+    # hung test rather than blaming --baseline-timeout.
+    real_run_baseline = mc.run_baseline
+    try:
+        mc.run_baseline = lambda *_a, **_kw: (trun, ["cargo", "nextest", "run", "--workspace"])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            build_fixture_crate(root)
+            buf = io.StringIO()
+            old_cwd = Path.cwd()
+            try:
+                os.chdir(root)
+                with contextlib.redirect_stdout(buf):
+                    code = mc.main(["--base", "HEAD", "--quiet"])
+            finally:
+                os.chdir(old_cwd)
+            reported = buf.getvalue()
+            check("per-test timeout baseline exits 3", code == 3, (code, reported))
+            check("per-test timeout baseline names the hung test", "failing: hung::infinite_loop" in reported, reported)
+            check("per-test timeout baseline prints its output", "hung waiting on socket" in reported, reported)
+            check("per-test timeout baseline does not blame --baseline-timeout", "stopped at its" not in reported, reported)
+    finally:
+        mc.run_baseline = real_run_baseline
+
+    # Padded counters and x/y fail-fast summaries (as nextest prints in real
+    # multi-hundred-test runs) must parse cleanly for both FAIL and TIMEOUT.
+    padded_fail = (
+        "        FAIL [   0.916s] ( 29/181) arcform::cli padded::case\n"
+        "  stderr ───\n\n"
+        "    padded panic\n\n"
+        "────────────\n"
+        "     Summary [  12.345s] 29/181 tests run: 28 passed, 1 failed, 3 skipped\n"
+        "        FAIL [   0.916s] ( 29/181) arcform::cli padded::case\n"
+        "error: test run failed\n"
+    )
+    prun = mc.run_suite(
+        Path.cwd(),
+        [sys.executable, "-c", f"import sys; sys.stdout.write({padded_fail!r}); sys.exit(100)"],
+        30,
+    )
+    check("padded fail-fast passed count", prun.passed == 28, prun.passed)
+    check("padded fail-fast failed count", prun.failed == 1, prun.failed)
+    check("padded fail-fast skipped count", prun.ignored == 3, prun.ignored)
+    check("padded fail-fast name", prun.failing_tests == ["padded::case"], prun.failing_tests)
+    check("padded fail-fast target", prun.failing_target == ("test-name", "cli"), prun.failing_target)
+    check("padded fail-fast stderr", "padded panic" in prun.failure_output.get("padded::case", ""), prun.failure_output)
+
+    padded_timeout = (
+        "     TIMEOUT [ 600.001s] (  1/181) arcform hung::padded_loop\n"
+        "────────────\n"
+        "     Summary [ 600.002s] 1/181 tests run: 0 passed, 1 timed out, 0 skipped\n"
+        "     TIMEOUT [ 600.001s] (  1/181) arcform hung::padded_loop\n"
+        "error: test run failed\n"
+    )
+    ptrun = mc.run_suite(
+        Path.cwd(),
+        [sys.executable, "-c", f"import sys; sys.stdout.write({padded_timeout!r}); sys.exit(100)"],
+        30,
+    )
+    check("padded timeout sets test_timed_out", ptrun.test_timed_out and not ptrun.timed_out, ptrun)
+    check("padded timeout kill_cause is timeout", mc.kill_cause(ptrun) == "timeout", mc.kill_cause(ptrun))
+    check("padded timeout name preserved", ptrun.failing_tests == ["hung::padded_loop"], ptrun.failing_tests)
+    check(
+        "partitioned baseline labels skipped apart from ignored",
+        "skipped (ignored or in another shard)" in mc.baseline_line(prun, partitioned=True),
+        mc.baseline_line(prun, partitioned=True),
+    )
+
+    # A mixed run with an ordinary FAIL plus a TIMEOUT still counts as killed by a test.
+    mixed_out = (
+        "        FAIL [   0.010s] (1/2) arcform alpha::broken\n"
+        "     TIMEOUT [ 600.001s] (2/2) arcform hung::infinite_loop\n"
+        "────────────\n"
+        "     Summary [ 600.002s] 2 tests run: 0 passed, 1 failed, 1 timed out, 0 skipped\n"
+        "error: test run failed\n"
+    )
+    mrun = mc.run_suite(
+        Path.cwd(),
+        [sys.executable, "-c", f"import sys; sys.stdout.write({mixed_out!r}); sys.exit(100)"],
+        30,
+    )
+    check("mixed fail+timeout stays killed by test", not mrun.timed_out and not mrun.test_timed_out and mc.kill_cause(mrun) == "test", (mrun.timed_out, mrun.test_timed_out, mc.kill_cause(mrun)))
+
+
+@case("sharding splits candidates round-robin with no gaps or duplicates")
+def _() -> None:
+    check("parse valid shard", mc.parse_shard("2/3") == (2, 3))
+    for bad in ("0/3", "4/3", "1/0", "abc", "1/2/3"):
+        raised = False
+        try:
+            mc.parse_shard(bad)
+        except ValueError:
+            raised = True
+        check(f"rejects {bad!r}", raised)
+    items = [
+        mc.Mutant("src/a.rs", i, i, "T", "a", "b", None, f"f{i}")
+        for i in range(7)
+    ]
+    shards = [mc.select_shard(items, k, 3) for k in (1, 2, 3)]
+    check("sizes balanced", [len(s) for s in shards] == [3, 2, 2], [len(s) for s in shards])
+    flat = [m.start for s in shards for m in s]
+    check("covers every candidate once", sorted(flat) == list(range(7)), flat)
+
+
+@case("staged execution under nextest uses --fail-fast, remembers nextest targets, and keeps doctests on cargo test")
+def _() -> None:
+    pkg = mc.PackageLayout(
+        name="demo",
+        rel_root="",
+        has_lib=True,
+        has_enabled_bin=True,
+        has_test_examples=False,
+        integration_tests=[("alpha_cli", "tests/alpha_cli.rs")],
+        lib_tests={"alpha::tests::k1"},
+    )
+    layout = mc.WorkspaceLayout(
+        packages=[pkg],
+        changed_tests={"alpha_cli"},
+        has_doctests=True,
+        has_bin_tests=False,
+    )
+    m = mc.Mutant("src/alpha.rs", 1, 1, "GUARD_FALSE", "if a {\n", "if false {\n", None, "f")
+    real = mc.run_suite
+    seen: list[list[str]] = []
+    try:
+        # 1) Nextest integration failure remembers target by test-name.
+        def stub_kill(_root, cmd, _timeout):
+            seen.append(cmd)
+            if "nextest" in cmd and "--test" in cmd and "alpha_cli" in cmd:
+                return mc.SuiteRun(100, 0, 1, ["cli_checks_it"], False, False, 0.1, failing_target=("test-name", "alpha_cli"))
+            return mc.SuiteRun(0, 1, 0, [], False, False, 0.1)
+
+        mc.run_suite = stub_kill
+        killers: dict[tuple[str, str], object] = {}
+        run, stage = mc.run_staged(Path("."), layout, [], ["cargo", "nextest", "run"], m, killers, 60, use_nextest=True)
+        check("killed by nextest integration target", run.exit_code == 100 and stage == "test:alpha_cli", (run.exit_code, stage))
+        check("remembered nextest target", killers[("src/alpha.rs", "f")] == ("test", "alpha_cli", "cli_checks_it"), killers)
+        check("nextest commands carry --fail-fast and --no-tests pass",
+              all("--fail-fast" in c and "--no-tests" in c for c in seen if "nextest" in c), seen)
+
+        # 2) Survivor still runs doctests via cargo test --doc.
+        seen.clear()
+        killers.clear()
+        mc.run_suite = lambda _root, cmd, _timeout: (seen.append(cmd), mc.SuiteRun(0, 1, 0, [], False, False, 0.1))[1]
+        run, stage = mc.run_staged(Path("."), layout, [], ["cargo", "nextest", "run"], m, killers, 60, use_nextest=True)
+        check("survivor exits 0", run.exit_code == 0 and stage == "full", (run.exit_code, stage))
+        check("doctests ran via cargo test --doc", seen[-1] == ["cargo", "test", "-p", "demo", "--doc"], seen)
+    finally:
+        mc.run_suite = real
+
+
+@case("run_baseline with nextest partitions baseline and merges doctests")
+def _() -> None:
+    real = mc.run_suite
+    seen: list[list[str]] = []
+    try:
+        def stub(_root, cmd, _timeout):
+            seen.append(cmd)
+            if "--doc" in cmd:
+                return mc.SuiteRun(0, 2, 0, [], False, False, 1.0, doctests=2)
+            return mc.SuiteRun(0, 10, 0, [], False, False, 5.0, ignored=3)
+
+        mc.run_suite = stub
+        run, display = mc.run_baseline(Path("."), ["--features", "mcp"], 60, use_nextest=True, partition=(2, 3))
+        check("merged passed", run.passed == 12, run.passed)
+        check("merged ignored", run.ignored == 3, run.ignored)
+        check("doctests preserved", run.doctests == 2, run.doctests)
+        check("partition passed to nextest", "--partition" in seen[0] and "count:2/3" in seen[0], seen)
+        check("doctests ran second", seen[1] == ["cargo", "test", "--workspace", "--features", "mcp", "--doc"], seen)
+        check("display names partition", "count:2/3" in display, display)
+    finally:
+        mc.run_suite = real
+
+
+@case("END TO END: sharding splits mutants cleanly and empty shards exit 0")
+def _() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        build_fixture_crate(root)
+        code1, out1 = run_gate(root, "--list-only", "--shard", "1/2")
+        code2, out2 = run_gate(root, "--list-only", "--shard", "2/2")
+        code_all, out_all = run_gate(root, "--list-only")
+        check("all list-only runs exit 0", code1 == 0 and code2 == 0 and code_all == 0, (code1, code2, code_all))
+        keys1 = {line.split()[-1] for line in out1.splitlines() if line.startswith("  src/")}
+        keys2 = {line.split()[-1] for line in out2.splitlines() if line.startswith("  src/")}
+        keys_all = {line.split()[-1] for line in out_all.splitlines() if line.startswith("  src/")}
+        check("shards are disjoint", not (keys1 & keys2), (keys1, keys2))
+        check("shards cover all candidates", (keys1 | keys2) == keys_all and len(keys_all) >= 2, (keys1, keys2, keys_all))
+        code_empty, out_empty = run_gate(root, "--shard", "99/99")
+        check("empty shard exits 0 without running baseline", code_empty == 0 and "nothing to run" in out_empty, out_empty)
+        code_bad, _ = run_gate(root, "--shard", "0/3")
+        check("invalid shard exits 2", code_bad == 2, code_bad)
+
+
+@case("END TO END: --runner cargo-test works explicitly alongside default runner")
+def _() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        build_fixture_crate(root)
+        code, out = run_gate(root, "--quiet", "--runner", "cargo-test")
+        check("cargo-test catches unpinned survivor", code == 1 and "UNPINNED" in out, out[-1500:])
 
 
 # --------------------------------------------------------------------------- #

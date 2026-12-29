@@ -203,6 +203,7 @@ fn a_pattern_with_no_components_refuses_to_answer() {
 /// Take all permissions from `path`, run `f`, and put them back — measuring, while
 /// the permissions are still off, whether they actually stopped a read. Running as
 /// root they do not, and then there is nothing to assert.
+#[cfg(unix)]
 fn while_unreadable<T>(path: &Path, f: impl FnOnce() -> T) -> Option<T> {
     use std::os::unix::fs::PermissionsExt;
     let original = fs::metadata(path).unwrap().permissions();
@@ -222,6 +223,7 @@ fn while_unreadable<T>(path: &Path, f: impl FnOnce() -> T) -> Option<T> {
 // The one genuine refusal: something that IS there and cannot be read. The
 // question was asked and the filesystem would not answer it, which is different
 // from asking it and getting nothing back.
+#[cfg(unix)]
 #[test]
 fn an_unreadable_directory_or_file_refuses_to_answer() {
     let dir = pattern_tree();
@@ -267,6 +269,7 @@ fn an_unreadable_directory_or_file_refuses_to_answer() {
 // zero-segment resolution and never visited by the descent — every unreadable
 // directory INSIDE the tree is read by both, and either one alone would look
 // like it had covered this.
+#[cfg(unix)]
 #[test]
 fn a_refusal_in_the_zero_segment_branch_of_a_double_star_propagates() {
     let outside = tempfile::tempdir().unwrap();

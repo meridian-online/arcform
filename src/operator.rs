@@ -54,12 +54,13 @@ mod http_fetch;
 mod image_embed;
 mod lake_descriptor;
 mod model_store;
+pub(crate) mod mongodb_read;
 mod opendal_fetch;
 mod opendal_list;
 mod opendal_put;
 #[cfg(debug_assertions)]
 mod pack_probe;
-mod packaged_script;
+pub(crate) mod packaged_script;
 mod parquet_export;
 mod parse_international_address;
 mod pdf_read;
@@ -536,6 +537,7 @@ static STATA_WRITE: stata_write::StataWrite = stata_write::StataWrite;
 static GOOGLE_SHEETS_WRITE: google_sheets_write::GoogleSheetsWrite =
     google_sheets_write::GoogleSheetsWrite;
 static DATABASE_WRITE: database_write::DatabaseWrite = database_write::DatabaseWrite;
+static MONGODB_READ: mongodb_read::MongodbRead = mongodb_read::MongodbRead;
 static IMAGE_EMBED: image_embed::ImageEmbed = image_embed::ImageEmbed;
 static ANALYSE_TEXT: analyse_text::AnalyseText = analyse_text::AnalyseText;
 static FIND_TOPICS: FindTopics = FindTopics;
@@ -594,6 +596,7 @@ fn catalog() -> Vec<&'static dyn Operator> {
         &STATA_WRITE,
         &GOOGLE_SHEETS_WRITE,
         &DATABASE_WRITE,
+        &MONGODB_READ,
         &IMAGE_EMBED,
         &ANALYSE_TEXT,
         &FIND_TOPICS,
@@ -831,7 +834,7 @@ pub(crate) fn default_stage(op_ref: &str) -> Option<&'static str> {
         .trim();
     match name {
         "http_fetch" | "opendal_fetch" | "opendal_list" | "html_link_discover" | "dlt"
-        | "statistics_read" | "pdf_read" | "evtx_read" => Some("acquire"),
+        | "statistics_read" | "pdf_read" | "evtx_read" | "mongodb_read" => Some("acquire"),
         "archive_extract"
         | "uv"
         | "bun"
@@ -1915,14 +1918,32 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
         "database_write" => object(
             json!({
                 "table": { "type": "string", "description": "Table or view in the pipeline database (`table` or `schema.table`) whose rows are written." },
-                "connection": { "type": "string", "pattern": "^[a-z][a-z0-9_]*$", "description": "The connection to write to, declared under `connections:` with `read_only: false`: a `postgres`, `mysql`, `sqlite` or `duckdb` one." },
-                "into": { "type": "string", "description": "The table to write, as `name` or `schema.name`; a part that holds anything but letters, digits and `_` goes in double quotes. With no schema it is the connection's own: its `schema:`, else `public` in PostgreSQL, the connection's `database:` in MySQL, and `main` in a file. A table that is not there is created." },
-                "mode": { "type": "string", "enum": ["replace", "add_new"], "description": "`replace` makes the table hold exactly the step's rows: its rows are deleted and the step's inserted in one transaction, and the table itself is never dropped. `add_new` inserts the rows whose `key` is not in the table yet and leaves every row already there as it is." },
+                "connection": { "type": "string", "pattern": "^[a-z][a-z0-9_]*$", "description": "The connection to write to, declared under `connections:` with `read_only: false`: a `postgres`, `mysql`, `sqlite`, `duckdb` or `mongodb` one." },
+                "into": { "type": "string", "description": "The table or collection to write, as `name` or `schema.name`; a part that holds anything but letters, digits and `_` goes in double quotes. With no schema it is the connection's own: its `schema:`, else `public` in PostgreSQL, the connection's `database:` in MySQL, `main` in a file, or the collection name in MongoDB. A table or collection that is not there is created." },
+                "mode": { "type": "string", "enum": ["replace", "add_new"], "description": "`replace` makes the destination hold exactly the step's rows: SQL rows are deleted and inserted in one transaction without dropping the table; a MongoDB collection this step made is loaded to a staging collection with the same indexes and swapped, and one made elsewhere is replaced in a replica-set transaction. `add_new` inserts the rows whose `key` is not there yet and leaves every row already there as it is." },
                 "key": { "type": "array", "items": { "type": "string" }, "x-required-for": "add_new", "description": "With `mode: add_new` only, and required there: the columns that say whether a row is already in the table. No row of the step may hold NULL in one, and no two rows may share a key." },
-                "existing": { "type": "boolean", "default": false, "description": "Set `true` to write to a table that was there before this step: one someone else made, or one this step made on another computer. Left `false`, the step writes only to a table it created itself, as arc's record of its runs on this computer shows." }
+                "existing": { "type": "boolean", "default": false, "description": "Set `true` to write to a table or collection that was there before this step: one someone else made, or one this step made on another computer. Left `false`, the step writes only to one it created itself, as arc's record of its runs on this computer shows." }
             }),
             &["table", "connection", "into", "mode"],
         ),
+        "mongodb_read" => {
+            let mut schema = object(
+                json!({
+                    "connection": { "type": "string", "pattern": "^[a-z][a-z0-9_]*$", "description": "The `type: mongodb` connection declared under `connections:` to read from." },
+                    "collection": { "type": "string", "description": "Name of the MongoDB collection or view in that connection's database." },
+                    "output": { "type": "string", "description": "Destination table created or replaced in the pipeline database (`table` or `schema.table`)." },
+                    "fields": { "type": "array", "minItems": 1, "items": { "type": "string" }, "description": "Optional list of field names to read (leaving `_id` out unless listed). Mutually exclusive with `pipeline`." },
+                    "pipeline": {
+                        "type": "string",
+                        "examples": ["[{\"$match\": {}}]"],
+                        "description": "Optional read-only MongoDB aggregation pipeline as a JSON array of stage objects. `$out` and `$merge` are refused anywhere inside it. Mutually exclusive with `fields`."
+                    }
+                }),
+                &["connection", "collection", "output"],
+            );
+            schema["x-at-most-one-of"] = json!(["fields", "pipeline"]);
+            schema
+        }
         _ => return None,
     };
     // Name the schema after the operator so an authoring form can title it.
@@ -4305,12 +4326,20 @@ const DESCRIBED: &[Described] = &[
         stage: crate::words::Stage::Publish,
         explorer_facing: true,
         summary: "Writes a table to a table in a database: replaces its rows, or adds the rows it does not hold yet.",
-        wraps: &[Wraps {
-            id: "duckdb",
-            name: "DuckDB",
-            url: "https://duckdb.org",
-            use_: "Reads the table and, through its postgres, mysql and sqlite extensions, writes it to the database in one transaction.",
-        }],
+        wraps: &[
+            Wraps {
+                id: "duckdb",
+                name: "DuckDB",
+                url: "https://duckdb.org",
+                use_: "Reads the table and, through its postgres, mysql and sqlite extensions, writes it to SQL databases in one transaction.",
+            },
+            Wraps {
+                id: "pymongo",
+                name: "PyMongo",
+                url: "https://pymongo.readthedocs.io/",
+                use_: "Writes collections to MongoDB under uv: staging and swap for collections this step made, replica-set transactions for others, and `$setOnInsert` upserts for `add_new`.",
+            },
+        ],
         example: r#"- name: send_region_summary
   op: database_write@1
   with:
@@ -4327,7 +4356,37 @@ const DESCRIBED: &[Described] = &[
         writes: &[role(
             "into",
             "remote",
-            "The table in the connection's database that is created, replaced or added to.",
+            "The table or collection in the connection's database that is created, replaced or added to.",
+        )],
+        sources: &[],
+    },
+    Described {
+        name: "mongodb_read",
+        stage: crate::words::Stage::Connect,
+        explorer_facing: true,
+        summary: "Reads a MongoDB collection or read-only aggregation pipeline into a table, keeping embedded documents as structs, arrays as lists and mixed-type fields as JSON.",
+        wraps: &[Wraps {
+            id: "pymongo",
+            name: "PyMongo",
+            url: "https://pymongo.readthedocs.io/",
+            use_: "Connects to MongoDB under uv (pinned to pymongo==4.20.3) and streams documents as JSON Lines for DuckDB to load.",
+        }],
+        example: r#"- name: raw_orders
+  op: mongodb_read@1
+  with:
+    connection: docs
+    collection: orders
+    output: raw_orders
+"#,
+        reads: &[role(
+            "collection",
+            "remote",
+            "The MongoDB collection or view read through the declared connection.",
+        )],
+        writes: &[role(
+            "output",
+            "table",
+            "The table created or replaced in the pipeline's DuckDB database.",
         )],
         sources: &[],
     },

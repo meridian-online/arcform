@@ -222,10 +222,13 @@ pub(super) fn check_read_table(
             )));
         }
     }
-    if let ManifestMode::Target(manifest) = mode
-        && !manifest.connections.contains_key(connection)
-    {
-        return Err(undeclared_connection(connection, manifest));
+    if let ManifestMode::Target(manifest) = mode {
+        let Some(conn) = manifest.connections.get(connection) else {
+            return Err(undeclared_connection(connection, manifest));
+        };
+        if conn.r#type == ConnectionType::Mongodb {
+            return Err(refused(crate::connection::mongodb_sql_refusal(connection)));
+        }
     }
     Ok(())
 }
@@ -323,6 +326,9 @@ pub(super) fn check_query_in_database(
             let Some(conn) = manifest.connections.get(connection) else {
                 return Err(undeclared_connection(connection, manifest));
             };
+            if conn.r#type == ConnectionType::Mongodb {
+                return Err(refused(crate::connection::mongodb_sql_refusal(connection)));
+            }
             crate::connection::extract_passthrough_select(query, step_name, conn.r#type)?;
             Ok(())
         }

@@ -6,8 +6,7 @@
 //! it cannot read.
 //!
 //! It needs `uv` (the packages resolve on first use), so the test is `#[ignore]`d and
-//! fails without `uv` when asked for. CI runs it with `--include-ignored` in the job that
-//! installs `uv`.
+//! fails without `uv` when asked for. CI runs it with `--run-ignored all` in `test-uv-operators`.
 
 use std::process::Command;
 
@@ -49,8 +48,8 @@ steps:
 ";
 
 #[test]
-#[ignore = "needs `uv` and resolves HiGHS from the network: run under ci.yml's uv job, which \
-            passes --include-ignored"]
+#[ignore = "needs `uv` and resolves HiGHS from the network: run under ci.yml's \
+            test-uv-operators job, which passes --run-ignored all"]
 fn a_protocol_solves_a_mixed_integer_and_a_quadratic_problem() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
