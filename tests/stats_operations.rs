@@ -1126,6 +1126,28 @@ fn evaluate_distribution_validates_arguments_and_records_query_farm_load() {
     );
     assert!(msg.contains("trials"), "{msg}");
 
+    let msg = p.refuses(
+        "evaluate-distribution",
+        "pts",
+        &[
+            "distribution=lognormal",
+            "function=density",
+            r#"parameters={"mean":0.5,"stddev":0.8}"#,
+            "column=x",
+        ],
+    );
+    assert!(msg.contains("log_mean") && msg.contains("log_sd"), "{msg}");
+
+    let described = p.ok(&["operation", "describe", "evaluate-distribution"]);
+    let desc_json: Value = serde_json::from_slice(&described.stdout).unwrap();
+    let params_desc = desc_json["parameters"]["properties"]["parameters"]["description"]
+        .as_str()
+        .unwrap();
+    assert!(params_desc.contains("`lognormal` (`log_mean`, `log_sd`)"));
+    assert!(params_desc.contains("natural logarithm"));
+    assert!(params_desc.contains("count failures from 0"));
+    assert!(params_desc.contains("`skew_normal` (`location`, `scale`, `shape`)"));
+
     // Valid record emits LOAD stochastic FROM query_farm; and declares extensions: [stochastic]
     p.record(
         "evaluate-distribution",

@@ -296,7 +296,7 @@ def main() -> None:
             "quantile": [float(stats.weibull_min.ppf(q, c=2.0, scale=3.0)) for q in ps],
         },
         "lognormal": {
-            "params": {"mean": 0.5, "stddev": 0.8},
+            "params": {"log_mean": 0.5, "log_sd": 0.8},
             "x": xs_pos,
             "p": ps,
             "density": [float(stats.lognorm.pdf(v, s=0.8, scale=math.exp(0.5))) for v in xs_pos],

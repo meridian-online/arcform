@@ -1667,8 +1667,8 @@
     },
     "lognormal": {
       "params": {
-        "mean": 0.5,
-        "stddev": 0.8
+        "log_mean": 0.5,
+        "log_sd": 0.8
       },
       "x": [
         0.25,

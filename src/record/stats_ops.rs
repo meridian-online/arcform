@@ -1081,7 +1081,10 @@ const DISTRIBUTIONS: &[DistSpec] = &[
     ),
     cont(
         "lognormal",
-        &[p("mean", ParamKind::Real), p("stddev", ParamKind::Positive)],
+        &[
+            p("log_mean", ParamKind::Real),
+            p("log_sd", ParamKind::Positive),
+        ],
         ExtraCheck::None,
     ),
     disc(
@@ -1207,12 +1210,25 @@ fn find_distribution(name: &str) -> &'static DistSpec {
 
 fn evaluate_distribution_parameters() -> serde_json::Value {
     let dist_names: Vec<&str> = DISTRIBUTIONS.iter().map(|d| d.name).collect();
+    let param_listing: String = DISTRIBUTIONS
+        .iter()
+        .map(|d| {
+            let names: Vec<String> = d.params.iter().map(|p| format!("`{}`", p.name)).collect();
+            format!("`{}` ({})", d.name, names.join(", "))
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    let params_desc = format!(
+        "Named numeric parameters for `distribution`. For `lognormal`, `log_mean` and `log_sd` are \
+         the mean and standard deviation of the natural logarithm. `geometric` and `negative_binomial` \
+         count failures from 0 before the required successes. Parameters by distribution: {param_listing}."
+    );
     closed_object(
         serde_json::json!({
             "distribution": {
                 "type": "string",
                 "enum": dist_names,
-                "description": "The named probability distribution to evaluate, backed by the `stochastic` extension (for example `normal`, `students_t`, `chi_squared`, `fisher_f`, `exponential`, `gamma`, `beta`, `weibull`, `lognormal`, `binomial`, `poisson`, `uniform_real`, `uniform_int`, `bernoulli`, `triangular`).",
+                "description": "The named probability distribution to evaluate, backed by the `stochastic` extension.",
             },
             "function": {
                 "type": "string",
@@ -1221,7 +1237,7 @@ fn evaluate_distribution_parameters() -> serde_json::Value {
             },
             "parameters": {
                 "type": "object",
-                "description": "Named numeric parameters for `distribution` (for example `{\"mean\": 0, \"stddev\": 1}` for `normal`, `{\"rate\": 2}` for `exponential` or `poisson`, `{\"trials\": 10, \"prob\": 0.3}` for `binomial`, `{\"shape\": 2, \"scale\": 3}` for `gamma` or `weibull`, `{\"min\": 0, \"max\": 1}` for `uniform_real` or `uniform_int`).",
+                "description": params_desc,
             },
             "column": column_schema(
                 "table",
