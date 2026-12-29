@@ -1,6 +1,12 @@
 # /// script
 # requires-python = ">=3.12,<3.13"
-# dependencies = ["ydf==0.17.0", "pyarrow==26.0.1"]
+# dependencies = [
+#   "ydf==0.17.0",
+#   "pyarrow==26.0.1",
+#   "absl-py==2.5.1",
+#   "numpy==2.6.0",
+#   "protobuf==7.37.1",
+# ]
 # ///
 """Run ydf_forest.py end to end over small Parquet tables: `uv run operators/ydf/test_ydf_e2e.py`."""
 from __future__ import annotations
