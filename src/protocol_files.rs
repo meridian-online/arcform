@@ -167,6 +167,103 @@ const PROTECTED: [&str; 3] = [
     crate::history::OLD_VERSIONS_FILENAME,
 ];
 
+/// The protected filename `path` carries as its own name, if any (case-insensitive).
+pub(crate) fn protected_name(path: &Path) -> Option<&'static str> {
+    // A path with no file name gives an empty one, which is none of these.
+    let name = Path::new(path.file_name().unwrap_or_default());
+    PROTECTED
+        .into_iter()
+        .find(|own| crate::subflow::same_place(name, Path::new(own)))
+}
+
+/// The symlink trails of every spec or version log under a Protocol's folder, scanned
+/// once so callers checking many destinations (such as archive members or a subflow's
+/// directory output) do not walk the tree for each file.
+pub(crate) struct ProtectedTargets {
+    links: Vec<(&'static str, crate::subflow::Trail)>,
+}
+
+impl ProtectedTargets {
+    pub(crate) fn scan(dir: &Path) -> Self {
+        let mut links = Vec::new();
+        // A folder that cannot be listed holds no spec arc could read, and is passed over.
+        let mut folders = vec![dir.to_path_buf()];
+        while let Some(folder) = folders.pop() {
+            for found in fs::read_dir(&folder).into_iter().flatten().flatten() {
+                let Ok(kind) = found.file_type() else {
+                    continue;
+                };
+                if kind.is_dir() {
+                    if found.file_name() != ".git" {
+                        folders.push(found.path());
+                    }
+                } else if kind.is_symlink()
+                    && let Some(own) = protected_name(&found.path())
+                {
+                    links.push((own, crate::subflow::follow(&found.path())));
+                }
+            }
+        }
+        Self { links }
+    }
+
+    /// The name of the spec or version log `path` would write over, if any.
+    pub(crate) fn check(&self, path: &Path) -> Option<&'static str> {
+        if let Some(own) = protected_name(path) {
+            return Some(own);
+        }
+        let end = crate::subflow::follow(path).end;
+        if let Some(own) = end.as_deref().and_then(protected_name) {
+            return Some(own);
+        }
+        self.check_links(path, end.as_deref())
+    }
+
+    fn check_links(&self, path: &Path, end: Option<&Path>) -> Option<&'static str> {
+        use crate::subflow::{follow, same_place};
+
+        if self.links.is_empty() {
+            return None;
+        }
+        // The entry a write replaces: `path` itself, which may be a link.
+        let folder = path.parent().and_then(|parent| follow(parent).end);
+        let (Some(folder), Some(name)) = (folder, path.file_name()) else {
+            return None;
+        };
+        let entry = folder.join(name);
+        for (own, trail) in &self.links {
+            let ends = trail.end.as_deref().zip(end);
+            let mut places = trail.links.iter().chain(&trail.end);
+            if places.any(|place| same_place(place, &entry))
+                || ends.is_some_and(|(theirs, ours)| same_place(theirs, ours))
+            {
+                return Some(*own);
+            }
+        }
+        None
+    }
+}
+
+/// Whether `dir` (without following linked folders) holds a spec or version log anywhere
+/// inside it. Used before replacing an existing folder whole.
+pub(crate) fn dir_holds_protected(dir: &Path) -> Option<&'static str> {
+    let mut folders = vec![dir.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        for found in fs::read_dir(&folder).into_iter().flatten().flatten() {
+            let Ok(kind) = found.file_type() else {
+                continue;
+            };
+            if let Some(own) = protected_name(&found.path()) {
+                return Some(own);
+            }
+            if kind.is_dir() && found.file_name() != ".git" {
+                folders.push(found.path());
+            }
+        }
+    }
+    None
+}
+
 /// The name of the spec or version log `path` would write over, if any: by its own
 /// name, by the name it resolves to, or by being a place that a spec or version log
 /// under `dir` links to or through. A file not yet there counts, since writing it would
@@ -176,56 +273,14 @@ const PROTECTED: [&str; 3] = [
 /// `path` may be outside `dir`, where a spec or log kept behind a link can be; a writer
 /// that stays inside asks [`replace_fault`].
 pub(crate) fn protected_destination(dir: &Path, path: &Path) -> Option<&'static str> {
-    use crate::subflow::{follow, same_place};
-
-    let named = |p: &Path| {
-        // A path with no file name gives an empty one, which is none of these.
-        let name = Path::new(p.file_name().unwrap_or_default());
-        PROTECTED
-            .into_iter()
-            .find(|own| same_place(name, Path::new(own)))
-    };
-    if let Some(own) = named(path) {
+    if let Some(own) = protected_name(path) {
         return Some(own);
     }
-    let end = follow(path).end;
-    if let Some(own) = end.as_deref().and_then(named) {
+    let end = crate::subflow::follow(path).end;
+    if let Some(own) = end.as_deref().and_then(protected_name) {
         return Some(own);
     }
-    // The entry a write replaces: `path` itself, which may be a link.
-    let folder = path.parent().and_then(|parent| follow(parent).end);
-    let (Some(folder), Some(name)) = (folder, path.file_name()) else {
-        return None;
-    };
-    let entry = folder.join(name);
-    let leads_here = |link: &Path| {
-        let trail = follow(link);
-        let ends = trail.end.as_ref().zip(end.as_ref());
-        let mut places = trail.links.iter().chain(&trail.end);
-        places.any(|place| same_place(place, &entry))
-            || ends.is_some_and(|(theirs, ours)| same_place(theirs, ours))
-    };
-    // `path` has none of the names, so only a link by one of them can lead to it. A
-    // folder that cannot be listed holds no spec arc could read, and is passed over.
-    let mut folders = vec![dir.to_path_buf()];
-    while let Some(folder) = folders.pop() {
-        for found in fs::read_dir(&folder).into_iter().flatten().flatten() {
-            let Ok(kind) = found.file_type() else {
-                continue;
-            };
-            if kind.is_dir() {
-                if found.file_name() != ".git" {
-                    folders.push(found.path());
-                }
-            } else if kind.is_symlink()
-                && let Some(own) = named(&found.path())
-                && leads_here(&found.path())
-            {
-                return Some(own);
-            }
-        }
-    }
-    None
+    ProtectedTargets::scan(dir).check_links(path, end.as_deref())
 }
 
 /// The folder of `path` held open, with the file's name in it. [`replace_fault`] is

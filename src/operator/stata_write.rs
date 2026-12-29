@@ -83,6 +83,7 @@ impl Operator for StataWrite {
         use crate::operator::table_cells::{failed, ready_dest, write_beside};
 
         let cfg = StataWriteConfig::parse(with)?;
+        super::packaged_script::refuse_protected_writes(NAME, &[("dest", &cfg.dest)], ctx.dir)?;
         let conn = crate::scratch_duckdb::open(ctx.db_path)
             .map_err(|e| failed(NAME, format!("open db {}: {e}", ctx.db_path.display())))?;
         let frame = writer::frame(&conn, &cfg.input)?;

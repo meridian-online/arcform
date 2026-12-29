@@ -693,6 +693,12 @@ impl Operator for HttpFetch {
         let deadline = Deadline::after(ctx.timeout);
         let cfg = HttpFetchConfig::parse(with)?;
         let pin = cfg.pinned_digest()?;
+        let sidecar = format!("{}.arcmeta", cfg.out);
+        super::packaged_script::refuse_protected_writes(
+            "http_fetch",
+            &[("out", &cfg.out), ("out", &sidecar)],
+            ctx.dir,
+        )?;
         let secret_headers = resolve_headers_env(&cfg.headers_env, ctx)?;
         let out = ctx.dir.join(&cfg.out);
         if let Some(parent) = out.parent() {

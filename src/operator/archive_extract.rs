@@ -470,6 +470,23 @@ fn sync_drive(dir: &std::fs::File) -> bool {
     unsafe { libc::syncfs(dir.as_raw_fd()) == 0 }
 }
 
+/// Refuse an extracted archive member whose destination would write over a spec or
+/// version log of the Protocol or of one nested in it, or a file one links to.
+pub(super) fn refuse_protected_member(
+    protected: &crate::protocol_files::ProtectedTargets,
+    dest: &Path,
+    rel: &Path,
+    name: &str,
+) -> Result<()> {
+    if let Some(own) = protected.check(&dest.join(rel)) {
+        return Err(Error::ManifestValidation(format!(
+            "archive_extract: member '{name}' would write to a Protocol's {own}, and the step \
+             does not write over a spec or a version log"
+        )));
+    }
+    Ok(())
+}
+
 /// Extract the selected members of a zip `reader` into `dest`: case-preserving on
 /// disk, zip-slip guarded, atomic per-file write, with one full sync to disk after the
 /// last member. When `dates_out` is set, also writes each extracted member's
@@ -481,6 +498,7 @@ fn sync_drive(dir: &std::fs::File) -> bool {
 /// appear more than once, and when `dates_out` is set every selected member must carry
 /// a valid date in the archive. Returns the written member paths. Factored out of `run`
 /// so extraction is unit-testable against an in-memory zip.
+#[cfg(test)]
 pub(super) fn extract_members<R: std::io::Read + std::io::Seek>(
     reader: R,
     dest: &Path,
@@ -488,14 +506,30 @@ pub(super) fn extract_members<R: std::io::Read + std::io::Seek>(
     pattern: Option<&regex::Regex>,
     dates_out: Option<&Path>,
 ) -> Result<Vec<PathBuf>> {
-    extract_members_then(reader, dest, members, pattern, dates_out, |dirs| {
+    extract_members_in(dest, reader, dest, members, pattern, dates_out, |dirs| {
         finish_member_sync(dirs);
     })
 }
 
 /// [`extract_members`], with `finish` called once every member is in place, on every
 /// directory written to, `dest` included.
+#[cfg(test)]
 pub(super) fn extract_members_then<R: std::io::Read + std::io::Seek>(
+    reader: R,
+    dest: &Path,
+    members: &[String],
+    pattern: Option<&regex::Regex>,
+    dates_out: Option<&Path>,
+    finish: impl FnOnce(&std::collections::BTreeSet<PathBuf>),
+) -> Result<Vec<PathBuf>> {
+    extract_members_in(dest, reader, dest, members, pattern, dates_out, finish)
+}
+
+/// Extract the selected members of a zip `reader` into `dest`, checking every member's
+/// destination against specs and version logs under `protocol_dir` before creating
+/// anything.
+fn extract_members_in<R: std::io::Read + std::io::Seek>(
+    protocol_dir: &Path,
     reader: R,
     dest: &Path,
     members: &[String],
@@ -545,6 +579,7 @@ pub(super) fn extract_members_then<R: std::io::Read + std::io::Seek>(
         date: Option<String>,
     }
 
+    let protected = crate::protocol_files::ProtectedTargets::scan(protocol_dir);
     let mut plan: Vec<PlannedMember> = Vec::new();
     let mut seen_rel: BTreeSet<PathBuf> = BTreeSet::new();
     for i in 0..archive.len() {
@@ -567,6 +602,7 @@ pub(super) fn extract_members_then<R: std::io::Read + std::io::Seek>(
                 name
             ))
         })?;
+        refuse_protected_member(&protected, dest, &rel, &name)?;
         if !seen_rel.insert(rel.clone()) {
             return Err(fetch_failed(format!(
                 "archive_extract: multiple selected members resolve to '{}'",
@@ -748,6 +784,11 @@ impl Operator for ArchiveExtract {
 
     fn run(&self, with: &Value, ctx: &OpContext) -> Result<StepOutput> {
         let cfg = ArchiveExtractConfig::parse(with)?;
+        let mut writes = vec![("dest", cfg.dest.as_str())];
+        if let Some(dates) = &cfg.dates {
+            writes.push(("dates", dates.as_str()));
+        }
+        super::packaged_script::refuse_protected_writes("archive_extract", &writes, ctx.dir)?;
         let plan = cfg.extraction(ctx.dir)?;
         let file = std::fs::File::open(&plan.archive).map_err(|e| {
             fetch_failed(format!(
@@ -780,6 +821,7 @@ impl Operator for ArchiveExtract {
         match packing {
             Some(packing) => {
                 let dates = archive_stream::extract(
+                    ctx.dir,
                     &plan.archive,
                     packing,
                     &plan.dest,
@@ -792,12 +834,16 @@ impl Operator for ArchiveExtract {
                 }
             }
             None => {
-                extract_members(
+                extract_members_in(
+                    ctx.dir,
                     file,
                     &plan.dest,
                     &plan.members,
                     plan.pattern.as_ref(),
                     plan.dates.as_deref(),
+                    |dirs| {
+                        finish_member_sync(dirs);
+                    },
                 )?;
             }
         }

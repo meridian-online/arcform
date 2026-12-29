@@ -1078,6 +1078,11 @@ impl Operator for DucklakeWrite {
     #[cfg(feature = "http-fetch")]
     fn run(&self, with: &Value, ctx: &OpContext) -> Result<StepOutput> {
         let cfg = DucklakeWriteConfig::parse(with)?;
+        super::packaged_script::refuse_protected_writes(
+            NAME,
+            &[("local_catalog", &cfg.local_catalog)],
+            ctx.dir,
+        )?;
         // The asset graph reads a directory's kind from its trailing `/`, as it does
         // every asset name's, without asking the filesystem.
         for f in &cfg.files {

@@ -11,7 +11,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
 use super::archive_extract::{
-    ExtractedMemberDate, finish_member_sync, member_selected, safe_relative, write_member,
+    ExtractedMemberDate, finish_member_sync, member_selected, refuse_protected_member,
+    safe_relative, write_member,
 };
 use super::fetch_failed;
 use crate::error::Result;
@@ -148,6 +149,7 @@ fn utc_date(seconds: u64) -> Option<String> {
 /// each name in `members` appears once, no selected name appears twice, each stays
 /// inside `dest`, and each has a date when dates are wanted.
 pub(super) fn extract(
+    protocol_dir: &Path,
     path: &Path,
     packing: Packing,
     dest: &Path,
@@ -155,14 +157,25 @@ pub(super) fn extract(
     pattern: Option<&regex::Regex>,
     dates_out: Option<&Path>,
 ) -> Result<Vec<ExtractedMemberDate>> {
-    extract_then(path, packing, dest, members, pattern, dates_out, |dirs| {
-        finish_member_sync(dirs);
-    })
+    extract_then(
+        protocol_dir,
+        path,
+        packing,
+        dest,
+        members,
+        pattern,
+        dates_out,
+        |dirs| {
+            finish_member_sync(dirs);
+        },
+    )
 }
 
 /// [`extract`], with `finish` called once every member is in place, on every directory
 /// written to, `dest` included.
+#[allow(clippy::too_many_arguments)]
 fn extract_then(
+    protocol_dir: &Path,
     path: &Path,
     packing: Packing,
     dest: &Path,
@@ -171,6 +184,7 @@ fn extract_then(
     dates_out: Option<&Path>,
     finish: impl FnOnce(&BTreeSet<PathBuf>),
 ) -> Result<Vec<ExtractedMemberDate>> {
+    let protected = crate::protocol_files::ProtectedTargets::scan(protocol_dir);
     let mut counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut targets: BTreeSet<PathBuf> = BTreeSet::new();
     let mut dates = Vec::new();
@@ -195,6 +209,7 @@ fn extract_then(
                 member.name
             ))
         })?;
+        refuse_protected_member(&protected, dest, &rel, &member.name)?;
         if dates_out.is_some_and(|dates| dest.join(&rel) == dates) {
             return Err(fetch_failed(format!(
                 "archive_extract: the dates path collides with extracted member '{}'",
@@ -271,11 +286,20 @@ mod tests {
         let packing = packing(&archive).unwrap().expect("a tar");
         let text = regex::Regex::new(r"\.txt$").unwrap();
         let mut synced = Vec::new();
-        extract_then(&archive, packing, &dest, &[], Some(&text), None, |dirs| {
-            assert_eq!(std::fs::read(dest.join("top.txt")).unwrap(), b"x");
-            assert_eq!(std::fs::read(dest.join("a/b/other.txt")).unwrap(), b"x");
-            synced.push(dirs.iter().cloned().collect::<Vec<_>>());
-        })
+        extract_then(
+            tmp.path(),
+            &archive,
+            packing,
+            &dest,
+            &[],
+            Some(&text),
+            None,
+            |dirs| {
+                assert_eq!(std::fs::read(dest.join("top.txt")).unwrap(), b"x");
+                assert_eq!(std::fs::read(dest.join("a/b/other.txt")).unwrap(), b"x");
+                synced.push(dirs.iter().cloned().collect::<Vec<_>>());
+            },
+        )
         .unwrap();
         assert_eq!(
             synced,

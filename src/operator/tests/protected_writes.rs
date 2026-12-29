@@ -1,0 +1,614 @@
+//! Compiled file-writing operators and fetches refuse to overwrite a Protocol's spec or
+//! version log (directly, in a nested Protocol, or through a symbolic link), while
+//! continuing to allow a linked output folder such as `build` on another drive.
+
+use super::*;
+
+#[cfg(any(feature = "http-fetch", feature = "opendal"))]
+fn counting_http_server(
+    body: &'static str,
+) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use std::io::{BufRead, BufReader, Write};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/item", listener.local_addr().unwrap());
+    let hits = std::sync::Arc::new(AtomicUsize::new(0));
+    let seen = hits.clone();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            seen.fetch_add(1, Ordering::SeqCst);
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut head = String::new();
+            while reader.read_line(&mut head).is_ok_and(|n| n > 2) {}
+            let reply = if head.starts_with("HEAD ") {
+                "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_string()
+            } else {
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+            };
+            let _ = stream.write_all(reply.as_bytes());
+        }
+    });
+    (url, hits)
+}
+
+#[test]
+fn compiled_operators_refuse_protected_spec_and_version_log() {
+    let protocol = tempfile::tempdir().unwrap();
+    let spec = protocol.path().join("arcform.yaml");
+    let log = protocol.path().join("protocol-versions.jsonl");
+    let old_log = protocol.path().join("arcform-log.txt");
+    std::fs::write(&spec, "name: p\n").unwrap();
+    std::fs::write(&log, "{\"v\":1}\n").unwrap();
+    std::fs::write(&old_log, "v1\n").unwrap();
+    let env = HashMap::new();
+    let ctx = test_ctx(protocol.path(), &env);
+
+    #[allow(unused_mut)]
+    let mut cases: Vec<(&str, &str, &str, &str)> = vec![
+        (
+            "parquet_export",
+            "dest",
+            "input: t\ndest: arcform.yaml",
+            "arcform.yaml",
+        ),
+        (
+            "parquet_export",
+            "dest",
+            "input: t\ndest: new/arcform.yaml",
+            "arcform.yaml",
+        ),
+        (
+            "parquet_export",
+            "descriptor_out",
+            "input: t\ndest: new/out.parquet\ndescriptor: d.json\ndescriptor_out: protocol-versions.jsonl",
+            "protocol-versions.jsonl",
+        ),
+        (
+            "datapackage_describe",
+            "out",
+            "parquet: in.parquet\noverrides: ov.json\nout: arcform.yaml",
+            "arcform.yaml",
+        ),
+        (
+            "datapackage_describe",
+            "out",
+            "parquet: in.parquet\noverrides: ov.json\nout: new/arcform-log.txt",
+            "arcform-log.txt",
+        ),
+        (
+            "model_store",
+            "store",
+            "table: m\nstore: arcform.yaml",
+            "arcform.yaml",
+        ),
+        (
+            "model_store",
+            "store",
+            "table: m\nstore: new/arcform.yaml",
+            "arcform.yaml",
+        ),
+        (
+            "archive_extract",
+            "dest",
+            "archive: a.zip\nmembers: [x.csv]\ndest: arcform.yaml",
+            "arcform.yaml",
+        ),
+        (
+            "archive_extract",
+            "dates",
+            "archive: a.zip\nmembers: [x.csv]\ndest: new/out\ndates: arcform.yaml",
+            "arcform.yaml",
+        ),
+        (
+            "run_protocol",
+            "outputs",
+            "protocol: ./child\noutputs:\n  build/out.parquet: arcform.yaml",
+            "arcform.yaml",
+        ),
+        (
+            "run_protocol",
+            "outputs",
+            "protocol: ./child\noutputs:\n  build/out.parquet: new/protocol-versions.jsonl",
+            "protocol-versions.jsonl",
+        ),
+        (
+            "ducklake_publish",
+            "catalog",
+            "file: in.parquet\ncatalog: arcform.yaml\ntable: t",
+            "arcform.yaml",
+        ),
+        (
+            "ducklake_publish",
+            "catalog",
+            "file: in.parquet\ncatalog: ducklake:new/arcform.yaml\ntable: t",
+            "arcform.yaml",
+        ),
+        (
+            "ducklake_publish",
+            "data_path",
+            "file: in.parquet\ncatalog: postgres:dbname=lake\ndata_path: protocol-versions.jsonl\ntable: t",
+            "protocol-versions.jsonl",
+        ),
+    ];
+
+    #[cfg(feature = "http-fetch")]
+    cases.extend([
+        (
+            "http_fetch",
+            "out",
+            "url: https://example.invalid/a.csv\nout: arcform.yaml",
+            "arcform.yaml",
+        ),
+        (
+            "http_fetch",
+            "out",
+            "url: https://example.invalid/a.csv\nout: new/protocol-versions.jsonl",
+            "protocol-versions.jsonl",
+        ),
+        (
+            "html_link_discover",
+            "out",
+            "url: https://example.invalid/\npattern: '.*'\nout: new/arcform.yaml",
+            "arcform.yaml",
+        ),
+        (
+            "lake_descriptor",
+            "out",
+            "catalog: lake/open.ducklake\ntable: demo.t\nout: arcform.yaml",
+            "arcform.yaml",
+        ),
+        (
+            "lake_descriptor",
+            "all",
+            "catalog: lake/open.ducklake\nall: new/protocol-versions.jsonl",
+            "protocol-versions.jsonl",
+        ),
+        (
+            "ducklake_write",
+            "local_catalog",
+            "public_base: https://lake.example/\ncatalog: catalog/t.ducklake\ndata_path: lake/\n\
+             local_catalog: new/arcform.yaml\ntables:\n  - table: demo.codes\n    \
+             from: data/codes.parquet\n    descriptor: codes.json\ncredential:\n  type: r2\n  \
+             bucket: b\n  env: { key_id: K, secret: S, account_id: A }",
+            "arcform.yaml",
+        ),
+    ]);
+
+    #[cfg(feature = "opendal")]
+    cases.extend([
+        (
+            "opendal_fetch",
+            "to",
+            "from: s3://bucket/a.parquet\nto: new/arcform.yaml",
+            "arcform.yaml",
+        ),
+        (
+            "opendal_list",
+            "to",
+            "from: s3://bucket/raw/\nto: new/protocol-versions.jsonl",
+            "protocol-versions.jsonl",
+        ),
+    ]);
+
+    for (op, key, with, expected_own) in cases {
+        let with: Value = serde_yaml::from_str(with).unwrap();
+        let err = resolve(op).unwrap().run(&with, &ctx).unwrap_err();
+        let err = err.to_string();
+        assert!(
+            err.contains(&format!("{op}: `{key}: ")),
+            "{op} ({key}): {err}"
+        );
+        assert!(
+            err.contains(&format!("is a Protocol's {expected_own}")),
+            "{op} ({key}): {err}"
+        );
+        assert_eq!(std::fs::read_to_string(&spec).unwrap(), "name: p\n");
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "{\"v\":1}\n");
+        assert_eq!(std::fs::read_to_string(&old_log).unwrap(), "v1\n");
+        assert!(
+            !protocol.path().join("new").exists(),
+            "{op} created `new/` before refusing"
+        );
+    }
+}
+
+#[cfg(feature = "http-fetch")]
+#[test]
+fn fetches_refuse_protected_writes_before_creating_folders_or_sending_requests() {
+    use std::sync::atomic::Ordering;
+
+    let (url, hits) = counting_http_server("<a href='/a.csv'>a</a>");
+    let protocol = tempfile::tempdir().unwrap();
+    std::fs::write(protocol.path().join("arcform.yaml"), "name: p\n").unwrap();
+    let env = HashMap::new();
+    let ctx = test_ctx(protocol.path(), &env);
+
+    let hf: Value = serde_yaml::from_str(&format!("url: {url}\nout: new/arcform.yaml")).unwrap();
+    let err = resolve("http_fetch")
+        .unwrap()
+        .run(&hf, &ctx)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("is a Protocol's arcform.yaml"), "{err}");
+
+    let hld: Value =
+        serde_yaml::from_str(&format!("url: {url}\npattern: '.*'\nout: new/arcform.yaml")).unwrap();
+    let err = resolve("html_link_discover")
+        .unwrap()
+        .run(&hld, &ctx)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("is a Protocol's arcform.yaml"), "{err}");
+
+    #[cfg(feature = "opendal")]
+    {
+        let of: Value =
+            serde_yaml::from_str(&format!("from: {url}\nto: new/arcform.yaml")).unwrap();
+        let err = resolve("opendal_fetch")
+            .unwrap()
+            .run(&of, &ctx)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("is a Protocol's arcform.yaml"), "{err}");
+    }
+
+    assert!(!protocol.path().join("new").exists());
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "fetch contacted the server before refusing a protected destination"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn compiled_operators_refuse_symlinked_spec_and_sidecar_targets() {
+    use std::os::unix::fs::symlink;
+
+    let protocol = tempfile::tempdir().unwrap();
+    let dir = protocol.path();
+    std::fs::create_dir_all(dir.join("build")).unwrap();
+    std::fs::create_dir_all(dir.join("nested")).unwrap();
+    std::fs::create_dir_all(dir.join("sidecar_proto")).unwrap();
+
+    // `arcform.yaml` links to `build/target.dat`.
+    symlink("build/target.dat", dir.join("arcform.yaml")).unwrap();
+    // Nested specs / logs link to archive, Stata, and sidecar paths.
+    symlink("../build/pack.zip", dir.join("nested/arcform.yaml")).unwrap();
+    symlink(
+        "../build/out.dta",
+        dir.join("nested/protocol-versions.jsonl"),
+    )
+    .unwrap();
+    symlink(
+        "../build/sidecar_target.csv.arcmeta",
+        dir.join("sidecar_proto/arcform.yaml"),
+    )
+    .unwrap();
+
+    let env = HashMap::new();
+    let ctx = test_ctx(dir, &env);
+
+    #[allow(unused_mut)]
+    let mut cases: Vec<(&str, &str, &str)> = vec![
+        (
+            "parquet_export",
+            "input: t\ndest: build/target.dat",
+            "arcform.yaml",
+        ),
+        (
+            "parquet_export",
+            "input: t\ndest: build/ok.parquet\ndescriptor: d.json\ndescriptor_out: build/target.dat",
+            "arcform.yaml",
+        ),
+        (
+            "datapackage_describe",
+            "parquet: in.parquet\noverrides: ov.json\nout: build/target.dat",
+            "arcform.yaml",
+        ),
+        (
+            "model_store",
+            "table: m\nstore: build/target.dat",
+            "arcform.yaml",
+        ),
+        (
+            "archive_create",
+            "files: [in.csv]\ndest: build/pack.zip",
+            "arcform.yaml",
+        ),
+        (
+            "run_protocol",
+            "protocol: ./child\noutputs:\n  build/a.parquet: build/target.dat",
+            "arcform.yaml",
+        ),
+        (
+            "run_protocol",
+            "protocol: ./child\noutputs:\n  build/dir/: nested/",
+            "arcform.yaml",
+        ),
+        (
+            "ducklake_publish",
+            "file: in.parquet\ncatalog: build/target.dat\ntable: t",
+            "arcform.yaml",
+        ),
+    ];
+
+    #[cfg(feature = "file-writers")]
+    cases.push((
+        "stata_write",
+        "input: t\ndest: build/out.dta",
+        "protocol-versions.jsonl",
+    ));
+
+    #[cfg(feature = "http-fetch")]
+    cases.extend([
+        (
+            "http_fetch",
+            "url: https://example.invalid/a\nout: build/target.dat",
+            "arcform.yaml",
+        ),
+        (
+            "http_fetch",
+            "url: https://example.invalid/a\nout: build/sidecar_target.csv",
+            "arcform.yaml",
+        ),
+        (
+            "html_link_discover",
+            "url: https://example.invalid/\npattern: '.*'\nout: build/target.dat",
+            "arcform.yaml",
+        ),
+        (
+            "lake_descriptor",
+            "catalog: lake/open.ducklake\ntable: demo.t\nout: build/target.dat",
+            "arcform.yaml",
+        ),
+        (
+            "ducklake_write",
+            "public_base: https://lake.example/\ncatalog: catalog/t.ducklake\ndata_path: lake/\n\
+             local_catalog: build/target.dat\ntables:\n  - table: demo.codes\n    \
+             from: data/codes.parquet\n    descriptor: codes.json\ncredential:\n  type: r2\n  \
+             bucket: b\n  env: { key_id: K, secret: S, account_id: A }",
+            "arcform.yaml",
+        ),
+    ]);
+
+    #[cfg(feature = "opendal")]
+    cases.extend([
+        (
+            "opendal_fetch",
+            "from: s3://bucket/a\nto: build/target.dat",
+            "arcform.yaml",
+        ),
+        (
+            "opendal_fetch",
+            "from: s3://bucket/a\nto: build/sidecar_target.csv",
+            "arcform.yaml",
+        ),
+        (
+            "opendal_list",
+            "from: s3://bucket/raw/\nto: build/target.dat",
+            "arcform.yaml",
+        ),
+    ]);
+
+    for (op, with, expected_own) in cases {
+        let with: Value = serde_yaml::from_str(with).unwrap();
+        let err = resolve(op)
+            .unwrap()
+            .run(&with, &ctx)
+            .expect_err(&format!("{op} should refuse symlinked {expected_own}"))
+            .to_string();
+        assert!(
+            err.contains(&format!("Protocol's {expected_own}")),
+            "{op}: {err}"
+        );
+    }
+}
+
+#[test]
+fn archive_extract_refuses_zip_and_tar_members_targeting_protected_files() {
+    use std::io::Write;
+
+    let protocol = tempfile::tempdir().unwrap();
+    let dir = protocol.path();
+    std::fs::write(dir.join("arcform.yaml"), "name: p\n").unwrap();
+    let env = HashMap::new();
+    let ctx = test_ctx(dir, &env);
+
+    // 1. Zip holding a benign member plus `sub/arcform.yaml`.
+    let zip_path = dir.join("bad.zip");
+    {
+        let file = std::fs::File::create(&zip_path).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let opts = zip::write::SimpleFileOptions::default();
+        zip.start_file("ok.tsv", opts).unwrap();
+        zip.write_all(b"ok\n").unwrap();
+        zip.start_file("sub/arcform.yaml", opts).unwrap();
+        zip.write_all(b"name: hijacked\n").unwrap();
+        zip.finish().unwrap();
+    }
+    let with: Value =
+        serde_yaml::from_str("archive: bad.zip\npattern: '.*'\ndest: new_zip_out").unwrap();
+    let err = resolve("archive_extract")
+        .unwrap()
+        .run(&with, &ctx)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("would write to a Protocol's arcform.yaml"),
+        "{err}"
+    );
+    assert!(
+        !dir.join("new_zip_out").exists(),
+        "zip extraction created dest before refusing a protected member"
+    );
+
+    // 2. Tar holding a benign member plus `protocol-versions.jsonl`.
+    let tar_path = dir.join("bad.tar");
+    {
+        let mut tar = tar::Builder::new(Vec::new());
+        for (name, bytes) in [
+            ("ok.tsv", &b"ok\n"[..]),
+            ("protocol-versions.jsonl", &b"{}\n"[..]),
+        ] {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(bytes.len() as u64);
+            header.set_mode(0o644);
+            tar.append_data(&mut header, name, bytes).unwrap();
+        }
+        std::fs::write(&tar_path, tar.into_inner().unwrap()).unwrap();
+    }
+    let with: Value =
+        serde_yaml::from_str("archive: bad.tar\npattern: '.*'\ndest: new_tar_out").unwrap();
+    let err = resolve("archive_extract")
+        .unwrap()
+        .run(&with, &ctx)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("would write to a Protocol's protocol-versions.jsonl"),
+        "{err}"
+    );
+    assert!(
+        !dir.join("new_tar_out").exists(),
+        "tar extraction created dest before refusing a protected member"
+    );
+
+    // 3. Zip member landing on a file that `arcform.yaml` links to.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let link_proto = tempfile::tempdir().unwrap();
+        let ldir = link_proto.path();
+        std::fs::create_dir_all(ldir.join("out")).unwrap();
+        symlink("out/target.tsv", ldir.join("arcform.yaml")).unwrap();
+        let zpath = ldir.join("link.zip");
+        {
+            let file = std::fs::File::create(&zpath).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default();
+            zip.start_file("target.tsv", opts).unwrap();
+            zip.write_all(b"hijacked\n").unwrap();
+            zip.finish().unwrap();
+        }
+        let lctx = test_ctx(ldir, &env);
+        let with: Value =
+            serde_yaml::from_str("archive: link.zip\nmembers: [target.tsv]\ndest: out").unwrap();
+        let err = resolve("archive_extract")
+            .unwrap()
+            .run(&with, &lctx)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("would write to a Protocol's arcform.yaml"),
+            "{err}"
+        );
+        assert!(!ldir.join("out/target.tsv").exists());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn fetches_and_compiled_writers_still_follow_symlinked_output_folders() {
+    use std::io::Write;
+    use std::os::unix::fs::symlink;
+
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("protocol");
+    let drive = root.path().join("external_drive");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(&drive).unwrap();
+    std::fs::write(dir.join("arcform.yaml"), "name: p\n").unwrap();
+    symlink(&drive, dir.join("build")).unwrap();
+
+    let db_path = dir.join("state.duckdb");
+    {
+        let conn = crate::scratch_duckdb::open(&db_path).unwrap();
+        conn.execute_batch("CREATE TABLE items AS SELECT 1 AS id, 'ok' AS label;")
+            .unwrap();
+    }
+    let env = HashMap::new();
+    let mut ctx = test_ctx(&dir, &env);
+    ctx.db_path = &db_path;
+
+    // 1. `parquet_export` writes through linked `build/`.
+    let pe: Value = serde_yaml::from_str("input: items\ndest: build/out.parquet").unwrap();
+    resolve("parquet_export").unwrap().run(&pe, &ctx).unwrap();
+    assert!(drive.join("out.parquet").is_file());
+
+    // 2. `archive_extract` unpacks into linked `build/`.
+    let zip_path = dir.join("ok.zip");
+    {
+        let file = std::fs::File::create(&zip_path).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        zip.start_file("hello.txt", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(b"hi\n").unwrap();
+        zip.finish().unwrap();
+    }
+    let ae: Value =
+        serde_yaml::from_str("archive: ok.zip\nmembers: [hello.txt]\ndest: build/unpacked")
+            .unwrap();
+    resolve("archive_extract").unwrap().run(&ae, &ctx).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(drive.join("unpacked/hello.txt")).unwrap(),
+        "hi\n"
+    );
+
+    // 3. `http_fetch` and `html_link_discover` write through linked `build/`, and still
+    //    refuse `build/arcform.yaml`.
+    #[cfg(feature = "http-fetch")]
+    {
+        let (url, _) = counting_http_server("<a href='/data.csv'>data</a>");
+        let hf: Value = serde_yaml::from_str(&format!("url: {url}\nout: build/data.html")).unwrap();
+        resolve("http_fetch").unwrap().run(&hf, &ctx).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(drive.join("data.html")).unwrap(),
+            "<a href='/data.csv'>data</a>"
+        );
+
+        let hld: Value = serde_yaml::from_str(&format!(
+            "url: {url}\npattern: 'data\\.csv'\nout: build/urls.txt"
+        ))
+        .unwrap();
+        resolve("html_link_discover")
+            .unwrap()
+            .run(&hld, &ctx)
+            .unwrap();
+        assert!(
+            std::fs::read_to_string(drive.join("urls.txt"))
+                .unwrap()
+                .contains("/data.csv")
+        );
+
+        let bad_hf: Value =
+            serde_yaml::from_str(&format!("url: {url}\nout: build/arcform.yaml")).unwrap();
+        let err = resolve("http_fetch")
+            .unwrap()
+            .run(&bad_hf, &ctx)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("is a Protocol's arcform.yaml"), "{err}");
+        assert!(!drive.join("arcform.yaml").exists());
+    }
+
+    // 4. `opendal_fetch` writes through linked `build/`.
+    #[cfg(feature = "opendal")]
+    {
+        let (url, _) = counting_http_server("col\n1\n");
+        let of: Value =
+            serde_yaml::from_str(&format!("from: {url}\nto: build/opendal.csv")).unwrap();
+        resolve("opendal_fetch").unwrap().run(&of, &ctx).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(drive.join("opendal.csv")).unwrap(),
+            "col\n1\n"
+        );
+    }
+}

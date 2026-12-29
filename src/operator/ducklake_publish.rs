@@ -602,6 +602,20 @@ impl Operator for DucklakePublish {
 
     fn run(&self, with: &Value, ctx: &OpContext) -> Result<StepOutput> {
         let cfg = DucklakePublishConfig::parse(with)?;
+        let catalog = cfg
+            .catalog
+            .strip_prefix("ducklake:")
+            .unwrap_or(&cfg.catalog);
+        let mut writes = Vec::new();
+        if !has_scheme(catalog) {
+            writes.push(("catalog", catalog));
+        }
+        if let Some(data_path) = cfg.data_path.as_deref()
+            && !has_scheme(data_path)
+        {
+            writes.push(("data_path", data_path));
+        }
+        super::packaged_script::refuse_protected_writes(NAME, &writes, ctx.dir)?;
         let (schema, table) = split_table(&cfg.table).expect("parse validated the table");
 
         // The credential is checked before anything is attached or written: a publish
