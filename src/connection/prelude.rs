@@ -296,7 +296,7 @@ fn ambient_setting_env_vars(conn_type: ConnectionType) -> &'static [&'static str
             "MYSQL_DATABASE",
             "MYSQL_USER",
         ],
-        ConnectionType::Bigquery => &["GOOGLE_CLOUD_PROJECT"],
+        ConnectionType::Bigquery => &["GOOGLE_CLOUD_PROJECT", "GOOGLE_APPLICATION_CREDENTIALS"],
         ConnectionType::Athena | ConnectionType::Redshift => &[
             "AWS_PROFILE",
             "AWS_REGION",
@@ -524,12 +524,6 @@ fn implicit_engine_connection(
         }
         ConnectionType::Bigquery => {
             conn.database = var("GOOGLE_CLOUD_PROJECT");
-            if env.contains_key("GOOGLE_APPLICATION_CREDENTIALS") {
-                conn.credentials.insert(
-                    "service_account_path".into(),
-                    "GOOGLE_APPLICATION_CREDENTIALS".into(),
-                );
-            }
             conn.database
                 .is_none()
                 .then(|| unset("the Google Cloud project", "GOOGLE_CLOUD_PROJECT"))
@@ -944,15 +938,18 @@ fn attach(
             attach_options.push("TYPE bigquery".into());
             one_of(&["service_account_path", "service_account_json"])?;
             let scope = format!("bq://{project}");
+            let mut cred_clause: Option<String> = None;
             if let Some(path) = creds.get("service_account_path") {
                 secret.push("TYPE bigquery".into());
                 push_param(&mut secret, "SCOPE", Some(&scope));
                 push_param(&mut secret, "SERVICE_ACCOUNT_PATH", Some(path));
+                cred_clause = Some(format!("SERVICE_ACCOUNT_PATH {}", sql_lit(path)));
             } else if let Some(json) = creds.get("service_account_json") {
                 secret.push("TYPE bigquery".into());
                 push_param(&mut secret, "SCOPE", Some(&scope));
                 if json.trim_start().starts_with('{') {
                     push_param(&mut secret, "SERVICE_ACCOUNT_JSON", Some(json));
+                    cred_clause = Some(format!("SERVICE_ACCOUNT_JSON {}", sql_lit(json)));
                     secrets.push(json.clone());
                     if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(json)
                         && let Some(private_key) =
@@ -963,8 +960,11 @@ fn attach(
                     }
                 } else {
                     push_param(&mut secret, "SERVICE_ACCOUNT_PATH", Some(json));
+                    cred_clause = Some(format!("SERVICE_ACCOUNT_PATH {}", sql_lit(json)));
                 }
             }
+            let existing = bigquery_scopes_from_prelude(so_far);
+            check_bigquery_scope_clash(&existing, name, project, cred_clause.as_deref())?;
         }
         ConnectionType::Snowflake => {
             let Some(account) = conn.host.as_deref() else {
@@ -1166,6 +1166,84 @@ fn attach(
         temp_files,
         secrets,
     })
+}
+
+/// Extract `(connection_name, project, optional_credential_clause)` for every attached
+/// BigQuery connection already recorded in `prelude`.
+fn bigquery_scopes_from_prelude(
+    prelude: &ConnectionPrelude,
+) -> Vec<(String, String, Option<String>)> {
+    prelude
+        .descriptors
+        .iter()
+        .filter(|d| d.r#type == ConnectionType::Bigquery)
+        .filter_map(|d| {
+            let attach_marker = format!(" AS {} (", sql_ident(&d.name));
+            if !prelude
+                .attach_statements
+                .iter()
+                .any(|stmt| stmt.starts_with("ATTACH ") && stmt.contains(&attach_marker))
+            {
+                return None;
+            }
+            let project = d.database.as_deref()?;
+            let prefix = format!("CREATE TEMP SECRET __arc_conn_{} (", d.name);
+            let cred = prelude.attach_statements.iter().find_map(|stmt| {
+                let body = stmt.strip_prefix(&prefix)?.strip_suffix(");")?;
+                let scope_prefix = format!(
+                    "TYPE bigquery, SCOPE {}, ",
+                    sql_lit(&format!("bq://{project}"))
+                );
+                body.strip_prefix(&scope_prefix).map(str::to_string)
+            });
+            Some((d.name.clone(), project.to_string(), cred))
+        })
+        .collect()
+}
+
+/// Refuse when two BigQuery connections attached in the same DuckDB process target the
+/// same project (or prefix-overlapping scopes where a keyed secret would match the other
+/// connection) with different credentials.
+fn check_bigquery_scope_clash(
+    existing: &[(String, String, Option<String>)],
+    name: &str,
+    project: &str,
+    cred: Option<&str>,
+) -> std::result::Result<(), String> {
+    let incoming_low = project.to_ascii_lowercase();
+    for (other_name, other_project, other_cred) in existing {
+        if other_cred.as_deref() == cred {
+            continue;
+        }
+        let other_low = other_project.to_ascii_lowercase();
+        let same_project = incoming_low == other_low;
+        let prefix_overlap = (incoming_low.starts_with(&other_low) && other_cred.is_some())
+            || (other_low.starts_with(&incoming_low) && cred.is_some());
+        if same_project || prefix_overlap {
+            return Err(format!(
+                "connection '{name}' targets BigQuery project '{project}' whose DuckDB secret \
+                 scope overlaps connection '{other_name}' ('{other_project}') with different \
+                 credentials; attach them in separate steps"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Verify that a second prelude (such as `database_write@1`'s destination) does not clash
+/// with BigQuery secret scopes already attached in the same DuckDB connection.
+pub(crate) fn check_bigquery_prelude_overlap(
+    first: &ConnectionPrelude,
+    second: &ConnectionPrelude,
+) -> std::result::Result<(), String> {
+    let existing = bigquery_scopes_from_prelude(first);
+    if existing.is_empty() {
+        return Ok(());
+    }
+    for (name, project, cred) in bigquery_scopes_from_prelude(second) {
+        check_bigquery_scope_clash(&existing, &name, &project, cred.as_deref())?;
+    }
+    Ok(())
 }
 
 /// Push an AWS-style key's `KEY_ID`, `SECRET` and `SESSION_TOKEN`, where set.
@@ -1570,6 +1648,114 @@ steps:
                 .any(|s| s.contains("SCOPE 'bq://beta-proj'") && s.contains("SERVICE_ACCOUNT_JSON"))
         );
         assert!(p.env_vars.is_empty() && p.temp_files.is_empty());
+
+        // Two BigQuery connections on the SAME project with the SAME key succeed.
+        let same_key = "name: shop
+connections:
+  bq_a:
+    type: bigquery
+    database: shared-proj
+    credentials:
+      service_account_path: KEY_A
+  bq_b:
+    type: bigquery
+    database: shared-proj
+    credentials:
+      service_account_path: KEY_B
+steps:
+  - name: a
+    sql: a.sql
+";
+        prelude(
+            same_key,
+            &[("KEY_A", "/keys/same.json"), ("KEY_B", "/keys/same.json")],
+            &strict(),
+        )
+        .expect("same project with identical key attaches");
+
+        // Two BigQuery connections on the SAME project with DIFFERENT keys are refused.
+        let err = prelude(
+            same_key,
+            &[("KEY_A", "/keys/read.json"), ("KEY_B", "/keys/write.json")],
+            &strict(),
+        )
+        .expect_err("same project with different keys must fail")
+        .to_string();
+        assert!(
+            err.contains("shared-proj") && err.contains("separate steps"),
+            "{err}"
+        );
+
+        // Prefix-overlapping scopes (bq://acme vs bq://acme-prod without its own key)
+        // are refused so one connection's secret never leaks into another project.
+        let prefix_clash = "name: shop
+connections:
+  bq_short:
+    type: bigquery
+    database: acme
+    credentials:
+      service_account_path: KEY_A
+  bq_long:
+    type: bigquery
+    database: acme-prod
+steps:
+  - name: a
+    sql: a.sql
+";
+        let err = prelude(prefix_clash, &[("KEY_A", "/keys/a.json")], &strict())
+            .expect_err("prefix-overlapping BigQuery scopes must fail")
+            .to_string();
+        assert!(
+            err.contains("acme-prod") && err.contains("bq_short"),
+            "{err}"
+        );
+
+        // Reverse declaration order (longer unkeyed project first, shorter keyed project
+        // second) is also refused.
+        let prefix_clash_rev = "name: shop
+connections:
+  bq_long:
+    type: bigquery
+    database: acme-prod
+  bq_short:
+    type: bigquery
+    database: acme
+    credentials:
+      service_account_path: KEY_A
+steps:
+  - name: a
+    sql: a.sql
+";
+        let err = prelude(prefix_clash_rev, &[("KEY_A", "/keys/a.json")], &strict())
+            .expect_err("reverse prefix-overlapping BigQuery scopes must fail")
+            .to_string();
+        assert!(err.contains("acme") && err.contains("bq_long"), "{err}");
+
+        // Cross-prelude check catches the same clash between separately built preludes
+        // (such as database_write@1's source and destination preludes).
+        let src_p = prelude(
+            &yaml("service_account_path"),
+            &[("GCP_KEY", "/keys/read.json")],
+            &strict(),
+        )
+        .expect("source builds");
+        let dst_p = prelude(
+            &yaml("service_account_path"),
+            &[("GCP_KEY", "/keys/write.json")],
+            &strict(),
+        )
+        .expect("dest builds");
+        let err = check_bigquery_prelude_overlap(&src_p, &dst_p)
+            .expect_err("overlapping preludes must fail");
+        assert!(err.contains("my-proj"), "{err}");
+        check_bigquery_prelude_overlap(&src_p, &src_p).expect("same key across preludes passes");
+        let non_bq = prelude(
+            &with_connection("  pg:\n    type: postgres\n"),
+            &[],
+            &strict(),
+        )
+        .expect("pg builds");
+        check_bigquery_prelude_overlap(&non_bq, &dst_p).expect("non-bq source passes");
     }
 
     #[test]
@@ -2363,13 +2549,32 @@ steps:
     fn implicit_bigquery_snowflake_athena_and_redshift() {
         let p = prelude(
             &engine_yaml("bigquery"),
-            &[("GOOGLE_CLOUD_PROJECT", "proj")],
+            &[
+                ("GOOGLE_CLOUD_PROJECT", "proj"),
+                ("GOOGLE_APPLICATION_CREDENTIALS", "/tmp/wif.json"),
+            ],
             &strict(),
         )
         .expect("builds");
         assert_eq!(
             attaches(&p),
             ["ATTACH 'project=proj' AS \"_engine\" (TYPE bigquery, READ_ONLY);"]
+        );
+        // Implicit `engine: bigquery` passes GOOGLE_APPLICATION_CREDENTIALS via env so
+        // application default credentials (including workload identity federation and
+        // authorized_user files, not only service-account keys) work as before.
+        assert_eq!(
+            p.env_vars
+                .get("GOOGLE_APPLICATION_CREDENTIALS")
+                .map(String::as_str),
+            Some("/tmp/wif.json")
+        );
+        assert!(
+            p.attach_statements
+                .iter()
+                .all(|s| !s.contains("SERVICE_ACCOUNT_PATH")),
+            "implicit bigquery should not force SERVICE_ACCOUNT_PATH secret: {:?}",
+            p.attach_statements
         );
         let err = prelude(&engine_yaml("bigquery"), &[], &strict())
             .expect_err("no project")

@@ -37,6 +37,9 @@ pub(super) struct Facts {
     pub(super) block_sample: bool,
     /// The columns that hold whole numbers, whose values MySQL is given unquoted.
     pub(super) whole_numbers: BTreeSet<String>,
+    /// True when the database's foreign-key constraint views could not be read, so
+    /// `description.referenced_by` cannot be treated as known empty.
+    pub(super) constraints_unverified: bool,
 }
 
 impl Facts {
@@ -473,8 +476,9 @@ impl Attached {
             )?),
             Kind::Bigquery => self.bq_fills_itself(&clock, &schema, &name)?,
         };
-        let unverified_references =
-            self.kind == Kind::Mssql && !self.mssql_can_see_all_references(&clock)?;
+        let unverified_references = (self.kind == Kind::Mssql
+            && !self.mssql_can_see_all_references(&clock)?)
+            || facts.constraints_unverified;
         let mssql_columns = if self.kind == Kind::Mssql {
             self.mssql_column_info(&clock, &schema, &name)?
         } else {
@@ -779,6 +783,7 @@ impl Attached {
             estimated_rows,
             block_sample: matches!(relkind.as_str(), "r" | "p" | "m"),
             whole_numbers: BTreeSet::new(),
+            constraints_unverified: false,
         })
     }
 
@@ -969,6 +974,7 @@ impl Attached {
             estimated_rows,
             block_sample: false,
             whole_numbers,
+            constraints_unverified: false,
         })
     }
 
@@ -1195,6 +1201,7 @@ impl Attached {
             estimated_rows: None,
             block_sample: false,
             whole_numbers: BTreeSet::new(),
+            constraints_unverified: false,
         })
     }
 
@@ -1339,6 +1346,7 @@ impl Attached {
             estimated_rows: None,
             block_sample: false,
             whole_numbers: BTreeSet::new(),
+            constraints_unverified: false,
         })
     }
 }

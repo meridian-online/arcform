@@ -1303,11 +1303,18 @@ impl Write<'_> {
             ));
         }
         if self.cfg.mode == Mode::Replace && destination.unverified_references {
+            if self.handed.connection.r#type == ConnectionType::Mssql {
+                return Err(format!(
+                    "{into} cannot be replaced: this SQL Server login lacks unrestricted \
+                     database-level VIEW DEFINITION (or has an explicit DENY VIEW DEFINITION), \
+                     so arc cannot verify that no other table points to its rows; use \
+                     mode: add_new or grant unrestricted VIEW DEFINITION on the database"
+                ));
+            }
             return Err(format!(
-                "{into} cannot be replaced: this SQL Server login lacks unrestricted \
-                 database-level VIEW DEFINITION (or has an explicit DENY VIEW DEFINITION), \
-                 so arc cannot verify that no other table points to its rows; use \
-                 mode: add_new or grant unrestricted VIEW DEFINITION on the database"
+                "{into} cannot be replaced: arc could not read the table's foreign-key \
+                 constraints, so it cannot verify that no other table points to its rows; \
+                 use mode: add_new or grant read access to INFORMATION_SCHEMA constraints"
             ));
         }
         if self.cfg.mode == Mode::Replace {
@@ -1735,6 +1742,7 @@ impl Write<'_> {
                  which {NAME} cannot do"
             ));
         }
+        crate::connection::check_bigquery_prelude_overlap(&self.handed.sources, prelude)?;
         // MySQL's settings come last: its extension has to be loaded to know them.
         let settings = crate::database::settings_before_write(&self.handed.connection);
         for statement in prelude

@@ -383,6 +383,7 @@ impl Attached {
             estimated_rows,
             block_sample: kind == TableKind::Table,
             whole_numbers,
+            constraints_unverified: false,
         })
     }
 

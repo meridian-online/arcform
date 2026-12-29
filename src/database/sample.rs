@@ -894,6 +894,7 @@ mod tests {
             estimated_rows: None,
             block_sample: false,
             whole_numbers: BTreeSet::new(),
+            constraints_unverified: false,
         }
     }
 

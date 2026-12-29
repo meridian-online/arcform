@@ -1661,7 +1661,7 @@ fn rewrite_bigquery_views_for_step(
             .push(r.table.clone());
     }
     let env = ctx.secret_resolver.connection_env_map();
-    let mut non_tables: std::collections::BTreeMap<(String, String, String), String> =
+    let mut catalogue: std::collections::BTreeMap<(String, String), Vec<(String, String)>> =
         std::collections::BTreeMap::new();
     // Memoise failed opens as `None` so an unreachable connection is attempted at most once.
     let mut opened: std::collections::BTreeMap<String, Option<crate::database::Attached>> =
@@ -1691,26 +1691,20 @@ fn rewrite_bigquery_views_for_step(
         };
         let secs = remaining_secs()?;
         let names: Vec<&str> = tables.iter().map(String::as_str).collect();
-        if let Ok(found) = attached.bq_table_types(dataset, &names, secs) {
-            for (table_lower, table_type) in found {
-                if crate::database::is_non_storage_table(&table_type) {
-                    non_tables.insert(
-                        (
-                            alias.to_ascii_lowercase(),
-                            dataset.to_ascii_lowercase(),
-                            table_lower,
-                        ),
-                        table_type,
-                    );
-                }
-            }
+        if let Ok(found) = attached.bq_table_types(dataset, &names, secs)
+            && !found.is_empty()
+        {
+            catalogue
+                .entry((alias.to_ascii_lowercase(), dataset.to_ascii_lowercase()))
+                .or_default()
+                .extend(found);
         }
     }
-    if non_tables.is_empty() {
+    if catalogue.is_empty() {
         return Ok(prepared);
     }
     let (rewritten, notes) =
-        crate::database::rewrite_bigquery_views(&sql_text, &bq_conns, &non_tables);
+        crate::database::rewrite_bigquery_views(&sql_text, &bq_conns, &catalogue);
     if notes.is_empty() {
         return Ok(prepared);
     }

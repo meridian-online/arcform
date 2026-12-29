@@ -35,7 +35,10 @@ pub use prelude::{
     ConnectionDescriptor, ConnectionPrelude, IMPLICIT_ENGINE_ALIAS, PreludeMode, PreludeOptions,
     PreludeTempFile, RequiredExtension, SkippedConnection, connection_prelude,
 };
-pub(crate) use prelude::{PostgresSession, connection_prelude_within, resolved_step_connection};
+pub(crate) use prelude::{
+    PostgresSession, check_bigquery_prelude_overlap, connection_prelude_within,
+    resolved_step_connection,
+};
 pub(crate) use prelude::{ambient_secret_env_vars, ambient_secret_slot};
 
 /// The kind of database a connection reaches, which decides the DuckDB extension that

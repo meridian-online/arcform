@@ -340,8 +340,9 @@ impl Attached {
     }
 
     /// Read one BigQuery table or view's columns, keys and metadata in a single BigQuery
-    /// round trip, falling back to `TABLES` + `COLUMNS` if `__TABLES__` or constraint
-    /// views are unavailable on the dataset.
+    /// round trip. If `__TABLES__` is unavailable, retries without row counts while
+    /// keeping `INFORMATION_SCHEMA` constraint views; only if constraint views also fail
+    /// does it fall back to `TABLES` + `COLUMNS` with `constraints_unverified = true`.
     pub(super) fn bq_facts(
         &self,
         clock: &Clock,
@@ -357,16 +358,8 @@ impl Attached {
         let ccu = bq_info_schema(&project, dataset, "CONSTRAINT_COLUMN_USAGE");
         let lit_name = bq_literal(name);
 
-        let full_query = format!(
-            "SELECT 'C' AS rec, t.table_name AS a, t.table_type AS b, \
-             CAST(m.row_count AS STRING) AS c, CAST(col.ordinal_position AS STRING) AS d, \
-             col.column_name AS e, col.data_type AS f, col.is_nullable AS g, \
-             CAST(NULL AS STRING) AS h \
-             FROM {tables_view} t \
-             LEFT JOIN {meta_view} m ON m.table_id = t.table_name \
-             LEFT JOIN {columns_view} col ON col.table_name = t.table_name \
-             WHERE t.table_name = {lit_name} \
-             UNION ALL \
+        let constraints_union = format!(
+            "UNION ALL \
              SELECT 'P' AS rec, c.constraint_name, CAST(k.ordinal_position AS STRING), \
              k.column_name, CAST(NULL AS STRING), CAST(NULL AS STRING), \
              CAST(NULL AS STRING), CAST(NULL AS STRING), CAST(NULL AS STRING) \
@@ -406,6 +399,27 @@ impl Attached {
              WHERE c.constraint_type = 'FOREIGN KEY' \
                AND (k.table_name = {lit_name} OR ref.table_name = {lit_name})"
         );
+        let columns_without_meta = format!(
+            "SELECT 'C' AS rec, t.table_name AS a, t.table_type AS b, \
+             CAST(NULL AS STRING) AS c, CAST(col.ordinal_position AS STRING) AS d, \
+             col.column_name AS e, col.data_type AS f, col.is_nullable AS g, \
+             CAST(NULL AS STRING) AS h \
+             FROM {tables_view} t \
+             LEFT JOIN {columns_view} col ON col.table_name = t.table_name \
+             WHERE t.table_name = {lit_name}"
+        );
+        let full_query = format!(
+            "SELECT 'C' AS rec, t.table_name AS a, t.table_type AS b, \
+             CAST(m.row_count AS STRING) AS c, CAST(col.ordinal_position AS STRING) AS d, \
+             col.column_name AS e, col.data_type AS f, col.is_nullable AS g, \
+             CAST(NULL AS STRING) AS h \
+             FROM {tables_view} t \
+             LEFT JOIN {meta_view} m ON m.table_id = t.table_name \
+             LEFT JOIN {columns_view} col ON col.table_name = t.table_name \
+             WHERE t.table_name = {lit_name} \
+             {constraints_union}"
+        );
+        let mut constraints_unverified = false;
         let mut rows = match self.bq_rows(clock, &full_query) {
             Ok(rows) => rows,
             Err(e)
@@ -416,18 +430,26 @@ impl Attached {
             {
                 return Err(e);
             }
-            Err(_) => self.bq_rows(
-                clock,
-                &format!(
-                    "SELECT 'C' AS rec, t.table_name AS a, t.table_type AS b, \
-                     CAST(NULL AS STRING) AS c, CAST(col.ordinal_position AS STRING) AS d, \
-                     col.column_name AS e, col.data_type AS f, col.is_nullable AS g, \
-                     CAST(NULL AS STRING) AS h \
-                     FROM {tables_view} t \
-                     LEFT JOIN {columns_view} col ON col.table_name = t.table_name \
-                     WHERE t.table_name = {lit_name}"
-                ),
-            )?,
+            Err(_) => {
+                // Retry without `__TABLES__` first so missing row-count access never
+                // drops primary/foreign key constraints.
+                let without_meta_query = format!("{columns_without_meta} {constraints_union}");
+                match self.bq_rows(clock, &without_meta_query) {
+                    Ok(rows) => rows,
+                    Err(e)
+                        if matches!(
+                            e.code,
+                            DatabaseErrorCode::TimeLimit | DatabaseErrorCode::Cancelled
+                        ) =>
+                    {
+                        return Err(e);
+                    }
+                    Err(_) => {
+                        constraints_unverified = true;
+                        self.bq_rows(clock, &columns_without_meta)?
+                    }
+                }
+            }
         };
 
         // Resolve parent columns for cross-dataset composite foreign keys without adding
@@ -486,7 +508,10 @@ impl Attached {
             resolve_cross_dataset_fk_rows(&mut rows, &parent_pks);
         }
 
-        parse_bq_facts_rows(dataset, rows).ok_or_else(|| self.not_found(dataset, name))
+        let mut facts =
+            parse_bq_facts_rows(dataset, rows).ok_or_else(|| self.not_found(dataset, name))?;
+        facts.constraints_unverified = constraints_unverified;
+        Ok(facts)
     }
 
     /// Columns BigQuery fills automatically (default expression or generated column).
@@ -511,15 +536,16 @@ impl Attached {
         Ok(rows.iter().map(|row| text(row, 0)).collect())
     }
 
-    /// Look up BigQuery `table_type` for a set of table names in `dataset`.
+    /// Look up BigQuery `(exact_table_name, table_type)` pairs for a set of table names in
+    /// `dataset`, preserving BigQuery's case-sensitive catalogue spelling.
     pub(crate) fn bq_table_types(
         &self,
         dataset: &str,
         names: &[&str],
         seconds: u64,
-    ) -> Result<BTreeMap<String, String>, DatabaseError> {
+    ) -> Result<Vec<(String, String)>, DatabaseError> {
         if names.is_empty() {
-            return Ok(BTreeMap::new());
+            return Ok(Vec::new());
         }
         let clock = self.clock(seconds);
         let project = self.bq_project()?.to_string();
@@ -538,7 +564,7 @@ impl Attached {
         )?;
         Ok(rows
             .iter()
-            .map(|row| (text(row, 0).to_ascii_lowercase(), text(row, 1)))
+            .map(|row| (text(row, 0), text(row, 1)))
             .collect())
     }
 
@@ -881,6 +907,7 @@ fn parse_bq_facts_rows(dataset: &str, rows: Vec<Row>) -> Option<Facts> {
         estimated_rows,
         block_sample,
         whole_numbers,
+        constraints_unverified: false,
     })
 }
 
@@ -1109,17 +1136,57 @@ pub(crate) fn find_bigquery_refs(
     unique.into_iter().collect()
 }
 
+/// Whether `sql` mentions identifier `alias` anywhere outside comments and string literals.
+pub(super) fn sql_mentions_alias(sql: &str, alias: &str) -> bool {
+    let (batches, _) = cli_batches_and_commands(sql.as_bytes());
+    for batch in batches {
+        let Ok(batch_str) = std::str::from_utf8(&batch.text) else {
+            continue;
+        };
+        for tok in scan_sql_tokens(batch_str) {
+            if tok
+                .unquoted
+                .as_deref()
+                .is_some_and(|w| w.eq_ignore_ascii_case(alias))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Resolve a BigQuery table reference against the `(exact_table_name, table_type)` entries
+/// fetched from `INFORMATION_SCHEMA.TABLES`: prefer an exact-case match, falling back to a
+/// unique case-insensitive match only when unambiguous.
+fn resolve_catalogue_entry<'a>(
+    entries: &'a [(String, String)],
+    asked: &str,
+) -> Option<(&'a str, &'a str)> {
+    if let Some((exact, ty)) = entries.iter().find(|(name, _)| name == asked) {
+        return Some((exact.as_str(), ty.as_str()));
+    }
+    let mut ci = entries
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case(asked));
+    let first = ci.next()?;
+    if ci.next().is_some() {
+        return None;
+    }
+    Some((first.0.as_str(), first.1.as_str()))
+}
+
 /// Replace every BigQuery view or external table named in `sql` with `bigquery_query(...)`
 /// over the whole view/table, returning the rewritten SQL and deduplicated run-log notes.
 ///
-/// `non_tables` maps `(alias_lower, dataset_lower, table_lower)` to the BigQuery
-/// `table_type` (such as `"VIEW"`, `"MATERIALIZED VIEW"`, or `"EXTERNAL"`).
+/// `catalogue` maps `(alias_lower, dataset_lower)` to `(exact_table_name, table_type)`
+/// pairs returned by BigQuery's `INFORMATION_SCHEMA.TABLES`.
 pub(crate) fn rewrite_bigquery_views(
     sql: &str,
     connections: &BTreeMap<String, &Connection>,
-    non_tables: &BTreeMap<(String, String, String), String>,
+    catalogue: &BTreeMap<(String, String), Vec<(String, String)>>,
 ) -> (String, Vec<String>) {
-    if non_tables.is_empty() {
+    if catalogue.is_empty() {
         return (sql.to_string(), Vec::new());
     }
     let matched = find_matched_refs(sql, connections);
@@ -1128,12 +1195,11 @@ pub(crate) fn rewrite_bigquery_views(
     let mut noted = BTreeSet::new();
 
     for m in matched {
-        let key = (
-            m.alias.to_ascii_lowercase(),
-            m.dataset.to_ascii_lowercase(),
-            m.table.to_ascii_lowercase(),
-        );
-        let Some(table_type) = non_tables.get(&key) else {
+        let ds_key = (m.alias.to_ascii_lowercase(), m.dataset.to_ascii_lowercase());
+        let Some(entries) = catalogue.get(&ds_key) else {
+            continue;
+        };
+        let Some((exact_table, table_type)) = resolve_catalogue_entry(entries, &m.table) else {
             continue;
         };
         if !is_non_storage_table(table_type) {
@@ -1141,7 +1207,7 @@ pub(crate) fn rewrite_bigquery_views(
         }
         let remote_sql = format!(
             "SELECT * FROM {}",
-            bq_table(&m.project, &m.dataset, &m.table)
+            bq_table(&m.project, &m.dataset, exact_table)
         );
         let prefix = if m.from_table_keyword {
             "SELECT * FROM "
@@ -1157,7 +1223,12 @@ pub(crate) fn rewrite_bigquery_views(
             replacement.push_str(&format!(" AS {}", super::ident(&m.table)));
         }
         replacements.push((m.start, m.end, replacement));
-        if noted.insert(key) {
+        let note_key = (
+            m.alias.to_ascii_lowercase(),
+            m.dataset.to_ascii_lowercase(),
+            exact_table.to_string(),
+        );
+        if noted.insert(note_key) {
             let kind_label = if table_type.eq_ignore_ascii_case("EXTERNAL") {
                 "external table"
             } else {
@@ -1166,7 +1237,7 @@ pub(crate) fn rewrite_bigquery_views(
             notes.push(format!(
                 "BigQuery {kind_label} '{}.{}.{}' was read whole through bigquery_query(); \
                  filters in this step were not applied in BigQuery",
-                m.alias, m.dataset, m.table
+                m.alias, m.dataset, exact_table
             ));
         }
     }
@@ -1207,16 +1278,15 @@ mod tests {
     fn a_bigquery_view_named_in_sql_is_sent_as_a_query() {
         let conn = bq_conn("my-proj", Some("sales"));
         let connections = BTreeMap::from([("bq".to_string(), &conn)]);
-        let non_tables = BTreeMap::from([
-            (
-                ("bq".into(), "sales".into(), "active_orders".into()),
-                "VIEW".into(),
-            ),
-            (
-                ("bq".into(), "sales".into(), "ext_events".into()),
-                "EXTERNAL".into(),
-            ),
-        ]);
+        let non_tables = BTreeMap::from([(
+            ("bq".into(), "sales".into()),
+            vec![
+                ("active_orders".into(), "VIEW".into()),
+                ("ext_events".into(), "EXTERNAL".into()),
+                ("Orders".into(), "BASE TABLE".into()),
+                ("orders".into(), "VIEW".into()),
+            ],
+        )]);
 
         // Unaliased 3-part view reference gets AS "active_orders" so table-qualified columns bind.
         let sql = "CREATE OR REPLACE TABLE out AS\n\
@@ -1318,6 +1388,41 @@ mod tests {
             parsed.contains("\"error\":false"),
             "rewritten TABLE query failed DuckDB parse: {parsed}"
         );
+
+        // Case-insensitive unique match uses the catalogue's exact spelling in BigQuery
+        // while keeping the caller's spelling for the DuckDB AS alias.
+        let sql = "SELECT Active_Orders.id FROM bq.sales.Active_Orders;";
+        let (rewritten, notes) = rewrite_bigquery_views(sql, &connections, &non_tables);
+        assert_eq!(
+            rewritten,
+            "SELECT Active_Orders.id FROM bigquery_query('bq', 'SELECT * FROM `my-proj`.`sales`.`active_orders`') AS \"Active_Orders\";"
+        );
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].contains("bq.sales.active_orders"), "{notes:?}");
+
+        // Exact-case match separates a base table `Orders` from a view `orders`.
+        let sql = "SELECT * FROM bq.sales.Orders;";
+        let (rewritten, notes) = rewrite_bigquery_views(sql, &connections, &non_tables);
+        assert_eq!(rewritten, sql);
+        assert!(notes.is_empty());
+
+        let sql = "SELECT * FROM bq.sales.orders;";
+        let (rewritten, notes) = rewrite_bigquery_views(sql, &connections, &non_tables);
+        assert_eq!(
+            rewritten,
+            "SELECT * FROM bigquery_query('bq', 'SELECT * FROM `my-proj`.`sales`.`orders`') AS \"orders\";"
+        );
+        assert_eq!(notes.len(), 1);
+
+        // Ambiguous case-only spelling (`ORDERS` matching both `Orders` and `orders`) is left alone.
+        let sql = "SELECT * FROM bq.sales.ORDERS;";
+        let (rewritten, notes) = rewrite_bigquery_views(sql, &connections, &non_tables);
+        assert_eq!(rewritten, sql);
+        assert!(notes.is_empty());
+
+        // `sql_mentions_alias` detects bare aliases in SQL and ignores comments and strings.
+        assert!(sql_mentions_alias("SELECT * FROM bq.sales.t", "bq"));
+        assert!(!sql_mentions_alias("-- bq\nSELECT 'bq' FROM local_t", "bq"));
     }
 
     #[test]
