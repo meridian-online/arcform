@@ -1023,9 +1023,6 @@ impl AssetGraph {
                 .filter_map(|read| {
                     let kind = assets.declared_kind.get(read).copied()?;
                     if kind == AssetKind::Table {
-                        if list_made_tables.is_empty() {
-                            return None;
-                        }
                         let read_key = strip_main(read);
                         if made_tables_lower.contains(&read_key) {
                             return None;
@@ -1049,9 +1046,6 @@ impl AssetGraph {
                             replace: true,
                             patterns: matched,
                         });
-                    }
-                    if list_made.is_empty() {
-                        return None;
                     }
                     let norm = crate::manifest::normalize_declared_path(read).to_lowercase();
                     if made_by_name.contains(read) || made_by_name.contains(&norm) {

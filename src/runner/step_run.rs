@@ -1524,25 +1524,34 @@ impl StepRun<'_> {
                             };
                         }
                     };
-                    let can_skip = if step_always_runs {
-                        false
-                    } else {
-                        match prior {
-                            Some(ref prev) => {
-                                prev.status == StepStatus::Success
-                                    && config_hash
-                                        .as_deref()
-                                        .is_some_and(|ch| !ch.is_empty() && prev.sql_hash == ch)
-                                    && prev.param_hash == param_hash
-                                    && prev.artifact_hash == current_artifact_hash
-                                    && self
-                                        .pack_plan
-                                        .staleness_reason(&step.name, &prev.pack_hash)
-                                        .is_none()
+                    let op_stale_for_inputs = step.op.as_deref().is_some_and(|op| {
+                        let with = step.with.as_ref().unwrap_or(&serde_yaml::Value::Null);
+                        operator::resolve(op).is_ok_and(|o| {
+                            o.stale_for_inputs(with, self.dir, &self.manifest.inputs)
+                        })
+                    });
+                    // Never skip a step that declares `output:`, so later steps of the same
+                    // item always receive its captured `$ARC_PARAM_<NAME>` value.
+                    let can_skip =
+                        if step_always_runs || step.output.is_some() || op_stale_for_inputs {
+                            false
+                        } else {
+                            match prior {
+                                Some(ref prev) => {
+                                    prev.status == StepStatus::Success
+                                        && config_hash
+                                            .as_deref()
+                                            .is_some_and(|ch| !ch.is_empty() && prev.sql_hash == ch)
+                                        && prev.param_hash == param_hash
+                                        && prev.artifact_hash == current_artifact_hash
+                                        && self
+                                            .pack_plan
+                                            .staleness_reason(&step.name, &prev.pack_hash)
+                                            .is_none()
+                                }
+                                None => step.command.is_some(),
                             }
-                            None => step.command.is_some(),
-                        }
-                    };
+                        };
                     if can_skip {
                         return ItemStepRun {
                             entry: contract::ItemStep {

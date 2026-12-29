@@ -3020,4 +3020,22 @@ produces: ["build/{{ticker}}.csv"]
         let msg = err.to_string();
         assert!(msg.contains("ARC_ITEM_TICKER"), "{msg}");
     }
+
+    #[test]
+    fn validate_block_refuses_reserved_items_column_in_values() {
+        let yaml = r#"name: p
+steps:
+  - name: fetch
+    for_each:
+      key: ticker
+      values:
+        - { ticker: ACME, outcome: bad }
+    steps:
+      - name: work
+        command: "true"
+"#;
+        let err = Manifest::from_yaml_str(yaml).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("outcome") && msg.contains("reserved"), "{msg}");
+    }
 }

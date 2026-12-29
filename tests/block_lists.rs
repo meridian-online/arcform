@@ -1849,3 +1849,40 @@ steps:
     assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
     assert_eq!(rows(dir.path(), &query), [["updated"]]);
 }
+
+#[test]
+fn gated_capture_step_in_list_still_feeds_later_step_on_second_run() {
+    let yaml = r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each: { values: [ACME, APEX], key: ticker }
+    steps:
+      - name: capture_id
+        command: 'printf "id-%s" "$ARC_ITEM_TICKER" && echo ok > "build/$ARC_ITEM_TICKER_FILE.marker"'
+        output: id
+        preconditions:
+          - command: 'test -f "build/$ARC_ITEM_TICKER_FILE.marker"'
+      - name: use_id
+        command: 'printf "%s\n" "$ARC_PARAM_ID" > "build/$ARC_ITEM_TICKER_FILE.out"'
+        produces: ["build/{{ticker}}.out"]
+"#;
+    let dir = folder(&[("arcform.yaml", yaml)]);
+
+    for _ in 0..2 {
+        let (code, stdout, stderr) = run(dir.path());
+        assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("build/ACME.out"))
+                .unwrap()
+                .trim(),
+            "id-ACME"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("build/APEX.out"))
+                .unwrap()
+                .trim(),
+            "id-APEX"
+        );
+    }
+}
