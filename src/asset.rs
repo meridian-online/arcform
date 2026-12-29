@@ -4375,7 +4375,7 @@ steps:
     }
 
     #[test]
-    fn qualified_operator_table_does_not_collide_with_later_sql_or_same_named_connection() {
+    fn non_connection_operator_keeps_local_schema_even_when_connection_shares_name() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         std::fs::create_dir_all(root.join("models")).unwrap();
@@ -4384,25 +4384,15 @@ steps:
             "CREATE OR REPLACE TABLE region_summary AS SELECT 'north' AS region, 10 AS amount;\n",
         )
         .unwrap();
-        std::fs::write(
-            root.join("models/later.sql"),
-            "CREATE OR REPLACE TABLE final_regions AS SELECT * FROM staging.final_regions;\n",
-        )
-        .unwrap();
         let yaml = "name: shop\nengine: duckdb\ndb: build/shop.duckdb\n\n\
-            connections:\n  app_db:\n    type: duckdb\n    path: data/app.duckdb\n    \
-            read_only: false\n  staging:\n    type: duckdb\n    path: data/staging.duckdb\n\n\
+            connections:\n  staging:\n    type: duckdb\n    path: data/staging.duckdb\n\n\
             steps:\n  - name: summary\n    sql: models/summary.sql\n  \
             - name: make_clean\n    op: encrypt_column@1\n    with:\n      \
             input: region_summary\n      output: staging.clean_regions\n      \
             column: region\n      key_env: ARC_ENC_KEY\n  \
             - name: touch_clean\n    op: encrypt_column@1\n    with:\n      \
             input: staging.clean_regions\n      output: staging.final_regions\n      \
-            column: region\n      key_env: ARC_ENC_KEY\n  \
-            - name: send\n    op: database_write@1\n    with:\n      \
-            table: staging.final_regions\n      connection: app_db\n      \
-            into: region_summary\n      mode: replace\n  \
-            - name: later\n    sql: models/later.sql\n";
+            column: region\n      key_env: ARC_ENC_KEY\n";
         let manifest = crate::manifest::Manifest::from_yaml_str(yaml).unwrap();
         let graph = AssetGraph::build(&manifest, root);
         // `touch_clean` is not a connection operator, so `staging.clean_regions` stays a
@@ -4418,9 +4408,41 @@ steps:
                 .get("staging.clean_regions"),
             Some(&AssetKind::Table)
         );
-        // `send` keeps `staging.final_regions` without adding bare `final_regions` to
-        // `reads`, so a later SQL table sharing a bare name causes no order violation or
-        // false staleness link.
+    }
+
+    #[test]
+    fn database_write_qualified_operator_read_does_not_collide_with_later_bare_sql_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("models")).unwrap();
+        std::fs::write(
+            root.join("models/summary.sql"),
+            "CREATE OR REPLACE TABLE region_summary AS SELECT 'north' AS region, 10 AS amount;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("models/later.sql"),
+            "CREATE OR REPLACE TABLE final_regions AS SELECT * FROM staging.final_regions;\n",
+        )
+        .unwrap();
+        let yaml = "name: shop\nengine: duckdb\ndb: build/shop.duckdb\n\n\
+            connections:\n  app_db:\n    type: duckdb\n    path: data/app.duckdb\n    \
+            read_only: false\n\n\
+            steps:\n  - name: summary\n    sql: models/summary.sql\n  \
+            - name: make_clean\n    op: encrypt_column@1\n    with:\n      \
+            input: region_summary\n      output: staging.final_regions\n      \
+            column: region\n      key_env: ARC_ENC_KEY\n  \
+            - name: send\n    op: database_write@1\n    with:\n      \
+            table: staging.final_regions\n      connection: app_db\n      \
+            into: region_summary\n      mode: replace\n  \
+            - name: later\n    sql: models/later.sql\n";
+        let manifest = crate::manifest::Manifest::from_yaml_str(yaml).unwrap();
+        let graph = AssetGraph::build(&manifest, root);
+        // With no connection named `staging`, `send` keeps `staging.final_regions` as its
+        // sole table read (never adding bare `final_regions`), so a later SQL table
+        // sharing the bare name causes neither an order violation nor a staleness link.
+        assert!(graph.steps["send"].reads.contains("staging.final_regions"));
+        assert!(!graph.steps["send"].reads.contains("final_regions"));
         graph
             .validate_order(&graph.step_order)
             .expect("qualified operator table must not collide with a later SQL table");

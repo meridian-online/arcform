@@ -1309,21 +1309,39 @@ pub(crate) fn refuse_publish_before_error_check(
         };
         let mut guarded: BTreeSet<String> = graph.upstream_assets(&published.reads);
         // Operators record local tables as `schema.table` when written with a schema,
-        // while SQL error checks record local tables by their bare last part
-        // (`Naming::table` drops the schema). Add the bare name of any schema-qualified
-        // local table in `guarded` so a late SQL error check still guards the publish
-        // without creating a false ordering or staleness dependency on `reads`.
-        let bare_local_tables: Vec<String> = guarded
-            .iter()
-            .filter_map(|asset| {
-                let (_, bare) = asset.split_once('.')?;
-                let is_local_table = graph.steps.values().any(|s| {
-                    s.declared_kind.get(asset) == Some(&crate::asset_kind::AssetKind::Table)
-                });
-                is_local_table.then(|| bare.to_string())
-            })
-            .collect();
-        guarded.extend(bare_local_tables);
+        // while SQL steps and error checks record local tables by their bare last part
+        // (`Naming::table` drops the schema). Expand any schema-qualified local table in
+        // `guarded` to its bare name and follow producers running before `publish` until
+        // fixed point, so an in-place SQL change to an operator's `schema.table` (and its
+        // upstream inputs) is guarded without creating a false ordering dependency on
+        // `reads` or pulling in an unrelated later SQL table sharing the bare name.
+        let mut expanded = true;
+        while expanded {
+            expanded = false;
+            let bare_local_tables: Vec<String> = guarded
+                .iter()
+                .filter_map(|asset| {
+                    let (_, bare) = asset.split_once('.')?;
+                    let is_local_table = graph.steps.values().any(|s| {
+                        s.declared_kind.get(asset) == Some(&crate::asset_kind::AssetKind::Table)
+                    });
+                    is_local_table.then(|| bare.to_string())
+                })
+                .collect();
+            for bare in bare_local_tables {
+                expanded |= guarded.insert(bare);
+            }
+            for step in &steps[..at] {
+                let Some(step_assets) = graph.steps.get(&step.name) else {
+                    continue;
+                };
+                if step_assets.produces.iter().any(|a| guarded.contains(a)) {
+                    for read in &step_assets.reads {
+                        expanded |= guarded.insert(read.clone());
+                    }
+                }
+            }
+        }
         for check in steps[at + 1..]
             .iter()
             .filter(|s| s.is_check() && s.severity_or_default() == crate::manifest::Severity::Error)
@@ -1339,7 +1357,8 @@ pub(crate) fn refuse_publish_before_error_check(
                 conditional_block(check).filter(|block| conditional_block(publish) != Some(*block));
             // Made means created by a step of the block that runs before the check: a
             // step that adds rows to an outer table, or rebuilds it after the check, leaves
-            // the check testing what was published.
+            // the check testing what was published. Match schema-qualified local tables
+            // created by an operator against the bare name a SQL check records.
             let made_in_own_block = |asset: &String| {
                 own_block.is_some_and(|block| {
                     steps
@@ -1347,7 +1366,16 @@ pub(crate) fn refuse_publish_before_error_check(
                         .take_while(|s| s.name != check.name)
                         .filter(|s| conditional_block(s) == Some(block))
                         .filter_map(|s| graph.steps.get(&s.name))
-                        .any(|made| made.creates.contains(asset))
+                        .any(|made| {
+                            made.creates.contains(asset)
+                                || made.creates.iter().any(|created| {
+                                    made.declared_kind.get(created)
+                                        == Some(&crate::asset_kind::AssetKind::Table)
+                                        && created
+                                            .split_once('.')
+                                            .is_some_and(|(_, bare)| bare == asset.as_str())
+                                })
+                        })
                 })
             };
             if let Some(asset) = reads
@@ -2713,5 +2741,89 @@ mod tests {
             named_table_measures("where name like 'table:inner_t.%'"),
             (vec!["inner_t"], false)
         );
+    }
+
+    #[test]
+    fn publish_guard_follows_upstream_of_bare_sql_mutation_and_keeps_block_exemption() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        std::fs::create_dir_all(p.join("models")).unwrap();
+        std::fs::create_dir_all(p.join("checks")).unwrap();
+        std::fs::write(
+            p.join("models/raw_extra.sql"),
+            "CREATE OR REPLACE TABLE raw_extra AS SELECT 'north' AS region, 10 AS amount;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            p.join("models/summary.sql"),
+            "CREATE OR REPLACE TABLE region_summary AS SELECT 'south' AS region, 20 AS amount;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            p.join("models/append_extra.sql"),
+            "INSERT INTO staging.clean_regions SELECT * FROM raw_extra;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            p.join("checks/late_extra.sql"),
+            "SELECT region FROM raw_extra WHERE amount < 0;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            p.join("checks/clean_check.sql"),
+            "SELECT region FROM staging.clean_regions WHERE amount < 0;\n",
+        )
+        .unwrap();
+
+        // A SQL step changing `staging.clean_regions` in place records bare
+        // `clean_regions`: the publish guard follows its upstream `raw_extra` so a late
+        // check on `raw_extra` is refused.
+        let yaml = "name: shop\nengine: duckdb\n\
+            connections:\n  app_db:\n    type: duckdb\n    path: data/app.duckdb\n    \
+            read_only: false\n\
+            steps:\n  - name: raw\n    sql: models/raw_extra.sql\n  \
+            - name: summary\n    sql: models/summary.sql\n  \
+            - name: make_clean\n    op: encrypt_column@1\n    with:\n      \
+            input: region_summary\n      output: staging.clean_regions\n      \
+            column: region\n      key_env: ARC_ENC_KEY\n  \
+            - name: append_extra\n    sql: models/append_extra.sql\n  \
+            - name: send\n    op: database_write@1\n    with:\n      \
+            table: staging.clean_regions\n      connection: app_db\n      \
+            into: region_summary\n      mode: replace\n  \
+            - name: late_extra\n    check: checks/late_extra.sql\n    risk: bad extra rows\n";
+        let manifest = Manifest::from_yaml_str(yaml).unwrap();
+        let graph = AssetGraph::build(&manifest, p);
+        let err = refuse_publish_before_error_check(&manifest, &graph)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("step 'send' publishes before the error check 'late_extra'"),
+            "{err}"
+        );
+
+        // Two conditional blocks each creating `staging.clean_regions` with an operator:
+        // a check in the second block is exempt for what its own block creates, even
+        // though the check records bare `clean_regions`.
+        let blocks_yaml = "name: shop\nengine: duckdb\n\
+            connections:\n  app_db:\n    type: duckdb\n    path: data/app.duckdb\n    \
+            read_only: false\n\
+            steps:\n  - name: summary\n    sql: models/summary.sql\n  \
+            - name: first_branch\n    only_if: \"SELECT true\"\n    steps:\n      \
+            - name: make_first\n        op: encrypt_column@1\n        with:\n          \
+            input: region_summary\n          output: staging.clean_regions\n          \
+            column: region\n          key_env: ARC_ENC_KEY\n      \
+            - name: send_first\n        op: database_write@1\n        with:\n          \
+            table: staging.clean_regions\n          connection: app_db\n          \
+            into: region_summary\n          mode: replace\n  \
+            - name: second_branch\n    only_if: \"SELECT false\"\n    steps:\n      \
+            - name: make_second\n        op: encrypt_column@1\n        with:\n          \
+            input: region_summary\n          output: staging.clean_regions\n          \
+            column: region\n          key_env: ARC_ENC_KEY\n      \
+            - name: check_second\n        check: checks/clean_check.sql\n        \
+            risk: bad rows\n";
+        let blocks_manifest = Manifest::from_yaml_str(blocks_yaml).unwrap();
+        let blocks_graph = AssetGraph::build(&blocks_manifest, p);
+        refuse_publish_before_error_check(&blocks_manifest, &blocks_graph)
+            .expect("sibling block creating staging.clean_regions must keep its exemption");
     }
 }
