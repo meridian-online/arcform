@@ -731,6 +731,18 @@ pub(crate) fn read_sql_with_connections(
     from_duckdb_named(sql, duckdb_reading(sql, duckdb), duckdb, naming)
 }
 
+fn read_sql_whole_step(sql: &str, connections: &ConnectionCatalog) -> StepSql {
+    let naming = Naming {
+        connections,
+        whole_names: true,
+    };
+    #[cfg(test)]
+    if !test_reading::is_set() {
+        return sqlparser_step_with_dialect(sql, &DuckDbDialect {}, true, naming);
+    }
+    from_duckdb_named(sql, duckdb_reading(sql, None), None, naming)
+}
+
 /// Local table names a SQL query reads with their schema qualifiers kept
 /// (`staging.clean_regions`, lowercased), using the same DuckDB-first reader (with
 /// sqlparser-rs fallback) as [`read_sql_with_connections`], for check guards that need to
@@ -739,22 +751,25 @@ pub(crate) fn read_sql_whole_table_reads(
     sql: &str,
     connections: &ConnectionCatalog,
 ) -> BTreeSet<String> {
-    let naming = Naming {
-        connections,
-        whole_names: true,
-    };
-    #[cfg(test)]
-    let step = if !test_reading::is_set() {
-        sqlparser_step_with_dialect(sql, &DuckDbDialect {}, true, naming)
-    } else {
-        from_duckdb_named(sql, duckdb_reading(sql, None), None, naming)
-    };
-    #[cfg(not(test))]
-    let step = from_duckdb_named(sql, duckdb_reading(sql, None), None, naming);
-    let merged = step.merged();
+    let merged = read_sql_whole_step(sql, connections).merged();
     merged
         .inputs
         .into_iter()
+        .filter(|name| merged.kinds.get(name) == Some(&AssetKind::Table))
+        .collect()
+}
+
+/// Local table names a SQL step creates or writes with their schema qualifiers kept
+/// (`staging.clean_regions`, lowercased), matching [`read_sql_whole_table_reads`].
+pub(crate) fn read_sql_whole_table_creates(
+    sql: &str,
+    connections: &ConnectionCatalog,
+) -> BTreeSet<String> {
+    let merged = read_sql_whole_step(sql, connections).merged();
+    merged
+        .outputs
+        .into_iter()
+        .chain(merged.tracks_creates)
         .filter(|name| merged.kinds.get(name) == Some(&AssetKind::Table))
         .collect()
 }
