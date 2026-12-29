@@ -652,7 +652,10 @@ fn parse_error_code(code: &str) -> DatabaseErrorCode {
 /// Convert a JSON Lines file written by `mongodb.py` into a Parquet file using DuckDB,
 /// loading with `auto_detect=false, records=true` and the explicit BSON-derived column
 /// schema so strings stay verbatim `VARCHAR`, sparse fields stay columns, top-level BSON
-/// dates become `TIMESTAMPTZ`, embedded documents stay `STRUCT`, arrays stay `LIST`, and
+/// dates within years 1 to 9999 become `TIMESTAMPTZ` (out-of-range dates arrive as
+/// `DatetimeMS(<ms>)` text, making an all-out-of-range column `VARCHAR` and a mixed
+/// column `JSON`), embedded documents stay `STRUCT` (falling back to `JSON` when empty,
+/// past 100 keys, on case-variant keys, or past depth 8), arrays stay `LIST`, and
 /// mixed-type fields become `JSON`.
 pub(crate) fn jsonl_to_parquet(
     jsonl_path: &Path,
@@ -1240,10 +1243,30 @@ mod tests {
             .expect_err("malformed JSON should fail");
         assert!(!failed_out.exists());
         assert!(!tmp_sidecar.exists());
+
+        // Empty collection (expected_rows == 0) writes an empty Parquet with 0 rows.
+        let empty_jsonl = dir.path().join("empty.jsonl");
+        std::fs::write(&empty_jsonl, "").unwrap();
+        let empty_out = dir.path().join("empty.parquet");
+        assert_eq!(
+            jsonl_to_parquet(&empty_jsonl, &empty_out, 0, &schema, 0, &[]).unwrap(),
+            0
+        );
     }
 
     #[test]
     fn connection_payload_carries_auth_source_and_jsonl_to_parquet_handles_over_16mb_row() {
+        assert_eq!(read_json_max_object_size_arg(0), "");
+        assert_eq!(read_json_max_object_size_arg(15_999_999), "");
+        assert_eq!(
+            read_json_max_object_size_arg(16_000_000),
+            ", maximum_object_size=17048576"
+        );
+        assert_eq!(
+            read_json_max_object_size_arg(17_000_000),
+            ", maximum_object_size=18048576"
+        );
+
         let manifest = crate::manifest::Manifest::from_yaml_str(
             "name: t\nconnections:\n  docs:\n    type: mongodb\n    host: db.example\n    \
              port: 27017\n    database: app\n    options:\n      auth_source: app_auth\n      \

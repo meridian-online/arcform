@@ -10,7 +10,7 @@ Reads documents from a MongoDB collection into a table in the Protocol's DuckDB 
 - Arrays arrive as DuckDB `LIST` columns.
 - Fields whose BSON type varies across documents (for example an integer in one document and text in another) arrive as DuckDB `JSON` columns.
 - Top-level fields that differ only by letter case are kept in separate columns with a numeric suffix (for example `Email` and `email_1`) so no values are dropped.
-- A top-level field holding only BSON dates arrives as `TIMESTAMP WITH TIME ZONE`; dates inside embedded documents and arrays arrive as ISO 8601 UTC text.
+- A top-level field holding only BSON dates within years 1 to 9999 arrives as `TIMESTAMP WITH TIME ZONE`; in-range dates inside embedded documents and arrays arrive as ISO 8601 UTC text. Dates outside years 1 to 9999 arrive as `DatetimeMS(<milliseconds since the epoch>)` text at any depth (a top-level column holding only out-of-range dates arrives as `VARCHAR`, and one mixing in-range and out-of-range dates arrives as `JSON`).
 - BSON strings (including date-like, time-like, or UUID-like text) stay `VARCHAR` verbatim, `ObjectId`, `Decimal128`, `Binary` (base64), and `UUID` values arrive as text, and `NaN` and infinite floating-point numbers load as `NULL`.
 
 ## Reading options

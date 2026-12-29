@@ -268,11 +268,40 @@ fn top_level_fields(fields: &[String]) -> Vec<String> {
     out
 }
 
+/// Assign DuckDB-unique column names for requested top-level `fields:` when the
+/// collection returns zero documents, giving case-variant clashes the same `_1`, `_2`
+/// suffix that `mongodb.py` assigns when documents are present.
+fn empty_table_field_names(fields: &[String]) -> Vec<String> {
+    let mut used_lower = BTreeSet::new();
+    let mut out = Vec::new();
+    for name in top_level_fields(fields) {
+        let lower = name.to_ascii_lowercase();
+        let col = if !used_lower.contains(&lower) {
+            name
+        } else {
+            let mut suffix = 1usize;
+            loop {
+                let candidate = format!("{name}_{suffix}");
+                if !used_lower.contains(&candidate.to_ascii_lowercase()) {
+                    break candidate;
+                }
+                suffix += 1;
+            }
+        };
+        used_lower.insert(col.to_ascii_lowercase());
+        out.push(col);
+    }
+    out
+}
+
 /// Load a JSON Lines file written by `mongodb.py` into `output` in `db_path` inside one
 /// transaction using DuckDB's `read_json(..., auto_detect=false, records=true, columns=...)`
 /// with the exact recursive BSON-derived `column_schema`. Strings stay verbatim `VARCHAR`
 /// (top-level and nested), sparse fields always become columns, top-level BSON dates
-/// become `TIMESTAMPTZ`, embedded documents stay `STRUCT`, arrays stay `LIST`, mixed-type
+/// within years 1 to 9999 become `TIMESTAMPTZ` (out-of-range dates arrive as
+/// `DatetimeMS(<ms>)` text, making an all-out-of-range column `VARCHAR` and a mixed
+/// column `JSON`), embedded documents stay `STRUCT` (falling back to `JSON` when empty,
+/// past 100 keys, on case-variant keys, or past depth 8), arrays stay `LIST`, mixed-type
 /// fields become `JSON`, and any top-level field requested in `fields` that appeared in
 /// no returned document is included as nullable `VARCHAR`.
 fn load_jsonl_into_table(
@@ -300,7 +329,7 @@ fn load_jsonl_into_table(
         let target = quote_table_ref(output);
         if expected_rows == 0 || std::fs::metadata(jsonl_path).is_ok_and(|m| m.len() == 0) {
             let cols = match fields {
-                Some(list) if !list.is_empty() => top_level_fields(list)
+                Some(list) if !list.is_empty() => empty_table_field_names(list)
                     .iter()
                     .map(|f| format!("{} VARCHAR", quote_ident(f)))
                     .collect::<Vec<_>>()
@@ -492,6 +521,37 @@ mod tests {
             .collect::<duckdb::Result<_>>()
             .unwrap();
         assert_eq!(cols, vec!["sku", "customer", "missing_note"]);
+        drop(conn);
+
+        // Case-variant requested fields on an empty collection match the suffixed names
+        // that mongodb.py emits when rows are present, skipping already-used suffixes.
+        let case_fields = vec![
+            "Email".to_string(),
+            "email".to_string(),
+            "EMAIL".to_string(),
+        ];
+        assert_eq!(
+            load_jsonl_into_table(
+                &db_path,
+                "empty_case_variants",
+                &empty_path,
+                0,
+                Some(&case_fields),
+                &[],
+                0,
+            )
+            .unwrap(),
+            0
+        );
+        let conn = crate::scratch_duckdb::open(&db_path).unwrap();
+        let case_cols: Vec<String> = conn
+            .prepare("DESCRIBE empty_case_variants")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<duckdb::Result<_>>()
+            .unwrap();
+        assert_eq!(case_cols, vec!["Email", "email_1", "EMAIL_2"]);
     }
 
     #[test]
