@@ -72,6 +72,7 @@ fn arc_run(dir: &Path, bin: Option<&Path>, env: &[(&str, &str)]) -> (Option<i32>
 }
 
 /// A stand-in for `program` that says it is `version`, and otherwise runs `body`.
+#[cfg(unix)]
 fn stand_in(dir: &Path, program: &str, version: &str, body: &str) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let bin = dir.join(".stub-bin");
@@ -89,9 +90,11 @@ fn stand_in(dir: &Path, program: &str, version: &str, body: &str) -> std::path::
     bin
 }
 
+#[cfg(unix)]
 const OPERATORS: [(&str, &str, &str); 2] =
     [("bun", "s.ts", ""), ("uvr", "s.R", "      r: 4.5.1\n")];
 
+#[cfg(unix)]
 #[test]
 fn a_script_whose_digest_has_changed_starts_nothing() {
     for (op, file, with) in OPERATORS {
@@ -112,6 +115,7 @@ fn a_script_whose_digest_has_changed_starts_nothing() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn a_release_too_old_to_honour_the_pins_is_refused() {
     for ((op, file, with), (old, oldest)) in OPERATORS.into_iter().zip([
@@ -133,6 +137,7 @@ fn a_release_too_old_to_honour_the_pins_is_refused() {
 /// uvr runs R as a child and leaves it running when it is stopped itself. The stand-in's
 /// child would write the step's output after the timeout, and the second one ignores being
 /// asked to stop, as R can inside native code.
+#[cfg(unix)]
 #[test]
 fn a_timed_out_uvr_step_stops_the_r_it_started() {
     for ignores in ["", "trap \"\" TERM; "] {
