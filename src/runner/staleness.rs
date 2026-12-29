@@ -1639,6 +1639,13 @@ pub(super) fn earlier_steps_to_rebaseline<'a>(
     all_produced: &std::collections::HashSet<String>,
     indirect_needs: impl Fn(&crate::manifest::Step) -> crate::connection::Needs,
 ) -> Result<Vec<RebaselineCandidate<'a>>> {
+    if !asset_graph.steps.get(&writer.name).is_some_and(|wa| {
+        wa.changes
+            .iter()
+            .any(|asset| asset_graph.mutates_existing_file(wa, asset))
+    }) {
+        return Ok(Vec::new());
+    }
     let mut catalogue_cache: HashMap<String, Option<LocalDbCatalogue>> = HashMap::new();
     let mut eligible = Vec::new();
 
@@ -2658,78 +2665,6 @@ pub(super) fn glob_match(p: &[char], n: &[char]) -> bool {
     }
 }
 
-/// A combined content hash over every asset a step is answerable for that is
-/// actually backed by bytes on disk — `File`, `Directory` and `Pattern` kinds, per
-/// `declared_kind`: what it produces, plus what it reads directly that nothing in
-/// the manifest produces (an external input — the shape of a file a `command:` step
-/// writes before a typed step owns it). A `Pattern` is hashed as the files it matches.
-/// `Table` and `Remote` never participate — a table is left to the existing config-hash
-/// and downstream-propagation machinery, and a remote asset to its validators (see
-/// [`remote_freshness`]). This only ever adds
-/// file-backed bytes to the staleness question, never subtracts from it.
-///
-/// Resolves each name through [`crate::asset::StepAssets::declared_case`] — the RAW,
-/// exactly-as-declared spelling carried alongside the lowercased graph node — and
-/// joins that directly onto `dir`. **No scanning, no candidate-counting.** Two earlier
-/// designs here (a literal join with a lowercased fallback; a case-insensitive scan
-/// requiring exactly one match) were both unsound the same way: however many files
-/// happen to share a name case-insensitively on disk *right now* is not evidence about
-/// which one is the declared artifact, and stops being evidence at all the moment the
-/// declared file is deleted and only a decoy remains — at that point exactly one
-/// candidate exists, and a scan finds it confidently, and wrongly. The declared
-/// spelling is the one thing scanning can never recover once it has been thrown away,
-/// so it is carried from the manifest instead of reconstructed from the filesystem.
-///
-/// **Which strategy hashes a name is decided by `declared_kind`, set at the point
-/// the asset was declared — never by asking the filesystem what is there right
-/// now.** A `File` reads its bytes directly; a `Directory` hashes a manifest of its
-/// contents via [`crate::state::hash_directory_contents`], not a bare
-/// `fs::metadata(..).is_dir()` presence check — a presence check cannot tell an
-/// emptied directory from a populated one, so it would let a `COPY … PARTITION_BY`
-/// target or a pattern-only `archive_extract` `dest:` skip forever once every
-/// partition file inside it was deleted or corrupted while the directory itself
-/// survived. `Table` is filtered out before this loop is ever
-/// reached (see `is_hashable_kind`), so this function has no name-based or
-/// extension-based guessing left in it at all — that was an extension allowlist that
-/// left real files untracked, and an unconditional directory skip that re-opened the
-/// exact hole a content hash closes.
-///
-/// Returns `None` — never a hash — in two OTHER cases, both forcing the caller
-/// (`is_hash_stale`) to unconditional staleness rather than a string comparison.
-/// Which of them the FIRST one is depends on `unreadable`; see [`Unreadable`] for
-/// why a `command:` step answers it differently from a `sql:` or `op:` step.
-///
-/// - **A relevant asset cannot be read right now**, under its declared spelling —
-///   missing or permission-denied for a `File` (not truncated: `fs::read` succeeds
-///   on an empty file, yielding `Some(hash_of_empty)`); unreadable/absent for a
-///   `Directory`, via `hash_directory_contents` returning `None`; an unlistable tree
-///   for a `Pattern`, via `hash_pattern_matches` returning `None` (a pattern that
-///   matches nothing in a readable tree is NOT this case — it hashes the empty set). Earlier designs
-///   folded this into a stable `"MISSING"` sentinel *string* and compared it like any
-///   other digest, which reads as "unchanged" the moment a step's declared artifact
-///   has never once existed under its declared name (its SQL wrote a differently-cased
-///   file, say): the baseline recorded right after the step's own "success" is already
-///   `MISSING`, so every later run compares `MISSING` to `MISSING` and skips forever —
-///   the graph asserting a file is produced while nothing is on disk, and the run
-///   reporting success. An absence can never be evidence of sameness, so it is never
-///   folded into the comparable string at all.
-/// - **A declared name resolves to more than one raw spelling** —
-///   `declared_case`'s entry for it has 2+ elements. `AssetGraph::
-///   validate_no_case_collisions` refuses this for both `produces:` and
-///   `depends_on:` at load, so a validated graph should never reach this branch; it
-///   exists as the read-time backstop precisely because *"the gate already checked
-///   it"* must not be the only thing standing between an ambiguous declaration and a
-///   silent, iteration-order-dependent pick of one spelling over the other.
-///
-/// Hashes the actual on-disk bytes directly — **never** a fetch sidecar's recorded
-/// digest (`crate::ingress_meta`, which [`crate::contract::measure_file`] prefers for
-/// reporting). Trusting a sidecar here would be exactly the failure this guards
-/// against: a truncated artifact whose stale `.arcmeta` sidecar still claims to be
-/// what the step wrote.
-///
-/// A step with no file, directory or pattern among those assets hashes the
-/// empty input deterministically — stable across runs, so it never falsely reads as
-/// changed.
 /// Compute the ordered `(asset_name, digest)` pairs hashed by [`produced_artifact_hash`].
 fn produced_artifact_entries(
     step: &crate::manifest::Step,
@@ -2807,6 +2742,78 @@ fn hash_artifact_entries(entries: &std::collections::BTreeMap<String, String>) -
     state::content_hash(buf.as_bytes())
 }
 
+/// A combined content hash over every asset a step is answerable for that is
+/// actually backed by bytes on disk — `File`, `Directory` and `Pattern` kinds, per
+/// `declared_kind`: what it produces, plus what it reads directly that nothing in
+/// the manifest produces (an external input — the shape of a file a `command:` step
+/// writes before a typed step owns it). A `Pattern` is hashed as the files it matches.
+/// `Table` and `Remote` never participate — a table is left to the existing config-hash
+/// and downstream-propagation machinery, and a remote asset to its validators (see
+/// [`remote_freshness`]). This only ever adds
+/// file-backed bytes to the staleness question, never subtracts from it.
+///
+/// Resolves each name through [`crate::asset::StepAssets::declared_case`] — the RAW,
+/// exactly-as-declared spelling carried alongside the lowercased graph node — and
+/// joins that directly onto `dir`. **No scanning, no candidate-counting.** Two earlier
+/// designs here (a literal join with a lowercased fallback; a case-insensitive scan
+/// requiring exactly one match) were both unsound the same way: however many files
+/// happen to share a name case-insensitively on disk *right now* is not evidence about
+/// which one is the declared artifact, and stops being evidence at all the moment the
+/// declared file is deleted and only a decoy remains — at that point exactly one
+/// candidate exists, and a scan finds it confidently, and wrongly. The declared
+/// spelling is the one thing scanning can never recover once it has been thrown away,
+/// so it is carried from the manifest instead of reconstructed from the filesystem.
+///
+/// **Which strategy hashes a name is decided by `declared_kind`, set at the point
+/// the asset was declared — never by asking the filesystem what is there right
+/// now.** A `File` reads its bytes directly; a `Directory` hashes a manifest of its
+/// contents via [`crate::state::hash_directory_contents`], not a bare
+/// `fs::metadata(..).is_dir()` presence check — a presence check cannot tell an
+/// emptied directory from a populated one, so it would let a `COPY … PARTITION_BY`
+/// target or a pattern-only `archive_extract` `dest:` skip forever once every
+/// partition file inside it was deleted or corrupted while the directory itself
+/// survived. `Table` is filtered out before this loop is ever
+/// reached (see `is_hashable_kind`), so this function has no name-based or
+/// extension-based guessing left in it at all — that was an extension allowlist that
+/// left real files untracked, and an unconditional directory skip that re-opened the
+/// exact hole a content hash closes.
+///
+/// Returns `None` — never a hash — in two OTHER cases, both forcing the caller
+/// (`is_hash_stale`) to unconditional staleness rather than a string comparison.
+/// Which of them the FIRST one is depends on `unreadable`; see [`Unreadable`] for
+/// why a `command:` step answers it differently from a `sql:` or `op:` step.
+///
+/// - **A relevant asset cannot be read right now**, under its declared spelling —
+///   missing or permission-denied for a `File` (not truncated: `fs::read` succeeds
+///   on an empty file, yielding `Some(hash_of_empty)`); unreadable/absent for a
+///   `Directory`, via `hash_directory_contents` returning `None`; an unlistable tree
+///   for a `Pattern`, via `hash_pattern_matches` returning `None` (a pattern that
+///   matches nothing in a readable tree is NOT this case — it hashes the empty set). Earlier designs
+///   folded this into a stable `"MISSING"` sentinel *string* and compared it like any
+///   other digest, which reads as "unchanged" the moment a step's declared artifact
+///   has never once existed under its declared name (its SQL wrote a differently-cased
+///   file, say): the baseline recorded right after the step's own "success" is already
+///   `MISSING`, so every later run compares `MISSING` to `MISSING` and skips forever —
+///   the graph asserting a file is produced while nothing is on disk, and the run
+///   reporting success. An absence can never be evidence of sameness, so it is never
+///   folded into the comparable string at all.
+/// - **A declared name resolves to more than one raw spelling** —
+///   `declared_case`'s entry for it has 2+ elements. `AssetGraph::
+///   validate_no_case_collisions` refuses this for both `produces:` and
+///   `depends_on:` at load, so a validated graph should never reach this branch; it
+///   exists as the read-time backstop precisely because *"the gate already checked
+///   it"* must not be the only thing standing between an ambiguous declaration and a
+///   silent, iteration-order-dependent pick of one spelling over the other.
+///
+/// Hashes the actual on-disk bytes directly — **never** a fetch sidecar's recorded
+/// digest (`crate::ingress_meta`, which [`crate::contract::measure_file`] prefers for
+/// reporting). Trusting a sidecar here would be exactly the failure this guards
+/// against: a truncated artifact whose stale `.arcmeta` sidecar still claims to be
+/// what the step wrote.
+///
+/// A step with no file, directory or pattern among those assets hashes the
+/// empty input deterministically — stable across runs, so it never falsely reads as
+/// changed.
 pub(super) fn produced_artifact_hash(
     step: &crate::manifest::Step,
     dir: &Path,
@@ -3824,6 +3831,55 @@ steps:
         std::fs::write(dir.path().join("data/extra.csv"), b"x\n1\n").unwrap();
         assert!(
             rebaselined_artifact_hash(&cand_extra, dir.path(), &graph, &all_produced).is_none()
+        );
+    }
+
+    #[test]
+    fn earlier_steps_to_rebaseline_skips_indirect_needs_when_writer_changes_no_db_file() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("models")).unwrap();
+        std::fs::write(
+            dir.path().join("models/read_one.sql"),
+            "CREATE OR REPLACE TABLE t1 AS SELECT 1 AS id;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("models/read_two.sql"),
+            "CREATE OR REPLACE TABLE t2 AS SELECT id FROM t1;\n",
+        )
+        .unwrap();
+        let yaml = "name: shop\nengine: duckdb\ndb: build/shop.duckdb\n\n\
+            steps:\n  - name: read_one\n    sql: models/read_one.sql\n  \
+            - name: read_two\n    sql: models/read_two.sql\n";
+        let manifest = Manifest::from_yaml_str(yaml).unwrap();
+        let graph = AssetGraph::build(&manifest, dir.path());
+        let all_produced: std::collections::HashSet<String> = graph
+            .steps
+            .values()
+            .flat_map(|s| s.produces.iter().cloned())
+            .collect();
+        let state = crate::state::mock::MockStateBackend::new();
+        let leaves = manifest.leaves();
+        let calls = std::cell::Cell::new(0usize);
+        let candidates = earlier_steps_to_rebaseline(
+            leaves[1],
+            &leaves,
+            &manifest,
+            dir.path(),
+            &state,
+            &graph,
+            &all_produced,
+            |_| {
+                calls.set(calls.get() + 1);
+                crate::connection::Needs::none()
+            },
+        )
+        .unwrap();
+        assert!(candidates.is_empty());
+        assert_eq!(
+            calls.get(),
+            0,
+            "non-mutating writer must short-circuit before probing earlier steps' indirect needs"
         );
     }
 }

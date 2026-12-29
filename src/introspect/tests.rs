@@ -3726,6 +3726,36 @@ fn read_view_relations_refuses_projection_fallback_and_collects_function_names()
     assert!(is_session_or_catalog_statement(
         "DROP IF EXISTS DATABASE app_db;"
     ));
+    assert!(!is_session_or_catalog_statement("CREATE"));
+    assert!(!is_session_or_catalog_statement(
+        "CREATE OR REPLACE TABLE t AS SELECT 1;"
+    ));
+    for macro_stmt in [
+        "CREATE MACRO total() AS (SELECT 1);",
+        "CREATE TEMP MACRO total() AS (SELECT 1);",
+        "CREATE OR REPLACE TEMPORARY MACRO total() AS (SELECT 1);",
+        "CREATE FUNCTION total() RETURNS INT AS $$ SELECT 1 $$;",
+    ] {
+        assert!(
+            is_session_or_catalog_statement(macro_stmt),
+            "expected macro/function definition to flag: {macro_stmt}"
+        );
+    }
+    assert!(
+        sqlparser_step("CREATE TEMP MACRO total() AS (SELECT 1);")
+            .merged()
+            .touches_session_or_catalog
+    );
+    assert!(
+        sqlparser_step_with_dialect(
+            "CREATE FUNCTION f() RETURNS INT LANGUAGE SQL AS $$ SELECT 1 $$;",
+            &sqlparser::dialect::PostgreSqlDialect {},
+            false,
+            Naming::plain(),
+        )
+        .merged()
+        .touches_session_or_catalog
+    );
 
     // `SetExpr::Table` (`TABLE <rel>`, `UNION ALL TABLE <rel>`) and `TableFactor::UNNEST`
     // subqueries are extracted rather than silently skipped in stored views and

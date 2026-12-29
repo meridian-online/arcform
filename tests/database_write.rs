@@ -1796,6 +1796,67 @@ fn reader_calling_database_macro_directly_reruns_after_write() {
     );
 }
 
+/// An earlier SQL step defining a `CREATE TEMP MACRO` whose body reads another table in
+/// the local DuckDB file must fail closed on re-baselining so a later write to that table
+/// causes the reader to re-run on the next run.
+#[test]
+fn reader_defining_temp_macro_reruns_after_write() {
+    let shop = Shop::with_manifest(
+        Kind::Duckdb,
+        "name: shop\nengine: duckdb\ndb: build/shop.duckdb\n\n\
+         connections:\n  app_db:\n    type: duckdb\n    path: data/app.duckdb\n    \
+         read_only: false\n\n\
+         steps:\n  - name: read_orders\n    sql: models/read_orders.sql\n  \
+         - name: write_history\n    sql: models/write_history.sql\n",
+    );
+    shop.app(
+        "CREATE TABLE app_db.main.orders (region VARCHAR); \
+         INSERT INTO app_db.main.orders VALUES ('north'); \
+         CREATE TABLE app_db.main.history (amount INTEGER);",
+    );
+    std::fs::write(
+        shop.dir.join("models/read_orders.sql"),
+        "CREATE TEMP MACRO total() AS \
+             (SELECT coalesce(sum(amount), 0)::INTEGER FROM app_db.main.history);\n\
+         CREATE OR REPLACE TABLE seen AS \
+             SELECT region, total() AS total FROM app_db.main.orders;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        shop.dir.join("models/write_history.sql"),
+        "INSERT INTO app_db.main.history VALUES (10);\n",
+    )
+    .unwrap();
+
+    let step_state = |log: &Value, name: &str| {
+        log["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == name)
+            .unwrap_or_else(|| panic!("no step {name} in {log}"))["status"]["state"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+
+    let (log1, _) = shop.run_log();
+    assert_eq!(step_state(&log1, "read_orders"), "success", "{log1}");
+    assert_eq!(step_state(&log1, "write_history"), "success", "{log1}");
+    assert_eq!(
+        shop.protocol_rows("SELECT region, total FROM seen"),
+        ["{'region': north, 'total': 0}"]
+    );
+
+    let (log2, _) = shop.run_log();
+    assert_eq!(step_state(&log2, "read_orders"), "success", "{log2}");
+    assert_eq!(step_state(&log2, "write_history"), "skipped", "{log2}");
+    assert_eq!(
+        shop.protocol_rows("SELECT region, total FROM seen"),
+        ["{'region': north, 'total': 10}"]
+    );
+}
+
 /// An earlier write-only step must not be re-baselined when the later writer's table
 /// carries a trigger that can mutate the earlier step's own table.
 #[test]

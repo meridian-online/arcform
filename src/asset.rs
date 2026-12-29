@@ -886,10 +886,10 @@ impl AssetGraph {
                             || sql_assets.has_ambiguous_through_table
                             || sql_assets.touches_session_or_catalog
                             || sql_assets.has_unhandled_query_node
-                            || step_sql
-                                .statements
-                                .iter()
-                                .any(|stmt| stmt.dynamic_table_calls);
+                            || step_sql.statements.iter().any(|stmt| {
+                                stmt.dynamic_table_calls
+                                    || stmt.form == crate::protocol_reading::StatementForm::Other
+                            });
                         step_assets.mutates_local_database |= !step_sql.unread.is_empty()
                             || step_sql.statements.iter().any(|stmt| {
                                 stmt.dynamic_table_calls
@@ -5704,6 +5704,23 @@ steps:
             .steps["gate_block"]
                 .has_opaque_sql,
             "unhandled query node in inline query must mark step opaque"
+        );
+
+        // `PREPARE` / `EXECUTE` parses as `StatementForm::Other` under sqlparser and
+        // must mark the SQL step opaque so re-baselining fails closed.
+        std::fs::write(
+            root.join("models/prepared.sql"),
+            "PREPARE p AS INSERT INTO app_db.main.orders VALUES (1);\nEXECUTE p;\n",
+        )
+        .unwrap();
+        let prep_yaml = "name: shop\nengine: duckdb\ndb: build/shop.duckdb\n\n\
+            connections:\n  app_db:\n    type: duckdb\n    path: data/app.duckdb\n\n\
+            steps:\n  - name: prepared\n    sql: models/prepared.sql\n";
+        let prep_manifest = crate::manifest::Manifest::from_yaml_str(prep_yaml).unwrap();
+        let prep_graph = AssetGraph::build(&prep_manifest, root);
+        assert!(
+            prep_graph.steps["prepared"].has_opaque_sql,
+            "StatementForm::Other (PREPARE/EXECUTE) must mark step opaque"
         );
     }
 }

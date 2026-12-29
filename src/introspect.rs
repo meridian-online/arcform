@@ -2705,9 +2705,15 @@ fn extract_from_statement_in_scope(
         }
 
         // CREATE [OR REPLACE] MACRO / FUNCTION / SCHEMA / SECRET / SEQUENCE / TYPE
-        Statement::CreateMacro { or_replace, .. }
-        | Statement::CreateSchema { or_replace, .. }
-        | Statement::CreateSecret { or_replace, .. } => {
+        Statement::CreateMacro { or_replace, .. } => {
+            assets.form = if *or_replace {
+                StatementForm::CreateOrReplace
+            } else {
+                StatementForm::Create
+            };
+            assets.touches_session_or_catalog = true;
+        }
+        Statement::CreateSchema { or_replace, .. } | Statement::CreateSecret { or_replace, .. } => {
             assets.form = if *or_replace {
                 StatementForm::CreateOrReplace
             } else {
@@ -2720,6 +2726,7 @@ fn extract_from_statement_in_scope(
             } else {
                 StatementForm::Create
             };
+            assets.touches_session_or_catalog = true;
         }
         Statement::CreateSequence { .. }
         | Statement::CreateType { .. }
@@ -3467,9 +3474,10 @@ fn next_sql_keyword(sql: &str) -> Option<(String, &str)> {
     (end > 0).then(|| (rest[..end].to_ascii_lowercase(), &rest[end..]))
 }
 
-/// Whether `sql` starts with a DuckDB session/catalogue statement or `DROP [IF EXISTS]
-/// SCHEMA|DATABASE` (which can alter name resolution or cascade across tables not listed
-/// in `destroys`).
+/// Whether `sql` starts with a DuckDB session/catalogue statement, a `CREATE [OR REPLACE]
+/// [TEMP|TEMPORARY] MACRO|FUNCTION` definition (whose body can read tables not recorded by
+/// DuckDB's `Form::NoData` frame), or `DROP [IF EXISTS] SCHEMA|DATABASE` (which can cascade
+/// across tables not listed in `destroys`).
 fn is_session_or_catalog_statement(sql: &str) -> bool {
     let Some((kw1, rest1)) = next_sql_keyword(sql) else {
         return false;
@@ -3479,6 +3487,20 @@ fn is_session_or_catalog_statement(sql: &str) -> bool {
         "use" | "set" | "reset" | "attach" | "detach" | "pragma" | "show" | "describe" | "desc"
     ) {
         return true;
+    }
+    if kw1 == "create" {
+        let mut rest = rest1;
+        while let Some((kw, next)) = next_sql_keyword(rest) {
+            if matches!(kw.as_str(), "macro" | "function") {
+                return true;
+            }
+            if matches!(kw.as_str(), "or" | "replace" | "temp" | "temporary") {
+                rest = next;
+                continue;
+            }
+            break;
+        }
+        return false;
     }
     if kw1 != "drop" {
         return false;
