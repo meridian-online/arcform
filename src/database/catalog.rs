@@ -5,13 +5,14 @@
 //! |---|---|---|---|
 //! | PostgreSQL | `pg_class.reltuples` and `pg_total_relation_size` | `pg_index`, `pg_constraint` | `pg_stats` |
 //! | MySQL | `information_schema.TABLES` | `KEY_COLUMN_USAGE` | `COLUMN_STATISTICS`, where present |
+//! | SQL Server | `sys.partitions` and `sys.allocation_units` | `sys.indexes`, `sys.foreign_keys` | none |
 //! | SQLite | `count(*)` | its pragmas | none |
 //! | DuckDB file | `count(*)` | `duckdb_constraints()` | none |
 //!
-//! PostgreSQL, MySQL and SQLite are asked in their own SQL, through the query function of
-//! the extension that attached them. A DuckDB file is asked through DuckDB's catalogue
-//! functions. Every name that goes into a statement goes in as a quoted literal or
-//! identifier, in the quoting of the database that reads it.
+//! PostgreSQL, MySQL, SQL Server and SQLite are asked in their own SQL, through the query
+//! function of the extension that attached them. A DuckDB file is asked through DuckDB's
+//! catalogue functions. Every name that goes into a statement goes in as a quoted literal
+//! or identifier, in the quoting of the database that reads it.
 
 use std::collections::{BTreeMap, BTreeSet};
 

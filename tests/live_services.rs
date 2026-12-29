@@ -1907,6 +1907,23 @@ fn mssql_is_listed_described_and_sampled() {
              (1, '6f1c1f0e-8a4f-4c3b-9d0a-1b2c3d4e5f60'), (2, NULL)"
         ),
         &format!(
+            "CREATE TABLE [{schema}].events(\
+             seen DATETIMEOFFSET(6) PRIMARY KEY, label NVARCHAR(30))"
+        ),
+        &format!(
+            "INSERT INTO [{schema}].events VALUES \
+             ('2026-03-01 12:30:00.123456+00:00', N'launch')"
+        ),
+        &format!(
+            "CREATE TABLE [{schema}].event_notes(\
+             id INT PRIMARY KEY, \
+             event_seen DATETIMEOFFSET(6) REFERENCES [{schema}].events(seen))"
+        ),
+        &format!(
+            "INSERT INTO [{schema}].event_notes VALUES \
+             (1, '2026-03-01 12:30:00.123456+00:00')"
+        ),
+        &format!(
             "CREATE TABLE [dbo].[Parent {schema}](\
              id INT PRIMARY KEY, label NVARCHAR(30))"
         ),
@@ -2033,6 +2050,16 @@ fn mssql_is_listed_described_and_sampled() {
     let notes_sample = server.arc(&["sample", &format!("{schema}.notes"), "--into", dir]);
     let odd_parents = one(&notes_sample["files"], "table", &format!("{schema}.odd"));
     assert_eq!(odd_parents["rows"], 1, "{notes_sample:#}");
+
+    // DATETIMEOFFSET foreign key still finds its parent row.
+    let event_notes_sample =
+        server.arc(&["sample", &format!("{schema}.event_notes"), "--into", dir]);
+    let event_parents = one(
+        &event_notes_sample["files"],
+        "table",
+        &format!("{schema}.events"),
+    );
+    assert_eq!(event_parents["rows"], 1, "{event_notes_sample:#}");
 
     // `query` in database mode supports T-SQL `ORDER BY` and `TOP`.
     let q = server.arc(&[
@@ -2195,6 +2222,8 @@ connections:
         &format!("DROP VIEW [{schema}].[Order Summary]"),
         &format!("DROP TABLE [{schema}].cross_child"),
         &format!("DROP TABLE [dbo].[Parent {schema}]"),
+        &format!("DROP TABLE [{schema}].event_notes"),
+        &format!("DROP TABLE [{schema}].events"),
         &format!("DROP TABLE [{schema}].notes"),
         &format!("DROP TABLE [{schema}].odd"),
         &format!("DROP TABLE [dbo].[{items_table}]"),

@@ -34,6 +34,46 @@ pub(crate) fn mssql_literal(value: &str) -> String {
     format!("N'{}'", value.replace('\'', "''"))
 }
 
+/// Normalise a DuckDB `TIMESTAMP` or `TIMESTAMPTZ` text form into an ISO-8601 string
+/// T-SQL's `datetime2(7)` or `datetimeoffset` accepts: replaces the date/time space with
+/// `T`, caps fractional digits at 7, and when `with_offset` is true ensures an explicit
+/// `[+-]HH:MM` suffix (`+00` -> `+00:00`, `Z` -> `+00:00`, bare -> `+00:00`).
+pub(crate) fn format_tsql_temporal(val: &str, with_offset: bool) -> String {
+    let normalised = val.trim().replacen(' ', "T", 1);
+    let trimmed = normalised.as_str();
+    let time_start = trimmed.find('T').map_or(0, |i| i + 1);
+    let rest = &trimmed[time_start..];
+    let (body, raw_tz) = if let Some(stripped) = trimmed.strip_suffix(['Z', 'z']) {
+        (stripped, "Z")
+    } else if let Some(rel) = rest.rfind(['+', '-']) {
+        let idx = time_start + rel;
+        (&trimmed[..idx], &trimmed[idx..])
+    } else {
+        (trimmed, "")
+    };
+    let capped_body = if let Some((whole, frac)) = body.split_once('.') {
+        if frac.len() > 7 {
+            format!("{whole}.{}", &frac[..7])
+        } else {
+            body.to_string()
+        }
+    } else {
+        body.to_string()
+    };
+    if !with_offset {
+        return capped_body;
+    }
+    let tz = match raw_tz {
+        "" | "Z" | "z" => "+00:00".to_string(),
+        s if s.len() == 3 && matches!(s.as_bytes()[0], b'+' | b'-') => format!("{s}:00"),
+        s if s.len() == 5 && matches!(s.as_bytes()[0], b'+' | b'-') && !s.contains(':') => {
+            format!("{}:{}", &s[..3], &s[3..])
+        }
+        s => s.to_string(),
+    };
+    format!("{capped_body}{tz}")
+}
+
 /// Format a SQL Server column type from `sys.types.name` and `sys.columns` metadata.
 pub(super) fn format_mssql_type(
     type_name: &str,
@@ -517,5 +557,33 @@ mod tests {
         ] {
             assert!(!mssql_is_text_type(ty), "{ty}");
         }
+    }
+
+    #[test]
+    fn tsql_temporal_normalises_offsets_spaces_and_fractional_seconds() {
+        assert_eq!(
+            format_tsql_temporal("2026-03-01 12:30:00+00", true),
+            "2026-03-01T12:30:00+00:00"
+        );
+        assert_eq!(
+            format_tsql_temporal("2026-03-01T12:30:00.123456+10", true),
+            "2026-03-01T12:30:00.123456+10:00"
+        );
+        assert_eq!(
+            format_tsql_temporal("2026-03-01T12:30:00Z", true),
+            "2026-03-01T12:30:00+00:00"
+        );
+        assert_eq!(
+            format_tsql_temporal("2026-03-01T12:30:00.123456789+05:30", true),
+            "2026-03-01T12:30:00.1234567+05:30"
+        );
+        assert_eq!(
+            format_tsql_temporal("2026-03-01 12:30:00.123456789", false),
+            "2026-03-01T12:30:00.1234567"
+        );
+        assert_eq!(
+            format_tsql_temporal("2026-03-01T12:30:00.123456+00", false),
+            "2026-03-01T12:30:00.123456"
+        );
     }
 }

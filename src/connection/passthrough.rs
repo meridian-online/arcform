@@ -426,11 +426,9 @@ fn check_table_factor_alias(factor: &TableFactor) -> ControlFlow<String> {
     ControlFlow::Continue(())
 }
 
-impl Visitor for FindMssqlReservedAlias {
-    type Break = String;
-
-    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<String> {
-        if let SetExpr::Select(select) = query.body.as_ref() {
+fn check_set_expr_mssql_aliases(body: &SetExpr) -> ControlFlow<String> {
+    match body {
+        SetExpr::Select(select) => {
             for item in &select.projection {
                 if let SelectItem::ExprWithAlias { alias, .. } = item {
                     check_mssql_alias(alias)?;
@@ -442,8 +440,21 @@ impl Visitor for FindMssqlReservedAlias {
                     check_table_factor_alias(&join.relation)?;
                 }
             }
+            ControlFlow::Continue(())
         }
-        ControlFlow::Continue(())
+        SetExpr::SetOperation { left, right, .. } => {
+            check_set_expr_mssql_aliases(left)?;
+            check_set_expr_mssql_aliases(right)
+        }
+        _ => ControlFlow::Continue(()),
+    }
+}
+
+impl Visitor for FindMssqlReservedAlias {
+    type Break = String;
+
+    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<String> {
+        check_set_expr_mssql_aliases(&query.body)
     }
 }
 
@@ -1572,8 +1583,14 @@ mod tests {
             "END CONVERSATION + DELETE must be refused in extract_passthrough_query"
         );
 
-        // Unquoted T-SQL reserved statement keyword parsed as implicit alias must be refused.
-        for bad in ["SELECT 1 SHUTDOWN", "SELECT id FROM dbo.orders SHUTDOWN"] {
+        // Unquoted T-SQL reserved statement keyword parsed as implicit alias must be refused,
+        // including inside set operations (`UNION ALL`).
+        for bad in [
+            "SELECT 1 SHUTDOWN",
+            "SELECT id FROM dbo.orders SHUTDOWN",
+            "SELECT 1 AS a UNION ALL SELECT 2 SHUTDOWN",
+            "SELECT id FROM dbo.a UNION ALL SELECT id FROM dbo.b SHUTDOWN",
+        ] {
             assert!(
                 extract_single_select(bad, ConnectionType::Mssql).is_err(),
                 "{bad} must be refused in extract_single_select"
@@ -1584,7 +1601,7 @@ mod tests {
             );
         }
 
-        // Quoted `[SHUTDOWN]` alias and `CASE ... END` remain valid.
+        // Quoted `[SHUTDOWN]` alias, `CASE ... END`, and ordinary `UNION ALL` remain valid.
         assert_eq!(
             extract_single_select(
                 "SELECT CASE WHEN a = 1 THEN 2 END AS [SHUTDOWN] FROM dbo.t; -- trailing",
@@ -1592,6 +1609,14 @@ mod tests {
             )
             .expect("CASE ... END and bracketed alias must pass"),
             "SELECT CASE WHEN a = 1 THEN 2 END AS [SHUTDOWN] FROM dbo.t"
+        );
+        assert_eq!(
+            extract_single_select(
+                "SELECT 1 AS a UNION ALL SELECT 2 AS [SHUTDOWN]",
+                ConnectionType::Mssql
+            )
+            .expect("UNION ALL with normal and bracketed aliases must pass"),
+            "SELECT 1 AS a UNION ALL SELECT 2 AS [SHUTDOWN]"
         );
     }
 }

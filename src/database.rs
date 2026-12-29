@@ -3,17 +3,18 @@
 //! `arc database`.
 //!
 //! One interface, [`Remote`], sits over every kind of database, so a caller does not
-//! know which route reaches it. PostgreSQL, MySQL, SQLite and DuckDB files are attached
-//! to a DuckDB that lives in memory inside arc's own process ([`Attached`]), under the
-//! connection's name and always `READ_ONLY`, whatever the connection's `read_only:` says.
-//! Nothing here writes to the database it reads.
+//! know which route reaches it. PostgreSQL, MySQL, SQL Server, SQLite and DuckDB files
+//! are attached to a DuckDB that lives in memory inside arc's own process ([`Attached`]),
+//! under the connection's name and always `READ_ONLY`, whatever the connection's
+//! `read_only:` says. Nothing here writes to the database it reads.
 //!
 //! Each request runs under a time limit ([`Limits::seconds`], ten seconds unless the
 //! caller asks for another). A server is told the limit itself, so that a statement
 //! which runs over is stopped there: PostgreSQL as its `statement_timeout`, MySQL as a
 //! `MAX_EXECUTION_TIME` hint on every query arc writes (the MySQL extension's own
-//! catalogue reads carry none). DuckDB is interrupted at the limit too,
-//! which is all that stops a read of a SQLite or DuckDB file. A message from the database is scrubbed of every
+//! catalogue reads carry none), and SQL Server via `mssql_query_timeout`, refreshed
+//! before each statement. DuckDB is interrupted at the limit too, which is all that stops
+//! a read of a SQLite or DuckDB file. A message from the database is scrubbed of every
 //! credential the connection was given before it leaves this module.
 
 use std::cell::{Cell, RefCell};
@@ -34,7 +35,7 @@ pub(crate) mod serve;
 pub(crate) mod types;
 
 pub(crate) use catalog::{Destination, resolved_name};
-pub(crate) use mssql::{MssqlColumnInfo, mssql_ident, mssql_literal};
+pub(crate) use mssql::{MssqlColumnInfo, format_tsql_temporal, mssql_ident, mssql_literal};
 pub(crate) use types::{
     DatabaseError, DatabaseErrorCode, Limit, Limits, QueryIn, Sample, SampleFile, TableDescription,
     TableEntry, TableKind, TableRef,

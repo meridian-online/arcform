@@ -5,6 +5,7 @@
 //! |---|---|
 //! | PostgreSQL | `TABLESAMPLE SYSTEM`, at a percentage worked out from the table's estimated rows, and of the rows on those pages a random draw; the first rows for a view, a foreign table or a table never analysed |
 //! | MySQL | rows at even intervals along a whole-number primary key; the first rows without one, or where more than 10,000 rows are asked for |
+//! | SQL Server | `TABLESAMPLE (... PERCENT)` aimed at three times the rows wanted with `ORDER BY NEWID()`; the first rows for a view or when block sampling returns nothing |
 //! | SQLite, DuckDB file | DuckDB's reservoir sample |
 //!
 //! A thousand random rows of each of two tables rarely hold a matching pair, so a join
@@ -26,7 +27,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use super::catalog::{Facts, my_ident, my_literal, only_schema, pg_literal};
-use super::mssql::{mssql_ident, mssql_literal};
+use super::mssql::{format_tsql_temporal, mssql_ident, mssql_literal};
 use super::{
     Attached, Clock, DatabaseError, DatabaseErrorCode, Kind, Limit, Limits, Sample, SampleFile,
     TableKind, TableRef, ident, literal,
@@ -322,14 +323,16 @@ impl Attached {
                         from(&link.columns).join(", ")
                     ),
                 )?;
-                let bytes: Vec<bool> = (0..link.columns.len())
+                let duck_types: Vec<String> = (0..link.columns.len())
                     .map(|at| {
                         held_as
                             .get(at)
                             .and_then(|row| row.get(1).cloned().flatten())
-                            .is_some_and(|ty| ty == "BLOB")
+                            .unwrap_or_default()
+                            .to_ascii_uppercase()
                     })
                     .collect();
+                let bytes: Vec<bool> = duck_types.iter().map(|ty| ty == "BLOB").collect();
                 let as_text: Vec<String> = link
                     .columns
                     .iter()
@@ -356,7 +359,8 @@ impl Attached {
                     return Ok(None);
                 }
                 let kind = self.kind;
-                let format_val = |value: &str, column: &str, is_bytes: bool| -> String {
+                let format_val = |value: &str, column: &str, duck_ty: &str| -> String {
+                    let is_bytes = duck_ty == "BLOB";
                     match kind {
                         Kind::Mysql => {
                             if is_bytes {
@@ -370,6 +374,14 @@ impl Attached {
                         Kind::Mssql => {
                             if is_bytes {
                                 format!("0x{value}")
+                            } else if matches!(duck_ty, "TIMESTAMPTZ" | "TIMESTAMP WITH TIME ZONE")
+                            {
+                                mssql_literal(&format_tsql_temporal(value, true))
+                            } else if duck_ty.starts_with("TIMESTAMP") {
+                                format!(
+                                    "CAST({} AS datetime2(7))",
+                                    mssql_literal(&format_tsql_temporal(value, false))
+                                )
                             } else if facts.whole_numbers.contains(column) && whole(value) {
                                 value.to_string()
                             } else {
@@ -397,7 +409,7 @@ impl Attached {
                                 format_val(
                                     key[0].as_deref().unwrap_or_default(),
                                     &link.columns[0],
-                                    bytes[0],
+                                    &duck_types[0],
                                 )
                             })
                             .collect();
@@ -410,12 +422,12 @@ impl Attached {
                                     .iter()
                                     .zip(key.iter())
                                     .zip(&link.columns)
-                                    .zip(&bytes)
-                                    .map(|(((ref_col, value), column), is_bytes)| {
+                                    .zip(&duck_types)
+                                    .map(|(((ref_col, value), column), duck_ty)| {
                                         let v = format_val(
                                             value.as_deref().unwrap_or_default(),
                                             column,
-                                            *is_bytes,
+                                            duck_ty,
                                         );
                                         format!("{ref_col} = {v}")
                                     })
@@ -438,12 +450,12 @@ impl Attached {
                             row(key
                                 .iter()
                                 .zip(&link.columns)
-                                .zip(&bytes)
-                                .map(|((value, column), is_bytes)| {
+                                .zip(&duck_types)
+                                .map(|((value, column), duck_ty)| {
                                     format_val(
                                         value.as_deref().unwrap_or_default(),
                                         column,
-                                        *is_bytes,
+                                        duck_ty,
                                     )
                                 })
                                 .collect())
