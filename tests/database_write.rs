@@ -161,9 +161,9 @@ impl Shop {
             .collect()
     }
 
-    /// One `arc run` that must succeed, returning the `send` step's report and what the
+    /// One `arc run` that must succeed, returning the whole parsed run log and what the
     /// run printed.
-    fn run(&self) -> (Value, String) {
+    fn run_log(&self) -> (Value, String) {
         let before = self.logs();
         let (code, stdout, stderr) = self.arc(&["run"]);
         assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
@@ -171,13 +171,33 @@ impl Shop {
         let new: Vec<_> = after.difference(&before).collect();
         assert_eq!(new.len(), 1, "one run writes one run log: {new:?}");
         let log: Value = serde_json::from_slice(&std::fs::read(new[0]).unwrap()).unwrap();
+        (log, format!("{stdout}{stderr}"))
+    }
+
+    /// One `arc run` that must succeed, returning the `send` step's report and what the
+    /// run printed.
+    fn run(&self) -> (Value, String) {
+        let (log, out) = self.run_log();
         let send = log["steps"]
             .as_array()
             .unwrap()
             .iter()
             .find(|s| s["name"] == "send")
             .unwrap_or_else(|| panic!("no send step in {log}"));
-        (send["report"].clone(), format!("{stdout}{stderr}"))
+        (send["report"].clone(), out)
+    }
+
+    /// The rows of `sql`, read from the Protocol's own DuckDB database (`build/shop.duckdb`).
+    fn protocol_rows(&self, sql: &str) -> Vec<String> {
+        let conn = duckdb::Connection::open(self.dir.join("build/shop.duckdb")).unwrap();
+        let mut statement = conn
+            .prepare(&format!("SELECT t::VARCHAR FROM ({sql}) AS t ORDER BY 1"))
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
     }
 
     /// One `arc run` that must fail, returning everything it printed.
@@ -747,6 +767,147 @@ fn a_column_the_made_table_has_lost_is_refused() {
     );
 }
 
+/// A Protocol may read one table of a database file, write another table of the same
+/// file with `database_write@1`, and read the file again in a later SQL step: order
+/// validation accepts it, and the later step re-runs whenever the write changes.
+fn read_write_then_read_again_reruns_later_step(kind: Kind) {
+    let kind_name = kind.name();
+    let shop = Shop::with_manifest(
+        kind,
+        &format!(
+            "name: shop\nengine: duckdb\ndb: build/shop.duckdb\n\n\
+             connections:\n  app_db:\n    type: {kind_name}\n    path: data/app.{kind_name}\n    \
+             read_only: false\n\n\
+             steps:\n  - name: summary\n    sql: models/summary.sql\n  \
+             - name: send\n    op: database_write@1\n    with:\n      table: region_summary\n      \
+             connection: app_db\n      into: summary\n      mode: replace\n  \
+             - name: after\n    sql: models/after.sql\n"
+        ),
+    );
+    shop.app(
+        "CREATE TABLE app_db.main.orders AS \
+         SELECT * FROM (VALUES ('north', 4), ('north', 6), ('south', 20)) AS t(region, amount);",
+    );
+    shop.model("SELECT region, sum(amount)::INTEGER AS amount FROM app_db.main.orders GROUP BY 1");
+    std::fs::write(
+        shop.dir.join("models/after.sql"),
+        "CREATE OR REPLACE TABLE after_summary AS \
+         SELECT region, amount FROM app_db.main.summary;\n",
+    )
+    .unwrap();
+
+    let (log1, _) = shop.run_log();
+    let step_state = |log: &Value, name: &str| {
+        log["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == name)
+            .unwrap_or_else(|| panic!("no step {name} in {log}"))["status"]["state"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(step_state(&log1, "summary"), "success", "{log1}");
+    assert_eq!(step_state(&log1, "send"), "success", "{log1}");
+    assert_eq!(step_state(&log1, "after"), "success", "{log1}");
+    assert_eq!(
+        shop.protocol_rows("SELECT region, amount FROM after_summary"),
+        rows(&[("north", 10), ("south", 20)])
+    );
+
+    // Add a new order in the database file outside the Protocol; the next run must pick
+    // it up, write the updated summary, and re-run `after` with the new rows.
+    shop.app("INSERT INTO app_db.main.orders VALUES ('west', 31);");
+    let (log2, _) = shop.run_log();
+    assert_eq!(step_state(&log2, "summary"), "success", "{log2}");
+    assert_eq!(step_state(&log2, "send"), "success", "{log2}");
+    assert_eq!(step_state(&log2, "after"), "success", "{log2}");
+    assert_eq!(
+        shop.protocol_rows("SELECT region, amount FROM after_summary"),
+        rows(&[("north", 10), ("south", 20), ("west", 31)])
+    );
+
+    // Changing the written table from a step that does not read the file still re-runs
+    // `after` when `send` writes new rows.
+    shop.rows(THREE);
+    let (log3, _) = shop.run_log();
+    assert_eq!(step_state(&log3, "summary"), "success", "{log3}");
+    assert_eq!(step_state(&log3, "send"), "success", "{log3}");
+    assert_eq!(step_state(&log3, "after"), "success", "{log3}");
+    assert_eq!(
+        shop.protocol_rows("SELECT region, amount FROM after_summary"),
+        rows(&[("north", 11), ("south", 21), ("west", 31)])
+    );
+}
+
+#[test]
+fn read_write_then_read_again_reruns_later_step_when_write_changes() {
+    read_write_then_read_again_reruns_later_step(Kind::Duckdb);
+}
+
+/// The same read -> write -> read order works when a SQL step writes to the database file,
+/// and the later reader re-runs when the write changes.
+#[test]
+fn sql_read_write_then_read_same_database_file_passes_order_and_reruns_later_step() {
+    let shop = Shop::with_manifest(
+        Kind::Duckdb,
+        "name: shop\nengine: duckdb\ndb: build/shop.duckdb\n\n\
+         connections:\n  app_db:\n    type: duckdb\n    path: data/app.duckdb\n    \
+         read_only: false\n\n\
+         steps:\n  - name: summary\n    sql: models/summary.sql\n  \
+         - name: send\n    sql: models/send.sql\n  \
+         - name: after\n    sql: models/after.sql\n",
+    );
+    shop.app(
+        "CREATE TABLE app_db.main.orders AS \
+         SELECT * FROM (VALUES ('north', 4), ('north', 6), ('south', 20)) AS t(region, amount);",
+    );
+    shop.model("SELECT region, sum(amount)::INTEGER AS amount FROM app_db.main.orders GROUP BY 1");
+    std::fs::write(
+        shop.dir.join("models/send.sql"),
+        "CREATE OR REPLACE TABLE app_db.main.summary AS \
+         SELECT region, amount FROM region_summary;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        shop.dir.join("models/after.sql"),
+        "CREATE OR REPLACE TABLE after_summary AS \
+         SELECT region, amount FROM app_db.main.summary;\n",
+    )
+    .unwrap();
+
+    let (log1, _) = shop.run_log();
+    let step_state = |log: &Value, name: &str| {
+        log["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == name)
+            .unwrap_or_else(|| panic!("no step {name} in {log}"))["status"]["state"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(step_state(&log1, "summary"), "success", "{log1}");
+    assert_eq!(step_state(&log1, "send"), "success", "{log1}");
+    assert_eq!(step_state(&log1, "after"), "success", "{log1}");
+    assert_eq!(
+        shop.protocol_rows("SELECT region, amount FROM after_summary"),
+        rows(&[("north", 10), ("south", 20)])
+    );
+
+    shop.app("INSERT INTO app_db.main.orders VALUES ('west', 31);");
+    let (log2, _) = shop.run_log();
+    assert_eq!(step_state(&log2, "summary"), "success", "{log2}");
+    assert_eq!(step_state(&log2, "send"), "success", "{log2}");
+    assert_eq!(step_state(&log2, "after"), "success", "{log2}");
+    assert_eq!(
+        shop.protocol_rows("SELECT region, amount FROM after_summary"),
+        rows(&[("north", 10), ("south", 20), ("west", 31)])
+    );
+}
+
 /// A Protocol may read one table of a database file and write another table of the
 /// same file.
 #[test]
@@ -854,8 +1015,8 @@ fn a_view_over_another_connection_is_sent() {
     assert_eq!(shop.summary(), rows(&[("north", 10), ("south", 20)]));
 }
 
-/// A database file that is one of the Protocol's inputs is not written to, though the
-/// connection and table together spell the file's own name.
+/// A database file that is one of the Protocol's inputs is refused before step 1,
+/// though the connection and table together spell the file's own name.
 #[test]
 fn an_input_file_is_not_written_to() {
     let shop = Shop::with_manifest(
@@ -874,7 +1035,7 @@ fn an_input_file_is_not_written_to() {
         .unwrap();
     let said = shop.run_fails();
     assert!(
-        said.contains("which is the declared input inputs.theirs"),
+        said.contains("conflicts with declared input inputs.theirs ('app.duckdb')"),
         "{said}"
     );
     let tables = shop.read_at(
@@ -1031,6 +1192,12 @@ mod sqlite {
     #[ignore = "needs DuckDB's sqlite extension"]
     fn a_new_column_is_added_to_a_table_the_step_made() {
         new_column_is_added(Kind::Sqlite);
+    }
+
+    #[test]
+    #[ignore = "needs DuckDB's sqlite extension"]
+    fn read_write_then_read_again_reruns_later_step_when_write_changes() {
+        read_write_then_read_again_reruns_later_step(Kind::Sqlite);
     }
 
     /// A column SQLite fills by itself may be left out of the step; one it does not

@@ -167,6 +167,16 @@ impl StepAssets {
     fn record_changed(&mut self, raw: &str, kind: AssetKind) {
         self.record_output(raw, kind, true);
     }
+
+    /// Whether this step only mutates (`changes`, not `creates`) an existing `File`
+    /// asset named `asset`. Such a step does not create the file, so earlier steps may
+    /// read the pre-write file (hashing it as an external input) while later steps
+    /// depend on the writer.
+    pub(crate) fn mutates_existing_file(&self, asset: &str) -> bool {
+        self.produces.contains(asset)
+            && !self.creates.contains(asset)
+            && self.declared_kind.get(asset).copied() == Some(AssetKind::File)
+    }
 }
 
 /// The asset graph together with the per-step SQL readings computed while building it.
@@ -776,13 +786,10 @@ impl AssetGraph {
                                 .copied()
                                 .unwrap_or_else(|| default_kind_for_declared_name(asset));
                             let (asset, kind) = over_items(asset, kind);
-                            step_assets.record_created(&asset, kind);
                             if kind == AssetKind::Remote
                                 && let Some((alias, _)) = asset.split_once('.')
-                                && matches!(
-                                    connections.get(&alias.to_lowercase()),
-                                    Some(ConnectionAssetTarget::LocalFile(_))
-                                )
+                                && let Some(ConnectionAssetTarget::LocalFile(path)) =
+                                    connections.get(&alias.to_lowercase())
                             {
                                 let table = asset.to_lowercase();
                                 step_assets.through_creates.insert(table.clone());
@@ -795,6 +802,10 @@ impl AssetGraph {
                                 if !is_add_new {
                                     step_assets.through_replaces.insert(table);
                                 }
+                                let (file_asset, file_kind) = over_items(path, AssetKind::File);
+                                step_assets.record_changed(&file_asset, file_kind);
+                            } else {
+                                step_assets.record_created(&asset, kind);
                             }
                         }
                         for asset in &op_assets.reads {
@@ -1238,13 +1249,20 @@ impl AssetGraph {
     /// dependency graph.
     ///
     /// For each step, check that every asset it reads has been produced
-    /// by a step that runs before it in the declared order.
+    /// by a step that runs before it in the declared order. A step that
+    /// only mutates (`changes`, not `creates`) an existing `File` asset
+    /// does not create the file, so earlier steps may read the pre-write
+    /// file while later steps depend on the writer.
     ///
     /// Returns `Ok(())` if ordering is valid, or the first dependency
     /// violation found.
     pub fn validate_order(&self, step_order: &[String]) -> Result<()> {
-        // Build a set of assets produced so far, tracking which step
-        // produced each one.
+        let requires_before_read = |sa: &StepAssets, asset: &str| -> bool {
+            sa.produces.contains(asset) && !sa.mutates_existing_file(asset)
+        };
+
+        // Build a set of assets produced so far by steps that must precede
+        // readers, tracking which step produced each one.
         let mut produced: HashMap<String, String> = HashMap::new();
 
         for step_name in step_order {
@@ -1262,24 +1280,16 @@ impl AssetGraph {
                 }
 
                 // Skip assets not in our graph (external tables, CTEs, etc.)
-                let is_produced_by_any_step = step_order.iter().any(|s| {
+                // and existing files that later steps only mutate in place.
+                let producer = step_order.iter().find(|s| {
                     self.steps
-                        .get(s)
-                        .is_some_and(|sa| sa.produces.contains(read_asset))
+                        .get(*s)
+                        .is_some_and(|sa| requires_before_read(sa, read_asset))
                 });
 
-                if is_produced_by_any_step && !produced.contains_key(read_asset) {
-                    // This asset IS produced by a step in the pipeline,
-                    // but that step hasn't run yet — ordering violation.
-                    let producer = step_order
-                        .iter()
-                        .find(|s| {
-                            self.steps
-                                .get(*s)
-                                .is_some_and(|sa| sa.produces.contains(read_asset))
-                        })
-                        .unwrap();
-
+                if let Some(producer) = producer
+                    && !produced.contains_key(read_asset)
+                {
                     return Err(Error::DependencyOrder {
                         reader: step_name.clone(),
                         asset: read_asset.clone(),
@@ -1288,9 +1298,11 @@ impl AssetGraph {
                 }
             }
 
-            // Record all assets this step produces.
+            // Record all assets this step produces that must precede readers.
             for produced_asset in &step_assets.produces {
-                produced.insert(produced_asset.clone(), step_name.clone());
+                if requires_before_read(step_assets, produced_asset) {
+                    produced.insert(produced_asset.clone(), step_name.clone());
+                }
             }
         }
 
@@ -1334,12 +1346,14 @@ impl AssetGraph {
                         .unwrap_or(AssetKind::Table);
                     affected.iter().any(|s| {
                         self.steps.get(s).is_some_and(|sa| {
-                            sa.produces.contains(read_asset)
-                                || (index_of
-                                    .get(step_name.as_str())
-                                    .zip(index_of.get(s.as_str()))
-                                    .is_some_and(|(&step_pos, &p)| p < step_pos)
-                                    && sa.feeds_read(read_asset, read_kind))
+                            let ordered = index_of
+                                .get(step_name.as_str())
+                                .zip(index_of.get(s.as_str()));
+                            let earlier = ordered.is_some_and(|(&step_pos, &p)| p < step_pos);
+                            let not_later = ordered.is_none_or(|(&step_pos, &p)| p < step_pos);
+                            (sa.produces.contains(read_asset)
+                                && (not_later || !sa.mutates_existing_file(read_asset)))
+                                || (earlier && sa.feeds_read(read_asset, read_kind))
                         })
                     })
                 });
@@ -1442,6 +1456,37 @@ impl AssetGraph {
         while changed {
             changed = false;
             for step_assets in self.steps.values() {
+                if step_assets.produces.iter().any(|a| found.contains(a)) {
+                    for read in &step_assets.reads {
+                        changed |= found.insert(read.clone());
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    /// Like [`Self::upstream_assets`], restricted to steps that run strictly before
+    /// `step_name` in `self.step_order` (falling back to all steps when `step_name` is
+    /// absent from `self.step_order`). Keeps a later step that mutates an existing file
+    /// from pulling its own unrelated reads into an earlier step's upstream set.
+    pub(crate) fn upstream_assets_before(
+        &self,
+        step_name: &str,
+        assets: &BTreeSet<String>,
+    ) -> BTreeSet<String> {
+        let Some(limit) = self.step_order.iter().position(|s| s == step_name) else {
+            return self.upstream_assets(assets);
+        };
+        let earlier = &self.step_order[..limit];
+        let mut found = assets.clone();
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for name in earlier {
+                let Some(step_assets) = self.steps.get(name) else {
+                    continue;
+                };
                 if step_assets.produces.iter().any(|a| found.contains(a)) {
                     for read in &step_assets.reads {
                         changed |= found.insert(read.clone());
@@ -4282,5 +4327,282 @@ steps:
         assert!(dir_sa.produces_containing_directory("build/raw_dir", AssetKind::File));
         assert!(dir_sa.produces_containing_directory("build/raw_dir/*.csv", AssetKind::Pattern));
         assert!(!dir_sa.produces_containing_directory("build/raw_dir", AssetKind::Table));
+    }
+
+    #[test]
+    fn file_mutation_allows_earlier_readers_and_wires_later_readers() {
+        // Both a SQL step writing to a local database file connection and
+        // `database_write@1` record the file as a `File` change (not a creation), so an
+        // earlier reader of the file passes `validate_order` while a later reader is
+        // downstream of the write.
+        let sql_yaml = "\
+name: rw_sql
+engine: duckdb
+connections:
+  app_db:
+    type: duckdb
+    path: data/app.duckdb
+    read_only: false
+steps:
+  - name: read_orders
+    sql: read_orders.sql
+  - name: send
+    sql: send.sql
+  - name: after
+    sql: after.sql
+";
+        let (_dir_sql, manifest_sql, built_sql) = built_graph(
+            sql_yaml,
+            &[
+                (
+                    "read_orders.sql",
+                    "CREATE OR REPLACE TABLE region_summary AS SELECT * FROM app_db.main.orders;\n",
+                ),
+                (
+                    "send.sql",
+                    "CREATE OR REPLACE TABLE app_db.main.summary AS SELECT * FROM region_summary;\n",
+                ),
+                (
+                    "after.sql",
+                    "CREATE OR REPLACE TABLE after_summary AS SELECT * FROM app_db.main.summary;\n",
+                ),
+            ],
+        );
+        let dw_yaml = "\
+name: rw_dw
+engine: duckdb
+connections:
+  app_db:
+    type: duckdb
+    path: data/app.duckdb
+    read_only: false
+steps:
+  - name: read_orders
+    sql: read_orders.sql
+  - name: send
+    op: database_write@1
+    with:
+      table: region_summary
+      connection: app_db
+      into: main.summary
+      mode: replace
+  - name: after
+    sql: after.sql
+";
+        let (_dir_dw, manifest_dw, built_dw) = built_graph(
+            dw_yaml,
+            &[
+                (
+                    "read_orders.sql",
+                    "CREATE OR REPLACE TABLE region_summary AS SELECT * FROM app_db.main.orders;\n",
+                ),
+                (
+                    "after.sql",
+                    "CREATE OR REPLACE TABLE after_summary AS SELECT * FROM app_db.main.summary;\n",
+                ),
+            ],
+        );
+
+        for (label, manifest, graph) in [
+            ("sql", &manifest_sql, &built_sql.graph),
+            ("database_write", &manifest_dw, &built_dw.graph),
+        ] {
+            let send = &graph.steps["send"];
+            assert!(
+                send.changes.contains("data/app.duckdb"),
+                "{label}: changes={:?}",
+                send.changes
+            );
+            assert!(
+                !send.creates.contains("data/app.duckdb"),
+                "{label}: creates={:?}",
+                send.creates
+            );
+            assert_eq!(
+                send.declared_kind.get("data/app.duckdb"),
+                Some(&AssetKind::File),
+                "{label}: kinds={:?}",
+                send.declared_kind
+            );
+            assert!(
+                send.mutates_existing_file("data/app.duckdb"),
+                "{label}: should be classified as mutating an existing file"
+            );
+            assert!(
+                !send.produces.contains("app_db.main.summary"),
+                "{label}: local file write must not also record a Remote asset: {:?}",
+                send.produces
+            );
+
+            let order: Vec<String> = manifest
+                .in_run_order()
+                .into_iter()
+                .map(|s| s.name.clone())
+                .collect();
+            graph
+                .validate_order(&order)
+                .unwrap_or_else(|e| panic!("{label}: expected valid order, got {e}"));
+
+            let ds = graph.downstream_steps(&["send".to_string()]);
+            assert!(
+                ds.contains(&"after".to_string()),
+                "{label}: later reader must be downstream: {ds:?}"
+            );
+            assert!(
+                !ds.contains(&"read_orders".to_string()),
+                "{label}: earlier reader must not be downstream of file mutation: {ds:?}"
+            );
+        }
+
+        // A remote connection still records `<connection>.<into>` as a `Remote` creation.
+        let (_dir_rem, _, built_rem) = built_graph(
+            "\
+name: remote_dw
+engine: duckdb
+connections:
+  pg:
+    type: postgres
+    host: db.example.com
+    database: app
+    read_only: false
+steps:
+  - name: send
+    op: database_write@1
+    with:
+      table: region_summary
+      connection: pg
+      into: public.summary
+      mode: replace
+",
+            &[],
+        );
+        let remote_send = &built_rem.graph.steps["send"];
+        assert_eq!(remote_send.creates, names(&["pg.public.summary"]));
+        assert_eq!(
+            remote_send.declared_kind.get("pg.public.summary"),
+            Some(&AssetKind::Remote)
+        );
+
+        // Creating a file AFTER an earlier reader is still refused, even when a
+        // mutation-only step sits in between.
+        let (_dir_create, _, built_create) = built_graph(
+            "\
+name: late_create
+engine: duckdb
+connections:
+  app_db:
+    type: duckdb
+    path: data/app.duckdb
+    read_only: false
+steps:
+  - name: mutate
+    op: database_write@1
+    with:
+      table: region_summary
+      connection: app_db
+      into: summary
+      mode: replace
+  - name: read_early
+    sql: read_early.sql
+  - name: make_file
+    command: true
+    produces: [data/app.duckdb]
+",
+            &[(
+                "read_early.sql",
+                "CREATE TABLE out_t AS SELECT * FROM app_db.main.orders;\n",
+            )],
+        );
+        let refused = built_create
+            .graph
+            .validate_order(&[
+                "mutate".to_string(),
+                "read_early".to_string(),
+                "make_file".to_string(),
+            ])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused.contains("make_file") && refused.contains("data/app.duckdb"),
+            "{refused}"
+        );
+
+        // Reading a local table before a step that mutates it with no earlier creator is
+        // still refused.
+        let (_dir_tbl, _, built_tbl) = built_graph(
+            "\
+name: late_table_change
+engine: duckdb
+steps:
+  - name: read_t
+    sql: read_t.sql
+  - name: update_t
+    sql: update_t.sql
+",
+            &[
+                ("read_t.sql", "CREATE TABLE u AS SELECT * FROM t;\n"),
+                ("update_t.sql", "UPDATE t SET x = 1;\n"),
+            ],
+        );
+        let refused_tbl = built_tbl
+            .graph
+            .validate_order(&["read_t".to_string(), "update_t".to_string()])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused_tbl.contains("update_t") && refused_tbl.contains("'t'"),
+            "{refused_tbl}"
+        );
+
+        // `upstream_assets_before` stops at the step's position so a later writer to the
+        // same database file does not pull its unrelated reads into an earlier publish
+        // step's guarded set.
+        let (_dir_pub, manifest_pub, built_pub) = built_graph(
+            "\
+name: two_writes
+engine: duckdb
+connections:
+  app_db:
+    type: duckdb
+    path: data/app.duckdb
+    read_only: false
+steps:
+  - name: read_orders
+    sql: read_orders.sql
+  - name: send_one
+    op: database_write@1
+    with:
+      table: t1
+      connection: app_db
+      into: s1
+      mode: replace
+  - name: make_two
+    sql: make_two.sql
+  - name: check_two
+    check: check_two.sql
+    risk: bad t2
+  - name: send_two
+    op: database_write@1
+    with:
+      table: t2
+      connection: app_db
+      into: s2
+      mode: replace
+",
+            &[
+                (
+                    "read_orders.sql",
+                    "CREATE TABLE t1 AS SELECT * FROM app_db.main.orders;\n",
+                ),
+                ("make_two.sql", "CREATE TABLE t2 AS SELECT 1 AS id;\n"),
+                ("check_two.sql", "SELECT * FROM t2 WHERE id < 0;\n"),
+            ],
+        );
+        let guarded_one = built_pub
+            .graph
+            .upstream_assets_before("send_one", &built_pub.graph.steps["send_one"].reads);
+        assert!(guarded_one.contains("t1"), "{guarded_one:?}");
+        assert!(!guarded_one.contains("t2"), "{guarded_one:?}");
+        crate::check::refuse_publish_before_error_check(&manifest_pub, &built_pub.graph).unwrap();
     }
 }

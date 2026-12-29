@@ -1573,8 +1573,30 @@ pub(super) fn is_hash_stale(
     }
 }
 
-/// Whether `step` has a read hashed by `produced_artifact_hash` (absent from
-/// `all_produced` and not under an earlier produced directory) that an earlier step feeds.
+/// Whether `asset` is produced by a step that runs strictly before `step_name` in
+/// `asset_graph.step_order` (falling back to `all_produced` when `step_order` does not
+/// list `step_name`). A step that only mutates an existing file after `step_name` does
+/// not own `asset` yet, so `step_name` still hashes it as an external input.
+fn is_produced_before_step(
+    asset_graph: &AssetGraph,
+    all_produced: &std::collections::HashSet<String>,
+    step_name: &str,
+    asset: &str,
+) -> bool {
+    match asset_graph.step_order.iter().position(|s| s == step_name) {
+        Some(step_pos) => asset_graph.step_order[..step_pos].iter().any(|earlier| {
+            asset_graph
+                .steps
+                .get(earlier)
+                .is_some_and(|sa| sa.produces.contains(asset))
+        }),
+        None => all_produced.contains(asset),
+    }
+}
+
+/// Whether `step` has a read hashed by `produced_artifact_hash` (not produced by an
+/// earlier step or by `step` itself, and not under an earlier produced directory) that an
+/// earlier step feeds.
 fn has_upstream_fed_artifact_read(
     step: &crate::manifest::Step,
     asset_graph: &AssetGraph,
@@ -1587,7 +1609,8 @@ fn has_upstream_fed_artifact_read(
         sa.reads.iter().any(|read| {
             let kind = declared_kind_of(sa, read);
             is_hashable_kind(sa, read)
-                && !all_produced.contains(read.as_str())
+                && !sa.produces.contains(read.as_str())
+                && !is_produced_before_step(asset_graph, all_produced, &step.name, read.as_str())
                 && !asset_graph.is_under_earlier_produced_directory(&step.name, read, kind)
                 && asset_graph.step_order[..pos].iter().any(|earlier| {
                     asset_graph
@@ -2204,7 +2227,7 @@ pub(super) fn produced_artifact_hash(
         );
         names.extend(assets.reads.iter().filter(|n| {
             is_hashable_kind(assets, n)
-                && !all_produced.contains(n.as_str())
+                && !is_produced_before_step(asset_graph, all_produced, &step.name, n.as_str())
                 && !asset_graph.is_under_earlier_produced_directory(
                     &step.name,
                     n,
@@ -2399,11 +2422,14 @@ fn upstream_inputs_inner(
                 if *name == &step.name {
                     return false;
                 }
-                if sa.produces.contains(read) {
-                    return true;
-                }
                 let earlier =
                     step_pos.is_some_and(|pos| steps[..pos].iter().any(|s| &s.name == *name));
+                if sa.produces.contains(read) {
+                    // A later step that only mutates an existing file does not feed an
+                    // earlier reader (the earlier reader reads the pre-write file and
+                    // hashes it as an external input in `produced_artifact_hash`).
+                    return earlier || !sa.mutates_existing_file(read);
+                }
                 earlier && sa.feeds_read(read, read_kind)
             })
             .collect();
@@ -2487,7 +2513,7 @@ fn upstream_inputs_inner(
                 .iter()
                 .all(|(_, sa, p)| declared_kind_of(sa, p) == read_kind)
             && is_hashable_kind(assets, read)
-            && !all_produced.contains(read.as_str())
+            && !is_produced_before_step(asset_graph, all_produced, &step.name, read.as_str())
             && !asset_graph.is_under_earlier_produced_directory(&step.name, read, read_kind)
         {
             // Already hashed on disk by `produced_artifact_hash`, which `upstream_unchanged`
@@ -2600,14 +2626,25 @@ fn upstream_inputs_inner(
     }
     // A captured value reaches every later step as `ARC_PARAM_<NAME>`, through any
     // number of steps in between, so every capturing step upstream of this one counts.
+    let order_index: HashMap<&str, usize> = asset_graph
+        .step_order
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.as_str(), i))
+        .collect();
     let mut upstream: std::collections::BTreeSet<&String> = std::collections::BTreeSet::new();
     let mut frontier: Vec<&String> = vec![&step.name];
     while let Some(current) = frontier.pop() {
         let Some(reads) = asset_graph.steps.get(current).map(|sa| &sa.reads) else {
             continue;
         };
+        let current_pos = order_index.get(current.as_str());
         for (name, sa) in &asset_graph.steps {
+            let earlier = current_pos
+                .zip(order_index.get(name.as_str()))
+                .is_none_or(|(&cur, &pos)| pos < cur);
             if name != &step.name
+                && earlier
                 && sa.produces.iter().any(|p| reads.contains(p))
                 && upstream.insert(name)
             {

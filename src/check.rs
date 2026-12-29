@@ -1307,7 +1307,8 @@ pub(crate) fn refuse_publish_before_error_check(
         let Some(published) = step_assets.filter(|_| publishes_op || publishes_remote_sql) else {
             continue;
         };
-        let guarded: BTreeSet<String> = graph.upstream_assets(&published.reads);
+        let guarded: BTreeSet<String> =
+            graph.upstream_assets_before(&publish.name, &published.reads);
         for check in steps[at + 1..]
             .iter()
             .filter(|s| s.is_check() && s.severity_or_default() == crate::manifest::Severity::Error)
