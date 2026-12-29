@@ -5536,3 +5536,93 @@ steps:
     );
     assert!(site.asked().is_empty());
 }
+
+#[test]
+fn cleanup_refusal_on_one_item_still_saves_rewritten_sibling_folder_hashes() {
+    let manifest_for = |values: &str, version: &str| {
+        format!(
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each: {{ values: [{values}], key: ticker }}
+    steps:
+      - name: write_dir
+        command: 'mkdir -p "build/dir_$ARC_ITEM_TICKER_FILE" && echo "{version}" > "build/dir_$ARC_ITEM_TICKER_FILE/a.txt"'
+        produces: ["build/dir_{{{{ticker}}}}/"]
+"#
+        )
+    };
+    let dir = folder(&[("arcform.yaml", &manifest_for("ACME, APEX, BOLT", "v1"))]);
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "run 1: stdout:\n{stdout}\nstderr:\n{stderr}");
+
+    // User adds a file to ACME's folder, drops ACME, and updates step output to v2.
+    std::fs::write(dir.path().join("build/dir_ACME/user.txt"), "keep").unwrap();
+    std::fs::write(
+        dir.path().join("arcform.yaml"),
+        manifest_for("APEX, BOLT", "v2"),
+    )
+    .unwrap();
+    let (code, _stdout, stderr) = run(dir.path());
+    assert_ne!(
+        code,
+        Some(0),
+        "run 2 must refuse ACME folder cleanup: {stderr}"
+    );
+    assert!(dir.path().join("build/dir_ACME/user.txt").exists());
+
+    // User removes ACME's folder by hand; Run 3 succeeds, and Run 4 dropping APEX cleans
+    // APEX's rewritten folder cleanly because Run 2 persisted APEX's v2 hash.
+    std::fs::remove_dir_all(dir.path().join("build/dir_ACME")).unwrap();
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "run 3: stdout:\n{stdout}\nstderr:\n{stderr}");
+
+    std::fs::write(dir.path().join("arcform.yaml"), manifest_for("BOLT", "v2")).unwrap();
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "run 4: stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        !dir.path().join("build/dir_APEX").exists(),
+        "APEX folder rewritten by arc before ACME cleanup refusal must be removed cleanly"
+    );
+    assert!(dir.path().join("build/dir_BOLT/a.txt").exists());
+}
+
+#[test]
+fn moving_dirty_folder_output_to_new_path_surfaces_cleanup_refusal_and_keeps_user_file() {
+    let manifest_for = |prefix: &str| {
+        format!(
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each: {{ values: [ACME], key: ticker }}
+    steps:
+      - name: write_dir
+        command: 'mkdir -p "build/{prefix}_$ARC_ITEM_TICKER_FILE" && echo ok > "build/{prefix}_$ARC_ITEM_TICKER_FILE/a.txt"'
+        produces: ["build/{prefix}_{{{{ticker}}}}/"]
+"#
+        )
+    };
+    let dir = folder(&[("arcform.yaml", &manifest_for("v1"))]);
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "run 1: stdout:\n{stdout}\nstderr:\n{stderr}");
+
+    std::fs::write(dir.path().join("build/v1_ACME/user.txt"), "keep").unwrap();
+    std::fs::write(dir.path().join("arcform.yaml"), manifest_for("v2")).unwrap();
+    let (code, _stdout, stderr) = run(dir.path());
+    assert_ne!(
+        code,
+        Some(0),
+        "moving dirty folder output must refuse deletion and fail loudly: {stderr}"
+    );
+    assert!(
+        stderr.contains("has changed since arc wrote it"),
+        "expected dirty-folder refusal: {stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("build/v1_ACME/user.txt")).unwrap(),
+        "keep"
+    );
+    assert!(dir.path().join("build/v2_ACME/a.txt").exists());
+}

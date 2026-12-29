@@ -1709,9 +1709,10 @@ fn run_list_block(
     let mut next_outputs: std::collections::BTreeMap<String, RecordedItemOutputs> =
         std::collections::BTreeMap::new();
     let mut active_run_files: Vec<String> = Vec::new();
-    let mut pending_not_found_cleanups: Vec<(Vec<RecordedOutput>, Vec<String>)> = Vec::new();
-    let mut pending_moved_files: Vec<RecordedOutput> = Vec::new();
-    let mut pending_moved_hashes: Vec<RecordedHashedOutput> = Vec::new();
+    let mut pending_not_found_cleanups: Vec<(String, Vec<RecordedOutput>, Vec<String>)> =
+        Vec::new();
+    let mut pending_moved_files: Vec<(String, RecordedOutput)> = Vec::new();
+    let mut pending_moved_hashes: Vec<(String, RecordedHashedOutput)> = Vec::new();
     let mut removed_any_output = false;
     // Snapshots taken before each item starts so an all-`not_found` fault can restore
     // earlier inner steps' overwritten files/folders and per-item state rows untouched.
@@ -2138,6 +2139,13 @@ fn run_list_block(
                 String::new()
             },
         };
+        let is_prior_dirty_dir = |path: &str| {
+            prior_dirty_dirs.contains(path)
+                || prior_dirty_dirs.iter().any(|d| {
+                    d.eq_ignore_ascii_case(path)
+                        && same_file_on_disk(&run.dir.join(d), &run.dir.join(path))
+                })
+        };
         let merge_recorded = |target: &mut RecordedItemOutputs,
                               files: &[super::step_run::ProducedFile],
                               step_keys: &[String]| {
@@ -2159,7 +2167,7 @@ fn run_list_block(
                         .find(|e| e.path_hash == entry.path_hash)
                     {
                         if !(matches!(entry.kind, RecordedKind::Dir)
-                            && prior_dirty_dirs.contains(&rec.path))
+                            && is_prior_dirty_dir(&rec.path))
                         {
                             *existing = entry;
                         }
@@ -2168,9 +2176,7 @@ fn run_list_block(
                     }
                 } else if let Some(existing) = target.files.iter_mut().find(|e| e.path == rec.path)
                 {
-                    if !(matches!(rec.kind, RecordedKind::Dir)
-                        && prior_dirty_dirs.contains(&rec.path))
-                    {
+                    if !(matches!(rec.kind, RecordedKind::Dir) && is_prior_dirty_dir(&rec.path)) {
                         *existing = rec;
                     }
                 } else {
@@ -2258,7 +2264,7 @@ fn run_list_block(
                     keys_to_clear.push(sk.clone());
                 }
             }
-            pending_not_found_cleanups.push((files_to_clean, keys_to_clear));
+            pending_not_found_cleanups.push((rec_key, files_to_clean, keys_to_clear));
             counts.not_found += 1;
             ("not_found", max_step_attempts)
         } else if item_failed_step.is_some() {
@@ -2298,13 +2304,43 @@ fn run_list_block(
             if let Some(ref prev) = prev_opt
                 && !prior_dirty_dirs.is_empty()
             {
-                // Carry forward the earlier recorded hash for any directory that was
-                // already modified on disk before this run touched it, so succeeding
-                // never adopts pre-existing user files as arc-owned and deletable.
+                // Carry forward the earlier recorded hash only for dirty directories that
+                // this item still produces as a directory in `owned_item_files`, so
+                // succeeding never adopts pre-existing user files while moved or kind-swapped
+                // dirty folders still go through `pending_moved_*` and surface refusals.
+                let matching_owned_dir = |old_path: &str| -> Option<String> {
+                    owned_item_files.iter().find_map(|f| {
+                        if !f.is_dir {
+                            return None;
+                        }
+                        let cur = crate::manifest::normalize_declared_path(&f.path);
+                        let same = cur == old_path
+                            || (cur.eq_ignore_ascii_case(old_path)
+                                && same_file_on_disk(&run.dir.join(&cur), &run.dir.join(old_path)));
+                        same.then_some(cur)
+                    })
+                };
                 for old in &prev.files {
-                    if matches!(old.kind, RecordedKind::Dir) && prior_dirty_dirs.contains(&old.path)
+                    if matches!(old.kind, RecordedKind::Dir)
+                        && prior_dirty_dirs.contains(&old.path)
+                        && let Some(cur_path) = matching_owned_dir(&old.path)
                     {
-                        rec.files.push(old.clone());
+                        if run.scrubber.path_contains_secret(&cur_path) {
+                            let marker = crate::state::content_hash(cur_path.as_bytes());
+                            if !rec.file_hashes.iter().any(|e| e.path_hash == marker) {
+                                rec.file_hashes.push(RecordedHashedOutput {
+                                    path_hash: marker,
+                                    kind: RecordedKind::Dir,
+                                    hash: old.hash.clone(),
+                                });
+                            }
+                        } else if !rec.files.iter().any(|e| e.path == cur_path) {
+                            rec.files.push(RecordedOutput {
+                                path: cur_path,
+                                kind: RecordedKind::Dir,
+                                hash: old.hash.clone(),
+                            });
+                        }
                     }
                 }
                 for dirty_path in &prior_dirty_dirs {
@@ -2313,8 +2349,16 @@ fn run_list_block(
                         .file_hashes
                         .iter()
                         .find(|h| h.path_hash == marker && matches!(h.kind, RecordedKind::Dir))
+                        && let Some(cur_path) = matching_owned_dir(dirty_path)
                     {
-                        rec.file_hashes.push(old_h.clone());
+                        let cur_marker = crate::state::content_hash(cur_path.as_bytes());
+                        if !rec.file_hashes.iter().any(|e| e.path_hash == cur_marker) {
+                            rec.file_hashes.push(RecordedHashedOutput {
+                                path_hash: cur_marker,
+                                kind: RecordedKind::Dir,
+                                hash: old_h.hash.clone(),
+                            });
+                        }
                     }
                 }
             }
@@ -2325,7 +2369,7 @@ fn run_list_block(
                         .iter()
                         .any(|cur| paths_refer_to_same_or_overlap(run.dir, &old.path, cur));
                     if !still_current {
-                        pending_moved_files.push(old);
+                        pending_moved_files.push((rec_key.clone(), old));
                     }
                 }
                 for old_h in prev.file_hashes {
@@ -2334,7 +2378,7 @@ fn run_list_block(
                         .iter()
                         .any(|cur| cur.path_hash == old_h.path_hash);
                     if !still_current {
-                        pending_moved_hashes.push(old_h);
+                        pending_moved_hashes.push((rec_key.clone(), old_h));
                     }
                 }
             }
@@ -2667,70 +2711,177 @@ fn run_list_block(
                         }
                     })
             };
-            let remove_batch = |recs: &[RecordedOutput]| -> Result<bool> {
-                let mut removed_any = false;
-                // Remove recorded directories before files so files written by a later step
-                // of the same item inside a recorded folder do not alter the folder's hash
-                // before the folder is verified and removed.
-                for want_dir in [true, false] {
-                    for rec in recs {
-                        if matches!(rec.kind, RecordedKind::Dir) != want_dir {
-                            continue;
-                        }
-                        if !is_protected(&rec.path, rec.kind)
-                            && remove_recorded_output(
+            let retain_output = |target: &mut RecordedItemOutputs, rec: RecordedOutput| {
+                if run.scrubber.path_contains_secret(&rec.path) {
+                    let marker = crate::state::content_hash(rec.path.as_bytes());
+                    if !target.file_hashes.iter().any(|e| e.path_hash == marker) {
+                        target.file_hashes.push(RecordedHashedOutput {
+                            path_hash: marker,
+                            kind: rec.kind,
+                            hash: rec.hash,
+                        });
+                    }
+                } else if !target.files.iter().any(|e| e.path == rec.path) {
+                    target.files.push(rec);
+                }
+            };
+            let mut first_cleanup_err: Option<Error> = None;
+            let try_remove_batch =
+                |recs: &[RecordedOutput],
+                 retained: &mut Vec<RecordedOutput>,
+                 first_err: &mut Option<Error>| {
+                    let mut removed_any = false;
+                    // Remove recorded directories before files so files written by a later step
+                    // of the same item inside a recorded folder do not alter the folder's hash
+                    // before the folder is verified and removed.
+                    for want_dir in [true, false] {
+                        for rec in recs {
+                            if matches!(rec.kind, RecordedKind::Dir) != want_dir {
+                                continue;
+                            }
+                            if is_protected(&rec.path, rec.kind) {
+                                continue;
+                            }
+                            match remove_recorded_output(
                                 run.dir,
                                 &block.name,
                                 &rec.path,
                                 rec.kind,
                                 &rec.hash,
-                            )?
-                        {
-                            removed_any = true;
+                            ) {
+                                Ok(true) => removed_any = true,
+                                Ok(false) => {}
+                                Err(err) => {
+                                    if first_err.is_none() {
+                                        *first_err = Some(err);
+                                    }
+                                    retained.push(rec.clone());
+                                }
+                            }
+                        }
+                    }
+                    removed_any
+                };
+            for (nf_key, files, step_keys) in &pending_not_found_cleanups {
+                let mut retained_files = Vec::new();
+                if try_remove_batch(files, &mut retained_files, &mut first_cleanup_err) {
+                    removed_any_output = true;
+                }
+                let mut retained_keys = Vec::new();
+                for sk in step_keys {
+                    if !active_step_keys.contains(sk.as_str()) {
+                        match run.state.clear_step_state(sk) {
+                            Ok(true) => removed_any_output = true,
+                            Ok(false) => {}
+                            Err(err) => {
+                                if first_cleanup_err.is_none() {
+                                    first_cleanup_err = Some(err);
+                                }
+                                retained_keys.push(sk.clone());
+                            }
                         }
                     }
                 }
-                Ok(removed_any)
-            };
-            for (files, step_keys) in &pending_not_found_cleanups {
-                if remove_batch(files)? {
-                    removed_any_output = true;
-                }
-                for sk in step_keys {
-                    if !active_step_keys.contains(sk.as_str()) && run.state.clear_step_state(sk)? {
-                        removed_any_output = true;
+                if !retained_files.is_empty() || !retained_keys.is_empty() {
+                    let entry = next_outputs.entry(nf_key.clone()).or_default();
+                    for rec in retained_files {
+                        retain_output(entry, rec);
+                    }
+                    for sk in retained_keys {
+                        if !entry.step_keys.contains(&sk) {
+                            entry.step_keys.push(sk);
+                        }
                     }
                 }
             }
-            if remove_batch(&pending_moved_files)? {
-                removed_any_output = true;
-            }
-            if !pending_moved_hashes.is_empty() {
-                let resolved =
-                    resolve_hashed_outputs(run.dir, &static_roots, &pending_moved_hashes);
-                if remove_batch(&resolved)? {
+            for (moved_key, old) in &pending_moved_files {
+                let mut retained_files = Vec::new();
+                if try_remove_batch(
+                    std::slice::from_ref(old),
+                    &mut retained_files,
+                    &mut first_cleanup_err,
+                ) {
                     removed_any_output = true;
+                }
+                if !retained_files.is_empty() {
+                    let entry = next_outputs.entry(moved_key.clone()).or_default();
+                    for rec in retained_files {
+                        retain_output(entry, rec);
+                    }
+                }
+            }
+            for (moved_key, old_h) in &pending_moved_hashes {
+                let resolved =
+                    resolve_hashed_outputs(run.dir, &static_roots, std::slice::from_ref(old_h));
+                let mut retained_files = Vec::new();
+                if try_remove_batch(&resolved, &mut retained_files, &mut first_cleanup_err) {
+                    removed_any_output = true;
+                }
+                if !retained_files.is_empty() {
+                    let entry = next_outputs.entry(moved_key.clone()).or_default();
+                    if !entry
+                        .file_hashes
+                        .iter()
+                        .any(|e| e.path_hash == old_h.path_hash)
+                    {
+                        entry.file_hashes.push(old_h.clone());
+                    }
                 }
             }
             if pipeline_timed_out.is_none() && counts.failed == 0 {
-                let mut removed_hashes: Vec<RecordedHashedOutput> = Vec::new();
-                for (_, old) in prior_outputs {
-                    if remove_batch(&old.files)? {
+                for (old_key, old) in prior_outputs {
+                    let mut retained_files = Vec::new();
+                    if try_remove_batch(&old.files, &mut retained_files, &mut first_cleanup_err) {
                         removed_any_output = true;
                     }
-                    removed_hashes.extend(old.file_hashes);
-                    for sk in &old.step_keys {
-                        if !active_step_keys.contains(sk.as_str())
-                            && run.state.clear_step_state(sk)?
-                        {
+                    let mut retained_hashes = Vec::new();
+                    for old_h in old.file_hashes {
+                        let resolved = resolve_hashed_outputs(
+                            run.dir,
+                            &static_roots,
+                            std::slice::from_ref(&old_h),
+                        );
+                        let mut failed_h = Vec::new();
+                        if try_remove_batch(&resolved, &mut failed_h, &mut first_cleanup_err) {
                             removed_any_output = true;
                         }
+                        if !failed_h.is_empty() {
+                            retained_hashes.push(old_h);
+                        }
                     }
-                }
-                if !removed_hashes.is_empty() {
-                    let resolved = resolve_hashed_outputs(run.dir, &static_roots, &removed_hashes);
-                    if remove_batch(&resolved)? {
-                        removed_any_output = true;
+                    let mut retained_keys = Vec::new();
+                    for sk in old.step_keys {
+                        if !active_step_keys.contains(sk.as_str()) {
+                            match run.state.clear_step_state(&sk) {
+                                Ok(true) => removed_any_output = true,
+                                Ok(false) => {}
+                                Err(err) => {
+                                    if first_cleanup_err.is_none() {
+                                        first_cleanup_err = Some(err);
+                                    }
+                                    retained_keys.push(sk);
+                                }
+                            }
+                        }
+                    }
+                    if !retained_files.is_empty()
+                        || !retained_hashes.is_empty()
+                        || !retained_keys.is_empty()
+                    {
+                        let entry = next_outputs.entry(old_key).or_default();
+                        for rec in retained_files {
+                            retain_output(entry, rec);
+                        }
+                        for h in retained_hashes {
+                            if !entry.file_hashes.iter().any(|e| e.path_hash == h.path_hash) {
+                                entry.file_hashes.push(h);
+                            }
+                        }
+                        for sk in retained_keys {
+                            if !entry.step_keys.contains(&sk) {
+                                entry.step_keys.push(sk);
+                            }
+                        }
                     }
                 }
             } else {
@@ -2753,6 +2904,9 @@ fn run_list_block(
                 },
                 StepStatus::Success,
             )?;
+            if let Some(err) = first_cleanup_err {
+                return Err(err);
+            }
             Ok(())
         })();
         if let Err(err) = cleanup_res {
@@ -3013,10 +3167,7 @@ fn run_list_block(
         if let Some(cleanup_err) = inner_state_err {
             let cleanup_msg = step_error_text(&cleanup_err, run.scrubber);
             terminal::eprintln_warning_scrubbed(
-                format!(
-                    "warning: block '{}': cleanup error: {cleanup_msg}",
-                    block.name
-                ),
+                format!("block '{}': cleanup error: {cleanup_msg}", block.name),
                 run.scrubber,
             );
             outcome_err.push_str(&format!("; cleanup error: {cleanup_msg}"));
@@ -3059,10 +3210,7 @@ fn run_list_block(
         if let Some(cleanup_err) = inner_state_err {
             let cleanup_msg = step_error_text(&cleanup_err, run.scrubber);
             terminal::eprintln_warning_scrubbed(
-                format!(
-                    "warning: block '{}': cleanup error: {cleanup_msg}",
-                    block.name
-                ),
+                format!("block '{}': cleanup error: {cleanup_msg}", block.name),
                 run.scrubber,
             );
             if first.is_empty() {
