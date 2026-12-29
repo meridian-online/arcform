@@ -1,3 +1,4 @@
+use super::commands::{ColorArg, ProfileFormatArg, parse_query_in, parse_sample_size};
 use super::run::*;
 use super::*;
 
@@ -1892,4 +1893,38 @@ fn escape_terminal_control_neutralises_escape_sequences_and_keeps_plain_names() 
         escape_terminal_control("safe\x1b[31mred\nline\x7f.csv"),
         r"safe\u{1b}[31mred\nline\u{7f}.csv"
     );
+}
+
+#[test]
+fn cli_value_parsers_and_arg_conversions_cover_every_variant() {
+    use crate::inspect::ProfileFormat;
+    use crate::spec::QueryIn;
+    use crate::terminal::ColorChoice;
+
+    assert_eq!(ColorChoice::from(ColorArg::Auto), ColorChoice::Auto);
+    assert_eq!(ColorChoice::from(ColorArg::Always), ColorChoice::Always);
+    assert_eq!(ColorChoice::from(ColorArg::Never), ColorChoice::Never);
+
+    assert_eq!(
+        ProfileFormat::from(ProfileFormatArg::Json),
+        ProfileFormat::Json
+    );
+    assert_eq!(
+        ProfileFormat::from(ProfileFormatArg::JsonSchema),
+        ProfileFormat::JsonSchema
+    );
+
+    assert_eq!(parse_query_in("database"), Ok(QueryIn::Database));
+    assert_eq!(parse_query_in("duckdb"), Ok(QueryIn::DuckDb));
+    let err = parse_query_in("sqlite").unwrap_err();
+    assert!(
+        err.contains("sqlite") && err.contains("database") && err.contains("duckdb"),
+        "{err}"
+    );
+
+    assert_eq!(parse_sample_size("1"), Ok(1));
+    assert_eq!(parse_sample_size("250"), Ok(250));
+    let zero_err = parse_sample_size("0").unwrap_err();
+    assert!(zero_err.contains("at least 1"), "{zero_err}");
+    assert!(parse_sample_size("not-a-number").is_err());
 }
