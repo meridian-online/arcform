@@ -1626,3 +1626,102 @@ fn a_failed_state_read_before_a_sql_step_fails_closed() {
             .is_some_and(|e| e.contains("state read locked"))
     );
 }
+
+/// When post-write hash re-baselining fails after `record_step(..., Success)` has
+/// committed, `_arcform_state`, the run log under `build/.arcform/runs/`, and the
+/// `.jsonl` status stream must all agree that the writer step and run succeeded, while
+/// the earlier reader keeps its pre-write hash rather than skipping stale data.
+#[test]
+fn failed_post_write_rebaseline_keeps_all_run_records_in_agreement() {
+    use crate::contract::Contract;
+
+    let dir = tempfile::tempdir().unwrap();
+    let app_db = dir.path().join("data/app.duckdb");
+    std::fs::create_dir_all(app_db.parent().unwrap()).unwrap();
+    {
+        let conn = crate::scratch_duckdb::open_in_memory().unwrap();
+        let escaped = app_db.to_string_lossy().replace('\'', "''");
+        conn.execute_batch(&format!(
+            "ATTACH '{escaped}' AS side; \
+             CREATE TABLE side.main.customers (id INTEGER); \
+             CREATE TABLE side.main.x (id INTEGER); \
+             DETACH side;"
+        ))
+        .unwrap();
+    }
+    let yaml = "\
+name: test
+engine: duckdb
+connections:
+  side:
+    type: duckdb
+    path: data/app.duckdb
+    read_only: false
+steps:
+  - name: read_orders
+    connection: side
+    sql: models/read_orders.sql
+    as: seen
+  - name: write_summary
+    sql: models/write_summary.sql
+";
+    setup_project(
+        dir.path(),
+        yaml,
+        &[
+            ("models/read_orders.sql", "SELECT * FROM customers\n"),
+            (
+                "models/write_summary.sql",
+                "CREATE OR REPLACE TABLE side.x AS SELECT 1;\n",
+            ),
+        ],
+    );
+
+    let state = MockStateBackend::new();
+    state.fail_update_step_hashes.set(true);
+    run(dir.path(), &MockEngine::new(), &state, false)
+        .expect("re-baselining failure must not turn a committed writer step into a failure");
+    assert_eq!(
+        state.update_step_hashes_calls.get(),
+        1,
+        "post-write re-baselining must have attempted update_step_hashes"
+    );
+
+    // `_arcform_state` records both steps as `Success` and the run as `success`.
+    assert_eq!(
+        state
+            .get_step_state("write_summary")
+            .unwrap()
+            .unwrap()
+            .status,
+        StepStatus::Success
+    );
+    assert_eq!(state.runs.borrow()[0].1, Some((2, "success".to_string())));
+
+    // The run log (`build/.arcform/runs/run-1.json`) agrees.
+    let contract: Contract = serde_json::from_str(
+        &std::fs::read_to_string(dir.path().join("build/.arcform/runs/run-1.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(contract.run.outcome, "success");
+    assert_eq!(contract.steps[0].name, "read_orders");
+    assert_eq!(contract.steps[0].status.state, "success");
+    assert_eq!(contract.steps[1].name, "write_summary");
+    assert_eq!(contract.steps[1].status.state, "success");
+
+    // The `.jsonl` status stream agrees on both `write_summary` and `run_complete`.
+    let stream =
+        std::fs::read_to_string(dir.path().join("build/.arcform/runs/run-1.jsonl")).unwrap();
+    let events: Vec<serde_json::Value> = stream
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let writer_done = events
+        .iter()
+        .find(|e| e["step"] == "write_summary")
+        .expect("status stream entry for write_summary");
+    assert_eq!(writer_done["state"], "success");
+    let run_done = events.last().unwrap();
+    assert_eq!(run_done["event"], "run_complete");
+    assert_eq!(run_done["outcome"], "success");
+}

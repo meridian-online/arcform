@@ -1441,7 +1441,8 @@ pub(crate) fn refuse_publish_before_error_check(
         let Some(published) = step_assets.filter(|_| publishes_op || publishes_remote_sql) else {
             continue;
         };
-        let mut guarded: BTreeSet<String> = graph.upstream_assets(&published.reads);
+        let mut guarded: BTreeSet<String> =
+            graph.upstream_assets_before(&publish.name, &published.reads);
         // Operators record local tables as `schema.table` when written with a schema,
         // while SQL steps and error checks record local tables by their bare last part
         // (`Naming::table` drops the schema). Expand any schema-qualified local table in

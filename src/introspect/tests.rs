@@ -961,6 +961,14 @@ fn arcs_scratch_table_is_no_asset() {
     assert_eq!(merged.destroys, set(&[]));
     assert_eq!(merged.internal, set(&["__arc_search_hits"]));
     assert!(!merged.kinds.contains_key("__arc_search_hits"));
+    assert_eq!(
+        read_sql_whole_table_reads(sql, &ConnectionCatalog::new()),
+        set(&["notes"])
+    );
+    assert_eq!(
+        read_sql_whole_table_creates(sql, &ConnectionCatalog::new()),
+        set(&["hits"])
+    );
 
     let table = |name: &str| duckdb_lineage::TableName {
         catalog: None,
@@ -2874,6 +2882,7 @@ fn dropping_a_table_in_a_local_connections_file_changes_the_file() {
     let naming = Naming {
         connections: &connections,
         whole_names: false,
+        external_db: false,
     };
     let mut assets = SqlAssets::default();
     for parts in [
@@ -2901,6 +2910,7 @@ fn duckdbs_reading_keeps_a_connections_tables_apart_from_local_ones() {
     let naming = Naming {
         connections: &connections,
         whole_names: false,
+        external_db: false,
     };
     let statement = duckdb_lineage::Statement {
         text: String::new(),
@@ -3165,6 +3175,7 @@ fn a_passthrough_call_names_its_connection_by_position() {
     let naming = Naming {
         connections: &connections,
         whole_names: false,
+        external_db: false,
     };
     let call = |function: &str, args: &[&str]| duckdb_lineage::Statement {
         text: String::new(),
@@ -3468,4 +3479,413 @@ fn guarded_parse_expression_subqueries_and_statement_forms_hold_under_sqlparser(
         ..export_stmt
     };
     assert!(!duckdb_statement(&query_stmt).reads_whole_database);
+}
+
+#[test]
+fn read_view_relations_refuses_projection_fallback_and_collects_function_names() {
+    let allowed = BTreeSet::from(["app_db".to_string()]);
+
+    // Syntax that only parses under projection elision (`COLUMNS(o.* EXCLUDE (k))`) must
+    // fail closed (`None`) so subqueries or macro calls in the SELECT list are never lost.
+    let elided_sql = "CREATE VIEW v AS \
+        SELECT COLUMNS(o.* EXCLUDE (k)) AS 'o_\\0', (SELECT max(id) FROM history) AS last \
+        FROM orders o";
+    assert!(read_view_relations(elided_sql, "duckdb", "main", &allowed).is_none());
+
+    // Empty SQL must fail closed (`None`) in both helpers.
+    assert!(read_view_relations("", "duckdb", "main", &allowed).is_none());
+    assert!(read_sql_function_names("", "duckdb").is_none());
+
+    // Normal stored views return both their read relations (1-, 2-, and allowed 3-part
+    // names) and all called function names, and reject external catalogues, non-table
+    // reads, unread table functions, and dynamic table calls.
+    let view_sql = "CREATE VIEW v AS \
+        SELECT region, app_db.main.total() AS t \
+        FROM orders \
+        JOIN main.customers ON true \
+        JOIN app_db.analytics.items ON true";
+    let reading = read_view_relations(view_sql, "duckdb", "main", &allowed)
+        .expect("standard stored view should parse");
+    assert_eq!(
+        reading.relations,
+        BTreeSet::from([
+            ("main".to_string(), "orders".to_string()),
+            ("main".to_string(), "customers".to_string()),
+            ("analytics".to_string(), "items".to_string()),
+        ])
+    );
+    assert_eq!(
+        reading.function_names,
+        BTreeSet::from(["total".to_string()])
+    );
+    assert!(
+        read_view_relations(
+            "CREATE VIEW v AS SELECT * FROM other_db.main.orders",
+            "duckdb",
+            "main",
+            &allowed,
+        )
+        .is_none()
+    );
+    assert!(
+        read_view_relations(
+            "CREATE VIEW v AS SELECT * FROM 'orders.csv'",
+            "duckdb",
+            "main",
+            &allowed,
+        )
+        .is_none()
+    );
+    assert!(
+        read_view_relations(
+            "CREATE VIEW v AS SELECT * FROM custom_tvf('orders')",
+            "duckdb",
+            "main",
+            &allowed,
+        )
+        .is_none()
+    );
+    assert!(
+        read_view_relations(
+            "CREATE VIEW v AS SELECT * FROM query('SELECT * FROM orders')",
+            "duckdb",
+            "main",
+            &allowed,
+        )
+        .is_none()
+    );
+
+    // Direct SQL function extraction also fails closed on syntax needing projection
+    // elision, and collects scalar, table-function, and CALL names.
+    assert!(read_sql_function_names(elided_sql, "duckdb").is_none());
+    assert_eq!(
+        read_sql_function_names(
+            "SELECT region, app_db.main.total() AS t, count(*) FROM app_db.main.recent();",
+            "duckdb",
+        ),
+        Some(BTreeSet::from([
+            "total".to_string(),
+            "count".to_string(),
+            "recent".to_string(),
+        ]))
+    );
+
+    // Quoted identifiers with embedded dots keep exact `(schema, table)` boundaries,
+    // catalogue metadata views fail closed, and pure row-generating views remain allowed.
+    let dotted = read_view_relations(
+        "CREATE VIEW v AS SELECT * FROM main.\"a.b\"",
+        "duckdb",
+        "main",
+        &allowed,
+    )
+    .expect("quoted dotted table should parse");
+    assert_eq!(
+        dotted.relations,
+        BTreeSet::from([("main".to_string(), "a.b".to_string())])
+    );
+    assert!(
+        read_view_relations(
+            "CREATE VIEW v AS SELECT table_name FROM duckdb_tables()",
+            "duckdb",
+            "main",
+            &allowed,
+        )
+        .is_none()
+    );
+    assert!(
+        read_view_relations(
+            "CREATE VIEW v AS SELECT table_name FROM information_schema.tables",
+            "duckdb",
+            "main",
+            &allowed,
+        )
+        .is_none()
+    );
+    let generated = read_view_relations(
+        "CREATE VIEW v AS SELECT i FROM range(5) AS t(i)",
+        "duckdb",
+        "main",
+        &allowed,
+    )
+    .expect("pure row-generating view should remain allowed");
+    assert!(generated.relations.is_empty());
+
+    // `read_sql_on_connection` keeps every fallback table input not in `table_input_parts`
+    // (such as bare catalogue table functions alongside a regular table or another
+    // function) and marks them ambiguous/catalog-touching instead of dropping them.
+    let local_target = ConnectionAssetTarget::LocalFile("data/app.duckdb".to_string());
+    let mixed = read_sql_on_connection(
+        "SELECT * FROM orders JOIN pragma_database_list() ON true;",
+        "duckdb",
+        "app_db",
+        &local_target,
+        Some("seen"),
+    )
+    .merged();
+    assert!(mixed.has_ambiguous_through_table);
+    assert!(mixed.touches_session_or_catalog);
+    assert_eq!(
+        mixed.through_reads.get("data/app.duckdb"),
+        Some(&BTreeSet::from([
+            "app_db.orders".to_string(),
+            "app_db.pragma_database_list".to_string(),
+        ]))
+    );
+    let two_pragmas = read_sql_on_connection(
+        "SELECT * FROM pragma_database_list() JOIN pragma_collations() ON true;",
+        "duckdb",
+        "app_db",
+        &local_target,
+        Some("seen"),
+    )
+    .merged();
+    assert_eq!(
+        two_pragmas.through_reads.get("data/app.duckdb"),
+        Some(&BTreeSet::from([
+            "app_db.pragma_database_list".to_string(),
+            "app_db.pragma_collations".to_string(),
+        ]))
+    );
+
+    // `DESCRIBE <query>` and `DROP SCHEMA` / `DROP DATABASE` flag
+    // `touches_session_or_catalog` under sqlparser, while `DROP INDEX` stays clear.
+    let described = sqlparser_step("DESCRIBE SELECT * FROM orders;").merged();
+    assert!(described.touches_session_or_catalog);
+    assert_eq!(described.form, StatementForm::Query);
+    assert!(
+        sqlparser_step("DROP SCHEMA app_db.sales CASCADE;")
+            .merged()
+            .touches_session_or_catalog
+    );
+    assert!(
+        sqlparser_step("DROP DATABASE IF EXISTS app_db;")
+            .merged()
+            .touches_session_or_catalog
+    );
+    assert!(
+        !sqlparser_step("DROP INDEX idx_orders;")
+            .merged()
+            .touches_session_or_catalog
+    );
+    for bare_view in [
+        "SELECT * FROM duckdb_tables;",
+        "SELECT * FROM pragma_database_list;",
+        "SELECT * FROM pg_tables;",
+        "SELECT * FROM sqlite_master;",
+    ] {
+        assert!(
+            sqlparser_step(bare_view)
+                .merged()
+                .touches_session_or_catalog,
+            "expected bare catalogue view to flag touches_session_or_catalog: {bare_view}"
+        );
+    }
+    assert!(
+        !sqlparser_step("SELECT * FROM orders;")
+            .merged()
+            .touches_session_or_catalog
+    );
+    assert!(!is_session_or_catalog_statement(""));
+    assert!(!is_session_or_catalog_statement(
+        "-- just a comment\n/* block */"
+    ));
+    assert!(!is_session_or_catalog_statement("SELECT * FROM orders;"));
+    for stmt in [
+        "USE main;",
+        "SET search_path = 'main';",
+        "RESET search_path;",
+        "ATTACH 'other.duckdb' AS other;",
+        "DETACH other;",
+        "PRAGMA version;",
+        "SHOW TABLES;",
+        "DESCRIBE orders;",
+        "DESC orders;",
+    ] {
+        assert!(
+            is_session_or_catalog_statement(stmt),
+            "expected session/catalogue statement: {stmt}"
+        );
+    }
+    assert!(!is_session_or_catalog_statement("DROP"));
+    assert!(!is_session_or_catalog_statement(
+        "DROP TABLE app_db.sales.orders;"
+    ));
+    assert!(is_session_or_catalog_statement(
+        "-- drop whole schema\nDROP SCHEMA app_db.sales CASCADE;"
+    ));
+    assert!(is_session_or_catalog_statement("DROP DATABASE app_db;"));
+    assert!(!is_session_or_catalog_statement("DROP IF"));
+    assert!(!is_session_or_catalog_statement(
+        "DROP IF NOT EXISTS SCHEMA s;"
+    ));
+    assert!(!is_session_or_catalog_statement("DROP IF EXISTS"));
+    assert!(!is_session_or_catalog_statement("DROP IF EXISTS TABLE t;"));
+    assert!(is_session_or_catalog_statement(
+        "DROP IF EXISTS SCHEMA app_db.sales;"
+    ));
+    assert!(is_session_or_catalog_statement(
+        "DROP IF EXISTS DATABASE app_db;"
+    ));
+    assert!(!is_session_or_catalog_statement("CREATE"));
+    assert!(!is_session_or_catalog_statement(
+        "CREATE OR REPLACE TABLE t AS SELECT 1;"
+    ));
+    assert!(!is_session_or_catalog_statement(
+        "CREATE TABLE macro AS SELECT 1;"
+    ));
+    assert!(!is_session_or_catalog_statement(
+        "CREATE PERSISTENT TABLE t AS SELECT 1;"
+    ));
+    let create_schema = sqlparser_step("CREATE SCHEMA sales;").merged();
+    assert_eq!(create_schema.form, StatementForm::Create);
+    assert!(!create_schema.touches_session_or_catalog);
+    for macro_stmt in [
+        "CREATE MACRO total() AS (SELECT 1);",
+        "CREATE TEMP MACRO total() AS (SELECT 1);",
+        "CREATE OR REPLACE TEMPORARY MACRO total() AS (SELECT 1);",
+        "CREATE OR REPLACE PERSISTENT MACRO total() AS (SELECT 1);",
+        "CREATE PERSISTENT FUNCTION total() AS (SELECT 1);",
+        "CREATE FUNCTION total() RETURNS INT AS $$ SELECT 1 $$;",
+    ] {
+        assert!(
+            is_session_or_catalog_statement(macro_stmt),
+            "expected macro/function definition to flag: {macro_stmt}"
+        );
+    }
+    assert!(
+        sqlparser_step("CREATE TEMP MACRO total() AS (SELECT 1);")
+            .merged()
+            .touches_session_or_catalog
+    );
+    assert!(
+        sqlparser_step_with_dialect(
+            "CREATE FUNCTION f() RETURNS INT LANGUAGE SQL AS $$ SELECT 1 $$;",
+            &sqlparser::dialect::PostgreSqlDialect {},
+            false,
+            Naming::plain(),
+        )
+        .merged()
+        .touches_session_or_catalog
+    );
+
+    // `SetExpr::Table` (`TABLE <rel>`, `UNION ALL TABLE <rel>`) and `TableFactor::UNNEST`
+    // subqueries are extracted rather than silently skipped in stored views and
+    // passthrough queries.
+    let table_view =
+        read_view_relations("CREATE VIEW v AS TABLE history", "duckdb", "main", &allowed)
+            .expect("TABLE view should parse");
+    assert_eq!(
+        table_view.relations,
+        BTreeSet::from([("main".to_string(), "history".to_string())])
+    );
+    let cte_table_view = read_view_relations(
+        "CREATE VIEW v AS WITH history AS (SELECT 1 AS id) TABLE history",
+        "duckdb",
+        "main",
+        &allowed,
+    )
+    .expect("CTE TABLE view should parse");
+    assert!(
+        cte_table_view.relations.is_empty(),
+        "bare TABLE naming an in-scope CTE must not record an external relation"
+    );
+    let qualified_table_view = read_view_relations(
+        "CREATE VIEW v AS WITH history AS (SELECT 1 AS id) TABLE main.history",
+        "duckdb",
+        "main",
+        &allowed,
+    )
+    .expect("schema-qualified TABLE view should parse");
+    assert_eq!(
+        qualified_table_view.relations,
+        BTreeSet::from([("main".to_string(), "history".to_string())])
+    );
+    assert!(
+        read_view_relations(
+            "CREATE VIEW v AS SELECT * FROM JSON_TABLE('{}', '$' COLUMNS (a INT PATH '$.a')) AS jt",
+            "duckdb",
+            "main",
+            &allowed,
+        )
+        .is_none(),
+        "unhandled TableFactor variants must fail closed in stored views"
+    );
+    let union_table_view = read_view_relations(
+        "CREATE VIEW v AS SELECT * FROM orders UNION ALL TABLE history",
+        "duckdb",
+        "main",
+        &allowed,
+    )
+    .expect("UNION ALL TABLE view should parse");
+    assert_eq!(
+        union_table_view.relations,
+        BTreeSet::from([
+            ("main".to_string(), "orders".to_string()),
+            ("main".to_string(), "history".to_string()),
+        ])
+    );
+    let unnest_view = read_view_relations(
+        "CREATE VIEW v AS SELECT x FROM UNNEST((SELECT list(id) FROM history)) AS t(x)",
+        "duckdb",
+        "main",
+        &allowed,
+    )
+    .expect("UNNEST subquery view should parse");
+    assert_eq!(
+        unnest_view.relations,
+        BTreeSet::from([("main".to_string(), "history".to_string())])
+    );
+    let range_subquery_view = read_view_relations(
+        "CREATE VIEW v AS SELECT i FROM range(1 + (SELECT count(*) FROM history)) AS t(i)",
+        "duckdb",
+        "main",
+        &allowed,
+    )
+    .expect("range with nested scalar subquery should parse");
+    assert_eq!(
+        range_subquery_view.relations,
+        BTreeSet::from([("main".to_string(), "history".to_string())])
+    );
+    let lateral_range_view = read_view_relations(
+        "CREATE VIEW v AS SELECT i FROM LATERAL range(1 + (SELECT count(*) FROM history)) AS t(i)",
+        "duckdb",
+        "main",
+        &allowed,
+    )
+    .expect("LATERAL range with nested scalar subquery should parse");
+    assert_eq!(
+        lateral_range_view.relations,
+        BTreeSet::from([("main".to_string(), "history".to_string())])
+    );
+
+    // External database tables whose names start with `__arc_` are ordinary user tables
+    // and must not be filtered as Protocol-local scratch tables in `read_view_relations`
+    // or `read_sql_on_connection`.
+    let arc_prefixed = read_view_relations(
+        "CREATE VIEW v AS SELECT * FROM __arc_history",
+        "duckdb",
+        "main",
+        &allowed,
+    )
+    .expect("__arc_ table in external view should parse");
+    assert_eq!(
+        arc_prefixed.relations,
+        BTreeSet::from([("main".to_string(), "__arc_history".to_string())])
+    );
+    let arc_passthrough = read_sql_on_connection(
+        "SELECT * FROM __arc_history;",
+        "duckdb",
+        "app_db",
+        &local_target,
+        Some("seen"),
+    )
+    .merged();
+    assert_eq!(
+        arc_passthrough.through_read_keys.get("data/app.duckdb"),
+        Some(&BTreeSet::from([(
+            "app_db".to_string(),
+            "main".to_string(),
+            "__arc_history".to_string(),
+        )]))
+    );
 }

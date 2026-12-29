@@ -24,7 +24,7 @@ mod prelude;
 
 pub(crate) use needs::{
     Definitions, Needs, all_connection_names, mongodb_connections_named, needed, prelude_for,
-    step_needs,
+    step_needs, step_reaches_via_definitions,
 };
 pub(crate) use passthrough::{
     PassthroughRejection, extract_passthrough_query, extract_passthrough_select,

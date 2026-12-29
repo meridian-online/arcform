@@ -1,7 +1,11 @@
 //! Running one step of a Protocol: whether it is due, its attempts, and what the run records
 //! of it.
 
-use super::staleness::Staleness;
+use sha2::{Digest, Sha256};
+
+use super::staleness::{
+    Staleness, earlier_steps_to_rebaseline, rebaselined_artifact_hash, rebaselined_input_hash,
+};
 use super::*;
 
 /// What a run holds for each step.
@@ -63,6 +67,13 @@ pub(super) struct Progress {
     /// connection-table targets their inner steps create, so a second block saying yes
     /// and sharing one is stopped before its steps start.
     pub(super) yes_blocks: Vec<YesBlock>,
+    /// Indirect connection needs captured against the live Protocol `Definitions` active
+    /// when each step was reached in this run, so a later `DROP VIEW` / `CREATE OR REPLACE`
+    /// cannot erase an earlier step's indirect reach before re-baselining checks run.
+    pub(super) step_indirect_needs: HashMap<String, crate::connection::Needs>,
+    /// Steps whose on-disk `sql:` file differed from the text `AssetGraph` read before
+    /// the run when they executed (for example, generated or rewritten by an earlier step).
+    pub(super) sql_changed_from_graph: std::collections::HashSet<String>,
     pub(super) executed: usize,
     pub(super) succeeded: usize,
     pub(super) skipped: usize,
@@ -120,6 +131,13 @@ impl StepRun<'_> {
         step: &crate::manifest::Step,
         progress: &mut Progress,
     ) -> Result<()> {
+        let at_step = self.session.indirect_needs_for_step(self.manifest, step);
+        progress
+            .step_indirect_needs
+            .entry(step.name.clone())
+            .and_modify(|existing| existing.merge(at_step.clone()))
+            .or_insert(at_step);
+
         if super::block_run::is_upstream_skipped(
             step,
             self.manifest,
@@ -383,6 +401,31 @@ impl StepRun<'_> {
         // discarded pipeline-wide retry count).
         let step_start = Instant::now();
         let start_sec = step_start.duration_since(self.pipeline_start).as_secs_f64();
+
+        // Snapshot earlier steps that read verified disjoint base tables of any local
+        // database file this step mutates in place (and currently match their recorded
+        // `artifact_hash` and `input_hash`), so their baseline advances once this step
+        // succeeds without hiding external edits or view dependencies.
+        let leaves = self.manifest.leaves();
+        let rebaseline_candidates = match earlier_steps_to_rebaseline(
+            step,
+            &leaves,
+            self.manifest,
+            self.dir,
+            self.state,
+            self.asset_graph,
+            self.all_produced,
+            |earlier| {
+                let mut indirect = self.session.indirect_needs_for_step(self.manifest, earlier);
+                if let Some(at_step) = progress.step_indirect_needs.get(&earlier.name) {
+                    indirect.merge(at_step.clone());
+                }
+                indirect
+            },
+        ) {
+            Ok(candidates) => candidates,
+            Err(err) => return Err(self.fail_step_state(step, progress, None, err)),
+        };
 
         // The attempts made, which `retry.on` can end before `max_attempts`.
         let mut attempts_made = 0;
@@ -826,10 +869,22 @@ impl StepRun<'_> {
 
             match result {
                 Ok(mut output) => {
-                    if let Some(sql_file) = step.sql_file()
-                        && let Ok(sql_text) = std::fs::read_to_string(self.dir.join(sql_file))
-                    {
-                        self.session.record_sql(&sql_text);
+                    if let Some(sql_file) = step.sql_file() {
+                        let bytes = std::fs::read(self.dir.join(sql_file)).ok();
+                        if let Some(sql_text) =
+                            bytes.as_deref().and_then(|b| std::str::from_utf8(b).ok())
+                        {
+                            self.session.record_sql(sql_text);
+                        }
+                        let expected = self
+                            .asset_graph
+                            .steps
+                            .get(&step.name)
+                            .and_then(|sa| sa.sql_file_digest);
+                        let actual = bytes.map(|b| <[u8; 32]>::from(Sha256::digest(&b)));
+                        if actual.is_none_or(|digest| expected != Some(digest)) {
+                            progress.sql_changed_from_graph.insert(step.name.clone());
+                        }
                     }
                     let runtime_graph = executed_needs
                         .as_ref()
@@ -1043,6 +1098,88 @@ impl StepRun<'_> {
                             }),
                             err,
                         ));
+                    }
+                    if step_sql_matches_graph(step, self.dir, record_graph, progress) {
+                        for cand in &rebaseline_candidates {
+                            if !step_sql_matches_graph(cand.step, self.dir, record_graph, progress)
+                            {
+                                continue;
+                            }
+                            let mut indirect = self
+                                .session
+                                .indirect_needs_for_step(self.manifest, cand.step);
+                            if let Some(at_step) = progress.step_indirect_needs.get(&cand.step.name)
+                            {
+                                indirect.merge(at_step.clone());
+                            }
+                            if record_graph
+                                .rebaseline_check(step, cand.step, self.manifest, &indirect)
+                                .is_none()
+                            {
+                                continue;
+                            }
+                            let Some(post_artifact) = rebaselined_artifact_hash(
+                                cand,
+                                self.dir,
+                                record_graph,
+                                self.all_produced,
+                            ) else {
+                                continue;
+                            };
+                            let post_input = if let Some(snap) = &cand.input_hash {
+                                match upstream_inputs(
+                                    cand.step,
+                                    &leaves,
+                                    self.dir,
+                                    self.state,
+                                    record_graph,
+                                    self.all_produced,
+                                ) {
+                                    Ok(Some(inputs)) => {
+                                        let Some(row) = rebaselined_input_hash(
+                                            step,
+                                            cand.step,
+                                            snap,
+                                            inputs,
+                                            record_graph,
+                                        ) else {
+                                            continue;
+                                        };
+                                        Some(row)
+                                    }
+                                    Ok(None) => continue,
+                                    Err(err) => {
+                                        // `step` has already executed and committed `Success`
+                                        // in `_arcform_state`. Re-baselining is a skip
+                                        // optimisation; skipping it keeps every run record in
+                                        // agreement and safely lets `cand` re-run next time.
+                                        terminal::eprintln_warning_scrubbed(
+                                            format!(
+                                                "could not refresh recorded inputs for '{}' after '{}': {err}",
+                                                cand.step.name, step.name
+                                            ),
+                                            self.scrubber,
+                                        );
+                                        continue;
+                                    }
+                                }
+                            } else {
+                                None
+                            };
+                            if let Err(err) = self.state.update_step_hashes(
+                                &cand.step.name,
+                                &post_artifact,
+                                post_input.as_deref(),
+                            ) {
+                                terminal::eprintln_warning_scrubbed(
+                                    format!(
+                                        "could not refresh recorded hashes for '{}' after '{}': {err}",
+                                        cand.step.name, step.name
+                                    ),
+                                    self.scrubber,
+                                );
+                            }
+                        }
                     }
                     progress.succeeded += 1;
                     progress.live_stale.extend(downstream_for_step(
@@ -1423,6 +1560,31 @@ struct ExecutedState {
     elapsed: Duration,
     check: Option<contract::CheckSection>,
     child_run: Option<contract::ChildRunInfo>,
+}
+
+/// Whether `step`'s executed SQL matches the text `AssetGraph` inspected before the run.
+/// Returns `false` if the step's `sql:` file was generated or rewritten mid-run, so
+/// re-baselining never trusts stale table-disjointness keys.
+fn step_sql_matches_graph(
+    step: &crate::manifest::Step,
+    dir: &Path,
+    graph: &AssetGraph,
+    progress: &Progress,
+) -> bool {
+    if progress.sql_changed_from_graph.contains(&step.name) {
+        return false;
+    }
+    let Some(sql_file) = step.sql_file() else {
+        return true;
+    };
+    let expected = graph
+        .steps
+        .get(&step.name)
+        .and_then(|sa| sa.sql_file_digest);
+    std::fs::read(dir.join(sql_file))
+        .ok()
+        .map(|bytes| <[u8; 32]>::from(Sha256::digest(&bytes)))
+        .is_some_and(|actual| expected == Some(actual))
 }
 
 /// Record a failed step's row in the state backend, warning on stderr if the write also

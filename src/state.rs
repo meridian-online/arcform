@@ -278,6 +278,18 @@ pub trait StateBackend {
     fn made_table(&self, _step_name: &str) -> Result<Option<MadeTable>> {
         Ok(None)
     }
+
+    /// Update `artifact_hash` (and, when `Some`, `input_hash`) on an existing `success`
+    /// row for `step_name`, leaving `last_run_at`, `sql_hash`, `made_table` and all other
+    /// fields intact.
+    fn update_step_hashes(
+        &self,
+        _step_name: &str,
+        _artifact_hash: &str,
+        _input_hash: Option<&str>,
+    ) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// DuckDB-backed state backend using the `duckdb` crate.
@@ -544,6 +556,34 @@ impl StateBackend for DuckDbStateBackend {
         // that was already there, which refuses the write and never loses a row.
         Ok(serde_json::from_str(&json).ok())
     }
+
+    fn update_step_hashes(
+        &self,
+        step_name: &str,
+        artifact_hash: &str,
+        input_hash: Option<&str>,
+    ) -> Result<()> {
+        let conn = self.open()?;
+        match input_hash {
+            Some(input_hash) => {
+                conn.execute(
+                    "UPDATE _arcform_state SET artifact_hash = ?1, input_hash = ?2 \
+                     WHERE step_name = ?3 AND status = 'success'",
+                    duckdb::params![artifact_hash, input_hash, step_name],
+                )
+                .map_err(|e| Error::StateBackend(e.to_string()))?;
+            }
+            None => {
+                conn.execute(
+                    "UPDATE _arcform_state SET artifact_hash = ?1 \
+                     WHERE step_name = ?2 AND status = 'success'",
+                    duckdb::params![artifact_hash, step_name],
+                )
+                .map_err(|e| Error::StateBackend(e.to_string()))?;
+            }
+        }
+        Ok(())
+    }
 }
 
 impl DuckDbStateBackend {
@@ -746,6 +786,11 @@ pub mod mock {
         /// How many `get_step_state` calls succeed before one fails. `None` fails none,
         /// and it is `None` again once one has.
         pub reads_before_failure: std::cell::Cell<Option<usize>>,
+        /// When `true`, `update_step_hashes` returns a state-backend error without mutating
+        /// any recorded row.
+        pub fail_update_step_hashes: std::cell::Cell<bool>,
+        /// Number of `update_step_hashes` calls received.
+        pub update_step_hashes_calls: std::cell::Cell<usize>,
         /// The table each step is remembered to have made.
         pub made: RefCell<HashMap<String, MadeTable>>,
     }
@@ -759,6 +804,8 @@ pub mod mock {
                 total_retries: std::cell::Cell::new(0),
                 writes: std::cell::Cell::new(0),
                 reads_before_failure: std::cell::Cell::new(None),
+                fail_update_step_hashes: std::cell::Cell::new(false),
+                update_step_hashes_calls: std::cell::Cell::new(0),
                 made: RefCell::new(HashMap::new()),
             }
         }
@@ -779,6 +826,28 @@ pub mod mock {
 
         fn made_table(&self, step_name: &str) -> Result<Option<MadeTable>> {
             Ok(self.made.borrow().get(step_name).cloned())
+        }
+
+        fn update_step_hashes(
+            &self,
+            step_name: &str,
+            artifact_hash: &str,
+            input_hash: Option<&str>,
+        ) -> Result<()> {
+            self.update_step_hashes_calls
+                .set(self.update_step_hashes_calls.get() + 1);
+            if self.fail_update_step_hashes.get() {
+                return Err(Error::StateBackend("update_step_hashes failed".to_string()));
+            }
+            if let Some(state) = self.states.borrow_mut().get_mut(step_name)
+                && state.status == StepStatus::Success
+            {
+                state.artifact_hash = artifact_hash.to_string();
+                if let Some(input_hash) = input_hash {
+                    state.input_hash = input_hash.to_string();
+                }
+            }
+            Ok(())
         }
 
         fn get_step_state(&self, step_name: &str) -> Result<Option<StepState>> {

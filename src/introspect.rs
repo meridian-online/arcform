@@ -91,6 +91,19 @@ pub struct SqlAssets {
     pub(crate) through_creates: BTreeMap<String, BTreeSet<String>>,
     pub(crate) through_changes: BTreeMap<String, BTreeSet<String>>,
     pub(crate) through_destroys: BTreeMap<String, BTreeSet<String>>,
+    /// Structured `(alias, schema, table)` keys (unquoted, lowercased) read through each
+    /// local file-backed connection database file (lowercased file path -> keys), avoiding
+    /// dot-splitting ambiguity for quoted identifiers containing dots or spaces.
+    pub(crate) through_read_keys: BTreeMap<String, BTreeSet<(String, String, String)>>,
+    /// Structured `(alias, schema, table)` keys (unquoted, lowercased) created, changed,
+    /// or destroyed through a local file-backed connection.
+    pub(crate) through_write_keys: BTreeSet<(String, String, String)>,
+    /// Whether this statement referenced a local-connection table whose qualifier had more
+    /// than three parts and could not be split unambiguously into `(alias, schema, table)`.
+    pub(crate) has_ambiguous_through_table: bool,
+    /// Unquoted lowercased identifier parts for each non-scratch table input, preserved so
+    /// passthrough queries and stored-view expansion never need to split dot-joined names.
+    pub(crate) table_input_parts: BTreeSet<Vec<String>>,
     /// How this statement acts on the database and filesystem.
     pub(crate) form: StatementForm,
     /// Case-preserved literal file or directory destination for `CopyTo` and
@@ -99,6 +112,18 @@ pub struct SqlAssets {
     /// Whether this statement calls a dynamic table function (`query`, `query_table`,
     /// or `json_execute_serialized_sql`).
     pub(crate) dynamic_table_calls: bool,
+    /// Whether this statement called an unread table function before passthrough
+    /// rebuilding cleared `unread_table_functions`, so local-connection passthrough
+    /// steps stay opaque for re-baselining without emitting manifest warnings.
+    pub(crate) has_unread_table_functions: bool,
+    /// Whether this statement changes session catalogue/attach state (`USE`, `SET`,
+    /// `RESET`, `ATTACH`, `DETACH`, `PRAGMA`) or reads database catalogue metadata
+    /// (`duckdb_*()`, `pragma_*()`, `information_schema.*`, `pg_catalog.*`,
+    /// `sqlite_master`, `SHOW`), so table-level re-baselining fails closed.
+    pub(crate) touches_session_or_catalog: bool,
+    /// Whether sqlparser encountered an unhandled `SetExpr` or `TableFactor` variant whose
+    /// table inputs could not be enumerated, so view expansion and re-baselining fail closed.
+    pub(crate) has_unhandled_query_node: bool,
     /// Whether this statement reads the whole local Protocol database without naming
     /// individual tables (for example `EXPORT DATABASE 'dir'`), preventing incremental
     /// staleness checks from skipping it when earlier tables change.
@@ -127,9 +152,16 @@ impl Default for SqlAssets {
             through_creates: BTreeMap::new(),
             through_changes: BTreeMap::new(),
             through_destroys: BTreeMap::new(),
+            through_read_keys: BTreeMap::new(),
+            through_write_keys: BTreeSet::new(),
+            has_ambiguous_through_table: false,
+            table_input_parts: BTreeSet::new(),
             form: StatementForm::Other,
             file_destination: None,
             dynamic_table_calls: false,
+            has_unread_table_functions: false,
+            touches_session_or_catalog: false,
+            has_unhandled_query_node: false,
             reads_whole_database: false,
             has_unresolved_file_write: false,
         }
@@ -145,6 +177,10 @@ struct Naming<'a> {
     /// Keep a table's whole name (`public.orders`), lowercased, rather than its last
     /// part: the reading of a query sent to a connection, whose tables are all on it.
     whole_names: bool,
+    /// Whether SQL is being read against an external database (connection passthrough or
+    /// stored external view), where `__arc_*` tables are ordinary user tables rather than
+    /// Protocol-local scratch tables.
+    external_db: bool,
 }
 
 static NO_CONNECTIONS: ConnectionCatalog = BTreeMap::new();
@@ -157,6 +193,7 @@ impl<'a> Naming<'a> {
         Naming {
             connections: &NO_CONNECTIONS,
             whole_names: false,
+            external_db: false,
         }
     }
 
@@ -172,28 +209,45 @@ impl<'a> Naming<'a> {
         if lowered.len() >= 2
             && let Some(target) = self.connections.get(&lowered[0])
         {
-            return TableAsset::on_connection(target, lowered.join("."));
+            let (through_key, ambiguous) = match lowered.as_slice() {
+                [alias, table] => (
+                    Some((alias.clone(), "main".to_string(), table.clone())),
+                    false,
+                ),
+                [alias, schema, table] => {
+                    (Some((alias.clone(), schema.clone(), table.clone())), false)
+                }
+                _ => (None, true),
+            };
+            return TableAsset::on_connection_structured(
+                target,
+                lowered.join("."),
+                through_key,
+                ambiguous,
+                lowered,
+            );
         }
         let name = if self.whole_names {
             lowered.join(".")
         } else {
             lowered.last().cloned().unwrap_or_default()
         };
+        let is_scratch = !self.external_db && name.starts_with(SCRATCH_PREFIX);
         TableAsset {
             name,
             kind: AssetKind::Table,
             through: None,
+            through_key: None,
+            ambiguous_through: false,
+            parts: lowered,
+            is_scratch,
         }
     }
 
     /// [`Naming::table`] for a name sqlparser-rs parsed.
     fn object(self, name: &ObjectName) -> TableAsset {
         if name.0.last().and_then(|part| part.as_ident()).is_none() {
-            return TableAsset {
-                name: String::new(),
-                kind: AssetKind::Table,
-                through: None,
-            };
+            return self.table(&[]);
         }
         let parts: Vec<&str> = name
             .0
@@ -250,28 +304,51 @@ struct TableAsset {
     /// The connection-qualified table, when `name` is the database file a local
     /// connection reads.
     through: Option<String>,
+    /// Unquoted lowercased `(alias, schema, table)` key for a local-file connection table.
+    through_key: Option<(String, String, String)>,
+    /// Whether a local-file connection table had more than three parts.
+    ambiguous_through: bool,
+    /// Unquoted lowercased identifier parts as written in SQL.
+    parts: Vec<String>,
+    /// Whether this is arc's own scratch table in the Protocol's DuckDB database (not an
+    /// asset). Always `false` for external databases and connection tables.
+    is_scratch: bool,
 }
 
 impl TableAsset {
     /// Whether this is arc's own scratch table, which is the step's own and no asset.
     fn is_scratch(&self) -> bool {
-        self.kind == AssetKind::Table && self.name.starts_with(SCRATCH_PREFIX)
+        self.is_scratch
     }
 
     /// The table `qualified` (`<alias>.<name>`, lowercased) on a connection that is
     /// `target`: itself, a remote asset, on a remote connection; the database file, with
     /// the table kept beside it, on a local one.
-    fn on_connection(target: &ConnectionAssetTarget, qualified: String) -> Self {
+    fn on_connection_structured(
+        target: &ConnectionAssetTarget,
+        qualified: String,
+        through_key: Option<(String, String, String)>,
+        ambiguous_through: bool,
+        parts: Vec<String>,
+    ) -> Self {
         match target {
             ConnectionAssetTarget::Remote => TableAsset {
                 name: qualified,
                 kind: AssetKind::Remote,
                 through: None,
+                through_key: None,
+                ambiguous_through: false,
+                parts,
+                is_scratch: false,
             },
             ConnectionAssetTarget::LocalFile(path) => TableAsset {
                 name: path.clone(),
                 kind: AssetKind::File,
                 through: Some(qualified),
+                through_key,
+                ambiguous_through,
+                parts,
+                is_scratch: false,
             },
         }
     }
@@ -324,6 +401,19 @@ impl SqlAssets {
             self.internal.insert(table.name);
             return;
         }
+        if is_catalog_metadata_table(&table.parts) {
+            self.touches_session_or_catalog = true;
+        }
+        if table.kind == AssetKind::Table && !table.parts.is_empty() {
+            self.table_input_parts.insert(table.parts.clone());
+        }
+        if let Some(key) = &table.through_key {
+            self.through_read_keys
+                .entry(table.name.clone())
+                .or_default()
+                .insert(key.clone());
+        }
+        self.has_ambiguous_through_table |= table.ambiguous_through;
         Self::note_through(
             &mut self.through_reads,
             &mut self.through_connections,
@@ -341,6 +431,10 @@ impl SqlAssets {
             self.internal.insert(table.name);
             return;
         }
+        if let Some(key) = &table.through_key {
+            self.through_write_keys.insert(key.clone());
+        }
+        self.has_ambiguous_through_table |= table.ambiguous_through;
         let target_through = match verb {
             OutputVerb::Create => &mut self.through_creates,
             OutputVerb::Change => &mut self.through_changes,
@@ -361,6 +455,10 @@ impl SqlAssets {
         if table.is_scratch() {
             self.internal.insert(table.name);
         } else if table.kind == AssetKind::File {
+            if let Some(key) = &table.through_key {
+                self.through_write_keys.insert(key.clone());
+            }
+            self.has_ambiguous_through_table |= table.ambiguous_through;
             Self::note_through(
                 &mut self.through_destroys,
                 &mut self.through_connections,
@@ -649,6 +747,12 @@ fn merge(into: &mut SqlAssets, from: SqlAssets) {
             .or_default()
             .extend(tables);
     }
+    for (file, keys) in from.through_read_keys {
+        into.through_read_keys.entry(file).or_default().extend(keys);
+    }
+    into.through_write_keys.extend(from.through_write_keys);
+    into.has_ambiguous_through_table |= from.has_ambiguous_through_table;
+    into.table_input_parts.extend(from.table_input_parts);
     if into.form == StatementForm::Other && from.form != StatementForm::Other {
         into.form = from.form;
     }
@@ -656,6 +760,9 @@ fn merge(into: &mut SqlAssets, from: SqlAssets) {
         into.file_destination = from.file_destination;
     }
     into.dynamic_table_calls |= from.dynamic_table_calls;
+    into.has_unread_table_functions |= from.has_unread_table_functions;
+    into.touches_session_or_catalog |= from.touches_session_or_catalog;
+    into.has_unhandled_query_node |= from.has_unhandled_query_node;
     into.reads_whole_database |= from.reads_whole_database;
     into.has_unresolved_file_write |= from.has_unresolved_file_write;
 }
@@ -715,6 +822,7 @@ pub(crate) fn read_sql_with_connections(
     let naming = Naming {
         connections,
         whole_names: false,
+        external_db: false,
     };
     if !engine_is_duckdb(engine) {
         return sqlparser_step_with_dialect(
@@ -735,6 +843,7 @@ fn read_sql_whole_step(sql: &str, connections: &ConnectionCatalog) -> StepSql {
     let naming = Naming {
         connections,
         whole_names: true,
+        external_db: false,
     };
     #[cfg(test)]
     if !test_reading::is_set() {
@@ -795,20 +904,53 @@ pub(crate) fn read_sql_on_connection(
     let naming = Naming {
         connections: &NO_CONNECTIONS,
         whole_names: true,
+        external_db: true,
     };
     let mut step =
         sqlparser_step_with_dialect(sql, dialect_for_engine(dialect).as_ref(), false, naming);
+    let alias_lower = alias.to_lowercase();
     for statement in &mut step.statements {
         let read = std::mem::take(statement);
         let mut reads_a_table = false;
+        let mut covered_tables = BTreeSet::new();
+        for parts in &read.table_input_parts {
+            reads_a_table = true;
+            let joined = parts.join(".");
+            covered_tables.insert(joined.clone());
+            let (through_key, ambiguous) = match parts.as_slice() {
+                [table] => (
+                    Some((alias_lower.clone(), "main".to_string(), table.clone())),
+                    false,
+                ),
+                [schema, table] => (
+                    Some((alias_lower.clone(), schema.clone(), table.clone())),
+                    false,
+                ),
+                _ => (None, true),
+            };
+            statement.record_table_input(TableAsset::on_connection_structured(
+                target,
+                format!("{alias}.{joined}"),
+                through_key,
+                ambiguous,
+                parts.clone(),
+            ));
+        }
         for name in &read.inputs {
             match read.kinds.get(name).copied().unwrap_or(AssetKind::Table) {
                 AssetKind::Table => {
-                    reads_a_table = true;
-                    statement.record_table_input(TableAsset::on_connection(
-                        target,
-                        format!("{alias}.{name}"),
-                    ));
+                    // Already recorded via `read.table_input_parts` unless it came from a
+                    // bare table-function or non-identifier fallback without `parts`.
+                    if !covered_tables.contains(name) {
+                        reads_a_table = true;
+                        statement.record_table_input(TableAsset::on_connection_structured(
+                            target,
+                            format!("{alias}.{name}"),
+                            None,
+                            true,
+                            Vec::new(),
+                        ));
+                    }
                 }
                 // A path a remote engine reads is its own, not a file on this machine: the
                 // step's reads of the connection already mark it remote.
@@ -833,8 +975,178 @@ pub(crate) fn read_sql_on_connection(
         statement.form = read.form;
         statement.file_destination = read.file_destination;
         statement.dynamic_table_calls = read.dynamic_table_calls;
+        statement.has_unread_table_functions =
+            read.has_unread_table_functions || !read.unread_table_functions.is_empty();
+        statement.has_ambiguous_through_table |= read.has_ambiguous_through_table;
+        statement.touches_session_or_catalog |= read.touches_session_or_catalog;
+        statement.has_unhandled_query_node |= read.has_unhandled_query_node;
     }
     step
+}
+
+/// Parsed dependencies of a stored `CREATE VIEW ... AS <query>` definition.
+pub(crate) struct ViewReading {
+    /// Every lowercased `(schema, relation)` read inside the view's database.
+    pub(crate) relations: BTreeSet<(String, String)>,
+    /// Lowercased final identifiers of every function or macro called anywhere in the view.
+    pub(crate) function_names: BTreeSet<String>,
+}
+
+/// Collect the lowercased final identifier of every function or macro call in `statements`.
+/// Returns `None` if any call uses a non-identifier name part (fail closed).
+fn collect_function_names(statements: &[Statement]) -> Option<BTreeSet<String>> {
+    struct FunctionNameVisitor {
+        names: BTreeSet<String>,
+        opaque: bool,
+    }
+
+    impl FunctionNameVisitor {
+        fn record(&mut self, name: &ObjectName) -> ControlFlow<()> {
+            match name.0.last().and_then(|part| part.as_ident()) {
+                Some(ident) => {
+                    self.names.insert(ident.value.to_lowercase());
+                    ControlFlow::Continue(())
+                }
+                None => {
+                    self.opaque = true;
+                    ControlFlow::Break(())
+                }
+            }
+        }
+    }
+
+    impl sqlparser::ast::Visitor for FunctionNameVisitor {
+        type Break = ();
+
+        fn pre_visit_statement(&mut self, stmt: &Statement) -> ControlFlow<Self::Break> {
+            if let Statement::Call(func) = stmt {
+                return self.record(&func.name);
+            }
+            ControlFlow::Continue(())
+        }
+
+        fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
+            if let Expr::Function(func) = expr {
+                return self.record(&func.name);
+            }
+            ControlFlow::Continue(())
+        }
+
+        fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<Self::Break> {
+            match factor {
+                TableFactor::Table {
+                    name,
+                    args: Some(_),
+                    ..
+                }
+                | TableFactor::Function { name, .. } => self.record(name),
+                _ => ControlFlow::Continue(()),
+            }
+        }
+    }
+
+    let mut visitor = FunctionNameVisitor {
+        names: BTreeSet::new(),
+        opaque: false,
+    };
+    for stmt in statements {
+        let _ = sqlparser::ast::Visit::visit(stmt, &mut visitor);
+        if visitor.opaque {
+            return None;
+        }
+    }
+    Some(visitor.names)
+}
+
+/// Strictly parse `sql` in `dialect` without the projection-elision fallback and return the
+/// lowercased final identifier of every function or macro called anywhere in it.
+///
+/// Fails closed (`None`) if `sql` cannot be parsed completely, contains no statements, or
+/// has a non-identifier function call name.
+pub(crate) fn read_sql_function_names(sql: &str, dialect: &str) -> Option<BTreeSet<String>> {
+    let parse_sql = sql.strip_prefix('\u{feff}').unwrap_or(sql);
+    let dialect = dialect_for_engine(dialect);
+    let statements = parse_sql_guarded(dialect.as_ref(), parse_sql)
+        .ok()
+        .filter(|s| !s.is_empty())?;
+    collect_function_names(&statements)
+}
+
+/// Strictly parse a stored `CREATE VIEW ... AS <query>` definition from a local DuckDB or
+/// SQLite database file (without the projection-elision fallback) and return every
+/// lowercased `(schema, relation)` it reads inside that database (resolving unqualified
+/// names against `default_schema`) alongside every function or macro name it calls.
+///
+/// Fails closed (`None`) if any statement could not be parsed completely, calls an unread
+/// table function or dynamic SQL function, reads the whole database, reads a non-table asset
+/// (file, directory, glob, or remote URL), or names a catalogue outside `allowed_catalogs`.
+pub(crate) fn read_view_relations(
+    sql: &str,
+    dialect: &str,
+    default_schema: &str,
+    allowed_catalogs: &BTreeSet<String>,
+) -> Option<ViewReading> {
+    let parse_sql = sql.strip_prefix('\u{feff}').unwrap_or(sql);
+    let dialect = dialect_for_engine(dialect);
+    let statements = parse_sql_guarded(dialect.as_ref(), parse_sql)
+        .ok()
+        .filter(|s| !s.is_empty())?;
+    let function_names = collect_function_names(&statements)?;
+    if function_names
+        .iter()
+        .any(|name| is_catalog_metadata_fn(name))
+    {
+        return None;
+    }
+    let naming = Naming {
+        connections: &NO_CONNECTIONS,
+        whole_names: true,
+        external_db: true,
+    };
+    let default_schema = default_schema.to_lowercase();
+    let mut relations = BTreeSet::new();
+    for stmt in &statements {
+        let mut assets = SqlAssets::default();
+        extract_from_statement(stmt, &mut assets, naming);
+        if !assets.unread_table_functions.is_empty()
+            || assets.dynamic_table_calls
+            || assets.reads_whole_database
+            || assets.touches_session_or_catalog
+            || assets.has_unhandled_query_node
+        {
+            return None;
+        }
+        let covered: BTreeSet<String> = assets
+            .table_input_parts
+            .iter()
+            .map(|parts| parts.join("."))
+            .collect();
+        if assets.inputs.iter().any(|name| {
+            assets.kinds.get(name).copied().unwrap_or(AssetKind::Table) != AssetKind::Table
+                || name.is_empty()
+                || !covered.contains(name)
+        }) {
+            return None;
+        }
+        for parts in &assets.table_input_parts {
+            match parts.as_slice() {
+                [table] => {
+                    relations.insert((default_schema.clone(), table.clone()));
+                }
+                [schema, table] => {
+                    relations.insert((schema.clone(), table.clone()));
+                }
+                [catalog, schema, table] if allowed_catalogs.contains(catalog) => {
+                    relations.insert((schema.clone(), table.clone()));
+                }
+                _ => return None,
+            }
+        }
+    }
+    Some(ViewReading {
+        relations,
+        function_names,
+    })
 }
 
 /// [`read_sql_for_engine`] for a DuckDB step, for the tests that read SQL with no manifest.
@@ -1853,6 +2165,7 @@ fn duckdb_statement_named(statement: &duckdb_lineage::Statement, naming: Naming)
             }
             Some((_, ConnectionAssetTarget::LocalFile(path))) => {
                 assets.record_input(path, AssetKind::File);
+                assets.touches_session_or_catalog = true;
             }
             None => {
                 assets.reads_whole_database = true;
@@ -1936,6 +2249,9 @@ fn duckdb_statement_named(statement: &duckdb_lineage::Statement, naming: Naming)
     // DuckDB's reading leaves a `WITH` name out of the reads of the statement it is in scope
     // in; it is the step's own, as sqlparser-rs's reading records it.
     assets.internal.extend(statement.with.iter().cloned());
+    if is_session_or_catalog_statement(&statement.text) {
+        assets.touches_session_or_catalog = true;
+    }
     assets
 }
 
@@ -2044,6 +2360,16 @@ fn record_table_call(call: &FunctionCall, assets: &mut SqlAssets, naming: Naming
         // introspection functions (`duckdb_columns()`, `duckdb_functions()`,
         // `duckdb_tables()`, `duckdb_secrets()`) produce rows with no backing table at all — there is
         // nothing to record as an input, and none as the fn name either.
+        if is_catalog_metadata_fn(&call.function) {
+            assets.touches_session_or_catalog = true;
+        }
+    } else if is_catalog_metadata_fn(&call.function) {
+        assets.touches_session_or_catalog = true;
+        if call.names_something {
+            assets.unread_table_functions.insert(call.function.clone());
+        } else if call.name_is_a_table {
+            assets.record_input(call.function.clone(), AssetKind::Table);
+        }
     } else if let Some(alias) = naming.passthrough_call(call) {
         // `postgres_query('app_db', '...')` sends its query to a declared remote
         // connection: what it reads is on that connection, so the call reads the
@@ -2063,6 +2389,7 @@ fn record_table_call(call: &FunctionCall, assets: &mut SqlAssets, naming: Naming
     } else if call.name_is_a_table {
         // A table macro (`recent()`), or a function called with numbers and bare names
         // only: record the name itself as the input, as before.
+        assets.table_input_parts.insert(vec![call.function.clone()]);
         assets.record_input(call.function.clone(), AssetKind::Table);
     }
 }
@@ -2331,6 +2658,7 @@ fn extract_from_statement_in_scope(
             DescribeAlias::Describe | DescribeAlias::Desc
         ) {
             assets.form = StatementForm::Query;
+            assets.touches_session_or_catalog = true;
             if let Statement::Query(query) = statement.as_ref() {
                 extract_inputs_from_query(query, assets, naming, scope);
             }
@@ -2377,9 +2705,15 @@ fn extract_from_statement_in_scope(
         }
 
         // CREATE [OR REPLACE] MACRO / FUNCTION / SCHEMA / SECRET / SEQUENCE / TYPE
-        Statement::CreateMacro { or_replace, .. }
-        | Statement::CreateSchema { or_replace, .. }
-        | Statement::CreateSecret { or_replace, .. } => {
+        Statement::CreateMacro { or_replace, .. } => {
+            assets.form = if *or_replace {
+                StatementForm::CreateOrReplace
+            } else {
+                StatementForm::Create
+            };
+            assets.touches_session_or_catalog = true;
+        }
+        Statement::CreateSchema { or_replace, .. } | Statement::CreateSecret { or_replace, .. } => {
             assets.form = if *or_replace {
                 StatementForm::CreateOrReplace
             } else {
@@ -2392,6 +2726,7 @@ fn extract_from_statement_in_scope(
             } else {
                 StatementForm::Create
             };
+            assets.touches_session_or_catalog = true;
         }
         Statement::CreateSequence { .. }
         | Statement::CreateType { .. }
@@ -2577,6 +2912,11 @@ fn extract_from_statement_in_scope(
                 for name in names {
                     assets.record_table_destroyed(naming.object(name));
                 }
+            } else if matches!(
+                object_type,
+                sqlparser::ast::ObjectType::Schema | sqlparser::ast::ObjectType::Database
+            ) {
+                assets.touches_session_or_catalog = true;
             }
         }
 
@@ -2674,13 +3014,16 @@ fn extract_from_statement_in_scope(
 
         // Session / transaction control statements that leave no persistent database change.
         Statement::Set(_)
-        | Statement::Load { .. }
-        | Statement::Install { .. }
         | Statement::Pragma { .. }
         | Statement::Use(_)
         | Statement::AttachDuckDBDatabase { .. }
         | Statement::AttachDatabase { .. }
-        | Statement::DetachDuckDBDatabase { .. }
+        | Statement::DetachDuckDBDatabase { .. } => {
+            assets.form = StatementForm::Session;
+            assets.touches_session_or_catalog = true;
+        }
+        Statement::Load { .. }
+        | Statement::Install { .. }
         | Statement::StartTransaction { .. }
         | Statement::Commit { .. }
         | Statement::Rollback { .. }
@@ -2697,6 +3040,7 @@ fn extract_from_statement_in_scope(
         | Statement::ShowStatus { .. }
         | Statement::ExplainTable { .. } => {
             assets.form = StatementForm::Query;
+            assets.touches_session_or_catalog = true;
         }
 
         // Other mutating DDL/DML statements. `CALL f(...)` runs a table/procedure
@@ -2837,8 +3181,21 @@ fn extract_inputs_from_set_expr(
         sqlparser::ast::SetExpr::Values(values) => {
             extract_inputs_from_visit(values, assets, naming, scope);
         }
-        // Table — no nested query references to extract.
-        _ => {}
+        sqlparser::ast::SetExpr::Table(table) => {
+            if let Some(table_name) = &table.table_name {
+                if table.schema_name.is_none() && scope.contains(&table_name.value.to_lowercase()) {
+                    // Resolves to an in-scope CTE, not an external table.
+                } else if let Some(schema_name) = &table.schema_name {
+                    assets.record_table_input(
+                        naming.table(&[schema_name.value.as_str(), table_name.value.as_str()]),
+                    );
+                } else {
+                    assets.record_table_input(naming.table(&[table_name.value.as_str()]));
+                }
+            } else {
+                assets.has_unhandled_query_node = true;
+            }
+        }
     }
 }
 
@@ -2914,8 +3271,11 @@ fn record_sqlparser_function_call(
         if let Some(query) = query_argument(arg) {
             extract_inputs_from_query(query, assets, naming, scope);
             reads_a_query = true;
-        } else if let FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) = arg {
-            path_literals(expr, &mut paths);
+        } else {
+            if let FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) = arg {
+                path_literals(expr, &mut paths);
+            }
+            extract_inputs_from_visit(arg, assets, naming, scope);
         }
     }
     let positional = args
@@ -2981,8 +3341,19 @@ fn extract_inputs_from_table_factor(
         TableFactor::Unpivot { table, .. } => {
             extract_inputs_from_table_factor(table, assets, naming, scope);
         }
-        // TableFunction, MatchRecognize, etc. — skip
-        _ => {}
+        TableFactor::UNNEST { array_exprs, .. } => {
+            for expr in array_exprs {
+                extract_inputs_from_expr(expr, assets, naming, scope);
+            }
+        }
+        TableFactor::Function { name, args, .. } => {
+            record_sqlparser_function_call(name, args, true, assets, naming, scope);
+        }
+        // Unhandled table factor variants (TableFunction, MatchRecognize, etc.): fail
+        // closed for stored-view expansion and re-baselining rather than silently skipping.
+        _ => {
+            assets.has_unhandled_query_node = true;
+        }
     }
 }
 
@@ -3049,6 +3420,108 @@ fn reads_no_table(fn_name: &str) -> bool {
     NO_TABLE.contains(&fn_name)
 }
 
+/// Whether `fn_name` (lowercased, optionally qualified) names a database catalogue
+/// metadata function (`duckdb_*`, `pragma_*`, or SQLite's `sqlite_master`/`sqlite_schema`).
+fn is_catalog_metadata_fn(fn_name: &str) -> bool {
+    let base = fn_name.rsplit('.').next().unwrap_or(fn_name);
+    base.starts_with("duckdb_")
+        || base.starts_with("pragma_")
+        || matches!(
+            base,
+            "sqlite_master" | "sqlite_schema" | "sqlite_temp_master" | "sqlite_temp_schema"
+        )
+}
+
+/// Whether a lowercased table path reads database catalogue metadata
+/// (`information_schema.*`, `pg_catalog.*`, SQLite's `sqlite_master`/`sqlite_schema`,
+/// or DuckDB's unqualified built-in catalogue views `duckdb_*`, `pragma_*`, `pg_*`).
+fn is_catalog_metadata_table(parts: &[String]) -> bool {
+    if parts.len() >= 2
+        && parts[..parts.len() - 1]
+            .iter()
+            .any(|p| matches!(p.as_str(), "information_schema" | "pg_catalog"))
+    {
+        return true;
+    }
+    parts.last().is_some_and(|t| {
+        t.starts_with("duckdb_")
+            || t.starts_with("pragma_")
+            || t.starts_with("pg_")
+            || matches!(
+                t.as_str(),
+                "sqlite_master" | "sqlite_schema" | "sqlite_temp_master" | "sqlite_temp_schema"
+            )
+    })
+}
+
+/// Read the next ASCII keyword of `sql`, lowercased, skipping leading whitespace and
+/// `--` / `/* */` SQL comments, returning the keyword and the remaining slice.
+fn next_sql_keyword(sql: &str) -> Option<(String, &str)> {
+    let mut rest = sql.strip_prefix('\u{feff}').unwrap_or(sql);
+    loop {
+        rest = rest.trim_start();
+        if let Some(after) = rest.strip_prefix("--") {
+            rest = after.split_once('\n').map_or("", |(_, tail)| tail);
+        } else if let Some(after) = rest.strip_prefix("/*") {
+            rest = after.split_once("*/").map_or("", |(_, tail)| tail);
+        } else {
+            break;
+        }
+    }
+    let end = rest
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(rest.len());
+    (end > 0).then(|| (rest[..end].to_ascii_lowercase(), &rest[end..]))
+}
+
+/// Whether `sql` starts with a DuckDB session/catalogue statement, a `CREATE [OR REPLACE]
+/// [TEMP|TEMPORARY|PERSISTENT] MACRO|FUNCTION` definition (whose body can read tables not
+/// recorded by DuckDB's `Form::NoData` frame), or `DROP [IF EXISTS] SCHEMA|DATABASE` (which
+/// can cascade across tables not listed in `destroys`).
+fn is_session_or_catalog_statement(sql: &str) -> bool {
+    let Some((kw1, rest1)) = next_sql_keyword(sql) else {
+        return false;
+    };
+    if matches!(
+        kw1.as_str(),
+        "use" | "set" | "reset" | "attach" | "detach" | "pragma" | "show" | "describe" | "desc"
+    ) {
+        return true;
+    }
+    if kw1 == "create" {
+        let mut rest = rest1;
+        while let Some((kw, next)) = next_sql_keyword(rest) {
+            if matches!(kw.as_str(), "macro" | "function") {
+                return true;
+            }
+            if matches!(
+                kw.as_str(),
+                "or" | "replace" | "temp" | "temporary" | "persistent"
+            ) {
+                rest = next;
+                continue;
+            }
+            break;
+        }
+        return false;
+    }
+    if kw1 != "drop" {
+        return false;
+    }
+    let Some((kw2, rest2)) = next_sql_keyword(rest1) else {
+        return false;
+    };
+    if matches!(kw2.as_str(), "schema" | "database") {
+        return true;
+    }
+    kw2 == "if"
+        && next_sql_keyword(rest2).is_some_and(|(kw3, rest3)| {
+            kw3 == "exists"
+                && next_sql_keyword(rest3)
+                    .is_some_and(|(kw4, _)| matches!(kw4.as_str(), "schema" | "database"))
+        })
+}
+
 /// Whether a table-valued function's arguments hold a string literal or a quoted
 /// identifier, at any depth — the two forms in which a DuckDB call names a table, a file
 /// or a query (`"X"`, `'x.parquet'`, `'SELECT …'`). A call with neither
@@ -3087,9 +3560,11 @@ fn arg_names_something(arg: &FunctionArg) -> bool {
 }
 
 /// The query an argument is, when it is one: `(SELECT src, dst FROM edges)`, named or
-/// not, and with any parentheses around it. A query nested deeper in an argument's
-/// expression is not one: arc's own reader reads a select's `FROM` and its joins, and
-/// not the subqueries an expression holds.
+/// not, and with any parentheses around it. Matches only a direct parenthesised query
+/// passed as the argument itself (so `reads_a_query` is set and its string literals stay
+/// out of [`args_name_something`]); subqueries nested deeper inside compound argument
+/// expressions are still extracted via [`extract_inputs_from_visit`] in
+/// [`record_sqlparser_function_call`].
 fn query_argument(arg: &FunctionArg) -> Option<&sqlparser::ast::Query> {
     fn query(expr: &Expr) -> Option<&sqlparser::ast::Query> {
         match expr {
