@@ -263,6 +263,7 @@ dependencies = [
  "url",
  "vader-sentimental",
  "whatlang",
+ "windows-sys 0.61.2",
  "yamlpath",
  "zip",
 ]

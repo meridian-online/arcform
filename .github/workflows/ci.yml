@@ -671,6 +671,51 @@ jobs:
         if: always()
         run: df -h /
 
+  # Windows file-identity checks (`database_write@1` hard-link and staged-input
+  # protection): compiles the crate and runs the `database_write` unit and end-to-end
+  # tests on a real Windows runner against DuckDB's official Windows release.
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.94"
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: windows
+
+      - name: Install DuckDB (C library + CLI)
+        shell: bash
+        run: |
+          set -euo pipefail
+          base="https://github.com/duckdb/duckdb/releases/download/${DUCKDB_VERSION}"
+          tmp="$(cygpath -u "$RUNNER_TEMP")"
+          mkdir -p "$HOME/duckdb"
+          curl -fsSL -o "$tmp/duckdb-shared-libs.tar.gz" "$base/duckdb-shared-libs-windows-amd64.tar.gz"
+          tar -xzf "$tmp/duckdb-shared-libs.tar.gz" -C "$HOME/duckdb"
+          curl -fsSL -o "$tmp/duckdb-cli.tar.gz" "$base/duckdb-cli-windows-amd64.tar.gz"
+          tar -xzf "$tmp/duckdb-cli.tar.gz" -C "$HOME/duckdb"
+          "$HOME/duckdb/duckdb.exe" --version
+          win_dir="$(cygpath -w "$HOME/duckdb")"
+          {
+            echo "DUCKDB_LIB_DIR=$win_dir"
+            echo "DUCKDB_INCLUDE_DIR=$win_dir"
+          } >> "$GITHUB_ENV"
+          echo "$win_dir" >> "$GITHUB_PATH"
+
+      - name: clippy (Windows)
+        shell: bash
+        run: cargo clippy --workspace --lib --bins --test tools -- -D warnings
+
+      - name: test (database_write on Windows)
+        shell: bash
+        run: |
+          cargo test --workspace --lib operator::database_write::tests::
+          cargo test --workspace --test tools database_write::
+
   # tests/live_services.rs: Protocols run against a real PostgreSQL, MySQL, MongoDB,
   # S3-compatible store, FTP server, SFTP server and HTTP echo server, which
   # scripts/test-services.sh starts in Docker as it does on a developer's machine. Every

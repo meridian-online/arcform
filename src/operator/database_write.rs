@@ -358,33 +358,120 @@ pub(crate) fn canonical(path: &Path) -> std::path::PathBuf {
 
 /// Whether `file` is `input` under another name, or a file somewhere inside the folder
 /// `input` under another name: a hard link reaches an input from outside its path.
-/// What cannot be looked at is taken to be the file. On Windows, paths alone are
-/// compared.
+/// What cannot be looked at is taken to be the file.
 pub(crate) fn same_file_within(file: &Path, input: &Path) -> bool {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
-        use std::os::unix::fs::MetadataExt;
-        let meta = match std::fs::metadata(file) {
-            Ok(meta) => meta,
+        let target = match open_file_identity(file) {
+            Ok(target) => target,
             // A file that is not there yet is no one's.
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
             Err(_) => return true,
         };
-        holds(input, (meta.dev(), meta.ino()), file)
+        #[cfg(windows)]
+        let mut visited = BTreeSet::new();
+        holds(
+            input,
+            &target,
+            #[cfg(unix)]
+            file,
+            #[cfg(windows)]
+            &mut visited,
+        )
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
         file == input
     }
 }
 
-/// Whether `path` is the file with this device and inode, or a folder with it inside.
-/// A link to a folder is not walked, so a link back up the tree ends the search: the
-/// file is inside such a folder where its own path, `at`, with links followed, is.
 #[cfg(unix)]
-fn holds(path: &Path, file: (u64, u64), at: &Path) -> bool {
+type FileId = (u64, u64);
+
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct FileId {
+    volume_serial: u32,
+    file_index: u64,
+}
+
+/// The identity of a file on disk. On Windows the handle stays open while candidates
+/// are compared so the volume cannot reuse the file index before the check finishes.
+#[cfg(any(unix, windows))]
+struct FileIdentity {
+    id: FileId,
+    #[cfg(windows)]
+    _handle: std::fs::File,
+}
+
+#[cfg(unix)]
+fn open_file_identity(path: &Path) -> std::io::Result<FileIdentity> {
     use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(path)?;
+    Ok(FileIdentity {
+        id: (meta.dev(), meta.ino()),
+    })
+}
+
+#[cfg(windows)]
+fn open_handle_for_identity(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE,
+    };
+    // `FILE_READ_ATTRIBUTES` asks only for metadata, so the open succeeds even on a file
+    // held open elsewhere or without read-data access.
+    std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+}
+
+#[cfg(windows)]
+fn file_id_from_handle(file: &std::fs::File) -> std::io::Result<FileId> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: `file` is a valid open handle and `info` is valid for writes.
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(FileId {
+        volume_serial: info.dwVolumeSerialNumber,
+        file_index: ((info.nFileIndexHigh as u64) << 32) | (info.nFileIndexLow as u64),
+    })
+}
+
+#[cfg(windows)]
+fn open_file_identity(path: &Path) -> std::io::Result<FileIdentity> {
+    let handle = open_handle_for_identity(path)?;
+    let id = file_id_from_handle(&handle)?;
+    Ok(FileIdentity {
+        id,
+        _handle: handle,
+    })
+}
+
+/// Whether `path` is the file `target` identifies, or a folder with it inside.
+/// On Unix a link to a folder is not walked, so a link back up the tree ends the search:
+/// the file is inside such a folder where its own path, `at`, with links followed, is.
+/// On Windows linked folders (symlinks and junctions) are walked and `visited` remembers
+/// each folder's identity so a loop ends while hard links inside a linked folder are still
+/// caught.
+#[cfg(any(unix, windows))]
+fn holds(
+    path: &Path,
+    target: &FileIdentity,
+    #[cfg(unix)] at: &Path,
+    #[cfg(windows)] visited: &mut BTreeSet<FileId>,
+) -> bool {
     let gone = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
+    #[cfg(unix)]
     let own = match std::fs::symlink_metadata(path) {
         Ok(own) => own,
         Err(e) => return !gone(&e),
@@ -394,19 +481,48 @@ fn holds(path: &Path, file: (u64, u64), at: &Path) -> bool {
         Err(e) => return !gone(&e),
     };
     if meta.is_file() {
-        return (meta.dev(), meta.ino()) == file;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            return (meta.dev(), meta.ino()) == target.id;
+        }
+        #[cfg(windows)]
+        {
+            return match open_file_identity(path) {
+                Ok(other) => other.id == target.id,
+                Err(e) => !gone(&e),
+            };
+        }
     }
     if !meta.is_dir() {
         return false;
     }
+    #[cfg(unix)]
     if own.file_type().is_symlink() {
         return canonical(at).starts_with(canonical(path));
+    }
+    #[cfg(windows)]
+    {
+        let dir_id = match open_file_identity(path) {
+            Ok(dir) => dir.id,
+            Err(e) => return !gone(&e),
+        };
+        if !visited.insert(dir_id) {
+            return false;
+        }
     }
     let Ok(entries) = std::fs::read_dir(path) else {
         return true;
     };
     entries.into_iter().any(|entry| match entry {
-        Ok(entry) => holds(&entry.path(), file, at),
+        Ok(entry) => holds(
+            &entry.path(),
+            target,
+            #[cfg(unix)]
+            at,
+            #[cfg(windows)]
+            visited,
+        ),
         Err(_) => true,
     })
 }
@@ -1835,6 +1951,78 @@ mod tests {
         // Nor a table the failed write left behind.
         let left = || Stop::Left("an empty table is left there".to_string());
         assert_eq!(left().once(true), left());
+    }
+
+    /// Hard links to an input file or a file inside an input folder are recognised on
+    /// every platform where file identity is compared (Unix and Windows).
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn hard_linked_input_files_are_recognised() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        std::fs::create_dir_all(dir.join("given/deep")).unwrap();
+        let inside = dir.join("given/deep/app.db");
+        std::fs::write(&inside, b"x").unwrap();
+        let linked = dir.join("linked.db");
+        std::fs::hard_link(&inside, &linked).unwrap();
+
+        // Separate files, one with a single name and one with a second hard link of its own.
+        let single = dir.join("single.db");
+        std::fs::write(&single, b"x").unwrap();
+        let other = dir.join("other.db");
+        std::fs::write(&other, b"x").unwrap();
+        std::fs::hard_link(&other, dir.join("other-again.db")).unwrap();
+
+        let given = dir.join("given");
+        assert!(same_file_within(&linked, &given));
+        assert!(same_file_within(&linked, &inside));
+        assert!(same_file_within(&inside, &linked));
+        assert!(!same_file_within(&single, &given));
+        assert!(!same_file_within(&other, &given));
+        assert!(!same_file_within(&other, &inside));
+        assert!(!same_file_within(&other, &dir.join("missing")));
+        assert!(!same_file_within(&dir.join("not-made-yet.db"), &given));
+    }
+
+    /// On Windows a directory junction back to the input folder terminates the walk, and
+    /// a junction into another folder still catches a hard link to a file inside it.
+    #[cfg(windows)]
+    #[test]
+    fn windows_junctions_stop_cycles_and_catch_linked_files() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let given = dir.join("given");
+        let apart = dir.join("apart");
+        std::fs::create_dir_all(&given).unwrap();
+        std::fs::create_dir_all(&apart).unwrap();
+
+        let lone = apart.join("lone.db");
+        std::fs::write(&lone, b"z").unwrap();
+        let linked = dir.join("linked.db");
+        std::fs::hard_link(&lone, &linked).unwrap();
+        let other = dir.join("other.db");
+        std::fs::write(&other, b"y").unwrap();
+
+        let mk_junction = |link: &Path, target: &Path| {
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .status()
+                .expect("run cmd mklink /J");
+            assert!(status.success(), "mklink /J failed: {status}");
+        };
+
+        // A junction cycle back to `given` must not loop infinitely.
+        mk_junction(&given.join("round"), &given);
+        assert!(!same_file_within(&other, &given));
+
+        // A junction to `apart` exposes both `lone.db` and its hard link `linked.db`.
+        assert!(!same_file_within(&linked, &given));
+        mk_junction(&given.join("apart"), &apart);
+        assert!(same_file_within(&lone, &given));
+        assert!(same_file_within(&linked, &given));
+        assert!(!same_file_within(&other, &given));
     }
 
     /// A folder of an input that cannot be looked into is taken to hold the file.

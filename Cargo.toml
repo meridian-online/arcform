@@ -256,6 +256,11 @@ ring = { version = "0.17", optional = true }
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+# `database_write@1` tells hard links to a declared input apart on Windows by volume
+# serial number and file index (`GetFileInformationByHandle`).
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+
 [features]
 default = ["cli"]
 # The `arc` command line: the clap parser, the command dispatch, and the `cli_main`

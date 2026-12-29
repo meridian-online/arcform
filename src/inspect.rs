@@ -1575,6 +1575,7 @@ impl ScratchDir {
                 "arc-profile-{}-{stamp}-{attempt}",
                 std::process::id()
             ));
+            #[cfg_attr(not(unix), allow(unused_mut))]
             let mut builder = std::fs::DirBuilder::new();
             #[cfg(unix)]
             {
