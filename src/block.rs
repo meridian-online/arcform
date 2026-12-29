@@ -393,6 +393,8 @@ pub(crate) fn items_from_rows(
     let mut items = Vec::with_capacity(rows.len());
     for (at, row) in rows.into_iter().enumerate() {
         let row_num = at + 1;
+        let mut env_owners: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
         for col in row.keys() {
             if RESERVED_ITEMS_COLUMNS
                 .iter()
@@ -402,6 +404,17 @@ pub(crate) fn items_from_rows(
                     "list has a column named '{col}', which is reserved for the items table \
                      (outcome, failed_step, message, attempts, asked_at)"
                 )));
+            }
+            let upper = col.to_ascii_uppercase();
+            for var in [
+                format!("ARC_ITEM_{upper}"),
+                format!("ARC_ITEM_{upper}_FILE"),
+            ] {
+                if let Some(prev) = env_owners.insert(var.clone(), col.clone()) {
+                    return Err(fail(format!(
+                        "columns '{prev}' and '{col}' both map to environment variable '{var}'"
+                    )));
+                }
             }
         }
         let key_val = row
@@ -659,8 +672,8 @@ pub(crate) fn fill(step: &Step, item: &Item) -> Result<Step> {
             crate::operator::with_schema(op_name).unwrap_or(serde_json::Value::Null)
         })
         .unwrap_or(serde_json::Value::Null);
-    if let Some(op_ref) = &step.op
-        && let Ok(stood) = stand_in(step)
+    let stood_step = step.op.as_ref().and_then(|_| stand_in(step).ok());
+    if let (Some(op_ref), Some(stood)) = (&step.op, stood_step.as_ref())
         && let Ok(assets) = crate::operator::assets_for(op_ref, stood.with.as_ref())
     {
         for name in assets.reads.iter().chain(&assets.produces) {
@@ -710,9 +723,11 @@ pub(crate) fn fill(step: &Step, item: &Item) -> Result<Step> {
     }
 
     if let Some(with) = &step.with {
+        let stood_with = stood_step.as_ref().and_then(|s| s.with.as_ref());
         filled.with = Some(fill_yaml_value(
             &step.name,
             with,
+            stood_with,
             &op_schema,
             item,
             &path_assets,
@@ -725,6 +740,7 @@ pub(crate) fn fill(step: &Step, item: &Item) -> Result<Step> {
 fn fill_yaml_value(
     step_name: &str,
     value: &serde_yaml::Value,
+    stood: Option<&serde_yaml::Value>,
     schema: &serde_json::Value,
     item: &Item,
     path_assets: &BTreeSet<String>,
@@ -739,18 +755,24 @@ fn fill_yaml_value(
                 found.len() == 1 && found[0].0.start == 0 && found[0].0.end == text.len();
             let tokened_norm =
                 crate::manifest::normalize_declared_path(&with_tokens(text)).to_lowercase();
-            let prefix_slash = format!("{tokened_norm}/");
-            let whole_word = is_whole.then(|| token(found[0].1));
-            let is_path = path_assets.contains(&tokened_norm)
-                || path_assets
-                    .iter()
-                    .any(|asset| asset.starts_with(&prefix_slash))
-                || whole_word
-                    .as_deref()
-                    .is_some_and(|word| path_assets.iter().any(|asset| asset.contains(word)));
+            let matches_path_asset = |candidate: &str| {
+                let prefix_slash = format!("{candidate}/");
+                path_assets.contains(candidate)
+                    || path_assets
+                        .iter()
+                        .any(|asset| asset.starts_with(&prefix_slash))
+            };
+            // Check this specific setting's own tokened value OR the shaped stand-in that
+            // `stand_in` placed at this exact key (e.g. `<token>.zip` for `archive_create`),
+            // never whether the column's token happened to appear inside a different key.
+            let stood_norm = stood
+                .and_then(|v| v.as_str())
+                .map(|s| crate::manifest::normalize_declared_path(s).to_lowercase());
+            let is_path = matches_path_asset(&tokened_norm)
+                || stood_norm.as_deref().is_some_and(matches_path_asset);
             // A whole `{{column}}` that does not name a local path keeps its value's type
-            // (and coerces a CSV string when the operator's schema explicitly asks for a
-            // number or boolean).
+            // (or coerces between string and number/boolean when the operator's schema
+            // explicitly asks for that type).
             if !is_path && is_whole {
                 let col_val = lookup_item_column(step_name, found[0].1, item)?;
                 if let Some(coerced) = coerce_for_schema(col_val, schema) {
@@ -765,12 +787,25 @@ fn fill_yaml_value(
                 step_name, text, item, is_path,
             )?))
         }
-        serde_yaml::Value::Sequence(seq) => seq
-            .iter()
-            .map(|v| fill_yaml_value(step_name, v, &schema["items"], item, path_assets))
-            .collect::<Result<Vec<_>>>()
-            .map(serde_yaml::Value::Sequence),
+        serde_yaml::Value::Sequence(seq) => {
+            let stood_seq = stood.and_then(|v| v.as_sequence());
+            seq.iter()
+                .enumerate()
+                .map(|(i, v)| {
+                    fill_yaml_value(
+                        step_name,
+                        v,
+                        stood_seq.and_then(|s| s.get(i)),
+                        &schema["items"],
+                        item,
+                        path_assets,
+                    )
+                })
+                .collect::<Result<Vec<_>>>()
+                .map(serde_yaml::Value::Sequence)
+        }
         serde_yaml::Value::Mapping(map) => {
+            let stood_map = stood.and_then(|v| v.as_mapping());
             let mut out = serde_yaml::Mapping::new();
             for (k, v) in map {
                 let child_schema = k
@@ -780,7 +815,14 @@ fn fill_yaml_value(
                     .unwrap_or(&schema["additionalProperties"]);
                 out.insert(
                     k.clone(),
-                    fill_yaml_value(step_name, v, child_schema, item, path_assets)?,
+                    fill_yaml_value(
+                        step_name,
+                        v,
+                        stood_map.and_then(|m| m.get(k)),
+                        child_schema,
+                        item,
+                        path_assets,
+                    )?,
                 );
             }
             Ok(serde_yaml::Value::Mapping(out))
@@ -789,14 +831,16 @@ fn fill_yaml_value(
     }
 }
 
-/// When a CSV cell arrives as a string (`all_varchar = true`) and a standalone `{{column}}`
-/// sits in a key whose JSON schema explicitly asks for an integer, number, or boolean,
-/// parse it only when the string is a valid value of that type.
+/// Coerce a standalone `{{column}}` value when the operator's JSON schema explicitly asks
+/// for a specific primitive type:
+/// - string schema with a number or boolean -> its text form (`json_value_as_string`), so
+///   lists of integers/booleans can feed text settings like `run_protocol` `params:`;
+/// - integer/number/boolean schema with a CSV string (`all_varchar = true`) -> parsed only
+///   when the text is a valid value of that type.
 fn coerce_for_schema(
     value: &serde_json::Value,
     schema: &serde_json::Value,
 ) -> Option<serde_yaml::Value> {
-    let text = value.as_str()?.trim();
     let kind = match schema.get("type") {
         Some(serde_json::Value::String(kind)) => Some(kind.as_str()),
         Some(serde_json::Value::Array(kinds)) => kinds
@@ -806,16 +850,23 @@ fn coerce_for_schema(
         _ => None,
     };
     match kind {
-        Some("integer") => text
+        Some("string") if value.is_number() || value.is_boolean() => Some(
+            serde_yaml::Value::String(crate::block_tables::json_value_as_string(value)),
+        ),
+        Some("integer") => value
+            .as_str()?
+            .trim()
             .parse::<i64>()
             .ok()
             .map(|n| serde_yaml::Value::Number(serde_yaml::Number::from(n))),
-        Some("number") => text
+        Some("number") => value
+            .as_str()?
+            .trim()
             .parse::<f64>()
             .ok()
             .filter(|n| n.is_finite())
             .map(|n| serde_yaml::Value::Number(serde_yaml::Number::from(n))),
-        Some("boolean") => match text {
+        Some("boolean") => match value.as_str()?.trim() {
             "true" => Some(serde_yaml::Value::Bool(true)),
             "false" => Some(serde_yaml::Value::Bool(false)),
             _ => None,
@@ -1345,16 +1396,32 @@ pub(crate) fn validate_block(block: &Step) -> Result<()> {
             for (at, value) in values.iter().enumerate() {
                 let item = at + 1;
                 if let serde_yaml::Value::Mapping(fields) = value {
+                    let mut env_owners: std::collections::HashMap<String, String> =
+                        std::collections::HashMap::new();
                     for field_key in fields.keys() {
-                        if let Some(col) = field_key.as_str()
-                            && RESERVED_ITEMS_COLUMNS
+                        if let Some(col) = field_key.as_str() {
+                            if RESERVED_ITEMS_COLUMNS
                                 .iter()
                                 .any(|reserved| col.eq_ignore_ascii_case(reserved))
-                        {
-                            return refuse(format!(
-                                "list column '{col}' is reserved for the items table (outcome, \
-                                 failed_step, message, attempts, asked_at)"
-                            ));
+                            {
+                                return refuse(format!(
+                                    "list column '{col}' is reserved for the items table \
+                                     (outcome, failed_step, message, attempts, asked_at)"
+                                ));
+                            }
+                            let upper = col.to_ascii_uppercase();
+                            for var in [
+                                format!("ARC_ITEM_{upper}"),
+                                format!("ARC_ITEM_{upper}_FILE"),
+                            ] {
+                                if let Some(prev) = env_owners.insert(var.clone(), col.to_string())
+                                {
+                                    return refuse(format!(
+                                        "columns '{prev}' and '{col}' both map to environment \
+                                         variable '{var}'"
+                                    ));
+                                }
+                            }
                         }
                     }
                 }
@@ -1766,6 +1833,17 @@ pub(crate) fn refuse_list_table_clashes(
                     return Err(Error::ManifestValidation(format!(
                         "step '{}' writes {written} for each item: use a column in its path, \
                          such as {{{{{key}}}}}",
+                        leaf.name
+                    )));
+                }
+                // An operator inside a list that writes a literal local table (with no
+                // `{{column}}`, which `over_items` turns into `AssetKind::Pattern`) would
+                // overwrite the same table on every item and keep only the last item's rows.
+                if kind == AssetKind::Table && leaf.op.is_some() {
+                    let written = sa.as_written(created);
+                    return Err(Error::ManifestValidation(format!(
+                        "step '{}' writes table '{written}' for each item: use a column in its \
+                         name, such as {{{{{key}}}}}",
                         leaf.name
                     )));
                 }
@@ -2872,5 +2950,73 @@ with:
             filled_pack.with.as_ref().unwrap()["dest"].as_str(),
             Some("a%2Fb.zip")
         );
+    }
+
+    #[test]
+    fn fill_keeps_non_path_setting_raw_and_typed_when_same_column_is_in_path() {
+        let pca = list_step(
+            r#"name: pca
+op: reduce_columns@1
+with:
+  input: build/features.parquet
+  columns: [a, b, c]
+  method: pca
+  components: "{{k}}"
+  out: "build/pca_{{k}}.parquet"
+"#,
+        );
+        let mut vals = IndexMap::new();
+        vals.insert("k".to_string(), serde_json::json!(2));
+        let item = Item {
+            key: "2".to_string(),
+            values: vals,
+        };
+        let filled_pca = fill(&pca, &item).unwrap();
+        let with = filled_pca.with.as_ref().unwrap();
+        assert_eq!(with["components"].as_u64(), Some(2));
+        assert_eq!(with["out"].as_str(), Some("build/pca_2.parquet"));
+
+        let child = list_step(
+            r#"name: run_child
+op: run_protocol@1
+with:
+  protocol: ./child
+  params:
+    ticker: "{{ticker}}"
+    year: "{{year}}"
+produces: ["build/{{ticker}}.csv"]
+"#,
+        );
+        let mut child_vals = IndexMap::new();
+        child_vals.insert("ticker".to_string(), serde_json::json!("BRK/B"));
+        child_vals.insert("year".to_string(), serde_json::json!(2024));
+        let child_item = Item {
+            key: "BRK/B".to_string(),
+            values: child_vals,
+        };
+        let filled_child = fill(&child, &child_item).unwrap();
+        let params = &filled_child.with.as_ref().unwrap()["params"];
+        assert_eq!(params["ticker"].as_str(), Some("BRK/B"));
+        assert_eq!(params["year"].as_str(), Some("2024"));
+        assert_eq!(filled_child.produces, vec!["build/BRK%2FB.csv".to_string()]);
+    }
+
+    #[test]
+    fn items_from_rows_refuses_colliding_arc_item_env_vars() {
+        let mut row = IndexMap::new();
+        row.insert("ticker".to_string(), serde_json::json!("ACME"));
+        row.insert("ticker_file".to_string(), serde_json::json!("other"));
+        let err = items_from_rows("fetch", "ticker", vec![row]).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("ARC_ITEM_TICKER_FILE"), "{msg}");
+        assert!(msg.contains("ticker"), "{msg}");
+        assert!(msg.contains("ticker_file"), "{msg}");
+
+        let mut dup_case = IndexMap::new();
+        dup_case.insert("Ticker".to_string(), serde_json::json!("ACME"));
+        dup_case.insert("ticker".to_string(), serde_json::json!("APEX"));
+        let err = items_from_rows("fetch", "ticker", vec![dup_case]).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("ARC_ITEM_TICKER"), "{msg}");
     }
 }

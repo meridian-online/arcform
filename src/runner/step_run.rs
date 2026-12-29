@@ -1428,10 +1428,11 @@ impl StepRun<'_> {
     pub(super) fn run_item_step(
         &mut self,
         step: &crate::manifest::Step,
-        item_key: &str,
+        item: &crate::block::Item,
         not_found: &[crate::block::NotFound],
         progress: &mut Progress,
     ) -> ItemStepRun {
+        let item_key = item.key.as_str();
         // Never write a declared secret value into `_arcform_state` or `tools.json`: hash
         // the key when scrubbing alters it so distinct secret keys still stay distinct.
         let state_key = if self.scrubber.scrub(item_key) == item_key {
@@ -1475,10 +1476,21 @@ impl StepRun<'_> {
         let sql_hash = if step.op.is_some() {
             op_config_hash(step, self.effective_source_dir).unwrap_or_default()
         } else if step.command.is_some() {
-            command_config_hash(step)
+            // Commands read item columns through `ARC_ITEM_*`, so fold a SHA-256 hash of
+            // the item's values (never storing raw secrets) into the config hash.
+            let item_bytes = serde_json::to_vec(&item.values).unwrap_or_default();
+            let item_hash = crate::state::content_hash(&item_bytes);
+            format!("{}:{item_hash}", command_config_hash(step))
         } else {
             String::new()
         };
+        let param_hash = with_captures(
+            step_param_fingerprint(step, self.dir, &self.manifest.params, self.resolved_params),
+            step,
+            &self.manifest.leaves(),
+            self.dir,
+            &progress.captured_hashes,
+        );
 
         // Evaluate filled preconditions before executing this item step.
         if !step.preconditions.is_empty() && !self.force {
@@ -1522,6 +1534,7 @@ impl StepRun<'_> {
                         Some(ref prev) => {
                             prev.status == StepStatus::Success
                                 && prev.sql_hash == sql_hash
+                                && prev.param_hash == param_hash
                                 && prev.artifact_hash == current_artifact_hash
                         }
                         None => step.command.is_some(),
@@ -1674,6 +1687,7 @@ impl StepRun<'_> {
                             sql_hash: recorded_sql_hash,
                             artifact_hash: &artifact_hash,
                             pack_hash: &pack_hash,
+                            param_hash: &param_hash,
                             ..RanWith::default()
                         },
                         StepStatus::Success,

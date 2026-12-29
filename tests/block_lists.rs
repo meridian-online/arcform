@@ -1339,3 +1339,213 @@ steps:
         "ACME should have been skipped by precondition"
     );
 }
+
+#[test]
+fn integer_list_coerces_for_run_protocol_string_params() {
+    let child_yaml = r#"name: child
+db: build/child.duckdb
+params:
+  year:
+    type: text
+    required: true
+outputs:
+  - build/out.txt
+steps:
+  - name: write_year
+    command: 'printf "%s\n" "$ARC_PARAM_YEAR" > build/out.txt'
+    produces: ["build/out.txt"]
+"#;
+    let parent_yaml = r#"name: p
+db: build/p.duckdb
+steps:
+  - name: years
+    for_each: { values: [2024, 2025], key: year }
+    steps:
+      - name: run_child
+        op: run_protocol@1
+        with:
+          protocol: ./child
+          params:
+            year: "{{year}}"
+          outputs:
+            build/out.txt: "build/out_{{year}}.txt"
+"#;
+    let dir = folder(&[
+        ("arcform.yaml", parent_yaml),
+        ("child/arcform.yaml", child_yaml),
+    ]);
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(
+        rows(
+            dir.path(),
+            "SELECT year, outcome FROM years_items ORDER BY year"
+        ),
+        [["2024", "done"], ["2025", "done"]]
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("build/out_2024.txt"))
+            .unwrap()
+            .trim(),
+        "2024"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("build/out_2025.txt"))
+            .unwrap()
+            .trim(),
+        "2025"
+    );
+}
+
+#[test]
+fn list_block_is_upstream_skipped_when_inner_step_depends_on_skipped_branch() {
+    let yaml = r#"name: p
+db: build/p.duckdb
+steps:
+  - name: maybe_seed
+    only_if: "SELECT false"
+    steps:
+      - name: make_raw
+        command: "echo seed > build/raw.csv"
+        produces: ["build/raw.csv"]
+
+  - name: process
+    for_each: { values: [ACME, APEX], key: ticker }
+    steps:
+      - name: use_raw
+        depends_on: ["build/raw.csv"]
+        command: 'echo "$ARC_ITEM_TICKER" >> build/ran.txt'
+"#;
+    let dir = folder(&[("arcform.yaml", yaml)]);
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(!dir.path().join("build/ran.txt").exists());
+    let run_log = log(dir.path());
+    assert_eq!(entry(&run_log, "process")["status"]["state"], "skipped");
+    assert_eq!(
+        entry(&run_log, "process")["status"]["skip_reason"],
+        "upstream_skipped"
+    );
+    assert_eq!(entry(&run_log, "use_raw")["status"]["state"], "skipped");
+    assert_eq!(
+        entry(&run_log, "use_raw")["status"]["skip_reason"],
+        "upstream_skipped"
+    );
+}
+
+#[test]
+fn list_refuses_operator_writing_literal_local_table() {
+    let yaml = r#"name: p
+db: build/p.duckdb
+steps:
+  - name: docs
+    for_each: { values: [a, b], key: doc }
+    steps:
+      - name: load_pdf
+        op: pdf_read@1
+        with:
+          path: "build/{{doc}}.pdf"
+          output: pages
+"#;
+    let dir = folder(&[("arcform.yaml", yaml)]);
+    let (code, stdout, stderr) = run(dir.path());
+    assert_ne!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let combined = format!("{stdout}\n{stderr}");
+    assert!(
+        combined.contains("load_pdf") && combined.contains("pages"),
+        "{combined}"
+    );
+}
+
+#[test]
+fn precondition_gated_command_reruns_when_non_key_column_changes() {
+    let yaml = r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each: { file: list.csv, key: ticker }
+    steps:
+      - name: write_note
+        command: 'printf "%s\n" "$ARC_ITEM_NOTE" > "build/$ARC_ITEM_TICKER_FILE.txt" && echo x >> build/runs.log'
+        produces: ["build/{{ticker}}.txt"]
+        preconditions:
+          - command: 'test -f "build/$ARC_ITEM_TICKER_FILE.txt"'
+"#;
+    let dir = folder(&[
+        ("arcform.yaml", yaml),
+        ("list.csv", "ticker,note\nACME,v1\n"),
+    ]);
+
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("build/ACME.txt"))
+            .unwrap()
+            .trim(),
+        "v1"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("build/runs.log"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+
+    // Unchanged non-key column skips via precondition.
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("build/runs.log"))
+            .unwrap()
+            .lines()
+            .count(),
+        1,
+        "unchanged item should skip"
+    );
+
+    // Changing only the non-key column invalidates the item hash and re-runs the command.
+    std::fs::write(dir.path().join("list.csv"), "ticker,note\nACME,v2\n").unwrap();
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("build/ACME.txt"))
+            .unwrap()
+            .trim(),
+        "v2"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("build/runs.log"))
+            .unwrap()
+            .lines()
+            .count(),
+        2,
+        "changed non-key column should re-run"
+    );
+}
+
+#[test]
+fn list_refuses_columns_that_collide_on_arc_item_env_vars() {
+    let yaml = r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each:
+      key: ticker
+      values:
+        - { ticker: ACME, ticker_file: other }
+    steps:
+      - name: work
+        command: "true"
+"#;
+    let dir = folder(&[("arcform.yaml", yaml)]);
+    let (code, stdout, stderr) = run(dir.path());
+    assert_ne!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let combined = format!("{stdout}\n{stderr}");
+    assert!(
+        combined.contains("ARC_ITEM_TICKER_FILE")
+            && combined.contains("ticker")
+            && combined.contains("ticker_file"),
+        "{combined}"
+    );
+}

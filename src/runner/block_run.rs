@@ -391,15 +391,31 @@ pub(super) fn run_block(
 ) -> Result<()> {
     let sql_text = block.only_if.as_deref();
 
-    // If an asset the block's condition or list reads was skipped by an earlier condition,
-    // skip the block and every step inside it without running the condition or list.
-    if is_upstream_skipped(
+    // If an asset the block's condition, list, or (for a list block) any inner step reads
+    // was skipped by an earlier condition, skip the block and every step inside it without
+    // running the condition, list, or items.
+    let mut upstream_skipped = is_upstream_skipped(
         block,
         run.manifest,
         run.dir,
         run.asset_graph,
         &progress.step_outcomes,
-    )? {
+    )?;
+    if !upstream_skipped && block.for_each.is_some() {
+        for inner in block.steps.as_deref().unwrap_or_default() {
+            if is_upstream_skipped(
+                inner,
+                run.manifest,
+                run.dir,
+                run.asset_graph,
+                &progress.step_outcomes,
+            )? {
+                upstream_skipped = true;
+                break;
+            }
+        }
+    }
+    if upstream_skipped {
         if sql_text.is_some()
             && let Err(err) = run.state.record_step(
                 &block.name,
@@ -1012,6 +1028,10 @@ fn run_list_block(
     let inner_steps = block.steps.as_deref().unwrap_or_default();
     let mut filled_all: Vec<Vec<crate::manifest::Step>> = Vec::with_capacity(total);
     let mut written_paths: HashMap<String, (String, String)> = HashMap::new();
+    let mut written_tables: HashMap<String, (String, String)> = HashMap::new();
+    let mut steps_writing_tables: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    let items_table_lower = format!("{}_items", block.name).to_lowercase();
     let normalized_inputs: Vec<(&str, String)> = run
         .manifest
         .inputs
@@ -1040,6 +1060,7 @@ fn run_list_block(
                 }
             };
             let mut step_writes: Vec<(String, AssetKind)> = Vec::new();
+            let mut step_tables: Vec<String> = Vec::new();
             let mut step_local_paths: Vec<String> = Vec::new();
             if let Some(op_ref) = &filled.op {
                 let assets = match crate::operator::assets_for(op_ref, filled.with.as_ref()) {
@@ -1085,6 +1106,8 @@ fn run_list_block(
                     }
                     if matches!(kind, AssetKind::File | AssetKind::Directory) {
                         step_writes.push((path, kind));
+                    } else if kind == AssetKind::Table {
+                        step_tables.push(path);
                     }
                 }
             }
@@ -1109,6 +1132,10 @@ fn run_list_block(
                     && !step_writes.iter().any(|(existing, _)| existing == path)
                 {
                     step_writes.push((path.clone(), kind));
+                } else if kind == AssetKind::Table
+                    && !step_tables.iter().any(|existing| existing == path)
+                {
+                    step_tables.push(path.clone());
                 }
             }
             // Defense-in-depth: refuse any filled local read or write path that escapes
@@ -1180,6 +1207,47 @@ fn run_list_block(
                 }
                 written_paths.insert(norm_lower, (item.key.clone(), filled.name.clone()));
             }
+            for table in &step_tables {
+                steps_writing_tables.insert(filled.name.clone());
+                let norm_lower = table.trim().to_lowercase();
+                if norm_lower == items_table_lower {
+                    let err = Error::BlockFailed {
+                        step: block.name.clone(),
+                        reason: format!(
+                            "block '{}': item '{}': step '{}' writes table '{table}', which \
+                             clashes with the list table '{}_items'",
+                            block.name, item.key, filled.name, block.name
+                        ),
+                    };
+                    return Err(fail_early(
+                        run,
+                        progress,
+                        err,
+                        Some(list_info),
+                        condition_info,
+                    ));
+                }
+                if let Some((prev_key, prev_step)) = written_tables.get(&norm_lower)
+                    && prev_key != &item.key
+                {
+                    let err = Error::BlockFailed {
+                        step: block.name.clone(),
+                        reason: format!(
+                            "block '{}': items '{prev_key}' and '{}' both write table '{table}' \
+                             (steps '{prev_step}' and '{}')",
+                            block.name, item.key, filled.name
+                        ),
+                    };
+                    return Err(fail_early(
+                        run,
+                        progress,
+                        err,
+                        Some(list_info),
+                        condition_info,
+                    ));
+                }
+                written_tables.insert(norm_lower, (item.key.clone(), filled.name.clone()));
+            }
             item_steps.push(filled);
         }
         filled_all.push(item_steps);
@@ -1197,10 +1265,17 @@ fn run_list_block(
         packs: Vec<contract::PackUsage>,
         child_run: Option<contract::ChildRunInfo>,
         item_file_hashes: Vec<(String, Vec<(String, String)>)>,
+        has_non_file_outputs: bool,
     }
     let mut inner_aggs: IndexMap<String, InnerAgg> = inner_steps
         .iter()
-        .map(|s| (s.name.clone(), InnerAgg::default()))
+        .map(|s| {
+            let mut agg = InnerAgg::default();
+            if steps_writing_tables.contains(&s.name) {
+                agg.has_non_file_outputs = true;
+            }
+            (s.name.clone(), agg)
+        })
         .collect();
 
     let mut counts = ItemCounts::default();
@@ -1269,7 +1344,7 @@ fn run_list_block(
         let mut item_ran_a_step = false;
 
         for filled in filled_steps {
-            let step_res = run.run_item_step(filled, &item.key, &list.not_found, progress);
+            let step_res = run.run_item_step(filled, item, &list.not_found, progress);
             if step_res.entry.attempts > 0 {
                 item_ran_a_step = true;
             }
@@ -1280,6 +1355,9 @@ fn run_list_block(
                 if step_res.entry.attempts > 0 {
                     agg.ran += 1;
                     agg.attempts = agg.attempts.saturating_add(step_res.entry.attempts);
+                    if step_res.files.is_empty() {
+                        agg.has_non_file_outputs = true;
+                    }
                 }
                 if agg.first_start.is_none() {
                     agg.first_start = step_res.entry.start_sec;
@@ -1456,14 +1534,16 @@ fn run_list_block(
                 summary_buf.push('\n');
             }
             let summary_hash = crate::state::content_hash(summary_buf.as_bytes());
-            let prior_same = run
-                .state
-                .get_step_state(&inner.name)
-                .ok()
-                .flatten()
-                .is_some_and(|prev| {
-                    prev.status == StepStatus::Success && prev.artifact_hash == summary_hash
-                });
+            let prior_same = !agg.has_non_file_outputs
+                && !agg.item_file_hashes.is_empty()
+                && run
+                    .state
+                    .get_step_state(&inner.name)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|prev| {
+                        prev.status == StepStatus::Success && prev.artifact_hash == summary_hash
+                    });
             if !prior_same || run.force {
                 let _ = run.state.record_step(
                     &inner.name,
