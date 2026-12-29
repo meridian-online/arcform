@@ -256,11 +256,11 @@ fn fit_survival_parameters() -> serde_json::Value {
         serde_json::json!({
             "time_column": column_schema(
                 "table",
-                "The numeric column holding each subject's observed duration (time to event or right-censoring). Must be finite and non-negative."
+                "The numeric column holding each subject's observed duration (time to event or right-censoring). Must be finite and non-negative; rows with NULL in `time_column`, `event_column`, `group_column` (`kaplan_meier`) or `features` (`cox`) are left out of the fit."
             ),
             "event_column": column_schema(
                 "table",
-                "The event indicator column: `true` or `1` when the event occurred, `false` or `0` when right-censored."
+                "The event indicator column: `true` or `1` when the event occurred, `false` or `0` when right-censored. Rows with NULL in this column are left out of the fit."
             ),
             "method": {
                 "type": "string",
@@ -270,14 +270,14 @@ fn fit_survival_parameters() -> serde_json::Value {
             },
             "group_column": column_schema(
                 "table",
-                "Optional grouping column for `kaplan_meier`, fitting a separate survival curve per group."
+                "Optional grouping column for `kaplan_meier`, fitting a separate survival curve per group. Rows with NULL in `group_column` are left out of the fit."
             ),
             "features": {
                 "type": "array",
                 "items": { "type": "string", "x-kind": "column", "x-of": ["table"] },
                 "minItems": 1,
                 "maxItems": COX_MAX_FEATURES,
-                "description": "Numeric covariate columns for `cox`. Turn categories into numbers with `encode-column` first.",
+                "description": "Numeric covariate columns for `cox`. Turn categories into numbers with `encode-column` first; rows with NULL in any feature column are left out of the fit.",
             },
             "ties": {
                 "type": "string",
@@ -613,7 +613,7 @@ fn cox_sql(recording: &Recording) -> String {
     for r in 0..p {
         diag_cells.push(format!("abs(h_u[{}])", pair_idx[&(r, r)]));
         for c in 0..p {
-            let key = if r <= c { (r, c) } else { (c, r) };
+            let key = (r.min(c), r.max(c));
             mat_cells.push(format!("h_u[{}]", pair_idx[&key]));
         }
         for c in 0..p {
@@ -622,11 +622,7 @@ fn cox_sql(recording: &Recording) -> String {
         mat_cells.push(format!("g[{}]", r + 1));
     }
     let mat_init = format!("[{}]", mat_cells.join(", "));
-    let diag_scale = if p == 1 {
-        format!("greatest(1.0, {})", diag_cells[0])
-    } else {
-        format!("greatest(1.0, {})", diag_cells.join(", "))
-    };
+    let diag_scale = format!("greatest(1.0, {})", diag_cells.join(", "));
     let zeros_p = format!("[{}]", vec!["0.0"; p].join(", "));
     let feat_literals = format!(
         "[{}]",
@@ -1320,12 +1316,6 @@ fn evaluate_distribution_checks(
                 param.name
             )));
         };
-        if !v.is_finite() {
-            return Err(refused(format!(
-                "`parameters.{}` of `{EVALUATE_DISTRIBUTION}` must be finite",
-                param.name
-            )));
-        }
         match param.kind {
             ParamKind::Real => {}
             ParamKind::Positive => {
@@ -1715,12 +1705,11 @@ fn estimate_density_sql(recording: &Recording) -> String {
         .get("grid_points")
         .and_then(serde_json::Value::as_u64);
 
-    let query_cols: Vec<&str> =
-        if queries_table.is_some() && recording.arguments.contains_key("query_columns") {
-            string_list(recording.arguments, "query_columns")
-        } else {
-            columns.clone()
-        };
+    let query_cols: Vec<&str> = if recording.arguments.contains_key("query_columns") {
+        string_list(recording.arguments, "query_columns")
+    } else {
+        columns.clone()
+    };
 
     let sample_present = all_present(columns.iter().copied());
     let sample_vec: Vec<String> = columns
@@ -2064,6 +2053,132 @@ fn density_tree_ctes(recording: &Recording, d: usize) -> String {
 mod tests {
     use super::*;
 
+    fn args(v: serde_json::Value) -> serde_json::Map<String, serde_json::Value> {
+        v.as_object().expect("json object").clone()
+    }
+
+    fn reads_map(pairs: &[(&'static str, &str)]) -> Reads {
+        Reads(
+            pairs
+                .iter()
+                .map(|&(role, table)| (role, vec![table.to_string()]))
+                .collect(),
+        )
+    }
+
+    fn rec<'a>(
+        name: &'a str,
+        on: &'a str,
+        reads: &'a Reads,
+        arguments: &'a serde_json::Map<String, serde_json::Value>,
+    ) -> Recording<'a> {
+        Recording {
+            name,
+            on,
+            reads,
+            arguments,
+        }
+    }
+
+    fn sample_params_for(spec: &DistSpec) -> serde_json::Value {
+        let mut map = serde_json::Map::new();
+        match spec.extra {
+            ExtraCheck::FirstLtSecond => {
+                map.insert(spec.params[0].name.to_string(), serde_json::json!(1.0));
+                map.insert(spec.params[1].name.to_string(), serde_json::json!(5.0));
+            }
+            ExtraCheck::FirstLeSecond => {
+                map.insert(spec.params[0].name.to_string(), serde_json::json!(1));
+                map.insert(spec.params[1].name.to_string(), serde_json::json!(6));
+            }
+            ExtraCheck::Triangular => {
+                map.insert("lower".to_string(), serde_json::json!(0.0));
+                map.insert("mode".to_string(), serde_json::json!(0.5));
+                map.insert("upper".to_string(), serde_json::json!(2.0));
+            }
+            ExtraCheck::Hypergeometric => {
+                map.insert("successes".to_string(), serde_json::json!(4));
+                map.insert("draws".to_string(), serde_json::json!(3));
+                map.insert("population".to_string(), serde_json::json!(10));
+            }
+            ExtraCheck::None => {
+                for param in spec.params {
+                    let v = match param.kind {
+                        ParamKind::Real => serde_json::json!(0.0),
+                        ParamKind::Positive => serde_json::json!(2.0),
+                        ParamKind::NonNegative => serde_json::json!(1.0),
+                        ParamKind::ProbClosed | ParamKind::ProbOpenZero => serde_json::json!(0.5),
+                        ParamKind::PosInt | ParamKind::NonNegInt | ParamKind::WholeReal => {
+                            serde_json::json!(5)
+                        }
+                    };
+                    map.insert(param.name.to_string(), v);
+                }
+            }
+        }
+        serde_json::Value::Object(map)
+    }
+
+    #[test]
+    fn operations_metadata_and_schemas_are_complete() {
+        assert_eq!(OPERATIONS.len(), 3);
+
+        let fs = &OPERATIONS[0];
+        assert_eq!(fs.long_name, FIT_SURVIVAL);
+        assert_eq!(fs.stage, Stage::Model);
+        assert!(!fs.summary.is_empty());
+        assert_eq!(fs.reads.len(), 1);
+        assert_eq!(fs.reads[0].name, "table");
+        assert_eq!(fs.reads[0].kind, "table");
+        assert!(!fs.reads[0].list);
+        assert!(fs.reads[0].required);
+        assert_eq!(fs.writes.len(), 1);
+        assert!(fs.checks.is_some());
+        let fs_schema = (fs.parameters)();
+        assert_eq!(fs_schema["additionalProperties"], false);
+        assert_eq!(fs_schema["properties"]["time_column"]["x-kind"], "column");
+
+        let ed = &OPERATIONS[1];
+        assert_eq!(ed.long_name, EVALUATE_DISTRIBUTION);
+        assert_eq!(ed.stage, Stage::Model);
+        assert!(!ed.summary.is_empty());
+        assert_eq!(ed.reads.len(), 2);
+        assert_eq!(ed.reads[1].name, "column");
+        assert_eq!(ed.reads[1].kind, "column");
+        assert!(!ed.reads[1].list);
+        assert!(!ed.reads[1].required);
+        assert_eq!(ed.reads[1].of, Some("table"));
+        assert!(ed.checks.is_some());
+        assert!(ed.extensions.is_some());
+        assert_eq!(
+            ed.extension_hint,
+            Some(ExtensionHint::Fixed(&["stochastic"]))
+        );
+        let empty_reads = reads_map(&[]);
+        let dummy_args = args(serde_json::json!({}));
+        assert_eq!(
+            (ed.extensions.unwrap())(&rec("s", "t", &empty_reads, &dummy_args)),
+            vec!["stochastic"]
+        );
+        let ed_schema = (ed.parameters)();
+        assert_eq!(ed_schema["additionalProperties"], false);
+        assert_eq!(ed_schema["properties"]["into"]["x-new"], true);
+
+        let dens = &OPERATIONS[2];
+        assert_eq!(dens.long_name, ESTIMATE_DENSITY);
+        assert_eq!(dens.stage, Stage::Model);
+        assert!(!dens.summary.is_empty());
+        assert_eq!(dens.reads.len(), 2);
+        assert_eq!(dens.reads[1].name, "queries");
+        assert_eq!(dens.reads[1].kind, "table");
+        assert!(!dens.reads[1].description.is_empty());
+        assert!(dens.checks.is_some());
+        assert!(dens.reads_checks.is_some());
+        let dens_schema = (dens.parameters)();
+        assert_eq!(dens_schema["additionalProperties"], false);
+        assert_eq!(dens_schema["properties"]["density_column"]["x-new"], true);
+    }
+
     #[test]
     fn normal_quantile_matches_standard_critical_values() {
         let cases = [
@@ -2082,5 +2197,500 @@ mod tests {
                 "normal_quantile({p}) = {got}, expected {expected}"
             );
         }
+        // Exact spline knots (P_LOW = 0.02425, P_HIGH = 1 - P_LOW) use the central
+        // rational approximation, which differs from the tail branches by ~4.4e-9.
+        let at_low = normal_quantile(0.02425);
+        let at_high = normal_quantile(1.0 - 0.02425);
+        assert!((at_low + 1.972_961_049_084_871_2).abs() < 1e-12);
+        assert!((at_high - 1.972_961_049_084_871_2).abs() < 1e-12);
+    }
+
+    #[test]
+    #[should_panic]
+    fn normal_quantile_rejects_zero() {
+        let _ = normal_quantile(0.0);
+    }
+
+    #[test]
+    #[should_panic]
+    fn normal_quantile_rejects_one() {
+        let _ = normal_quantile(1.0);
+    }
+
+    #[test]
+    fn fit_survival_checks_and_sql_cover_all_branches() {
+        // Valid KM ungrouped and grouped
+        assert!(
+            fit_survival_checks(&args(serde_json::json!({
+                "time_column": "t",
+                "event_column": "ev",
+            })))
+            .is_ok()
+        );
+        assert!(
+            fit_survival_checks(&args(serde_json::json!({
+                "time_column": "t",
+                "event_column": "ev",
+                "group_column": "arm",
+            })))
+            .is_ok()
+        );
+        // KM refusals
+        for bad in [
+            serde_json::json!({"time_column": "t", "event_column": "t"}),
+            serde_json::json!({"time_column": "t", "event_column": "ev", "features": ["x"]}),
+            serde_json::json!({"time_column": "t", "event_column": "ev", "ties": "breslow"}),
+            serde_json::json!({"time_column": "t", "event_column": "ev", "group_column": "t"}),
+            serde_json::json!({"time_column": "t", "event_column": "ev", "group_column": "ev"}),
+            serde_json::json!({"time_column": "t", "event_column": "ev", "group_column": "SURVIVAL"}),
+        ] {
+            assert!(fit_survival_checks(&args(bad)).is_err());
+        }
+
+        // Cox boundary: exact COX_MAX_FEATURES succeeds, +1 fails
+        let exact_max: Vec<String> = (1..=COX_MAX_FEATURES).map(|i| format!("x{i}")).collect();
+        assert!(
+            fit_survival_checks(&args(serde_json::json!({
+                "time_column": "t",
+                "event_column": "ev",
+                "method": "cox",
+                "features": exact_max,
+            })))
+            .is_ok()
+        );
+        let too_many: Vec<String> = (1..=COX_MAX_FEATURES + 1)
+            .map(|i| format!("x{i}"))
+            .collect();
+        for bad in [
+            serde_json::json!({"time_column": "t", "event_column": "ev", "method": "cox"}),
+            serde_json::json!({"time_column": "t", "event_column": "ev", "method": "cox", "features": ["x1"], "group_column": "g"}),
+            serde_json::json!({"time_column": "t", "event_column": "ev", "method": "cox", "features": too_many}),
+            serde_json::json!({"time_column": "t", "event_column": "ev", "method": "cox", "features": ["x1", "x1"]}),
+            serde_json::json!({"time_column": "t", "event_column": "ev", "method": "cox", "features": ["t"]}),
+            serde_json::json!({"time_column": "t", "event_column": "ev", "method": "cox", "features": ["ev"]}),
+        ] {
+            assert!(fit_survival_checks(&args(bad)).is_err());
+        }
+
+        // SQL generation branches
+        let r = reads_map(&[("table", "src")]);
+        let km_a = args(serde_json::json!({"time_column": "t", "event_column": "ev"}));
+        let km_sql = fit_survival_sql(&rec("km", "src", &r, &km_a));
+        assert!(km_sql.contains("\"t\" IS NOT NULL AND \"ev\" IS NOT NULL"));
+        assert!(!km_sql.contains("PARTITION BY __arc_g"));
+
+        let km_ga = args(serde_json::json!({
+            "time_column": "t",
+            "event_column": "ev",
+            "group_column": "arm",
+        }));
+        let km_g_sql = fit_survival_sql(&rec("km_g", "src", &r, &km_ga));
+        assert!(km_g_sql.contains("\"arm\" IS NOT NULL"));
+        assert!(km_g_sql.contains("PARTITION BY __arc_g"));
+        assert!(km_g_sql.contains("has no events"));
+
+        let cox1_a = args(serde_json::json!({
+            "time_column": "t",
+            "event_column": "ev",
+            "method": "cox",
+            "features": ["x1"],
+            "ties": "efron",
+        }));
+        let cox1_sql = fit_survival_sql(&rec("c1", "src", &r, &cox1_a));
+        assert!(cox1_sql.contains("abs(m[3])"));
+        assert!(cox1_sql.contains("abs(step * delta[1])"));
+        assert!(cox1_sql.contains("generate_series"));
+        assert!(cox1_sql.contains("1.26551223"));
+
+        let cox2_a = args(serde_json::json!({
+            "time_column": "t",
+            "event_column": "ev",
+            "method": "cox",
+            "features": ["x1", "x2"],
+            "ties": "breslow",
+        }));
+        let cox2_sql = fit_survival_sql(&rec("c2", "src", &r, &cox2_a));
+        assert!(cox2_sql.contains("greatest(abs(m[5]), abs(m[10]))"));
+        assert!(cox2_sql.contains("greatest(abs(step * delta[1]), abs(step * delta[2]))"));
+        assert!(!cox2_sql.contains("generate_series"));
+    }
+
+    #[test]
+    fn evaluate_distribution_checks_cover_every_domain_and_extra_check() {
+        // Every distribution passes with valid parameters.
+        for spec in DISTRIBUTIONS {
+            let a = args(serde_json::json!({
+                "distribution": spec.name,
+                "function": "density",
+                "column": "x",
+                "parameters": sample_params_for(spec),
+            }));
+            assert!(
+                evaluate_distribution_checks(&a).is_ok(),
+                "valid params refused for {}",
+                spec.name
+            );
+        }
+
+        // Sample mode vs non-sample mode column/seed rules
+        assert!(
+            evaluate_distribution_checks(&args(serde_json::json!({
+                "distribution": "normal",
+                "function": "sample",
+                "seed": 42,
+                "parameters": {"mean": 0, "stddev": 1},
+            })))
+            .is_ok()
+        );
+        for bad in [
+            // sample forbids column
+            serde_json::json!({"distribution": "normal", "function": "sample", "column": "x", "parameters": {"mean": 0, "stddev": 1}}),
+            // non-sample requires column and forbids seed
+            serde_json::json!({"distribution": "normal", "function": "density", "parameters": {"mean": 0, "stddev": 1}}),
+            serde_json::json!({"distribution": "normal", "function": "density", "column": "x", "seed": 1, "parameters": {"mean": 0, "stddev": 1}}),
+            // unknown, missing, non-number parameters
+            serde_json::json!({"distribution": "normal", "function": "density", "column": "x", "parameters": {"mean": 0, "stddev": 1, "extra": 2}}),
+            serde_json::json!({"distribution": "normal", "function": "density", "column": "x", "parameters": {"mean": 0}}),
+            serde_json::json!({"distribution": "normal", "function": "density", "column": "x", "parameters": {"mean": "zero", "stddev": 1}}),
+            // Positive: 0 and negative refused
+            serde_json::json!({"distribution": "normal", "function": "density", "column": "x", "parameters": {"mean": 0, "stddev": 0}}),
+            serde_json::json!({"distribution": "normal", "function": "density", "column": "x", "parameters": {"mean": 0, "stddev": -1}}),
+            // NonNegative: negative refused (0 tested ok below)
+            serde_json::json!({"distribution": "non_central_chi_squared", "function": "density", "column": "x", "parameters": {"degrees_of_freedom": 2, "noncentrality": -0.1}}),
+            // ProbClosed: <0 and >1 refused (0 and 1 tested ok below)
+            serde_json::json!({"distribution": "bernoulli", "function": "density", "column": "x", "parameters": {"prob": -0.1}}),
+            serde_json::json!({"distribution": "bernoulli", "function": "density", "column": "x", "parameters": {"prob": 1.1}}),
+            // ProbOpenZero: 0 and >1 refused (1 tested ok below)
+            serde_json::json!({"distribution": "geometric", "function": "density", "column": "x", "parameters": {"prob": 0.0}}),
+            serde_json::json!({"distribution": "geometric", "function": "density", "column": "x", "parameters": {"prob": 1.1}}),
+            // PosInt: 0, fractional, huge refused
+            serde_json::json!({"distribution": "binomial", "function": "density", "column": "x", "parameters": {"trials": 0, "prob": 0.5}}),
+            serde_json::json!({"distribution": "binomial", "function": "density", "column": "x", "parameters": {"trials": 2.5, "prob": 0.5}}),
+            serde_json::json!({"distribution": "binomial", "function": "density", "column": "x", "parameters": {"trials": 1e20, "prob": 0.5}}),
+            // NonNegInt: negative, fractional, huge refused (0 tested ok below)
+            serde_json::json!({"distribution": "hypergeometric", "function": "density", "column": "x", "parameters": {"successes": -1, "draws": 1, "population": 5}}),
+            serde_json::json!({"distribution": "hypergeometric", "function": "density", "column": "x", "parameters": {"successes": 1.5, "draws": 1, "population": 5}}),
+            serde_json::json!({"distribution": "hypergeometric", "function": "density", "column": "x", "parameters": {"successes": 1e20, "draws": 1, "population": 5}}),
+            // WholeReal: fractional, huge refused
+            serde_json::json!({"distribution": "uniform_int", "function": "density", "column": "x", "parameters": {"min": 1.5, "max": 5}}),
+            serde_json::json!({"distribution": "uniform_int", "function": "density", "column": "x", "parameters": {"min": -1e20, "max": 5}}),
+            // ExtraCheck::FirstLtSecond: equal, reversed, overflow span
+            serde_json::json!({"distribution": "uniform_real", "function": "density", "column": "x", "parameters": {"min": 2, "max": 2}}),
+            serde_json::json!({"distribution": "uniform_real", "function": "density", "column": "x", "parameters": {"min": 3, "max": 2}}),
+            serde_json::json!({"distribution": "uniform_real", "function": "density", "column": "x", "parameters": {"min": -1e308, "max": 1e308}}),
+            // ExtraCheck::FirstLeSecond: reversed (equal tested ok below)
+            serde_json::json!({"distribution": "uniform_int", "function": "density", "column": "x", "parameters": {"min": 5, "max": 4}}),
+            // ExtraCheck::Triangular: lo == hi, lo > hi, mode out of [lo, hi]
+            serde_json::json!({"distribution": "triangular", "function": "density", "column": "x", "parameters": {"lower": 1, "mode": 1, "upper": 1}}),
+            serde_json::json!({"distribution": "triangular", "function": "density", "column": "x", "parameters": {"lower": 2, "mode": 1.5, "upper": 1}}),
+            serde_json::json!({"distribution": "triangular", "function": "density", "column": "x", "parameters": {"lower": 0, "mode": -0.1, "upper": 1}}),
+            serde_json::json!({"distribution": "triangular", "function": "density", "column": "x", "parameters": {"lower": 0, "mode": 1.1, "upper": 1}}),
+            // ExtraCheck::Hypergeometric: successes > pop, draws > pop
+            serde_json::json!({"distribution": "hypergeometric", "function": "density", "column": "x", "parameters": {"successes": 6, "draws": 3, "population": 5}}),
+            serde_json::json!({"distribution": "hypergeometric", "function": "density", "column": "x", "parameters": {"successes": 3, "draws": 6, "population": 5}}),
+        ] {
+            assert!(
+                evaluate_distribution_checks(&args(bad.clone())).is_err(),
+                "expected refusal for {bad}"
+            );
+        }
+
+        // Exact inclusive boundary acceptances (pins <= vs < and >= vs >)
+        for ok in [
+            serde_json::json!({"distribution": "non_central_chi_squared", "function": "density", "column": "x", "parameters": {"degrees_of_freedom": 2, "noncentrality": 0.0}}),
+            serde_json::json!({"distribution": "bernoulli", "function": "density", "column": "x", "parameters": {"prob": 0.0}}),
+            serde_json::json!({"distribution": "bernoulli", "function": "density", "column": "x", "parameters": {"prob": 1.0}}),
+            serde_json::json!({"distribution": "geometric", "function": "density", "column": "x", "parameters": {"prob": 1.0}}),
+            serde_json::json!({"distribution": "binomial", "function": "density", "column": "x", "parameters": {"trials": 1, "prob": 0.5}}),
+            serde_json::json!({"distribution": "hypergeometric", "function": "density", "column": "x", "parameters": {"successes": 0, "draws": 5, "population": 5}}),
+            serde_json::json!({"distribution": "hypergeometric", "function": "density", "column": "x", "parameters": {"successes": 5, "draws": 5, "population": 5}}),
+            serde_json::json!({"distribution": "uniform_int", "function": "density", "column": "x", "parameters": {"min": 3, "max": 3}}),
+            serde_json::json!({"distribution": "triangular", "function": "density", "column": "x", "parameters": {"lower": 0, "mode": 0, "upper": 1}}),
+            serde_json::json!({"distribution": "triangular", "function": "density", "column": "x", "parameters": {"lower": 0, "mode": 1, "upper": 1}}),
+        ] {
+            assert!(
+                evaluate_distribution_checks(&args(ok.clone())).is_ok(),
+                "expected ok for {ok}"
+            );
+        }
+    }
+
+    #[test]
+    fn evaluate_distribution_sql_covers_continuous_discrete_and_sampling() {
+        let r = reads_map(&[("table", "src")]);
+
+        // Check every distribution's discrete and int_input SQL shape.
+        for spec in DISTRIBUTIONS {
+            assert_eq!(find_distribution(spec.name).name, spec.name);
+            let params = sample_params_for(spec);
+
+            let pdf_a = args(serde_json::json!({
+                "distribution": spec.name,
+                "function": "density",
+                "column": "x",
+                "parameters": params.clone(),
+            }));
+            let pdf_sql = evaluate_distribution_sql(&rec("s", "src", &r, &pdf_a));
+            assert!(pdf_sql.contains(&format!("dist_{}_pdf(", spec.name)));
+
+            let cdf_a = args(serde_json::json!({
+                "distribution": spec.name,
+                "function": "cdf",
+                "column": "x",
+                "parameters": params.clone(),
+            }));
+            let cdf_sql = evaluate_distribution_sql(&rec("s", "src", &r, &cdf_a));
+            assert!(cdf_sql.contains(&format!("dist_{}_cdf(", spec.name)));
+
+            let q_a = args(serde_json::json!({
+                "distribution": spec.name,
+                "function": "quantile",
+                "column": "p",
+                "parameters": params,
+            }));
+            let q_sql = evaluate_distribution_sql(&rec("s", "src", &r, &q_a));
+            assert!(q_sql.contains(&format!("dist_{}_quantile(", spec.name)));
+            assert!(
+                !q_sql.contains("floor("),
+                "quantile must not floor p for {}",
+                spec.name
+            );
+
+            if spec.discrete {
+                assert!(
+                    pdf_sql.contains("CASE WHEN \"x\" IS NULL THEN NULL"),
+                    "discrete pdf must guard fractional inputs for {}",
+                    spec.name
+                );
+                assert!(
+                    cdf_sql.contains("floor(CAST(\"x\" AS DOUBLE))"),
+                    "discrete cdf must floor x for {}",
+                    spec.name
+                );
+                if spec.int_input {
+                    assert!(
+                        cdf_sql.contains("CAST(floor(CAST(\"x\" AS DOUBLE)) AS BIGINT)"),
+                        "int_input discrete cdf must cast floored x to BIGINT for {}",
+                        spec.name
+                    );
+                } else {
+                    assert!(
+                        !cdf_sql.contains("CAST(floor(CAST(\"x\" AS DOUBLE)) AS BIGINT)"),
+                        "double-input discrete cdf must not cast x to BIGINT for {}",
+                        spec.name
+                    );
+                }
+            } else {
+                assert!(
+                    !pdf_sql.contains("floor(") && !pdf_sql.contains("CASE WHEN"),
+                    "continuous pdf must not floor x for {}",
+                    spec.name
+                );
+                assert!(
+                    !cdf_sql.contains("floor("),
+                    "continuous cdf must not floor x for {}",
+                    spec.name
+                );
+            }
+        }
+
+        // PosInt / NonNegInt parameters cast to BIGINT; real parameters cast to DOUBLE.
+        let binom_a = args(serde_json::json!({
+            "distribution": "binomial",
+            "function": "density",
+            "column": "x",
+            "parameters": {"trials": 10, "prob": 0.5},
+        }));
+        let binom_sql = evaluate_distribution_sql(&rec("s", "src", &r, &binom_a));
+        assert!(binom_sql.contains("CAST(10 AS BIGINT), CAST(0.5 AS DOUBLE)"));
+
+        // Unseeded sample vs seeded sample type-parity casts
+        let unseeded_a = args(serde_json::json!({
+            "distribution": "normal",
+            "function": "sample",
+            "parameters": {"mean": 0, "stddev": 1},
+        }));
+        let unseeded_sql = evaluate_distribution_sql(&rec("s", "src", &r, &unseeded_a));
+        assert!(unseeded_sql.contains("dist_normal_sample(CAST(0 AS DOUBLE), CAST(1 AS DOUBLE))"));
+
+        let seeded_norm = evaluate_distribution_sql(&rec(
+            "s",
+            "src",
+            &r,
+            &args(serde_json::json!({
+                "distribution": "normal",
+                "function": "sample",
+                "seed": 7,
+                "into": "z",
+                "parameters": {"mean": 0, "stddev": 1},
+            })),
+        ));
+        assert!(seeded_norm.contains(
+            "dist_normal_quantile(CAST(0 AS DOUBLE), CAST(1 AS DOUBLE), __arc_u) AS __arc_val"
+        ));
+        assert!(!seeded_norm.contains("AS BOOLEAN"));
+        assert!(!seeded_norm.contains("AS BIGINT"));
+
+        let seeded_bern = evaluate_distribution_sql(&rec(
+            "s",
+            "src",
+            &r,
+            &args(serde_json::json!({
+                "distribution": "bernoulli",
+                "function": "sample",
+                "seed": 7,
+                "parameters": {"prob": 0.3},
+            })),
+        ));
+        assert!(seeded_bern.contains(
+            "CAST(dist_bernoulli_quantile(CAST(0.3 AS DOUBLE), __arc_u) >= 1.0 AS BOOLEAN)"
+        ));
+
+        for (dist, params) in [
+            ("poisson", serde_json::json!({"rate": 3.0})),
+            ("geometric", serde_json::json!({"prob": 0.4})),
+        ] {
+            let sql = evaluate_distribution_sql(&rec(
+                "s",
+                "src",
+                &r,
+                &args(serde_json::json!({
+                    "distribution": dist,
+                    "function": "sample",
+                    "seed": 7,
+                    "parameters": params,
+                })),
+            ));
+            assert!(
+                sql.contains(&format!("CAST(dist_{dist}_quantile("))
+                    && sql.contains("AS BIGINT) AS __arc_val"),
+                "{dist}: {sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn estimate_density_checks_and_sql_cover_all_branches() {
+        let exact_max: Vec<String> = (1..=DENSITY_MAX_COLUMNS).map(|i| format!("x{i}")).collect();
+        let too_many: Vec<String> = (1..=DENSITY_MAX_COLUMNS + 1)
+            .map(|i| format!("x{i}"))
+            .collect();
+        assert!(estimate_density_checks(&args(serde_json::json!({"columns": exact_max}))).is_ok());
+        assert!(
+            estimate_density_checks(&args(serde_json::json!({
+                "columns": ["x"],
+                "bandwidth": 0.5,
+            })))
+            .is_ok()
+        );
+        assert!(
+            estimate_density_checks(&args(serde_json::json!({
+                "columns": ["x"],
+                "bandwidth_rule": "silverman",
+            })))
+            .is_ok()
+        );
+        assert!(
+            estimate_density_checks(&args(serde_json::json!({
+                "columns": ["x"],
+                "method": "density_tree",
+                "max_depth": 4,
+            })))
+            .is_ok()
+        );
+        for bad in [
+            serde_json::json!({"columns": too_many}),
+            serde_json::json!({"columns": ["x", "x"]}),
+            serde_json::json!({"columns": ["x"], "bandwidth": 0.5, "bandwidth_rule": "scott"}),
+            serde_json::json!({"columns": ["x"], "max_depth": 3}),
+            serde_json::json!({"columns": ["x"], "method": "density_tree", "bandwidth": 0.5}),
+        ] {
+            assert!(estimate_density_checks(&args(bad)).is_err());
+        }
+
+        let no_q = reads_map(&[("table", "s")]);
+        let with_q = reads_map(&[("table", "s"), ("queries", "q")]);
+        assert!(
+            estimate_density_reads_checks(
+                &with_q,
+                &args(serde_json::json!({"columns": ["x", "y"], "query_columns": ["qx", "qy"]}))
+            )
+            .is_ok()
+        );
+        assert!(
+            estimate_density_reads_checks(
+                &no_q,
+                &args(serde_json::json!({"columns": ["x"], "grid_points": 10}))
+            )
+            .is_ok()
+        );
+        for (reads, bad) in [
+            (
+                &with_q,
+                serde_json::json!({"columns": ["x"], "grid_points": 10}),
+            ),
+            (
+                &with_q,
+                serde_json::json!({"columns": ["x", "y"], "query_columns": ["qx", "qx"]}),
+            ),
+            (
+                &with_q,
+                serde_json::json!({"columns": ["x", "y"], "query_columns": ["qx"]}),
+            ),
+            (
+                &no_q,
+                serde_json::json!({"columns": ["x"], "query_columns": ["qx"]}),
+            ),
+            (
+                &no_q,
+                serde_json::json!({"columns": ["x", "y"], "grid_points": 10}),
+            ),
+            (
+                &no_q,
+                serde_json::json!({"columns": ["density"], "grid_points": 10}),
+            ),
+        ] {
+            assert!(estimate_density_reads_checks(reads, &args(bad)).is_err());
+        }
+
+        // SQL generation: queries + query_columns, grid_points, scott vs silverman, density_tree
+        let q_sql = estimate_density_sql(&rec(
+            "d_q",
+            "s",
+            &with_q,
+            &args(serde_json::json!({
+                "columns": ["x"],
+                "query_columns": ["qx"],
+                "bandwidth_rule": "silverman",
+            })),
+        ));
+        assert!(q_sql.contains("\"qx\" IS NOT NULL"));
+        assert!(q_sql.contains("0.75"));
+
+        let scott_sql = estimate_density_sql(&rec(
+            "d_s",
+            "s",
+            &no_q,
+            &args(serde_json::json!({
+                "columns": ["x"],
+                "grid_points": 5,
+                "bandwidth_rule": "scott",
+            })),
+        ));
+        assert!(scott_sql.contains("generate_series"));
+        assert!(!scott_sql.contains("0.75"));
+
+        let tree_sql = estimate_density_sql(&rec(
+            "d_t",
+            "s",
+            &no_q,
+            &args(serde_json::json!({
+                "columns": ["x"],
+                "method": "density_tree",
+                "max_depth": 3,
+                "min_leaf_size": 2,
+            })),
+        ));
+        assert!(tree_sql.contains("__arc_leaves"));
     }
 }
