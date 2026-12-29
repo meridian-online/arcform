@@ -1390,37 +1390,18 @@ fn run_list_block(
     // move their output path, or leave the list have their earlier files (and `.arcmeta`
     // sidecars) and per-item state rows removed cleanly, inside the Protocol folder only.
     let outputs_state_key = format!("list_outputs:{}", block.name);
-    let mut prior_outputs: std::collections::BTreeMap<String, RecordedItemOutputs> =
-        match run.state.get_step_state(&outputs_state_key) {
-            Ok(Some(state)) if !state.artifact_hash.is_empty() => {
-                match serde_json::from_str(&state.artifact_hash) {
-                    Ok(parsed) => parsed,
-                    Err(e) => {
-                        let err = Error::StateBackend(format!(
-                            "block '{}': could not parse recorded item outputs: {e}",
-                            block.name
-                        ));
-                        return Err(fail_early(
-                            run,
-                            progress,
-                            err,
-                            Some(list_info),
-                            condition_info,
-                        ));
-                    }
-                }
-            }
-            Ok(_) => std::collections::BTreeMap::new(),
-            Err(err) => {
-                return Err(fail_early(
-                    run,
-                    progress,
-                    err,
-                    Some(list_info),
-                    condition_info,
-                ));
-            }
-        };
+    let mut prior_outputs = match load_recorded_outputs(run.state, &block.name) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            return Err(fail_early(
+                run,
+                progress,
+                err,
+                Some(list_info),
+                condition_info,
+            ));
+        }
+    };
     let mut next_outputs: std::collections::BTreeMap<String, RecordedItemOutputs> =
         std::collections::BTreeMap::new();
     let mut active_run_files: Vec<String> = Vec::new();
@@ -1498,6 +1479,7 @@ fn run_list_block(
 
         let mut this_item_steps: Vec<ItemStep> = Vec::with_capacity(filled_steps.len());
         let mut item_files: Vec<(String, String)> = Vec::new();
+        let mut owned_item_files: Vec<(String, String)> = Vec::new();
         let mut this_item_file_hashes: Vec<(String, Vec<(String, String)>)> = Vec::new();
         let mut this_item_skipped_keys: Vec<(String, String)> = Vec::new();
         let mut item_failed_step: Option<String> = None;
@@ -1584,6 +1566,9 @@ fn run_list_block(
                     }
                 }
             }
+            if step_res.owns_files {
+                owned_item_files.extend(step_res.files.iter().cloned());
+            }
             item_files.extend(step_res.files);
             this_item_steps.push(step_res.entry);
 
@@ -1648,7 +1633,7 @@ fn run_list_block(
             && !item_not_found
         {
             let mut merged = prior_outputs.remove(&rec_key).unwrap_or_default();
-            merge_recorded(&mut merged, &item_files, &item_step_keys);
+            merge_recorded(&mut merged, &owned_item_files, &item_step_keys);
             for (p, _) in &item_files {
                 active_run_files.push(crate::manifest::normalize_declared_path(p).to_lowercase());
             }
@@ -1692,7 +1677,7 @@ fn run_list_block(
                     }
                 }
             }
-            for (rel, _) in &item_files {
+            for (rel, _) in &owned_item_files {
                 if !files_to_clean.contains(rel) {
                     files_to_clean.push(rel.clone());
                 }
@@ -1707,7 +1692,7 @@ fn run_list_block(
             ("not_found", max_step_attempts)
         } else if item_failed_step.is_some() {
             let mut merged = prior_outputs.remove(&rec_key).unwrap_or_default();
-            merge_recorded(&mut merged, &item_files, &item_step_keys);
+            merge_recorded(&mut merged, &owned_item_files, &item_step_keys);
             for (p, _) in &item_files {
                 active_run_files.push(crate::manifest::normalize_declared_path(p).to_lowercase());
             }
@@ -1747,7 +1732,7 @@ fn run_list_block(
                 }
             }
             let mut rec = RecordedItemOutputs::default();
-            merge_recorded(&mut rec, &item_files, &item_step_keys);
+            merge_recorded(&mut rec, &owned_item_files, &item_step_keys);
             next_outputs.insert(rec_key, rec);
             for (step_name, files) in this_item_file_hashes {
                 if let Some(agg) = inner_aggs.get_mut(&step_name) {
@@ -1842,23 +1827,42 @@ fn run_list_block(
             }
         }
         protected_paths.extend(active_run_files);
+        let mut protected_hashes: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
         for rec in next_outputs.values() {
             for p in &rec.files {
                 protected_paths.push(crate::manifest::normalize_declared_path(p).to_lowercase());
             }
+            protected_hashes.extend(rec.file_hashes.iter().cloned());
         }
-        let is_protected = |rel: &str| {
-            let norm = crate::manifest::normalize_declared_path(rel).to_lowercase();
-            protected_paths
-                .iter()
-                .any(|owned| crate::manifest::normalized_paths_overlap(&norm, owned))
-        };
         let active_step_keys: std::collections::BTreeSet<String> = next_outputs
             .values()
             .flat_map(|r| r.step_keys.iter().cloned())
             .collect();
 
         let cleanup_res = (|| -> Result<()> {
+            // Protect concrete paths (and secret-path hash markers) recorded by other
+            // list blocks so moving an item from one list block into another sharing a
+            // folder does not delete the other list block's newly written output.
+            for other_block in run.manifest.blocks() {
+                if other_block.name == block.name {
+                    continue;
+                }
+                for rec in load_recorded_outputs(run.state, &other_block.name)?.values() {
+                    for p in &rec.files {
+                        protected_paths
+                            .push(crate::manifest::normalize_declared_path(p).to_lowercase());
+                    }
+                    protected_hashes.extend(rec.file_hashes.iter().cloned());
+                }
+            }
+            let is_protected = |rel: &str| {
+                let norm = crate::manifest::normalize_declared_path(rel).to_lowercase();
+                protected_paths
+                    .iter()
+                    .any(|owned| crate::manifest::normalized_paths_overlap(&norm, owned))
+                    || protected_hashes.contains(&crate::state::content_hash(norm.as_bytes()))
+            };
             for (files, step_keys) in &pending_not_found_cleanups {
                 for rel in files {
                     if !is_protected(rel) && remove_recorded_output(run.dir, &block.name, rel)? {
@@ -2429,6 +2433,24 @@ struct RecordedItemOutputs {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     file_hashes: Vec<String>,
     step_keys: Vec<String>,
+}
+
+/// Load a list block's `list_outputs:<block>` record from `_arcform_state`, failing closed
+/// on backend or deserialisation errors.
+fn load_recorded_outputs(
+    state: &dyn crate::state::StateBackend,
+    block_name: &str,
+) -> Result<std::collections::BTreeMap<String, RecordedItemOutputs>> {
+    let key = format!("list_outputs:{block_name}");
+    match state.get_step_state(&key)? {
+        Some(row) if !row.artifact_hash.is_empty() => serde_json::from_str(&row.artifact_hash)
+            .map_err(|e| {
+                Error::StateBackend(format!(
+                    "block '{block_name}': could not parse recorded item outputs: {e}"
+                ))
+            }),
+        _ => Ok(std::collections::BTreeMap::new()),
+    }
 }
 
 /// Remove a single recorded item output path (and its `.arcmeta` sidecar, if present)

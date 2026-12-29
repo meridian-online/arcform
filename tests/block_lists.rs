@@ -3649,3 +3649,288 @@ steps:
         "persistent not_found item with no state row removed must not re-run downstream SQL"
     );
 }
+
+#[test]
+fn precondition_skipped_hand_placed_file_survives_removal_and_not_found() {
+    // Part A: a precondition-gated `command:` step skips on run 1 because a hand-placed
+    // file is already on disk (no prior state row). Dropping that item on run 2 must leave
+    // the hand-placed file intact while deleting outputs that arc itself wrote.
+    let manifest_for = |values: &str| {
+        format!(
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: fetch_all
+    for_each: {{ values: [{values}], key: ticker }}
+    steps:
+      - name: fetch_item
+        command: 'mkdir -p data && echo "written-$ARC_ITEM_TICKER" > "data/$ARC_ITEM_TICKER_FILE.csv"'
+        produces: ["data/{{{{ticker}}}}.csv"]
+        preconditions:
+          - command: 'test -f "data/$ARC_ITEM_TICKER_FILE.csv"'
+"#
+        )
+    };
+    let dir = folder(&[
+        ("arcform.yaml", &manifest_for("ACME, APEX")),
+        ("data/ACME.csv", "hand-placed\n"),
+    ]);
+
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("data/ACME.csv")).unwrap(),
+        "hand-placed\n"
+    );
+    assert!(dir.path().join("data/APEX.csv").exists());
+
+    // Run 2: drop both ACME (hand-placed, skipped) and APEX (written by arc), keeping GLOBEX.
+    std::fs::write(dir.path().join("arcform.yaml"), manifest_for("GLOBEX")).unwrap();
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("data/ACME.csv")).unwrap(),
+        "hand-placed\n",
+        "hand-placed file that made a gated command skip must survive item removal"
+    );
+    assert!(
+        !dir.path().join("data/APEX.csv").exists(),
+        "file arc actually wrote must still be deleted when its item leaves the list"
+    );
+
+    // Part B: in a single run, step 1 skips via precondition on a hand-placed file (no
+    // prior state row) and step 2 answers 404 (`not_found`) while another item succeeds.
+    let site = companies_site();
+    site.pages("/APEX.csv", &[(404, "missing")]);
+    let nf_manifest = format!(
+        r#"name: p
+db: build/p.duckdb
+steps:
+  - name: fetch_all
+    for_each: {{ values: [ACME, APEX], key: ticker, not_found: [404] }}
+    steps:
+      - name: prep_item
+        command: 'mkdir -p data && echo "written-$ARC_ITEM_TICKER" > "data/$ARC_ITEM_TICKER_FILE.csv"'
+        produces: ["data/{{{{ticker}}}}.csv"]
+        preconditions:
+          - command: 'test -f "data/$ARC_ITEM_TICKER_FILE.csv"'
+      - name: fetch_extra
+        op: http_fetch@1
+        with: {{ url: "{site}/{{{{ticker}}}}.csv", out: "build/{{{{ticker}}}}.csv" }}
+"#,
+        site = site.url
+    );
+    let nf_dir = folder(&[
+        ("arcform.yaml", &nf_manifest),
+        ("data/APEX.csv", "hand-placed-apex\n"),
+    ]);
+    let (code, stdout, stderr) = run(nf_dir.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(
+        std::fs::read_to_string(nf_dir.path().join("data/APEX.csv")).unwrap(),
+        "hand-placed-apex\n",
+        "hand-placed file from a first-run gated skip must survive a later step's not_found"
+    );
+}
+
+#[test]
+fn moving_item_between_two_list_blocks_in_same_folder_preserves_its_output() {
+    let site = companies_site();
+    site.page("/GLOBEX.csv", 200, "ticker,price\nGLOBEX,25\n");
+    site.page("/BETA.csv", 200, "ticker,price\nBETA,30\n");
+    let manifest_for = |us: &str, intl: &str| {
+        format!(
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: us
+    for_each: {{ values: [{us}], key: ticker }}
+    steps:
+      - name: fetch_us
+        op: http_fetch@1
+        with: {{ url: "{site}/{{{{ticker}}}}.csv", out: "build/companies/{{{{ticker}}}}.csv" }}
+  - name: intl
+    for_each: {{ values: [{intl}], key: symbol }}
+    steps:
+      - name: fetch_intl
+        op: http_fetch@1
+        with: {{ url: "{site}/{{{{symbol}}}}.csv", out: "build/companies/{{{{symbol}}}}.csv" }}
+  - name: all_companies
+    sql: all_companies.sql
+"#,
+            site = site.url
+        )
+    };
+    let dir = folder(&[
+        ("arcform.yaml", &manifest_for("APEX", "ACME, GLOBEX")),
+        (
+            "all_companies.sql",
+            "CREATE OR REPLACE TABLE all_companies AS \
+             SELECT ticker FROM read_csv('build/companies/*.csv', header = true) ORDER BY ticker;",
+        ),
+    ]);
+
+    // Run 1: APEX under `us`, ACME and GLOBEX under `intl`.
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(
+        rows(
+            dir.path(),
+            "SELECT ticker FROM all_companies ORDER BY ticker"
+        ),
+        [["ACME"], ["APEX"], ["GLOBEX"]]
+    );
+
+    // Run 2: move ACME from `intl` to `us`. `us` runs first and writes ACME.csv; `intl`
+    // must protect ACME.csv (and its .arcmeta) because `us` now owns it.
+    std::fs::write(
+        dir.path().join("arcform.yaml"),
+        manifest_for("APEX, ACME", "GLOBEX"),
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        dir.path().join("build/companies/ACME.csv").exists(),
+        "ACME.csv newly owned by earlier list block must not be deleted by later list block"
+    );
+    assert!(dir.path().join("build/companies/ACME.csv.arcmeta").exists());
+    assert_eq!(
+        rows(
+            dir.path(),
+            "SELECT ticker FROM all_companies ORDER BY ticker"
+        ),
+        [["ACME"], ["APEX"], ["GLOBEX"]]
+    );
+
+    // Run 3: drop GLOBEX from `intl` completely (neither list owns it); GLOBEX.csv and its
+    // sidecar MUST be cleaned up so shared-folder protection is not overly broad.
+    std::fs::write(
+        dir.path().join("arcform.yaml"),
+        manifest_for("APEX, ACME", "BETA"),
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        !dir.path().join("build/companies/GLOBEX.csv").exists(),
+        "removed item no longer owned by any list block must still be deleted"
+    );
+    assert!(
+        !dir.path()
+            .join("build/companies/GLOBEX.csv.arcmeta")
+            .exists()
+    );
+    assert_eq!(
+        rows(
+            dir.path(),
+            "SELECT ticker FROM all_companies ORDER BY ticker"
+        ),
+        [["ACME"], ["APEX"], ["BETA"]]
+    );
+}
+
+#[test]
+fn secret_named_output_removed_via_file_hashes_on_not_found_while_unrecorded_survives() {
+    let slash_secret = "super-secret/token+998877";
+    let slash_encoded = "super-secret%2Ftoken+998877";
+    let other_secret = "other-secret/token+445566";
+    let other_encoded = "other-secret%2Ftoken+445566";
+
+    let site = companies_site();
+    site.pages(
+        "/secret1.csv",
+        &[(200, "ticker,price\nS1,10\n"), (404, "gone")],
+    );
+    site.pages("/secret2.csv", &[(404, "missing"), (404, "missing")]);
+
+    let manifest = format!(
+        r#"name: p
+db: build/p.duckdb
+dotenv: [.env]
+steps:
+  - name: secret_fetch
+    for_each:
+      key: ticker
+      not_found: [404]
+      values:
+        - {{ ticker: "ACME", path: "ACME" }}
+        - {{ ticker: "{slash_secret}", path: "secret1" }}
+        - {{ ticker: "{other_secret}", path: "secret2" }}
+    steps:
+      - name: fetch_item
+        op: http_fetch@1
+        with:
+          url: "{site}/{{{{path}}}}.csv"
+          out: "build/out/{{{{ticker}}}}.csv"
+"#,
+        site = site.url
+    );
+    let dir = folder(&[
+        ("arcform.yaml", &manifest),
+        (
+            ".env",
+            &format!("API_TOKEN={slash_secret}\nOTHER_TOKEN={other_secret}\n"),
+        ),
+        (
+            &format!("build/out/{other_encoded}.csv"),
+            "hand-placed-secret\n",
+        ),
+    ]);
+
+    // Run 1: ACME and slash_secret succeed; other_secret answers 404 on first run.
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let recorded_file = dir.path().join(format!("build/out/{slash_encoded}.csv"));
+    let unrecorded_file = dir.path().join(format!("build/out/{other_encoded}.csv"));
+    assert!(recorded_file.exists());
+    assert_eq!(
+        std::fs::read_to_string(&unrecorded_file).unwrap(),
+        "hand-placed-secret\n",
+        "unrecorded pre-existing secret-named file must survive first-run not_found"
+    );
+
+    // Run 2: slash_secret now answers 404 while ACME succeeds; the file recorded only via
+    // its SHA-256 hash marker in `file_hashes` MUST be removed, while the unrecorded
+    // secret-named file MUST survive.
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        !recorded_file.exists(),
+        "previously written secret-named output must be removed on not_found via file_hashes"
+    );
+    assert!(
+        !dir.path()
+            .join(format!("build/out/{slash_encoded}.csv.arcmeta"))
+            .exists()
+    );
+    assert_eq!(
+        std::fs::read_to_string(&unrecorded_file).unwrap(),
+        "hand-placed-secret\n",
+        "unrecorded secret-named file must remain untouched on not_found"
+    );
+
+    // Neither raw nor path_safe-encoded forms of either secret may appear in `_arcform_state`,
+    // the run log, or the stream.
+    let state_rows = rows(
+        dir.path(),
+        "SELECT step_name, coalesce(sql_hash, ''), coalesce(artifact_hash, ''), \
+         coalesce(pack_hash, ''), coalesce(param_hash, ''), coalesce(remote_state, ''), \
+         coalesce(input_hash, '') FROM _arcform_state",
+    );
+    for forbidden in [slash_secret, slash_encoded, other_secret, other_encoded] {
+        for row in &state_rows {
+            for cell in row {
+                assert!(
+                    !cell.contains(forbidden),
+                    "secret form '{forbidden}' leaked into _arcform_state: {cell}"
+                );
+            }
+        }
+        let log_text = serde_json::to_string(&log(dir.path())).unwrap();
+        assert!(
+            !log_text.contains(forbidden),
+            "secret form '{forbidden}' leaked into run log"
+        );
+    }
+}
