@@ -1119,7 +1119,7 @@ impl Attached {
             ),
             None => None,
         };
-        let stmt = if self.kind == Kind::Bigquery {
+        let (stmt, view_lookup_note) = if self.kind == Kind::Bigquery {
             let bq_conns = BTreeMap::from([(self.alias.clone(), &self.connection)]);
             match bigquery::prepare_duckdb_bigquery_query(
                 &self.conn,
@@ -1141,7 +1141,7 @@ impl Attached {
                 Err(err) => return Err(err),
             }
         } else {
-            stmt
+            (stmt, None)
         };
         let into = sample::prepare(into)?;
         let path = into.join("query.parquet");
@@ -1171,7 +1171,10 @@ impl Attached {
                 method: "duckdb".to_string(),
                 stopped_by: Some(Limit::Time),
             }),
-            Err(e) => Err(e),
+            Err(e) => Err(bigquery::attach_view_lookup_note(
+                e,
+                view_lookup_note.as_deref(),
+            )),
         }
     }
 }
@@ -1458,7 +1461,7 @@ pub(super) fn query_duckdb_many(
         .filter(|(_, c)| c.r#type == ConnectionType::Bigquery)
         .map(|(name, c)| (name.clone(), c))
         .collect();
-    let stmt = match bigquery::prepare_duckdb_bigquery_query(
+    let (stmt, view_lookup_note) = match bigquery::prepare_duckdb_bigquery_query(
         &conn,
         &bq_conns,
         &stmt,
@@ -1572,7 +1575,10 @@ pub(super) fn query_duckdb_many(
                     stopped_by: Some(Limit::Time),
                 })
             } else {
-                Err(failed(&message, &all_secrets))
+                Err(bigquery::attach_view_lookup_note(
+                    failed(&message, &all_secrets),
+                    view_lookup_note.as_deref(),
+                ))
             }
         }
     }

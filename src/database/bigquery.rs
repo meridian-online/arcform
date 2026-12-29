@@ -5,8 +5,10 @@
 //! reads metadata from `INFORMATION_SCHEMA` and `__TABLES__` through `bigquery_query`
 //! (small catalogue queries that can still incur BigQuery's minimum on-demand billing
 //! and are not counted against `--bytes`), checks every data query with `dry_run := true`
-//! (which bills zero bytes) against the caller's byte limit before running it, and
-//! samples views with `LIMIT` while base tables use `TABLESAMPLE SYSTEM`.
+//! (which bills zero bytes, though BigQuery dry runs return only a lower bound for
+//! external tables and DuckDB's extension exposes no `maximum_bytes_billed` option)
+//! against the caller's byte limit before running it, and samples views with `LIMIT`
+//! while base tables use `TABLESAMPLE SYSTEM`.
 //!
 //! In a DuckDB SQL step, check, measure, `only_if` condition or SQL hook that names a
 //! BigQuery view or external table directly, [`rewrite_bigquery_views`] puts
@@ -323,6 +325,15 @@ fn bq_table_types_on(
     })
 }
 
+/// Append an optional view-lookup failure note to a DuckDB query error so a user who
+/// hits a Storage Read API view error sees why arc could not check `INFORMATION_SCHEMA`.
+pub(super) fn attach_view_lookup_note(err: DatabaseError, note: Option<&str>) -> DatabaseError {
+    match note {
+        Some(note) => DatabaseError::new(err.code, format!("{} ({note})", err.message)),
+        None => err,
+    }
+}
+
 /// Enforce `bytes_limit` and rewrite any referenced BigQuery views or external tables to
 /// `bigquery_query(...)` before running a DuckDB-mode `SELECT` (`stmt`) against a DuckDB
 /// session that has one or more BigQuery connections attached (and optionally the
@@ -337,7 +348,9 @@ fn bq_table_types_on(
 ///   `bytes_limit`.
 /// - Rewrites matched views, materialised views and external tables via
 ///   [`rewrite_bigquery_views`] using `INFORMATION_SCHEMA.TABLES` on the already-attached
-///   session, leaving base tables unchanged.
+///   session, leaving base tables unchanged. If a metadata lookup fails (other than
+///   timeout or cancellation), returns the original SQL alongside a scrubbed note so the
+///   caller can still read base tables while surfacing the lookup failure if the query fails.
 pub(super) fn prepare_duckdb_bigquery_query(
     conn: &duckdb::Connection,
     bq_conns: &BTreeMap<String, &Connection>,
@@ -346,9 +359,9 @@ pub(super) fn prepare_duckdb_bigquery_query(
     clock: &Clock,
     bytes_limit: u64,
     secrets: &[String],
-) -> Result<String, DatabaseError> {
+) -> Result<(String, Option<String>), DatabaseError> {
     if bq_conns.is_empty() {
-        return Ok(stmt.to_string());
+        return Ok((stmt.to_string(), None));
     }
     if protocol_attached {
         check_protocol_objects_over_bigquery(conn, stmt, bq_conns)?;
@@ -378,7 +391,7 @@ pub(super) fn prepare_duckdb_bigquery_query(
                 ),
             ));
         }
-        return Ok(stmt.to_string());
+        return Ok((stmt.to_string(), None));
     }
     // Fail closed per BigQuery connection: if a query mentions a second BigQuery alias
     // that produced zero resolved table references, refuse rather than silently skipping it.
@@ -418,6 +431,7 @@ pub(super) fn prepare_duckdb_bigquery_query(
             .push(m.table.as_str());
     }
     let mut catalogue: BTreeMap<(String, String), Vec<(String, String)>> = BTreeMap::new();
+    let mut lookup_warnings: Vec<String> = Vec::new();
     for ((alias, project, dataset), names) in by_dataset {
         match bq_table_types_on(conn, alias, project, dataset, &names, clock, secrets) {
             Ok(found) if !found.is_empty() => {
@@ -439,14 +453,29 @@ pub(super) fn prepare_duckdb_bigquery_query(
             {
                 return Err(err);
             }
-            Err(_) => {}
+            Err(err) => {
+                lookup_warnings.push(format!(
+                    "could not check whether BigQuery tables in '{alias}.{dataset}' are views \
+                     or external tables: {}",
+                    err.message
+                ));
+            }
         }
     }
+    let lookup_note = (!lookup_warnings.is_empty()).then(|| lookup_warnings.join("; "));
     if catalogue.is_empty() {
-        return Ok(stmt.to_string());
+        return Ok((stmt.to_string(), lookup_note));
     }
-    let (rewritten, _) = rewrite_bigquery_views(stmt, bq_conns, &catalogue);
-    Ok(rewritten)
+    if clock.is_cancelled() {
+        return Err(cancelled_error());
+    }
+    let Some(left) = clock.left() else {
+        return Err(time_limit());
+    };
+    let timeout_ms = u64::try_from(left.as_millis()).unwrap_or(u64::MAX).max(1);
+    let (rewritten, _) =
+        rewrite_bigquery_views_with_timeout(stmt, bq_conns, &catalogue, Some(timeout_ms));
+    Ok((rewritten, lookup_note))
 }
 
 /// Refuse if `stmt` references any view or macro in `__arc_protocol` whose definition
@@ -1646,8 +1675,12 @@ fn find_matched_refs_detailed(
                 RefOpener::None
             };
             if opener == RefOpener::None {
-                if i > 0
-                    && is_keyword(&tokens[i - 1], &["SUMMARIZE"])
+                let after_summarize = i > 0
+                    && (is_keyword(&tokens[i - 1], &["SUMMARIZE"])
+                        || (i > 1
+                            && is_keyword(&tokens[i - 1], &["TABLE"])
+                            && is_keyword(&tokens[i - 2], &["SUMMARIZE"])));
+                if after_summarize
                     && let Some(first_name) = tokens[i].unquoted.as_deref()
                     && let Some(&(orig_alias, _)) = bq_conns.get(&first_name.to_ascii_lowercase())
                     && !unresolved
@@ -1820,6 +1853,18 @@ pub(crate) fn rewrite_bigquery_views(
     connections: &BTreeMap<String, &Connection>,
     catalogue: &BTreeMap<(String, String), Vec<(String, String)>>,
 ) -> (String, Vec<String>) {
+    rewrite_bigquery_views_with_timeout(sql, connections, catalogue, None)
+}
+
+/// Like [`rewrite_bigquery_views`], appending `, timeout_ms := <ms>` to each emitted
+/// `bigquery_query(...)` call when `timeout_ms` is `Some` (used by `arc database`
+/// browsing so server-side query timeouts apply to rewritten views as well).
+fn rewrite_bigquery_views_with_timeout(
+    sql: &str,
+    connections: &BTreeMap<String, &Connection>,
+    catalogue: &BTreeMap<(String, String), Vec<(String, String)>>,
+    timeout_ms: Option<u64>,
+) -> (String, Vec<String>) {
     if catalogue.is_empty() {
         return (sql.to_string(), Vec::new());
     }
@@ -1848,8 +1893,12 @@ pub(crate) fn rewrite_bigquery_views(
         } else {
             ""
         };
+        let timeout_arg = match timeout_ms {
+            Some(ms) => format!(", timeout_ms := {ms}"),
+            None => String::new(),
+        };
         let mut replacement = format!(
-            "{prefix}bigquery_query({}, {})",
+            "{prefix}bigquery_query({}, {}{timeout_arg})",
             literal(&m.alias),
             literal(&remote_sql)
         );
@@ -2243,14 +2292,40 @@ mod tests {
         assert_eq!(err.code, DatabaseErrorCode::Refused);
         assert!(err.message.contains("rewritten_view"), "{}", err.message);
 
-        // `SUMMARIZE bq.sales.big` alongside a matched table marks `bq` unresolved so
-        // DuckDB-mode byte caps fail closed instead of scanning it unmetered.
-        let (sum_matches, sum_unresolved) = find_matched_refs_detailed(
+        // `SUMMARIZE bq.sales.big` and `SUMMARIZE TABLE bq.sales.big` alongside a matched
+        // table mark `bq` unresolved so DuckDB-mode byte caps fail closed instead of
+        // scanning them unmetered.
+        for summarize_q in [
             "SELECT * FROM bq.sales.small JOIN (SUMMARIZE bq.sales.big) s ON true",
+            "SELECT * FROM bq.sales.small JOIN (SUMMARIZE TABLE bq.sales.big) s ON true",
+        ] {
+            let (sum_matches, sum_unresolved) = find_matched_refs_detailed(summarize_q, &bq_conns);
+            assert_eq!(sum_matches.len(), 1, "{summarize_q}");
+            assert_eq!(sum_unresolved, vec!["bq"], "{summarize_q}");
+        }
+
+        // `rewrite_bigquery_views_with_timeout` adds `timeout_ms` when `Some` and omits it
+        // when `None`.
+        let non_tables = BTreeMap::from([(
+            ("bq".into(), "sales".into()),
+            vec![("v".into(), "VIEW".into())],
+        )]);
+        let (with_timeout, _) = rewrite_bigquery_views_with_timeout(
+            "SELECT * FROM bq.sales.v",
             &bq_conns,
+            &non_tables,
+            Some(15_000),
         );
-        assert_eq!(sum_matches.len(), 1);
-        assert_eq!(sum_unresolved, vec!["bq"]);
+        assert_eq!(
+            with_timeout,
+            "SELECT * FROM bigquery_query('bq', 'SELECT * FROM `my-proj`.`sales`.`v`', timeout_ms := 15000) AS \"v\""
+        );
+        let (without_timeout, _) =
+            rewrite_bigquery_views("SELECT * FROM bq.sales.v", &bq_conns, &non_tables);
+        assert_eq!(
+            without_timeout,
+            "SELECT * FROM bigquery_query('bq', 'SELECT * FROM `my-proj`.`sales`.`v`') AS \"v\""
+        );
 
         // Partition-filter-required dry-run errors become Refused pointing at --in database,
         // while other errors stay untouched.
@@ -2289,6 +2364,23 @@ mod tests {
             map_duckdb_dry_run_error(time_limit(), "bq", "logs", "events").code,
             DatabaseErrorCode::TimeLimit
         );
+
+        // Failed view-lookup notes are appended to subsequent query errors without
+        // altering error codes or errors when no lookup note is present.
+        let with_note = attach_view_lookup_note(
+            DatabaseError::new(DatabaseErrorCode::Failed, "cannot read view"),
+            Some("could not check whether BigQuery tables are views: permission denied"),
+        );
+        assert_eq!(with_note.code, DatabaseErrorCode::Failed);
+        assert_eq!(
+            with_note.message,
+            "cannot read view (could not check whether BigQuery tables are views: permission denied)"
+        );
+        let without_note = attach_view_lookup_note(
+            DatabaseError::new(DatabaseErrorCode::Failed, "cannot read view"),
+            None,
+        );
+        assert_eq!(without_note.message, "cannot read view");
         // Non-main schema views and macros are caught under both `<schema>.<name>` and
         // `__arc_protocol.<schema>.<name>`, without refusing unrelated catalogues.
         for query in [

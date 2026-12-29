@@ -1696,9 +1696,10 @@ pub(super) fn rewrite_bigquery_views_in_sql(
         };
         if !opened.contains_key(alias) {
             let secs = remaining_secs()?;
-            // If BigQuery cannot be contacted for the metadata probe, leave the original
-            // SQL untouched so the step's own DuckDB attach reports the connection error.
-            let handle = crate::database::open_before_write_offline(
+            // If BigQuery cannot be contacted for the metadata probe, warn and leave the
+            // original SQL untouched so base tables still run and any real view or
+            // connection error surfaces with the failed probe reason alongside it.
+            let handle = match crate::database::open_before_write_offline(
                 alias,
                 conn,
                 &env,
@@ -1706,8 +1707,19 @@ pub(super) fn rewrite_bigquery_views_in_sql(
                 secs,
                 ctx.manifest.extensions.clone(),
                 ctx.offline,
-            )
-            .ok();
+            ) {
+                Ok(attached) => Some(attached),
+                Err(err) => {
+                    let note = format!(
+                        "could not check whether BigQuery tables on '{alias}' are views or \
+                         external tables (running SQL as written): {}",
+                        err.message
+                    );
+                    terminal::eprintln_warning(&note);
+                    step_notes.push(note);
+                    None
+                }
+            };
             opened.insert(alias.clone(), handle);
         }
         let Some(Some(attached)) = opened.get(alias) else {
@@ -1715,16 +1727,26 @@ pub(super) fn rewrite_bigquery_views_in_sql(
         };
         let secs = remaining_secs()?;
         let names: Vec<&str> = tables.iter().map(String::as_str).collect();
-        if let Ok(found) = attached.bq_table_types(dataset, &names, secs)
-            && !found.is_empty()
-        {
-            let entry = catalogue
-                .entry((alias.to_ascii_lowercase(), dataset.clone()))
-                .or_default();
-            for pair in found {
-                if !entry.contains(&pair) {
-                    entry.push(pair);
+        match attached.bq_table_types(dataset, &names, secs) {
+            Ok(found) if !found.is_empty() => {
+                let entry = catalogue
+                    .entry((alias.to_ascii_lowercase(), dataset.clone()))
+                    .or_default();
+                for pair in found {
+                    if !entry.contains(&pair) {
+                        entry.push(pair);
+                    }
                 }
+            }
+            Ok(_) => {}
+            Err(err) => {
+                let note = format!(
+                    "could not check whether BigQuery tables in '{alias}.{dataset}' are views \
+                     or external tables (running SQL as written): {}",
+                    err.message
+                );
+                terminal::eprintln_warning(&note);
+                step_notes.push(note);
             }
         }
     }

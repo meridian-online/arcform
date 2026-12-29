@@ -579,7 +579,9 @@ pub enum DatabaseCmd {
         #[arg(long, value_name = "N", default_value_t = crate::spec::Limits::default().seconds)]
         seconds: u64,
 
-        /// The most bytes a database that bills by bytes read may bill for.
+        /// The most bytes a database that bills by bytes read may bill for. On BigQuery
+        /// this checks a dry-run estimate before running (which is a lower bound for
+        /// external tables and does not include metadata queries).
         #[arg(long, value_name = "N", default_value_t = crate::spec::Limits::default().bytes)]
         bytes: u64,
 
@@ -619,7 +621,9 @@ pub enum DatabaseCmd {
         #[arg(long, value_name = "N", default_value_t = crate::spec::Limits::default().seconds)]
         seconds: u64,
 
-        /// The most bytes a database that bills by bytes read may bill for.
+        /// The most bytes a database that bills by bytes read may bill for. On BigQuery
+        /// this checks a dry-run estimate before running (which is a lower bound for
+        /// external tables and does not include metadata queries).
         #[arg(long, value_name = "N", default_value_t = crate::spec::Limits::default().bytes)]
         bytes: u64,
 
