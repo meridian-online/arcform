@@ -445,6 +445,7 @@ impl StepRun<'_> {
             // Compute step timeout per attempt, clamped to remaining pipeline time.
             // Recomputed each iteration so backoff sleep, prior attempts and remote
             // read probes are accounted for.
+            let attempt_start = Instant::now();
             let step_timeout = {
                 let step_t = step.timeout_sec.map(Duration::from_secs_f64);
                 if let Some(pt) = self.pipeline_timeout {
@@ -716,6 +717,7 @@ impl StepRun<'_> {
                                 let attaches = self.session.for_operator(
                                     self.manifest,
                                     &uses,
+                                    self.db_path,
                                     self.engine,
                                     self.extensions,
                                 )?;
@@ -742,7 +744,8 @@ impl StepRun<'_> {
                             db_path: self.db_path,
                             env: op_env,
                             dotenv: self.dotenv_vars,
-                            timeout: step_timeout,
+                            timeout: step_timeout
+                                .map(|limit| limit.saturating_sub(attempt_start.elapsed())),
                             cache: self.fetch_cache,
                             packs,
                             step_name: &step.name,

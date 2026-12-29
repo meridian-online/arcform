@@ -803,6 +803,39 @@ impl AssetGraph {
                                 .get(asset)
                                 .copied()
                                 .unwrap_or_else(|| default_kind_for_declared_name(asset));
+                            if base_kind == AssetKind::Table
+                                && let Some((prefix, _)) = asset.split_once('.')
+                                && let Some(target) = connections.get(&prefix.to_lowercase())
+                            {
+                                match target {
+                                    ConnectionAssetTarget::Remote => {
+                                        let (asset, kind) = over_items(asset, AssetKind::Remote);
+                                        StepAssets::record(
+                                            &mut step_assets.reads,
+                                            &mut step_assets.declared_case,
+                                            &mut step_assets.declared_kind,
+                                            &asset,
+                                            kind,
+                                        );
+                                    }
+                                    ConnectionAssetTarget::LocalFile(file) => {
+                                        let (file_asset, kind) = over_items(file, AssetKind::File);
+                                        StepAssets::record(
+                                            &mut step_assets.reads,
+                                            &mut step_assets.declared_case,
+                                            &mut step_assets.declared_kind,
+                                            &file_asset,
+                                            kind,
+                                        );
+                                        step_assets
+                                            .through_reads
+                                            .entry(file_asset.to_lowercase())
+                                            .or_default()
+                                            .insert(asset.to_lowercase());
+                                    }
+                                }
+                                continue;
+                            }
                             let (asset, kind) =
                                 over_items(asset, resolve_read_kind(asset, base_kind));
                             StepAssets::record(
@@ -896,6 +929,58 @@ impl AssetGraph {
                     "asset '{}' references step '{}' which does not exist",
                     asset_name, override_entry.produced_by
                 ));
+            }
+        }
+
+        // For `database_write`, a schema-qualified local table (`main.orders` or
+        // `staging.orders`) keeps its schema when another step produces that exact
+        // qualified name (such as another operator with `output: staging.orders`),
+        // and otherwise falls back to the bare table name a SQL step or check records.
+        let all_produced: BTreeSet<String> = graph
+            .steps
+            .values()
+            .flat_map(|s| s.produces.iter().cloned())
+            .collect();
+        for written in manifest.leaves() {
+            if written.op.as_deref().and_then(|op| op.split('@').next()) != Some("database_write") {
+                continue;
+            }
+            let Some(step_assets) = graph.steps.get_mut(&written.name) else {
+                continue;
+            };
+            let to_bare: Vec<(String, String)> = step_assets
+                .reads
+                .iter()
+                .filter_map(|key| {
+                    if step_assets.declared_kind.get(key) != Some(&AssetKind::Table) {
+                        return None;
+                    }
+                    let (_, bare_lower) = key.split_once('.')?;
+                    if all_produced.contains(key) {
+                        return None;
+                    }
+                    let bare_case = step_assets
+                        .declared_case
+                        .get(key)
+                        .and_then(|set| set.iter().next())
+                        .and_then(|raw| raw.split_once('.').map(|(_, t)| t.to_string()))
+                        .unwrap_or_else(|| bare_lower.to_string());
+                    Some((key.clone(), bare_case))
+                })
+                .collect();
+            for (old_key, bare_case) in to_bare {
+                step_assets.reads.remove(&old_key);
+                if !step_assets.produces.contains(&old_key) {
+                    step_assets.declared_case.remove(&old_key);
+                    step_assets.declared_kind.remove(&old_key);
+                }
+                StepAssets::record(
+                    &mut step_assets.reads,
+                    &mut step_assets.declared_case,
+                    &mut step_assets.declared_kind,
+                    &bare_case,
+                    AssetKind::Table,
+                );
             }
         }
 

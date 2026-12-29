@@ -1005,11 +1005,22 @@ impl ConnectionSession {
         &mut self,
         manifest: &Manifest,
         uses: &crate::operator::ConnectionUse<'_>,
+        db_path: &Path,
         engine: &dyn Engine,
         extensions: &mut ExtensionRecheck,
     ) -> Result<OperatorPreludes> {
         use crate::connection::{PreludeMode, PreludeOptions, prelude_for};
-        let needs = operator_needs(manifest, uses, &self.names, &self.definitions);
+        // When an earlier step ran a SQL-executing dot command (such as `.read`), text
+        // tracking marks definitions unknown; reload the persistent views and macros that
+        // earlier steps have now created in `db_path` so their source connections attach.
+        let reloaded;
+        let defs = if self.definitions.is_unknown() {
+            reloaded = crate::connection::Definitions::from_database(db_path, &self.names);
+            &reloaded
+        } else {
+            &self.definitions
+        };
+        let needs = operator_needs(manifest, uses, &self.names, defs);
         let mut own = crate::connection::Needs::none();
         own.insert(uses.name);
         // The other connections the step's table is made from: read, never written.
@@ -2000,9 +2011,12 @@ pub(crate) fn run_with_request(
     crate::asset::validate_hook_sql_paths(&manifest, dir)?;
 
     // If there are SQL steps, verify the engine is available and check its version. A
-    // step whose operator reaches a connection needs it too: the engine is asked which
-    // extensions it holds.
-    if manifest.has_sql_to_run() || manifest.has_connection_operators() {
+    // runnable step whose operator reaches a connection needs it too: the engine is asked
+    // which extensions it holds. Publishing operators skipped under `--no-publish` do not
+    // need it.
+    if manifest.has_sql_to_run()
+        || has_runnable_connection_operators(&manifest, overrides.no_publish)
+    {
         let info = engine.preflight()?;
         engine_version = info.version.clone();
         let allow_untested = crate::engine::untested_engine_allowed();
@@ -3725,6 +3739,14 @@ fn step_publishes(step: &crate::manifest::Step) -> bool {
     step.op
         .as_deref()
         .is_some_and(|op| operator::resolve(op).is_ok_and(|o| o.publishes()))
+}
+
+/// Whether the manifest holds any operator step that reaches a connection and will not be
+/// skipped by `--no-publish`.
+fn has_runnable_connection_operators(manifest: &Manifest, no_publish: bool) -> bool {
+    manifest.leaves().iter().any(|step| {
+        crate::operator::step_connection(step).is_some() && !(no_publish && step_publishes(step))
+    })
 }
 
 /// Whether `step` expands a leading `~/` against the home directory at runtime: DuckDB

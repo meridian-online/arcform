@@ -156,8 +156,13 @@ impl ConnectionType {
     /// refused at validation); a `duckdb` one does when its path names no URL or other
     /// scheme, and a `ducklake` one when its catalogue path, read without an optional
     /// `ducklake:` prefix ([`ducklake_catalogue`]), names none.
+    ///
+    /// A Unix path containing a colon (such as `data/2026:01.duckdb`, `./a:b.duckdb` or
+    /// `/tmp/dir:1/app.duckdb`) is still a local file: only a URI scheme (`scheme://...`)
+    /// or a DuckDB storage extension prefix (`<ident>:...` starting with an ASCII letter)
+    /// marks a path as remote.
     pub fn is_local_file(&self, path: Option<&str>) -> bool {
-        let local = |p: &str| !p.is_empty() && (is_windows_path(p) || !p.contains(':'));
+        let local = |p: &str| !p.is_empty() && (is_windows_path(p) || !has_remote_prefix(p));
         match self {
             Self::Sqlite => true,
             Self::Duckdb => path.is_some_and(|p| local(p.trim())),
@@ -286,6 +291,26 @@ pub(crate) fn refuse_unrunnable_engine(manifest: &Manifest, also_sql: bool) -> R
 fn is_windows_path(p: &str) -> bool {
     let b = p.as_bytes();
     b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/')
+}
+
+/// Whether `p` starts with a URI scheme (`scheme://...`) or a DuckDB storage extension
+/// prefix (`<ident>:...` starting with an ASCII letter). A Unix file path carrying a
+/// colon (such as `data/2026:01.duckdb`, `./a:b.duckdb`, `/tmp/dir:1/app.duckdb` or
+/// `2026:01.duckdb`) has neither and is treated as a local file.
+fn has_remote_prefix(p: &str) -> bool {
+    if let Some((scheme, _)) = p.split_once("://")
+        && !scheme.is_empty()
+        && !scheme.contains('/')
+        && !scheme.contains('\\')
+    {
+        return true;
+    }
+    if let Some((prefix, _)) = p.split_once(':') {
+        let mut bytes = prefix.bytes();
+        return bytes.next().is_some_and(|b| b.is_ascii_alphabetic())
+            && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    }
+    false
 }
 
 /// Whether `name` is a valid environment variable name, `[A-Za-z_][A-Za-z0-9_]*`.
@@ -951,12 +976,18 @@ steps:
         let d = ConnectionType::Duckdb;
         assert!(d.is_local_file(Some("data/x.duckdb")));
         assert!(d.is_local_file(Some("/abs/x.duckdb")));
+        assert!(d.is_local_file(Some("data/2026:01.duckdb")));
+        assert!(d.is_local_file(Some("./a:b.duckdb")));
+        assert!(d.is_local_file(Some("/tmp/dir:1/app.duckdb")));
+        assert!(d.is_local_file(Some("2026:01.duckdb")));
         assert!(!d.is_local_file(Some("s3://bucket/x.duckdb")));
         assert!(!d.is_local_file(Some("https://host/x.duckdb")));
+        assert!(!d.is_local_file(Some("md:my_db")));
         assert!(!d.is_local_file(None));
         assert!(!ConnectionType::Postgres.is_local_file(Some("x")));
         assert!(!ConnectionType::Ducklake.is_local_file(Some("postgres:dbname=meta")));
         assert!(ConnectionType::Ducklake.is_local_file(Some("lake.ducklake")));
+        assert!(ConnectionType::Ducklake.is_local_file(Some("ducklake:data/2026:01.ducklake")));
     }
 
     // The catalogue lists each connection by its alias: a file on this machine by its

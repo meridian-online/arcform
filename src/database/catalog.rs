@@ -153,6 +153,9 @@ fn resolve(
     table: &TableRef,
 ) -> Result<(String, String), DatabaseError> {
     let schema = match (&table.schema, kind) {
+        // SQLite has one schema, always spelt `main`; accept any case here so
+        // `into: MAIN.orders` resolves to the catalogue's spelling.
+        (Some(schema), Kind::Sqlite) if schema.eq_ignore_ascii_case("main") => "main".to_string(),
         (Some(schema), _) => schema.clone(),
         (None, Kind::Sqlite | Kind::Duckdb) => "main".to_string(),
         (None, Kind::Postgres) => connection

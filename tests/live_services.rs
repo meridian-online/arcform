@@ -1712,6 +1712,97 @@ fn mysql_is_replaced_added_to_and_refused() {
         "north,5\nsouth,2"
     );
 
+    // First fill of a missing MySQL table: CREATE TABLE runs before BEGIN so a late
+    // failure across multiple insert batches rolls back every row, leaving the table
+    // empty and remembered so the next run fills it without `existing: true`.
+    let first_fail = unique("first_fail");
+    let p = sender(
+        &server,
+        &first_fail,
+        "      mode: replace\n",
+        "SELECT i::INTEGER AS id, \
+         CASE WHEN i = 4999 THEN 'inf'::DOUBLE ELSE 1.0::DOUBLE END AS v \
+         FROM range(5000) AS t(i)",
+    );
+    let said = p.run_fails_plain();
+    assert!(
+        said.contains("failed and its rows were undone") && said.contains("left there, empty"),
+        "{said}"
+    );
+    assert_eq!(
+        server.query(&format!("SELECT COUNT(*) FROM {database}.{first_fail}")),
+        "0",
+        "every row of the failed first fill must be rolled back"
+    );
+    p.write(
+        "summary.sql",
+        "CREATE OR REPLACE TABLE region_summary AS \
+         SELECT i::INTEGER AS id, 2.0::DOUBLE AS v FROM range(3) AS t(i);\n",
+    );
+    p.arc(&["run"]);
+    assert_eq!(
+        server.query(&format!("SELECT COUNT(*) FROM {database}.{first_fail}")),
+        "3"
+    );
+
+    // MySQL commits ADD COLUMN before the transaction: if the following insert fails,
+    // the record still captures the added column so a later run dropping it is refused.
+    let add_fail = unique("add_fail");
+    let p = sender(
+        &server,
+        &add_fail,
+        "      mode: replace\n",
+        "SELECT * FROM (VALUES ('north', 10)) AS t(region, amount)",
+    );
+    p.arc(&["run"]);
+    p.write(
+        "summary.sql",
+        "CREATE OR REPLACE TABLE region_summary AS \
+         SELECT * FROM (VALUES ('north', 10, 'inf'::DOUBLE)) AS t(region, amount, score);\n",
+    );
+    let said = p.run_fails_plain();
+    assert!(said.contains("Added column(s) score stayed"), "{said}");
+    p.write(
+        "summary.sql",
+        "CREATE OR REPLACE TABLE region_summary AS \
+         SELECT * FROM (VALUES ('north', 10)) AS t(region, amount);\n",
+    );
+    let said = p.run_fails_plain();
+    assert!(
+        said.contains("send no longer has score"),
+        "dropping a column MySQL already added must be refused:\n{said}"
+    );
+    p.write(
+        "summary.sql",
+        "CREATE OR REPLACE TABLE region_summary AS \
+         SELECT * FROM (VALUES ('north', 10, 1.5::DOUBLE)) AS t(region, amount, score);\n",
+    );
+    p.arc(&["run"]);
+    assert_eq!(
+        server.query(&format!("SELECT region, amount FROM {database}.{add_fail}")),
+        "north,10"
+    );
+
+    // A MySQL CHAR key strips trailing spaces when read back: `'north '` matches the
+    // stored `'north'` on the next run instead of being treated as a new row.
+    let padded = unique("padded");
+    server.execute(&[&format!(
+        "CREATE TABLE {database}.{padded} (region CHAR(10) PRIMARY KEY, amount INT)"
+    )]);
+    let p = sender(
+        &server,
+        &padded,
+        "      mode: add_new\n      key: [region]\n      existing: true\n",
+        "SELECT * FROM (VALUES ('north ', 10)) AS t(region, amount)",
+    );
+    for _ in 0..2 {
+        p.arc(&["run"]);
+        assert_eq!(
+            server.query(&format!("SELECT region, amount FROM {database}.{padded}")),
+            "north,10"
+        );
+    }
+
     // Enough rows that the insert is still under way when its session is ended.
     let table = unique("held");
     server.execute(&[
