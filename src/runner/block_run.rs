@@ -1363,6 +1363,7 @@ fn run_list_block(
         child_run: Option<contract::ChildRunInfo>,
         item_file_hashes: Vec<(String, Vec<(String, String)>)>,
         has_non_file_outputs: bool,
+        skipped_state_keys: Vec<String>,
     }
     let mut inner_aggs: IndexMap<String, InnerAgg> = inner_steps
         .iter()
@@ -1457,6 +1458,11 @@ fn run_list_block(
                     }
                 } else if step_res.entry.state == "skipped" {
                     agg.skipped += 1;
+                    agg.skipped_state_keys.push(super::step_run::item_state_key(
+                        &filled.name,
+                        &item.key,
+                        run.scrubber,
+                    ));
                 }
                 if agg.first_start.is_none() {
                     agg.first_start = step_res.entry.start_sec;
@@ -1644,8 +1650,11 @@ fn run_list_block(
         });
         // Record a summary state row under the inner step's plain name whenever its
         // per-item outputs changed, so downstream steps compared by `last_run_at` notice
-        // changes and skip when nothing changed. Propagate any state backend error.
-        if state_str == "success" {
+        // changes and skip when nothing changed. Also catch up when an inner step ends
+        // "skipped" but a per-item Success row is newer than the plain summary row (or
+        // the summary row is missing) after an earlier partial failure or timeout.
+        let mut summary_caught_up = false;
+        if state_str == "success" || state_str == "skipped" {
             let mut summary_buf = String::new();
             for (k, files) in &agg.item_file_hashes {
                 summary_buf.push_str(k);
@@ -1659,7 +1668,38 @@ fn run_list_block(
                 summary_buf.push('\n');
             }
             let summary_hash = crate::state::content_hash(summary_buf.as_bytes());
-            let persist_res = (|| -> Result<()> {
+            let persist_res = (|| -> Result<bool> {
+                if state_str == "skipped" {
+                    let summary_ts = run
+                        .state
+                        .get_step_state(&inner.name)?
+                        .filter(|s| s.status == StepStatus::Success)
+                        .map(|s| s.last_run_at);
+                    let mut behind = false;
+                    for key in &agg.skipped_state_keys {
+                        if let Some(prev) = run.state.get_step_state(key)?
+                            && prev.status == StepStatus::Success
+                            && summary_ts
+                                .as_deref()
+                                .is_none_or(|sum_ts| prev.last_run_at.as_str() > sum_ts)
+                        {
+                            behind = true;
+                            break;
+                        }
+                    }
+                    if behind {
+                        run.state.record_step(
+                            &inner.name,
+                            RanWith {
+                                sql_hash: "list:inner",
+                                artifact_hash: &summary_hash,
+                                ..RanWith::default()
+                            },
+                            StepStatus::Success,
+                        )?;
+                    }
+                    return Ok(behind);
+                }
                 let prior_same = if !agg.has_non_file_outputs && !agg.item_file_hashes.is_empty() {
                     run.state.get_step_state(&inner.name)?.is_some_and(|prev| {
                         prev.status == StepStatus::Success && prev.artifact_hash == summary_hash
@@ -1678,14 +1718,17 @@ fn run_list_block(
                         StepStatus::Success,
                     )?;
                 }
-                Ok(())
+                Ok(false)
             })();
-            if let Err(err) = persist_res {
-                let err = run.scrubber.scrub_error(err);
-                state_str = "failed";
-                step_error = Some(step_error_text(&err, run.scrubber));
-                if inner_state_err.is_none() {
-                    inner_state_err = Some(err);
+            match persist_res {
+                Ok(caught_up) => summary_caught_up = caught_up,
+                Err(err) => {
+                    let err = run.scrubber.scrub_error(err);
+                    state_str = "failed";
+                    step_error = Some(step_error_text(&err, run.scrubber));
+                    if inner_state_err.is_none() {
+                        inner_state_err = Some(err);
+                    }
                 }
             }
         }
@@ -1702,6 +1745,14 @@ fn run_list_block(
             }
         } else if state_str == "skipped" {
             progress.skipped += 1;
+            if summary_caught_up {
+                progress.live_stale.extend(downstream_for_step(
+                    &inner.name,
+                    &leaves,
+                    run.dir,
+                    run.asset_graph,
+                ));
+            }
         }
         run.stream.step(&inner.name, state_str);
         progress.step_outcomes.insert(

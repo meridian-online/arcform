@@ -1875,6 +1875,7 @@ impl StepRun<'_> {
                             .pipeline_timeout
                             .is_some_and(|pt| self.pipeline_start.elapsed() >= pt)
                     {
+                        record_failed_step_state(self.state, &state_key, sql_hash, self.scrubber);
                         let elapsed = step_start.elapsed().as_secs_f64();
                         return ItemStepRun {
                             entry: contract::ItemStep {
@@ -2011,7 +2012,7 @@ fn collect_item_produced_files(step: &crate::manifest::Step, dir: &Path) -> Vec<
 
 /// Never write a declared secret value into `_arcform_state` or `tools.json`: hash
 /// `item_key` when scrubbing alters it so distinct secret keys still stay distinct.
-fn item_state_key(
+pub(super) fn item_state_key(
     step_name: &str,
     item_key: &str,
     scrubber: &crate::secrets::SecretScrubber,

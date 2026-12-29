@@ -2908,3 +2908,153 @@ steps:
         "earlier precondition-gated step must not read later unbounded writer's timestamp"
     );
 }
+
+#[test]
+fn downstream_table_rebuilds_after_partial_failure_and_item_removal() {
+    // Run 1: both items (a, b) succeed and downstream SQL builds `summary` with v1.
+    // Run 2: upstream `raw` changes to v2; item `a` rebuilds `clean_a` with v2, while item
+    // `b` fails in `clean` so `clean`'s plain summary row does not move.
+    // Run 3: failing item `b` is removed; item `a` skips via precondition, but `clean`'s
+    // summary row catches up to `a`'s newer per-item timestamp and `summary` rebuilds with v2.
+    // Run 4: unchanged run skips both `clean` and `summary`.
+    let make_manifest = |values_yaml: &str| {
+        format!(
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: seed
+    sql: seed.sql
+  - name: parts
+    for_each:
+      key: part
+      values:
+{values_yaml}
+    steps:
+      - name: clean
+        op: convert_charset@1
+        with:
+          input: "{{{{src}}}}"
+          output: "clean_{{{{part}}}}"
+          column: txt
+        preconditions:
+          - command: "true"
+  - name: summary
+    sql: summary.sql
+"#
+        )
+    };
+    let dir = folder(&[
+        (
+            "arcform.yaml",
+            &make_manifest("        - { part: a, src: raw }\n        - { part: b, src: raw }"),
+        ),
+        (
+            "seed.sql",
+            "CREATE OR REPLACE TABLE raw AS SELECT 'v1' AS txt;",
+        ),
+        (
+            "summary.sql",
+            "CREATE OR REPLACE TABLE summary AS SELECT txt FROM clean_a;",
+        ),
+    ]);
+
+    // Run 1: full success with v1.
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(rows(dir.path(), "SELECT txt FROM summary"), [["v1"]]);
+
+    // Run 2: update seed to v2 and fail item `b` in `clean` so `clean_a` gets v2 while
+    // `clean`'s plain summary row stays at run 1's timestamp.
+    std::thread::sleep(std::time::Duration::from_millis(10));
+    std::fs::write(
+        dir.path().join("seed.sql"),
+        "CREATE OR REPLACE TABLE raw AS SELECT 'v2' AS txt;",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("arcform.yaml"),
+        make_manifest("        - { part: a, src: raw }\n        - { part: b, src: missing_src }"),
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run(dir.path());
+    assert_ne!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(rows(dir.path(), "SELECT txt FROM clean_a"), [["v2"]]);
+    assert_eq!(rows(dir.path(), "SELECT txt FROM summary"), [["v1"]]);
+
+    // Run 3: remove failing item `b`; item `a` skips, `clean` summary catches up, and
+    // `summary` MUST rebuild with v2.
+    std::fs::write(
+        dir.path().join("arcform.yaml"),
+        make_manifest("        - { part: a, src: raw }"),
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let run3 = log(dir.path());
+    assert_eq!(entry(&run3, "clean")["status"]["state"], "skipped");
+    assert_eq!(
+        entry(&run3, "summary")["status"]["state"],
+        "success",
+        "downstream SQL must rebuild after summary catches up"
+    );
+    assert_eq!(rows(dir.path(), "SELECT txt FROM summary"), [["v2"]]);
+
+    // Run 4: unchanged again — both `clean` and `summary` skip.
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let run4 = log(dir.path());
+    assert_eq!(entry(&run4, "clean")["status"]["state"], "skipped");
+    assert_eq!(
+        entry(&run4, "summary")["status"]["state"],
+        "skipped",
+        "unchanged run after catch-up must not advance summary or rebuild downstream"
+    );
+}
+
+#[test]
+fn pipeline_timeout_records_failed_state_so_truncated_file_reruns() {
+    let dir = folder(&[(
+        "arcform.yaml",
+        r#"name: p
+db: build/p.duckdb
+timeout_sec: 3
+steps:
+  - name: items
+    for_each: { values: [A], key: ticker }
+    steps:
+      - name: write_item
+        command: 'mkdir -p build && echo partial > "build/$ARC_ITEM_TICKER_FILE.txt"; if [ ! -f build/allow ]; then sleep 15; fi; echo complete > "build/$ARC_ITEM_TICKER_FILE.txt"'
+        produces: ["build/{{ticker}}.txt"]
+        preconditions:
+          - tool: { name: sleep, contents: true }
+          - command: 'test -s "build/$ARC_ITEM_TICKER_FILE.txt"'
+"#,
+    )]);
+
+    // Run 1: writes partial bytes then gets killed by pipeline timeout.
+    let (code, stdout, stderr) = run(dir.path());
+    assert_ne!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("build/A.txt"))
+            .unwrap()
+            .trim(),
+        "partial"
+    );
+
+    // Run 2: manifest is identical and `test -s` passes on the truncated file, so only
+    // the recorded Failed state row forces write_item to re-run and finish cleanly.
+    std::fs::write(dir.path().join("build/allow"), "").unwrap();
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(
+        entry(&log(dir.path()), "write_item")["status"]["state"],
+        "success",
+        "step killed by pipeline timeout must re-run instead of skipping on truncated output"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("build/A.txt"))
+            .unwrap()
+            .trim(),
+        "complete"
+    );
+}
