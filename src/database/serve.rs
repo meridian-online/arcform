@@ -31,8 +31,9 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use super::{
-    Attached, DatabaseError, DatabaseErrorCode, Limits, MultiDuckDbQuery, PgCancelInfo, QueryIn,
-    Remote, TableRef, cancel_postgres_backend, cancelled_error, open_attached, query_duckdb_many,
+    ConnectionHandle, DatabaseError, DatabaseErrorCode, Limits, MultiDuckDbQuery, PgCancelInfo,
+    QueryIn, Remote, TableRef, cancel_postgres_backend, cancelled_error, open_handle,
+    query_duckdb_many,
 };
 use crate::connection::{Connection, ConnectionType};
 use crate::secrets::{MAX_SECRETS_INPUT_BYTES, SecretInput, SecretResolver};
@@ -391,7 +392,7 @@ fn trigger_cancel(cancel_state: &Arc<Mutex<CancelState>>, target_id: u64) {
 /// Live browsing session holding one or more open connections.
 struct Session {
     connections: BTreeMap<String, Connection>,
-    remotes: BTreeMap<String, Attached>,
+    remotes: BTreeMap<String, ConnectionHandle>,
     secrets: SecretResolver,
     secret_values: Vec<String>,
     protocol: Option<PathBuf>,
@@ -403,7 +404,7 @@ impl Session {
         let mut remotes = BTreeMap::new();
         for (name, conn) in &opening.connections {
             let app_name = next_pg_application_name(conn.r#type);
-            let attached = open_attached(
+            let handle = open_handle(
                 name,
                 conn,
                 &opening.secrets,
@@ -414,8 +415,8 @@ impl Session {
             .map_err(|e| scrub_error(e, &opening.secret_values))?;
             // A browsing session holds connections open across idle intervals; each
             // request starts its own clock rather than inheriting the opening deadline.
-            attached.clear_first_deadline();
-            remotes.insert(name.clone(), attached);
+            handle.clear_first_deadline();
+            remotes.insert(name.clone(), handle);
         }
         Ok(Self {
             connections: opening.connections,
@@ -560,17 +561,27 @@ impl Session {
             cancel_state: Arc::clone(cancel_state),
         };
 
-        // Multi-connection DuckDB query runs across all connections in the session plus
-        // the optional Protocol file.
+        // Multi-connection DuckDB query (or a DuckDB query on a MongoDB-only session,
+        // which opens a fresh in-memory DuckDB rather than reusing an attached handle)
+        // runs through `query_duckdb_many` so the opened DuckDB's interrupt handle is
+        // registered for `cancel`.
         if let Request::Query {
-            on: _,
+            on,
             query_in: QueryIn::DuckDb,
             sql,
             into,
             limits,
         } = &request
-            && self.remotes.len() > 1
+            && (self.remotes.len() > 1
+                || self
+                    .remotes
+                    .values()
+                    .next()
+                    .is_some_and(|r| matches!(r, ConnectionHandle::MongoDb(_))))
         {
+            if let Some(name) = on.as_deref() {
+                let _ = self.resolve_target_name(Some(name))?;
+            }
             let pg_app_name = self
                 .connections
                 .values()
@@ -661,7 +672,7 @@ impl Session {
                 state.running = Some(RunningCancel {
                     id,
                     cancelled: Arc::clone(&cancelled),
-                    interrupt: Some(interrupt),
+                    interrupt,
                     pg_cancel,
                     pg_cancel_handles: Vec::new(),
                 });
@@ -692,7 +703,7 @@ impl Session {
                         .expect("connection exists")
                         .clone();
                     let app_name = next_pg_application_name(conn_cfg.r#type);
-                    let fresh = open_attached(
+                    let fresh = open_handle(
                         &target,
                         &conn_cfg,
                         &self.secrets,
@@ -736,7 +747,7 @@ impl Drop for ActiveRequestGuard {
 }
 
 fn run_on_attached(
-    remote: &Attached,
+    remote: &ConnectionHandle,
     request: &Request,
     protocol: Option<&Path>,
 ) -> Result<Value, DatabaseError> {
@@ -1079,7 +1090,9 @@ mod tests {
         )
         .unwrap();
         let session = Session::open(opening).unwrap();
-        let remote = session.remotes.get("shop").unwrap();
+        let ConnectionHandle::Attached(remote) = session.remotes.get("shop").unwrap() else {
+            panic!("expected attached DuckDB handle");
+        };
         // A session connection clears its opening deadline so a request asking for 30s
         // gets a fresh ~30s budget rather than being clamped to the opening 10s budget.
         let left = remote.clock(30).left().unwrap();
@@ -1132,5 +1145,101 @@ mod tests {
         );
         assert_eq!(reply["id"], 1, "{reply:#}");
         assert_eq!(reply["ok"]["files"][0]["rows"], 1, "{reply:#}");
+    }
+
+    #[test]
+    fn cancel_interrupts_duckdb_query_on_mongodb_only_session() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let dir = tempfile::tempdir().unwrap();
+        let proto = dir.path().join("proto.duckdb");
+        crate::scratch_duckdb::open(&proto)
+            .unwrap()
+            .execute_batch("CREATE TABLE local_rows(id INT); INSERT INTO local_rows VALUES (7);")
+            .unwrap();
+
+        let line = json!({
+            "connections": {
+                "docs": {
+                    "type": "mongodb",
+                    "host": "127.0.0.1",
+                    "port": port,
+                    "database": "app"
+                }
+            },
+            "protocol": "proto.duckdb",
+            "dir": dir.path().to_str().unwrap(),
+        })
+        .to_string();
+        let opening = read_opening(&mut BufReader::new(line.as_bytes()), None).unwrap();
+        let mut session = Session::open(opening).unwrap();
+        drop(listener);
+
+        let cancel_state = Arc::new(Mutex::new(CancelState::default()));
+        let cancel_trigger = Arc::clone(&cancel_state);
+        // Wait until request 1 registers its DuckDB interrupt handle, then cancel it.
+        let canceller = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                let ready = {
+                    let state = cancel_trigger.lock().unwrap_or_else(|e| e.into_inner());
+                    state
+                        .running
+                        .as_ref()
+                        .is_some_and(|r| r.id == 1 && r.interrupt.is_some())
+                };
+                if ready {
+                    trigger_cancel(&cancel_trigger, 1);
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "DuckDB interrupt handle was never registered for MongoDB-only session"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+
+        let out_slow = dir.path().join("out_slow");
+        let slow_reply = session.handle_line(
+            IncomingLine::Text(
+                json!({
+                    "id": 1,
+                    "do": "query",
+                    "on": "docs",
+                    "in": "duckdb",
+                    "sql": "SELECT count(*) FROM range(100000) a CROSS JOIN range(100000) b",
+                    "seconds": 30,
+                    "into": out_slow.to_str().unwrap()
+                })
+                .to_string(),
+            ),
+            &cancel_state,
+        );
+        canceller.join().unwrap();
+        assert_eq!(slow_reply["id"], 1, "{slow_reply:#}");
+        assert_eq!(
+            slow_reply["error"]["code"], "cancelled",
+            "expected cancelled reply, got: {slow_reply:#}"
+        );
+
+        // Next request on the same session still succeeds cleanly.
+        let out_fast = dir.path().join("out_fast");
+        let fast_reply = session.handle_line(
+            IncomingLine::Text(
+                json!({
+                    "id": 2,
+                    "do": "query",
+                    "on": "docs",
+                    "in": "duckdb",
+                    "sql": "SELECT id FROM local_rows",
+                    "into": out_fast.to_str().unwrap()
+                })
+                .to_string(),
+            ),
+            &cancel_state,
+        );
+        assert_eq!(fast_reply["id"], 2, "{fast_reply:#}");
+        assert_eq!(fast_reply["ok"]["files"][0]["rows"], 1, "{fast_reply:#}");
     }
 }

@@ -430,14 +430,7 @@ impl Attached {
         path: &Path,
     ) -> Result<u64, DatabaseError> {
         let file = literal(path_text(path)?);
-        if path.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
-            std::fs::remove_file(path).map_err(|e| {
-                DatabaseError::new(
-                    DatabaseErrorCode::Failed,
-                    format!("arc could not replace {}: {e}", path.display()),
-                )
-            })?;
-        }
+        remove_symlink_if_present(path)?;
         let written = self.guarded(clock, |conn| {
             conn.execute_batch(&format!("COPY ({select}) TO {file} (FORMAT parquet)"))?;
             conn.query_row(
@@ -449,15 +442,31 @@ impl Attached {
         match written {
             Ok(rows) => Ok(u64::try_from(rows).unwrap_or(0)),
             Err(e) => {
-                // DuckDB writes beside the file first, under a `tmp_` name.
-                let _ = std::fs::remove_file(path);
-                if let (Some(dir), Some(name)) = (path.parent(), path.file_name()) {
-                    let _ =
-                        std::fs::remove_file(dir.join(format!("tmp_{}", name.to_string_lossy())));
-                }
+                cleanup_failed_parquet(path);
                 Err(e)
             }
         }
+    }
+}
+
+/// Remove a symbolic link at `path` before writing so DuckDB never writes through it.
+pub(super) fn remove_symlink_if_present(path: &Path) -> Result<(), DatabaseError> {
+    if path.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
+        std::fs::remove_file(path).map_err(|e| {
+            DatabaseError::new(
+                DatabaseErrorCode::Failed,
+                format!("arc could not replace {}: {e}", path.display()),
+            )
+        })?;
+    }
+    Ok(())
+}
+
+/// Remove any partial Parquet output and DuckDB's `tmp_` staging file after a failed write.
+pub(super) fn cleanup_failed_parquet(path: &Path) {
+    let _ = std::fs::remove_file(path);
+    if let (Some(dir), Some(name)) = (path.parent(), path.file_name()) {
+        let _ = std::fs::remove_file(dir.join(format!("tmp_{}", name.to_string_lossy())));
     }
 }
 

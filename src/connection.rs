@@ -23,8 +23,8 @@ mod passthrough;
 mod prelude;
 
 pub(crate) use needs::{
-    Definitions, Needs, all_connection_names, needed, prelude_for, step_needs,
-    step_reaches_via_definitions,
+    Definitions, Needs, all_connection_names, mongodb_connections_named, needed, prelude_for,
+    step_needs, step_reaches_via_definitions,
 };
 pub(crate) use passthrough::{
     extract_passthrough_query, extract_passthrough_select, extract_single_select, placed_tokens,
@@ -52,6 +52,7 @@ pub enum ConnectionType {
     Snowflake,
     Athena,
     Redshift,
+    Mongodb,
 }
 
 /// One entry of `connections:`. It holds no secret: `credentials:` maps each logical
@@ -126,6 +127,7 @@ impl ConnectionType {
             Self::Snowflake => "snowflake",
             Self::Athena => "athena",
             Self::Redshift => "redshift",
+            Self::Mongodb => "mongodb",
         }
     }
 
@@ -140,7 +142,7 @@ impl ConnectionType {
             Self::Bigquery => "bigquery",
             Self::Snowflake => "snowflake",
             Self::Redshift => "redshift",
-            Self::Athena => "generic",
+            Self::Athena | Self::Mongodb => "generic",
         }
     }
 
@@ -187,6 +189,7 @@ impl ConnectionType {
                 "private_key_password",
                 "token",
             ],
+            Self::Mongodb => &["user", "password"],
         }
     }
 
@@ -203,6 +206,7 @@ impl ConnectionType {
             Self::Snowflake => &["warehouse", "role"],
             Self::Athena => &["workgroup", "region"],
             Self::Redshift => &["region"],
+            Self::Mongodb => &["auth_source", "replica_set", "tls", "srv"],
         }
     }
 }
@@ -341,6 +345,14 @@ fn refuse(message: String) -> Error {
     Error::ManifestValidation(message)
 }
 
+/// Refusal when SQL names a MongoDB connection, pointing at `mongodb_read`.
+pub(crate) fn mongodb_sql_refusal(name: &str) -> String {
+    format!(
+        "'{name}' is a MongoDB connection, which SQL cannot read. Use a mongodb_read step \
+         to bring its rows in"
+    )
+}
+
 /// A ducklake connection's catalogue path: trimmed, without an optional `ducklake:`
 /// prefix in any case, so `ducklake:meta.ducklake`, `DuckLake:meta.ducklake` and
 /// `meta.ducklake` name one file.
@@ -426,20 +438,32 @@ pub(crate) fn validate_standalone(name: &str, conn: &Connection) -> Result<()> {
 
 fn validate_step_connection(manifest: &Manifest, step: &Step, label: &str) -> Result<()> {
     // An operator names its connection in its own `with:`.
-    if let Some(uses) = crate::operator::step_connection(step)
-        && !manifest.connections.contains_key(uses.name)
-    {
-        let declared: Vec<&str> = manifest.connections.keys().map(String::as_str).collect();
-        return Err(refuse(format!(
-            "{label}: connection '{}' is not declared under connections:, which declares \
-             {}; declare it there or name one that is",
-            uses.name,
-            if declared.is_empty() {
-                "none".to_string()
-            } else {
-                declared.join(", ")
-            }
-        )));
+    if let Some(uses) = crate::operator::step_connection(step) {
+        let Some(declared_conn) = manifest.connections.get(uses.name) else {
+            let declared: Vec<&str> = manifest.connections.keys().map(String::as_str).collect();
+            return Err(refuse(format!(
+                "{label}: connection '{}' is not declared under connections:, which declares \
+                 {}; declare it there or name one that is",
+                uses.name,
+                if declared.is_empty() {
+                    "none".to_string()
+                } else {
+                    declared.join(", ")
+                }
+            )));
+        };
+        if step
+            .op
+            .as_deref()
+            .is_some_and(|op| op == "mongodb_read" || op.starts_with("mongodb_read@"))
+            && declared_conn.r#type != ConnectionType::Mongodb
+        {
+            return Err(refuse(format!(
+                "{label}: mongodb_read requires a mongodb connection, and '{}' is {}",
+                uses.name,
+                declared_conn.r#type.canonical_name()
+            )));
+        }
     }
     let Some(name) = step.connection.as_deref() else {
         return Ok(());
@@ -455,11 +479,14 @@ fn validate_step_connection(manifest: &Manifest, step: &Step, label: &str) -> Re
              remove it from this {kind} step"
         )));
     }
-    if !manifest.connections.contains_key(name) {
+    let Some(declared) = manifest.connections.get(name) else {
         return Err(refuse(format!(
             "{label}: connection '{name}' is not declared under connections:; declare it \
              there or name one that is"
         )));
+    };
+    if declared.r#type == ConnectionType::Mongodb {
+        return Err(refuse(format!("{label}: {}", mongodb_sql_refusal(name))));
     }
     Ok(())
 }
@@ -523,7 +550,7 @@ fn validate_connection(manifest: &Manifest, name: &str, conn: &Connection) -> Re
         }
     }
     for key in conn.options.keys() {
-        if is_secret_key(key) {
+        if !kind.option_keys().contains(&key.as_str()) && is_secret_key(key) {
             return Err(refuse(format!(
                 "{at}.options.{key}: an option that looks like a secret cannot sit in the \
                  manifest; name an environment variable under credentials: instead"
@@ -593,6 +620,28 @@ fn validate_connection(manifest: &Manifest, name: &str, conn: &Connection) -> Re
                 "{at}: a motherduck connection needs database: or path: to say which \
                  database to attach"
             )));
+        }
+        ConnectionType::Mongodb => {
+            for key in ["tls", "srv"] {
+                if let Some(value) = conn.options.get(key)
+                    && !matches!(value.trim().to_ascii_lowercase().as_str(), "true" | "false")
+                {
+                    return Err(refuse(format!(
+                        "{at}.options.{key}: must be \"true\" or \"false\", not {value:?}"
+                    )));
+                }
+            }
+            if conn
+                .options
+                .get("srv")
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
+                && conn.port.is_some()
+            {
+                return Err(refuse(format!(
+                    "{at}.port: a mongodb connection with options.srv: true (mongodb+srv://) \
+                     cannot set port:; remove it"
+                )));
+            }
         }
         _ => {}
     }
@@ -1109,5 +1158,31 @@ steps:
         for engine in ["custom", "oracle", ""] {
             assert!(!engine_is_runnable(engine), "{engine}");
         }
+    }
+
+    #[test]
+    fn mongodb_accepts_documented_options_including_auth_source_and_refuses_secret_options() {
+        let m = load(&with_connection(
+            "  docs:\n    type: mongodb\n    host: db.example\n    port: 27017\n    \
+             database: app\n    options:\n      auth_source: app_auth\n      \
+             replica_set: rs0\n      tls: \"true\"\n      srv: \"false\"\n",
+        ))
+        .expect("all four documented mongodb options should validate");
+        let conn = m.connections.get("docs").unwrap();
+        assert_eq!(
+            conn.options.get("auth_source").map(String::as_str),
+            Some("app_auth")
+        );
+
+        let err = load(&with_connection(
+            "  docs:\n    type: mongodb\n    host: db.example\n    database: app\n    \
+             options:\n      auth_token: abc\n",
+        ))
+        .expect_err("secret-looking unknown option must still be refused")
+        .to_string();
+        assert!(
+            err.contains("connections.docs.options.auth_token") && err.contains("credentials:"),
+            "{err}"
+        );
     }
 }

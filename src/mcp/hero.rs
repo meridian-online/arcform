@@ -2033,7 +2033,7 @@ fn database_browse_schema() -> Value {
             "dir": { "type": "string", "description": "The Protocol's directory. Defaults to the server's working directory." },
             "do": { "type": "string", "enum": ["tables", "describe", "sample", "query"], "description": "What to do: `tables` lists tables and views, `describe` shows columns, keys, triggers and kept statistics, `sample` returns sampled rows and parent rows as JSON, and `query` runs one read-only SELECT and returns its rows as JSON." },
             "table": { "type": "string", "description": "The table (`name` or `schema.name`) for `describe` or `sample`." },
-            "sql": { "type": "string", "description": "One read-only SELECT statement for `query`." },
+            "sql": { "type": "string", "description": "One read-only SELECT statement for `query` (or, for MongoDB with `in: \"database\"`, a JSON object `{\"collection\": \"<name>\", \"pipeline\": [...]}` holding a read-only aggregation pipeline)." },
             "with": { "type": "array", "items": { "type": "string" }, "description": "Extra tables to follow candidate links for when `do` is `sample`." },
             "in": { "type": "string", "enum": ["database", "duckdb"], "description": "Where `query` runs: `database` (default, in the database's SQL) or `duckdb` (DuckDB SQL naming the connection and the Protocol's own tables)." },
             "rows": { "type": "integer", "minimum": 1, "description": "The most rows `sample` or `query` returns. Defaults to 1000." },

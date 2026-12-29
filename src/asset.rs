@@ -12,8 +12,9 @@ use std::path::Path;
 
 use crate::asset_kind::{AssetKind, default_kind_for_declared_name};
 use crate::connection::{
-    ConnectionAssetTarget, ConnectionCatalog, IMPLICIT_ENGINE_ALIAS, connection_catalog,
-    engine_is_runnable, extract_passthrough_query, resolved_step_connection,
+    ConnectionAssetTarget, ConnectionCatalog, ConnectionType, IMPLICIT_ENGINE_ALIAS,
+    connection_catalog, engine_is_runnable, extract_passthrough_query, mongodb_sql_refusal,
+    resolved_step_connection,
 };
 use crate::error::{Error, Result};
 use crate::introspect;
@@ -218,6 +219,13 @@ pub(crate) fn read_step_sql(
         ));
     }
     if let Some((alias, kind)) = resolved_step_connection(manifest, step) {
+        if kind == ConnectionType::Mongodb {
+            return Err(Error::ManifestValidation(format!(
+                "step '{}': {}",
+                step.name,
+                mongodb_sql_refusal(alias)
+            )));
+        }
         let lands_as = match step.sql {
             Some(_) => Some(extract_passthrough_query(sql, &step.name, kind)?.target_table),
             None => None,
@@ -234,12 +242,61 @@ pub(crate) fn read_step_sql(
             lands_as.as_deref(),
         ));
     }
-    Ok(introspect::read_sql_with_connections(
+    let step_sql = introspect::read_sql_with_connections(sql, "duckdb", duckdb, connections);
+    if let Some(alias) = named_mongodb_connection(manifest, sql, &step_sql) {
+        return Err(Error::ManifestValidation(format!(
+            "step '{}': {}",
+            step.name,
+            mongodb_sql_refusal(&alias)
+        )));
+    }
+    Ok(step_sql)
+}
+
+/// First declared MongoDB connection explicitly named in `sql` or its parsed `step_sql`,
+/// if any. SQL cannot read a MongoDB connection; callers refuse pointing at `mongodb_read`.
+fn named_mongodb_connection(
+    manifest: &Manifest,
+    sql: &str,
+    step_sql: &introspect::StepSql,
+) -> Option<String> {
+    let mongo_names: BTreeSet<String> = manifest
+        .connections
+        .iter()
+        .filter(|(_, conn)| conn.r#type == ConnectionType::Mongodb)
+        .map(|(name, _)| name.to_ascii_lowercase())
+        .collect();
+    if mongo_names.is_empty() {
+        return None;
+    }
+    let merged = step_sql.merged();
+    for asset in merged
+        .inputs
+        .iter()
+        .chain(&merged.outputs)
+        .chain(&merged.destroys)
+        .chain(&merged.tracks_creates)
+    {
+        if merged.kinds.get(asset) == Some(&AssetKind::Remote)
+            && let Some((alias, _)) = asset.split_once('.')
+            && mongo_names.contains(alias)
+            && let Some((declared, _)) = manifest
+                .connections
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case(alias))
+        {
+            return Some(declared.clone());
+        }
+    }
+    let needs = crate::connection::needed(
         sql,
-        "duckdb",
-        duckdb,
-        connections,
-    ))
+        Some(step_sql),
+        &mongo_names,
+        &crate::connection::Definitions::default(),
+    );
+    crate::connection::mongodb_connections_named(manifest, &needs)
+        .into_iter()
+        .next()
 }
 
 /// The complete asset graph for a pipeline.
@@ -319,6 +376,15 @@ fn read_inline_query(
     } else {
         introspect::read_sql_for_engine_with(query, &manifest.engine, duckdb)
     };
+    if engine_is_runnable(&manifest.engine)
+        && let Some(alias) = named_mongodb_connection(manifest, query, &reading)
+    {
+        graph.passthrough_refusals.push(format!(
+            "step '{}' ({setting}): {}",
+            step.name,
+            mongodb_sql_refusal(&alias)
+        ));
+    }
     if let Some(reason) = &reading.unreadable {
         graph.unreadable.push(UnreadableStep {
             step: step.name.clone(),
