@@ -2874,6 +2874,7 @@ fn dropping_a_table_in_a_local_connections_file_changes_the_file() {
     let naming = Naming {
         connections: &connections,
         whole_names: false,
+        external_db: false,
     };
     let mut assets = SqlAssets::default();
     for parts in [
@@ -2901,6 +2902,7 @@ fn duckdbs_reading_keeps_a_connections_tables_apart_from_local_ones() {
     let naming = Naming {
         connections: &connections,
         whole_names: false,
+        external_db: false,
     };
     let statement = duckdb_lineage::Statement {
         text: String::new(),
@@ -3165,6 +3167,7 @@ fn a_passthrough_call_names_its_connection_by_position() {
     let naming = Naming {
         connections: &connections,
         whole_names: false,
+        external_db: false,
     };
     let call = |function: &str, args: &[&str]| duckdb_lineage::Statement {
         text: String::new(),
@@ -3722,5 +3725,36 @@ fn read_view_relations_refuses_projection_fallback_and_collects_function_names()
     assert_eq!(
         lateral_range_view.relations,
         BTreeSet::from([("main".to_string(), "history".to_string())])
+    );
+
+    // External database tables whose names start with `__arc_` are ordinary user tables
+    // and must not be filtered as Protocol-local scratch tables in `read_view_relations`
+    // or `read_sql_on_connection`.
+    let arc_prefixed = read_view_relations(
+        "CREATE VIEW v AS SELECT * FROM __arc_history",
+        "duckdb",
+        "main",
+        &allowed,
+    )
+    .expect("__arc_ table in external view should parse");
+    assert_eq!(
+        arc_prefixed.relations,
+        BTreeSet::from([("main".to_string(), "__arc_history".to_string())])
+    );
+    let arc_passthrough = read_sql_on_connection(
+        "SELECT * FROM __arc_history;",
+        "duckdb",
+        "app_db",
+        &local_target,
+        Some("seen"),
+    )
+    .merged();
+    assert_eq!(
+        arc_passthrough.through_read_keys.get("data/app.duckdb"),
+        Some(&BTreeSet::from([(
+            "app_db".to_string(),
+            "main".to_string(),
+            "__arc_history".to_string(),
+        )]))
     );
 }

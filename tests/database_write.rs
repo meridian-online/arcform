@@ -2355,6 +2355,63 @@ fn database_write_dotted_unqualified_into_and_drop_schema_prevent_stale_rebaseli
     );
 }
 
+/// A multi-statement step that reads a disjoint table on a local database connection AND
+/// runs `EXPORT DATABASE <conn> TO ...` reads every table in that database, so a later
+/// write to another table in the same database must not re-baseline the export step.
+#[test]
+fn export_database_of_local_connection_prevents_stale_rebaseline() {
+    let shop = Shop::with_manifest(
+        Kind::Duckdb,
+        "name: shop\nengine: duckdb\ndb: build/shop.duckdb\n\n\
+         connections:\n  app_db:\n    type: duckdb\n    path: data/app.duckdb\n    \
+         read_only: false\n\n\
+         steps:\n  - name: export_app\n    sql: models/export_app.sql\n  \
+         - name: write_audit\n    sql: models/write_audit.sql\n",
+    );
+    shop.app(
+        "CREATE TABLE app_db.main.orders (id INTEGER); \
+         INSERT INTO app_db.main.orders VALUES (1); \
+         CREATE TABLE app_db.main.audit (id INTEGER);",
+    );
+    std::fs::write(
+        shop.dir.join("models/export_app.sql"),
+        "CREATE OR REPLACE TABLE seen AS SELECT count(*)::INTEGER AS n FROM app_db.main.orders;\n\
+         EXPORT DATABASE app_db TO 'build/dump';\n",
+    )
+    .unwrap();
+    std::fs::write(
+        shop.dir.join("models/write_audit.sql"),
+        "INSERT INTO app_db.main.audit VALUES (99);\n",
+    )
+    .unwrap();
+
+    let step_state = |log: &Value, name: &str| {
+        log["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == name)
+            .unwrap_or_else(|| panic!("no step {name} in {log}"))["status"]["state"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+
+    let (log1, _) = shop.run_log();
+    assert_eq!(step_state(&log1, "export_app"), "success", "{log1}");
+    assert_eq!(step_state(&log1, "write_audit"), "success", "{log1}");
+    let dump_audit1 = std::fs::read_to_string(shop.dir.join("build/dump/audit.csv")).unwrap();
+    assert!(!dump_audit1.contains("99"), "{dump_audit1}");
+
+    // Run 2: `export_app` ran `EXPORT DATABASE app_db`, so it was not re-baselined past
+    // `write_audit` and re-runs to include the new `audit` row in `build/dump/audit.csv`.
+    let (log2, _) = shop.run_log();
+    assert_eq!(step_state(&log2, "export_app"), "success", "{log2}");
+    assert_eq!(step_state(&log2, "write_audit"), "skipped", "{log2}");
+    let dump_audit2 = std::fs::read_to_string(shop.dir.join("build/dump/audit.csv")).unwrap();
+    assert!(dump_audit2.contains("99"), "{dump_audit2}");
+}
+
 /// A Protocol may read one table of a database file and write another table of the
 /// same file.
 #[test]

@@ -177,6 +177,10 @@ struct Naming<'a> {
     /// Keep a table's whole name (`public.orders`), lowercased, rather than its last
     /// part: the reading of a query sent to a connection, whose tables are all on it.
     whole_names: bool,
+    /// Whether SQL is being read against an external database (connection passthrough or
+    /// stored external view), where `__arc_*` tables are ordinary user tables rather than
+    /// Protocol-local scratch tables.
+    external_db: bool,
 }
 
 static NO_CONNECTIONS: ConnectionCatalog = BTreeMap::new();
@@ -189,6 +193,7 @@ impl<'a> Naming<'a> {
         Naming {
             connections: &NO_CONNECTIONS,
             whole_names: false,
+            external_db: false,
         }
     }
 
@@ -234,6 +239,7 @@ impl<'a> Naming<'a> {
             through_key: None,
             ambiguous_through: false,
             parts: lowered,
+            external_db: self.external_db,
         }
     }
 
@@ -247,6 +253,7 @@ impl<'a> Naming<'a> {
                 through_key: None,
                 ambiguous_through: false,
                 parts: Vec::new(),
+                external_db: self.external_db,
             };
         }
         let parts: Vec<&str> = name
@@ -310,12 +317,15 @@ struct TableAsset {
     ambiguous_through: bool,
     /// Unquoted lowercased identifier parts as written in SQL.
     parts: Vec<String>,
+    /// Whether this table lives in an external database rather than the Protocol's own
+    /// DuckDB database (disabling `SCRATCH_PREFIX` filtering).
+    external_db: bool,
 }
 
 impl TableAsset {
     /// Whether this is arc's own scratch table, which is the step's own and no asset.
     fn is_scratch(&self) -> bool {
-        self.kind == AssetKind::Table && self.name.starts_with(SCRATCH_PREFIX)
+        !self.external_db && self.kind == AssetKind::Table && self.name.starts_with(SCRATCH_PREFIX)
     }
 
     /// The table `qualified` (`<alias>.<name>`, lowercased) on a connection that is
@@ -336,6 +346,7 @@ impl TableAsset {
                 through_key: None,
                 ambiguous_through: false,
                 parts,
+                external_db: true,
             },
             ConnectionAssetTarget::LocalFile(path) => TableAsset {
                 name: path.clone(),
@@ -344,6 +355,7 @@ impl TableAsset {
                 through_key,
                 ambiguous_through,
                 parts,
+                external_db: true,
             },
         }
     }
@@ -817,6 +829,7 @@ pub(crate) fn read_sql_with_connections(
     let naming = Naming {
         connections,
         whole_names: false,
+        external_db: false,
     };
     if !engine_is_duckdb(engine) {
         return sqlparser_step_with_dialect(
@@ -837,6 +850,7 @@ fn read_sql_whole_step(sql: &str, connections: &ConnectionCatalog) -> StepSql {
     let naming = Naming {
         connections,
         whole_names: true,
+        external_db: false,
     };
     #[cfg(test)]
     if !test_reading::is_set() {
@@ -897,6 +911,7 @@ pub(crate) fn read_sql_on_connection(
     let naming = Naming {
         connections: &NO_CONNECTIONS,
         whole_names: true,
+        external_db: true,
     };
     let mut step =
         sqlparser_step_with_dialect(sql, dialect_for_engine(dialect).as_ref(), false, naming);
@@ -1093,6 +1108,7 @@ pub(crate) fn read_view_relations(
     let naming = Naming {
         connections: &NO_CONNECTIONS,
         whole_names: true,
+        external_db: true,
     };
     let default_schema = default_schema.to_lowercase();
     let mut relations = BTreeSet::new();
@@ -2156,6 +2172,7 @@ fn duckdb_statement_named(statement: &duckdb_lineage::Statement, naming: Naming)
             }
             Some((_, ConnectionAssetTarget::LocalFile(path))) => {
                 assets.record_input(path, AssetKind::File);
+                assets.touches_session_or_catalog = true;
             }
             None => {
                 assets.reads_whole_database = true;
