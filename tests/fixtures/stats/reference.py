@@ -228,7 +228,7 @@ def main() -> None:
     ps3 = [0.2, 0.5, 0.8]
     xs_pos = [0.25, 1.0, 2.5, 5.0]
     xs_unit = [0.1, 0.3, 0.5, 0.8]
-    xs_int = [0, 2, 4, 7]
+    xs_int = [0, 2, 2.7, 4, 7]
 
     distributions = {
         "normal": {
@@ -357,10 +357,10 @@ def main() -> None:
         },
         "bernoulli": {
             "params": {"prob": 0.35},
-            "x": [0, 1],
+            "x": [0, 0.5, 1],
             "p": [0.2, 0.8],
-            "density": [float(stats.bernoulli.pmf(v, 0.35)) for v in [0, 1]],
-            "cdf": [float(stats.bernoulli.cdf(v, 0.35)) for v in [0, 1]],
+            "density": [float(stats.bernoulli.pmf(v, 0.35)) for v in [0, 0.5, 1]],
+            "cdf": [float(stats.bernoulli.cdf(v, 0.35)) for v in [0, 0.5, 1]],
             "quantile": [float(stats.bernoulli.ppf(q, 0.35)) for q in [0.2, 0.8]],
         },
         "cauchy": {
@@ -381,18 +381,18 @@ def main() -> None:
         },
         "geometric": {
             "params": {"prob": 0.35},
-            "x": [0, 1, 3],
+            "x": [0, 1, 2.7, 3],
             "p": ps3,
-            "density": [float(stats.geom.pmf(v, 0.35, loc=-1)) for v in [0, 1, 3]],
-            "cdf": [float(stats.geom.cdf(v, 0.35, loc=-1)) for v in [0, 1, 3]],
+            "density": [float(stats.geom.pmf(v, 0.35, loc=-1)) for v in [0, 1, 2.7, 3]],
+            "cdf": [float(stats.geom.cdf(v, 0.35, loc=-1)) for v in [0, 1, 2.7, 3]],
             "quantile": [float(stats.geom.ppf(q, 0.35, loc=-1)) for q in ps3],
         },
         "hypergeometric": {
             "params": {"successes": 7, "draws": 12, "population": 20},
-            "x": [2, 4, 6],
+            "x": [2, 2.7, 4, 6],
             "p": ps3,
-            "density": [float(stats.hypergeom.pmf(v, 20, 7, 12)) for v in [2, 4, 6]],
-            "cdf": [float(stats.hypergeom.cdf(v, 20, 7, 12)) for v in [2, 4, 6]],
+            "density": [float(stats.hypergeom.pmf(v, 20, 7, 12)) for v in [2, 2.7, 4, 6]],
+            "cdf": [float(stats.hypergeom.cdf(v, 20, 7, 12)) for v in [2, 2.7, 4, 6]],
             "quantile": [float(stats.hypergeom.ppf(q, 20, 7, 12)) for q in ps3],
         },
         "inverse_chi_squared": {
@@ -445,10 +445,10 @@ def main() -> None:
         },
         "negative_binomial": {
             "params": {"successes": 5, "prob": 0.4},
-            "x": [2, 5, 10],
+            "x": [2, 2.7, 5, 10],
             "p": ps3,
-            "density": [float(stats.nbinom.pmf(v, 5, 0.4)) for v in [2, 5, 10]],
-            "cdf": [float(stats.nbinom.cdf(v, 5, 0.4)) for v in [2, 5, 10]],
+            "density": [float(stats.nbinom.pmf(v, 5, 0.4)) for v in [2, 2.7, 5, 10]],
+            "cdf": [float(stats.nbinom.cdf(v, 5, 0.4)) for v in [2, 2.7, 5, 10]],
             "quantile": [float(stats.nbinom.ppf(q, 5, 0.4)) for q in ps3],
         },
         "non_central_chi_squared": {

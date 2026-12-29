@@ -1264,6 +1264,40 @@ fn evaluate_distribution_matches_scipy_and_repeats_seeded_samples() {
             "seed=7",
         ],
     );
+    // Unseeded sample path (calls dist_<name>_sample directly)
+    p.record(
+        "evaluate-distribution",
+        "draw_rows",
+        "sample_unseeded_norm",
+        &[
+            "distribution=normal",
+            "function=sample",
+            r#"parameters={"mean":10,"stddev":2}"#,
+            "into=draw",
+        ],
+    );
+    p.record(
+        "evaluate-distribution",
+        "draw_small",
+        "sample_unseeded_bern",
+        &[
+            "distribution=bernoulli",
+            "function=sample",
+            r#"parameters={"prob":0.35}"#,
+            "into=draw",
+        ],
+    );
+    p.record(
+        "evaluate-distribution",
+        "draw_small",
+        "sample_unseeded_pois",
+        &[
+            "distribution=poisson",
+            "function=sample",
+            r#"parameters={"rate":4}"#,
+            "into=draw",
+        ],
+    );
     p.ok(&["run"]);
 
     let db = p.db();
@@ -1330,6 +1364,39 @@ fn evaluate_distribution_matches_scipy_and_repeats_seeded_samples() {
         })
         .unwrap();
     assert_eq!(pois_type, "BIGINT");
+
+    // Unseeded samples vary across rows, match the distribution mean, and match seeded types.
+    let (unseeded_distinct, unseeded_mean): (i64, f64) = db
+        .query_row(
+            "SELECT count(DISTINCT draw), avg(draw) FROM sample_unseeded_norm",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert!(
+        unseeded_distinct > 1000,
+        "unseeded normal draws should vary, got {unseeded_distinct} distinct values"
+    );
+    assert!(
+        (unseeded_mean - 10.0).abs() < 0.1,
+        "unseeded normal sample mean {unseeded_mean} near 10"
+    );
+    let unseeded_bern_type: String = db
+        .query_row(
+            "SELECT typeof(draw) FROM sample_unseeded_bern LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(unseeded_bern_type, bern_type);
+    let unseeded_pois_type: String = db
+        .query_row(
+            "SELECT typeof(draw) FROM sample_unseeded_pois LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(unseeded_pois_type, pois_type);
 }
 
 #[test]

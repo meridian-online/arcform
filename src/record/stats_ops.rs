@@ -913,7 +913,10 @@ enum ExtraCheck {
 struct DistSpec {
     name: &'static str,
     params: &'static [ParamSpec],
-    /// Whether `density`/`cdf` casts the input column `x` to `BIGINT` instead of `DOUBLE`.
+    /// Whether the distribution is discrete (so `cdf` floors `x` and `density` returns
+    /// `0.0` for non-integer finite inputs instead of interpolating or rounding).
+    discrete: bool,
+    /// Whether `density`/`cdf` casts the floored input column `x` to `BIGINT` instead of `DOUBLE`.
     int_input: bool,
     extra: ExtraCheck,
 }
@@ -922,279 +925,277 @@ const fn p(name: &'static str, kind: ParamKind) -> ParamSpec {
     ParamSpec { name, kind }
 }
 
+const fn cont(name: &'static str, params: &'static [ParamSpec], extra: ExtraCheck) -> DistSpec {
+    DistSpec {
+        name,
+        params,
+        discrete: false,
+        int_input: false,
+        extra,
+    }
+}
+
+const fn disc(
+    name: &'static str,
+    params: &'static [ParamSpec],
+    int_input: bool,
+    extra: ExtraCheck,
+) -> DistSpec {
+    DistSpec {
+        name,
+        params,
+        discrete: true,
+        int_input,
+        extra,
+    }
+}
+
 const DISTRIBUTIONS: &[DistSpec] = &[
-    DistSpec {
-        name: "arcsine",
-        params: &[p("min", ParamKind::Real), p("max", ParamKind::Real)],
-        int_input: false,
-        extra: ExtraCheck::FirstLtSecond,
-    },
-    DistSpec {
-        name: "bernoulli",
-        params: &[p("prob", ParamKind::ProbClosed)],
-        int_input: false,
-        extra: ExtraCheck::None,
-    },
-    DistSpec {
-        name: "beta",
-        params: &[
+    cont(
+        "arcsine",
+        &[p("min", ParamKind::Real), p("max", ParamKind::Real)],
+        ExtraCheck::FirstLtSecond,
+    ),
+    disc(
+        "bernoulli",
+        &[p("prob", ParamKind::ProbClosed)],
+        false,
+        ExtraCheck::None,
+    ),
+    cont(
+        "beta",
+        &[
             p("alpha", ParamKind::Positive),
             p("beta", ParamKind::Positive),
         ],
-        int_input: false,
-        extra: ExtraCheck::None,
-    },
-    DistSpec {
-        name: "binomial",
-        params: &[
+        ExtraCheck::None,
+    ),
+    disc(
+        "binomial",
+        &[
             p("trials", ParamKind::PosInt),
             p("prob", ParamKind::ProbClosed),
         ],
-        int_input: false,
-        extra: ExtraCheck::None,
-    },
-    DistSpec {
-        name: "cauchy",
-        params: &[
+        false,
+        ExtraCheck::None,
+    ),
+    cont(
+        "cauchy",
+        &[
             p("location", ParamKind::Real),
             p("scale", ParamKind::Positive),
         ],
-        int_input: false,
-        extra: ExtraCheck::None,
-    },
-    DistSpec {
-        name: "chi_squared",
-        params: &[p("degrees_of_freedom", ParamKind::Positive)],
-        int_input: false,
-        extra: ExtraCheck::None,
-    },
-    DistSpec {
-        name: "exponential",
-        params: &[p("rate", ParamKind::Positive)],
-        int_input: false,
-        extra: ExtraCheck::None,
-    },
-    DistSpec {
-        name: "extreme_value",
-        params: &[
+        ExtraCheck::None,
+    ),
+    cont(
+        "chi_squared",
+        &[p("degrees_of_freedom", ParamKind::Positive)],
+        ExtraCheck::None,
+    ),
+    cont(
+        "exponential",
+        &[p("rate", ParamKind::Positive)],
+        ExtraCheck::None,
+    ),
+    cont(
+        "extreme_value",
+        &[
             p("location", ParamKind::Real),
             p("scale", ParamKind::Positive),
         ],
-        int_input: false,
-        extra: ExtraCheck::None,
-    },
-    DistSpec {
-        name: "fisher_f",
-        params: &[p("d1", ParamKind::Positive), p("d2", ParamKind::Positive)],
-        int_input: false,
-        extra: ExtraCheck::None,
-    },
-    DistSpec {
-        name: "gamma",
-        params: &[
+        ExtraCheck::None,
+    ),
+    cont(
+        "fisher_f",
+        &[p("d1", ParamKind::Positive), p("d2", ParamKind::Positive)],
+        ExtraCheck::None,
+    ),
+    cont(
+        "gamma",
+        &[
             p("shape", ParamKind::Positive),
             p("scale", ParamKind::Positive),
         ],
-        int_input: false,
-        extra: ExtraCheck::None,
-    },
-    DistSpec {
-        name: "geometric",
-        params: &[p("prob", ParamKind::ProbOpenZero)],
-        int_input: false,
-        extra: ExtraCheck::None,
-    },
-    DistSpec {
-        name: "hypergeometric",
-        params: &[
+        ExtraCheck::None,
+    ),
+    disc(
+        "geometric",
+        &[p("prob", ParamKind::ProbOpenZero)],
+        false,
+        ExtraCheck::None,
+    ),
+    disc(
+        "hypergeometric",
+        &[
             p("successes", ParamKind::NonNegInt),
             p("draws", ParamKind::NonNegInt),
             p("population", ParamKind::PosInt),
         ],
-        int_input: false,
-        extra: ExtraCheck::Hypergeometric,
-    },
-    DistSpec {
-        name: "inverse_chi_squared",
-        params: &[
+        false,
+        ExtraCheck::Hypergeometric,
+    ),
+    cont(
+        "inverse_chi_squared",
+        &[
             p("degrees_of_freedom", ParamKind::Positive),
             p("scale", ParamKind::Positive),
         ],
-        int_input: false,
-        extra: ExtraCheck::None,
-    },
-    DistSpec {
-        name: "inverse_gamma",
-        params: &[
+        ExtraCheck::None,
+    ),
+    cont(
+        "inverse_gamma",
+        &[
             p("shape", ParamKind::Positive),
             p("scale", ParamKind::Positive),
         ],
-        int_input: false,
-        extra: ExtraCheck::None,
-    },
-    DistSpec {
-        name: "inverse_gaussian",
-        params: &[
+        ExtraCheck::None,
+    ),
+    cont(
+        "inverse_gaussian",
+        &[
             p("mean", ParamKind::Positive),
             p("shape", ParamKind::Positive),
         ],
-        int_input: false,
-        extra: ExtraCheck::None,
-    },
-    DistSpec {
-        name: "kolmogorov_smirnov",
-        params: &[p("sample_size", ParamKind::Positive)],
-        int_input: false,
-        extra: ExtraCheck::None,
-    },
-    DistSpec {
-        name: "laplace",
-        params: &[
+        ExtraCheck::None,
+    ),
+    cont(
+        "kolmogorov_smirnov",
+        &[p("sample_size", ParamKind::Positive)],
+        ExtraCheck::None,
+    ),
+    cont(
+        "laplace",
+        &[
             p("location", ParamKind::Real),
             p("scale", ParamKind::Positive),
         ],
-        int_input: false,
-        extra: ExtraCheck::None,
-    },
-    DistSpec {
-        name: "logistic",
-        params: &[
+        ExtraCheck::None,
+    ),
+    cont(
+        "logistic",
+        &[
             p("location", ParamKind::Real),
             p("scale", ParamKind::Positive),
         ],
-        int_input: false,
-        extra: ExtraCheck::None,
-    },
-    DistSpec {
-        name: "lognormal",
-        params: &[p("mean", ParamKind::Real), p("stddev", ParamKind::Positive)],
-        int_input: false,
-        extra: ExtraCheck::None,
-    },
-    DistSpec {
-        name: "negative_binomial",
-        params: &[
+        ExtraCheck::None,
+    ),
+    cont(
+        "lognormal",
+        &[p("mean", ParamKind::Real), p("stddev", ParamKind::Positive)],
+        ExtraCheck::None,
+    ),
+    disc(
+        "negative_binomial",
+        &[
             p("successes", ParamKind::PosInt),
             p("prob", ParamKind::ProbOpenZero),
         ],
-        int_input: false,
-        extra: ExtraCheck::None,
-    },
-    DistSpec {
-        name: "non_central_beta",
-        params: &[
+        false,
+        ExtraCheck::None,
+    ),
+    cont(
+        "non_central_beta",
+        &[
             p("alpha", ParamKind::Positive),
             p("beta", ParamKind::Positive),
             p("noncentrality", ParamKind::NonNegative),
         ],
-        int_input: false,
-        extra: ExtraCheck::None,
-    },
-    DistSpec {
-        name: "non_central_chi_squared",
-        params: &[
+        ExtraCheck::None,
+    ),
+    cont(
+        "non_central_chi_squared",
+        &[
             p("degrees_of_freedom", ParamKind::Positive),
             p("noncentrality", ParamKind::NonNegative),
         ],
-        int_input: false,
-        extra: ExtraCheck::None,
-    },
-    DistSpec {
-        name: "non_central_f",
-        params: &[
+        ExtraCheck::None,
+    ),
+    cont(
+        "non_central_f",
+        &[
             p("d1", ParamKind::Positive),
             p("d2", ParamKind::Positive),
             p("noncentrality", ParamKind::NonNegative),
         ],
-        int_input: false,
-        extra: ExtraCheck::None,
-    },
-    DistSpec {
-        name: "non_central_t",
-        params: &[
+        ExtraCheck::None,
+    ),
+    cont(
+        "non_central_t",
+        &[
             p("degrees_of_freedom", ParamKind::Positive),
             p("noncentrality", ParamKind::Real),
         ],
-        int_input: false,
-        extra: ExtraCheck::None,
-    },
-    DistSpec {
-        name: "normal",
-        params: &[p("mean", ParamKind::Real), p("stddev", ParamKind::Positive)],
-        int_input: false,
-        extra: ExtraCheck::None,
-    },
-    DistSpec {
-        name: "pareto",
-        params: &[
+        ExtraCheck::None,
+    ),
+    cont(
+        "normal",
+        &[p("mean", ParamKind::Real), p("stddev", ParamKind::Positive)],
+        ExtraCheck::None,
+    ),
+    cont(
+        "pareto",
+        &[
             p("scale", ParamKind::Positive),
             p("shape", ParamKind::Positive),
         ],
-        int_input: false,
-        extra: ExtraCheck::None,
-    },
-    DistSpec {
-        name: "poisson",
-        params: &[p("rate", ParamKind::Positive)],
-        int_input: false,
-        extra: ExtraCheck::None,
-    },
-    DistSpec {
-        name: "rayleigh",
-        params: &[p("scale", ParamKind::Positive)],
-        int_input: false,
-        extra: ExtraCheck::None,
-    },
-    DistSpec {
-        name: "skew_normal",
-        params: &[
+        ExtraCheck::None,
+    ),
+    disc(
+        "poisson",
+        &[p("rate", ParamKind::Positive)],
+        false,
+        ExtraCheck::None,
+    ),
+    cont(
+        "rayleigh",
+        &[p("scale", ParamKind::Positive)],
+        ExtraCheck::None,
+    ),
+    cont(
+        "skew_normal",
+        &[
             p("location", ParamKind::Real),
             p("scale", ParamKind::Positive),
             p("shape", ParamKind::Real),
         ],
-        int_input: false,
-        extra: ExtraCheck::None,
-    },
-    DistSpec {
-        name: "students_t",
-        params: &[p("degrees_of_freedom", ParamKind::Positive)],
-        int_input: false,
-        extra: ExtraCheck::None,
-    },
-    DistSpec {
-        name: "triangular",
-        params: &[
+        ExtraCheck::None,
+    ),
+    cont(
+        "students_t",
+        &[p("degrees_of_freedom", ParamKind::Positive)],
+        ExtraCheck::None,
+    ),
+    cont(
+        "triangular",
+        &[
             p("lower", ParamKind::Real),
             p("mode", ParamKind::Real),
             p("upper", ParamKind::Real),
         ],
-        int_input: false,
-        extra: ExtraCheck::Triangular,
-    },
-    DistSpec {
-        name: "uniform_int",
-        params: &[
+        ExtraCheck::Triangular,
+    ),
+    disc(
+        "uniform_int",
+        &[
             p("min", ParamKind::WholeReal),
             p("max", ParamKind::WholeReal),
         ],
-        int_input: true,
-        extra: ExtraCheck::FirstLeSecond,
-    },
-    DistSpec {
-        name: "uniform_real",
-        params: &[p("min", ParamKind::Real), p("max", ParamKind::Real)],
-        int_input: false,
-        extra: ExtraCheck::FirstLtSecond,
-    },
-    DistSpec {
-        name: "weibull",
-        params: &[
+        true,
+        ExtraCheck::FirstLeSecond,
+    ),
+    cont(
+        "uniform_real",
+        &[p("min", ParamKind::Real), p("max", ParamKind::Real)],
+        ExtraCheck::FirstLtSecond,
+    ),
+    cont(
+        "weibull",
+        &[
             p("shape", ParamKind::Positive),
             p("scale", ParamKind::Positive),
         ],
-        int_input: false,
-        extra: ExtraCheck::None,
-    },
+        ExtraCheck::None,
+    ),
 ];
 
 fn find_distribution(name: &str) -> &'static DistSpec {
@@ -1437,14 +1438,19 @@ fn evaluate_distribution_sql(recording: &Recording) -> String {
 
     let value_expr = if function != "sample" {
         let col = recording.column("column");
-        if spec.int_input && function == "cdf" {
+        let floored_arg = if spec.int_input {
+            format!("CAST(floor(CAST({col} AS DOUBLE)) AS BIGINT)")
+        } else {
+            format!("floor(CAST({col} AS DOUBLE))")
+        };
+        if spec.discrete && function == "cdf" {
             // Discrete CDF P(X <= x) evaluates at floor(x) so fractional inputs
-            // are not rounded up by CAST(... AS BIGINT).
-            args.push(format!("CAST(floor(CAST({col} AS DOUBLE)) AS BIGINT)"));
+            // neither round up on BIGINT cast nor interpolate between integers.
+            args.push(floored_arg);
             format!("dist_{dist_name}_{suffix}({})", args.join(", "))
-        } else if spec.int_input && function == "density" {
+        } else if spec.discrete && function == "density" {
             // Discrete PMF is 0 at non-integer finite points, preserving NULLs.
-            args.push(format!("CAST(floor(CAST({col} AS DOUBLE)) AS BIGINT)"));
+            args.push(floored_arg);
             format!(
                 "CASE WHEN {col} IS NULL THEN NULL \
                  WHEN isfinite(CAST({col} AS DOUBLE)) AND CAST({col} AS DOUBLE) = floor(CAST({col} AS DOUBLE)) \
