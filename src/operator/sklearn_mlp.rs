@@ -13,7 +13,7 @@ use serde_yaml::Value;
 
 use super::packaged_script::{
     materialize_frozen_script, path_in, refuse_file_writes_outside, refuse_label_and_features,
-    refuse_protected_writes, refuse_unsafe_writes, uv_run_args, write_resolves_outside,
+    refuse_protected_dir, refuse_unsafe_writes, uv_run_args, write_resolves_outside,
 };
 use super::process::{OutputMode, run_process};
 use super::{OpAssets, OpContext, Operator};
@@ -193,7 +193,7 @@ fn refuse_writes_outside(cfg: &SklearnMlpConfig, dir: &Path) -> Result<()> {
     if !crate::protocol_files::resolves_inside(dir, Path::new(&path_in(dir, &cfg.model)))? {
         return Err(write_resolves_outside(NAME, "model", &cfg.model));
     }
-    refuse_protected_writes(NAME, &[("model", &cfg.model)], dir)?;
+    refuse_protected_dir(NAME, "model", &cfg.model, dir)?;
     match &cfg.out {
         Some(out) => refuse_file_writes_outside(NAME, &[("out", out)], dir),
         None => Ok(()),

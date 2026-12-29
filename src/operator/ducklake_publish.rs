@@ -149,6 +149,22 @@ fn has_scheme(s: &str) -> bool {
         .is_some_and(|(scheme, _)| scheme.len() > 1 && is_identifier(scheme))
 }
 
+/// The local filesystem path a `catalog:` names, or `None` for a remote connection
+/// string (`postgres:...`, `s3://...`). Strips an optional `ducklake:` prefix and an
+/// optional local file-backed backend prefix (`sqlite:` or `duckdb:`, case-insensitively).
+fn local_catalog_path(catalog: &str) -> Option<&str> {
+    fn strip_ascii_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+        let head = s.get(..prefix.len())?;
+        head.eq_ignore_ascii_case(prefix)
+            .then(|| &s[prefix.len()..])
+    }
+    let after_ducklake = strip_ascii_ci(catalog, "ducklake:").unwrap_or(catalog);
+    let inner = strip_ascii_ci(after_ducklake, "sqlite:")
+        .or_else(|| strip_ascii_ci(after_ducklake, "duckdb:"))
+        .unwrap_or(after_ducklake);
+    (!has_scheme(inner)).then_some(inner)
+}
+
 /// A variable's value from the process environment, where a blank or unset entry defers
 /// to the manifest's `dotenv:` files, matching [`crate::runner::resolve_env_value`].
 fn lookup_var(
@@ -602,12 +618,8 @@ impl Operator for DucklakePublish {
 
     fn run(&self, with: &Value, ctx: &OpContext) -> Result<StepOutput> {
         let cfg = DucklakePublishConfig::parse(with)?;
-        let catalog = cfg
-            .catalog
-            .strip_prefix("ducklake:")
-            .unwrap_or(&cfg.catalog);
         let mut writes = Vec::new();
-        if !has_scheme(catalog) {
+        if let Some(catalog) = local_catalog_path(&cfg.catalog) {
             writes.push(("catalog", catalog));
         }
         if let Some(data_path) = cfg.data_path.as_deref()

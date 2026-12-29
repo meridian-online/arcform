@@ -131,6 +131,24 @@ fn compiled_operators_refuse_protected_spec_and_version_log() {
         ),
         (
             "ducklake_publish",
+            "catalog",
+            "file: in.parquet\ncatalog: sqlite:new/arcform.yaml\ntable: t",
+            "arcform.yaml",
+        ),
+        (
+            "ducklake_publish",
+            "catalog",
+            "file: in.parquet\ncatalog: ducklake:sqlite:new/arcform.yaml\ntable: t",
+            "arcform.yaml",
+        ),
+        (
+            "ducklake_publish",
+            "catalog",
+            "file: in.parquet\ncatalog: DUCKLAKE:DUCKDB:new/protocol-versions.jsonl\ntable: t",
+            "protocol-versions.jsonl",
+        ),
+        (
+            "ducklake_publish",
             "data_path",
             "file: in.parquet\ncatalog: postgres:dbname=lake\ndata_path: protocol-versions.jsonl\ntable: t",
             "protocol-versions.jsonl",
@@ -818,9 +836,58 @@ fn run_protocol_and_archive_extract_and_model_store_refuse_directory_and_inner_p
             .expect_err(store)
             .to_string();
         assert!(
-            err.contains(&format!("is a Protocol's {expected_own}")),
+            err.contains(&format!("holds a Protocol's {expected_own}")),
             "{store}: {err}"
         );
         assert!(!mdir.join("build").exists());
     }
+
+    // 4. `ydf` and `sklearn_mlp` refuse model directories holding a nested spec or a
+    //    protected symlink target (existing or dangling), while allowing a clean folder.
+    let ydf_dir = tempfile::tempdir().unwrap();
+    let ydir = ydf_dir.path();
+    std::fs::create_dir_all(ydir.join("m_nested")).unwrap();
+    std::fs::create_dir_all(ydir.join("m_link")).unwrap();
+    std::fs::create_dir_all(ydir.join("m_clean")).unwrap();
+    std::fs::write(ydir.join("m_nested/arcform.yaml"), "name: nested\n").unwrap();
+    std::fs::write(ydir.join("m_link/data_spec.pb"), "spec\n").unwrap();
+    symlink("m_link/data_spec.pb", ydir.join("arcform.yaml")).unwrap();
+    symlink("m_dangling/header.pb", ydir.join("protocol-versions.jsonl")).unwrap();
+
+    for (model, expected_own) in [
+        ("m_nested", "arcform.yaml"),
+        ("m_link", "arcform.yaml"),
+        ("m_dangling", "protocol-versions.jsonl"),
+    ] {
+        let ydf_with: Value = serde_yaml::from_str(&format!(
+            "train: t.parquet\nlabel: y\nout: build/out.parquet\nmodel: {model}"
+        ))
+        .unwrap();
+        let cfg = YdfConfig::parse(&ydf_with).unwrap();
+        let err = ydf_refuse_writes_outside(&cfg, ydir)
+            .expect_err(&format!("ydf should refuse {model}"))
+            .to_string();
+        assert!(
+            err.contains(&format!("holds a Protocol's {expected_own}")),
+            "ydf ({model}): {err}"
+        );
+
+        let mlp_with: Value =
+            serde_yaml::from_str(&format!("train: t.parquet\nlabel: y\nmodel: {model}")).unwrap();
+        let mctx = test_ctx(ydir, &env);
+        let err = resolve("sklearn_mlp")
+            .unwrap()
+            .run(&mlp_with, &mctx)
+            .expect_err(&format!("sklearn_mlp should refuse {model}"))
+            .to_string();
+        assert!(
+            err.contains(&format!("holds a Protocol's {expected_own}")),
+            "sklearn_mlp ({model}): {err}"
+        );
+    }
+
+    let clean_ydf: Value =
+        serde_yaml::from_str("train: t.parquet\nlabel: y\nout: build/out.parquet\nmodel: m_clean")
+            .unwrap();
+    ydf_refuse_writes_outside(&YdfConfig::parse(&clean_ydf).unwrap(), ydir).unwrap();
 }

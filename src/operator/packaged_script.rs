@@ -181,6 +181,28 @@ pub(super) fn refuse_protected_writes(op: &str, files: &[(&str, &str)], dir: &Pa
     Ok(())
 }
 
+/// Refuse a directory destination (`key: path`) that is a spec or a version log, holds
+/// one inside it, or has any hop or resolved target of a protected symlink at or below
+/// it (including dangling symlinks under a folder not yet created).
+pub(super) fn refuse_protected_dir(op: &str, key: &str, path: &str, dir: &Path) -> Result<()> {
+    let raw = dir.join(path);
+    let normalized = dir.join(crate::manifest::normalize_declared_path(path));
+    let protected = crate::protocol_files::ProtectedTargets::scan(dir);
+    if let Some(own) = protected.check(&raw) {
+        return Err(Error::ManifestValidation(format!(
+            "{op}: `{key}: {path}` is a Protocol's {own}, and the step does not write over \
+             a spec or a version log"
+        )));
+    }
+    if let Some(own) = protected.check_dir(&normalized) {
+        return Err(Error::ManifestValidation(format!(
+            "{op}: `{key}: {path}` holds a Protocol's {own}, and the step does not write over \
+             a spec or a version log"
+        )));
+    }
+    Ok(())
+}
+
 pub(super) fn write_resolves_outside(op: &str, key: &str, path: &str) -> Error {
     Error::ManifestValidation(format!(
         "{op}: `{key}: {path}` resolves outside the Protocol's folder through a symbolic \

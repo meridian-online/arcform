@@ -275,20 +275,7 @@ impl Save<'_> {
                 self.store
             )));
         }
-        let protected = crate::protocol_files::ProtectedTargets::scan(dir);
-        for target in [
-            dir.join(self.store),
-            store.join(MODEL_FILE),
-            store.join(RECORD_FILE),
-        ] {
-            if let Some(own) = protected.check(&target) {
-                return Err(Error::ManifestValidation(format!(
-                    "{NAME}: `store: {}` is a Protocol's {own}, and the step does not write over \
-                     a spec or a version log",
-                    self.store
-                )));
-            }
-        }
+        super::packaged_script::refuse_protected_dir(NAME, "store", self.store, dir)?;
         Ok(store)
     }
 
