@@ -63,6 +63,10 @@ pub(super) struct Progress {
     /// connection-table targets their inner steps create, so a second block saying yes
     /// and sharing one is stopped before its steps start.
     pub(super) yes_blocks: Vec<YesBlock>,
+    /// Indirect connection needs captured against the live Protocol `Definitions` active
+    /// when each step was reached in this run, so a later `DROP VIEW` / `CREATE OR REPLACE`
+    /// cannot erase an earlier step's indirect reach before re-baselining checks run.
+    pub(super) step_indirect_needs: HashMap<String, crate::connection::Needs>,
     pub(super) executed: usize,
     pub(super) succeeded: usize,
     pub(super) skipped: usize,
@@ -120,6 +124,13 @@ impl StepRun<'_> {
         step: &crate::manifest::Step,
         progress: &mut Progress,
     ) -> Result<()> {
+        let at_step = self.session.indirect_needs_for_step(self.manifest, step);
+        progress
+            .step_indirect_needs
+            .entry(step.name.clone())
+            .and_modify(|existing| existing.merge(at_step.clone()))
+            .or_insert(at_step);
+
         if super::block_run::is_upstream_skipped(
             step,
             self.manifest,
@@ -397,7 +408,13 @@ impl StepRun<'_> {
             self.state,
             self.asset_graph,
             self.all_produced,
-            |earlier| self.session.indirect_needs_for_step(self.manifest, earlier),
+            |earlier| {
+                let mut indirect = self.session.indirect_needs_for_step(self.manifest, earlier);
+                if let Some(at_step) = progress.step_indirect_needs.get(&earlier.name) {
+                    indirect.merge(at_step.clone());
+                }
+                indirect
+            },
         ) {
             Ok(candidates) => candidates,
             Err(err) => return Err(self.fail_step_state(step, progress, None, err)),
@@ -1061,9 +1078,12 @@ impl StepRun<'_> {
                         ));
                     }
                     for cand in &rebaseline_candidates {
-                        let indirect = self
+                        let mut indirect = self
                             .session
                             .indirect_needs_for_step(self.manifest, cand.step);
+                        if let Some(at_step) = progress.step_indirect_needs.get(&cand.step.name) {
+                            indirect.merge(at_step.clone());
+                        }
                         if record_graph
                             .rebaseline_check(step, cand.step, self.manifest, &indirect)
                             .is_none()

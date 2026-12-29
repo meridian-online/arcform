@@ -2564,6 +2564,7 @@ pub(crate) fn run_with_request(
         run_written: Vec::new(),
         live_stale: std::collections::HashSet::new(),
         yes_blocks: Vec::new(),
+        step_indirect_needs: HashMap::new(),
         executed: 0,
         succeeded: 0,
         skipped: 0,

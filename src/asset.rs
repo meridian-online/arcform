@@ -100,6 +100,13 @@ pub struct StepAssets {
     pub(crate) through_replaces: BTreeSet<String>,
     pub(crate) through_changes: BTreeSet<String>,
     pub(crate) through_destroys: BTreeSet<String>,
+    /// Structured `(alias, schema, table)` keys (unquoted, lowercased) read through each
+    /// local file-backed connection database file (lowercased file path -> keys), avoiding
+    /// dot-splitting ambiguity for quoted identifiers with embedded dots or spaces.
+    pub(crate) through_read_keys: BTreeMap<String, BTreeSet<(String, String, String)>>,
+    /// Structured `(alias, schema, table)` keys (unquoted, lowercased) created, changed,
+    /// or destroyed through a local file-backed connection.
+    pub(crate) through_write_keys: BTreeSet<(String, String, String)>,
     /// Whether this check or measure step's parsed SQL reads arc's reserved `measures` or
     /// `measure_history` tables (which are left out of `reads` because no step makes them).
     pub(crate) reads_measures: bool,
@@ -423,6 +430,15 @@ fn read_inline_query(
             .or_default()
             .extend(tables.iter().cloned());
     }
+    for (file, keys) in &assets.through_read_keys {
+        step_assets
+            .through_read_keys
+            .entry(file.to_lowercase())
+            .or_default()
+            .extend(keys.iter().cloned());
+    }
+    step_assets.has_opaque_sql |=
+        assets.has_ambiguous_through_table || assets.touches_session_or_catalog;
     reading
 }
 
@@ -839,6 +855,16 @@ impl AssetGraph {
                         step_assets
                             .through_destroys
                             .extend(sql_assets.through_destroys.values().flatten().cloned());
+                        for (file, keys) in &sql_assets.through_read_keys {
+                            step_assets
+                                .through_read_keys
+                                .entry(file.to_lowercase())
+                                .or_default()
+                                .extend(keys.iter().cloned());
+                        }
+                        step_assets
+                            .through_write_keys
+                            .extend(sql_assets.through_write_keys.iter().cloned());
                         step_assets.internal.extend(sql_assets.internal);
                         step_assets.destroys.extend(sql_assets.destroys);
                         step_assets.tracks_creates.extend(sql_assets.tracks_creates);
@@ -848,6 +874,8 @@ impl AssetGraph {
                         step_assets.has_opaque_sql |= !step_sql.unread.is_empty()
                             || !sql_assets.unread_table_functions.is_empty()
                             || sql_assets.has_unread_table_functions
+                            || sql_assets.has_ambiguous_through_table
+                            || sql_assets.touches_session_or_catalog
                             || step_sql
                                 .statements
                                 .iter()
@@ -901,11 +929,34 @@ impl AssetGraph {
                                 .unwrap_or_else(|| default_kind_for_declared_name(asset));
                             let (asset, kind) = over_items(asset, kind);
                             if kind == AssetKind::Remote
-                                && let Some((alias, _)) = asset.split_once('.')
+                                && let Some((alias, into_raw)) = asset.split_once('.')
                                 && let Some(ConnectionAssetTarget::LocalFile(path)) =
                                     connections.get(&alias.to_lowercase())
                             {
-                                let table = asset.to_lowercase();
+                                let alias_lower = alias.to_lowercase();
+                                let table = match into_raw
+                                    .parse::<crate::database::types::TableRef>()
+                                {
+                                    Ok(tref) => {
+                                        let schema =
+                                            tref.schema.as_deref().unwrap_or("main").to_lowercase();
+                                        let name = tref.name.to_lowercase();
+                                        step_assets.through_write_keys.insert((
+                                            alias_lower.clone(),
+                                            schema.clone(),
+                                            name.clone(),
+                                        ));
+                                        if tref.schema.is_some() {
+                                            format!("{alias_lower}.{schema}.{name}")
+                                        } else {
+                                            format!("{alias_lower}.{name}")
+                                        }
+                                    }
+                                    Err(_) => {
+                                        step_assets.has_opaque_sql = true;
+                                        asset.to_lowercase()
+                                    }
+                                };
                                 step_assets.through_creates.insert(table.clone());
                                 let is_add_new = step
                                     .with
@@ -1712,12 +1763,10 @@ impl AssetGraph {
                 return None;
             }
             let writer_tables: BTreeSet<(String, String)> = wa
-                .through_creates
+                .through_write_keys
                 .iter()
-                .chain(&wa.through_changes)
-                .chain(&wa.through_destroys)
-                .filter_map(|t| local_file_table_key(t, aliases))
-                .map(|(s, t)| (s.to_string(), t.to_string()))
+                .filter(|(alias, _, _)| aliases.contains(alias))
+                .map(|(_, s, t)| (s.clone(), t.clone()))
                 .collect();
             if writer_tables.is_empty() {
                 return None;
@@ -1732,12 +1781,10 @@ impl AssetGraph {
                     return None;
                 }
                 let earlier_written: BTreeSet<(String, String)> = ea
-                    .through_creates
+                    .through_write_keys
                     .iter()
-                    .chain(&ea.through_changes)
-                    .chain(&ea.through_destroys)
-                    .filter_map(|t| local_file_table_key(t, aliases))
-                    .map(|(s, t)| (s.to_string(), t.to_string()))
+                    .filter(|(alias, _, _)| aliases.contains(alias))
+                    .map(|(_, s, t)| (s.clone(), t.clone()))
                     .collect();
                 if earlier_written.is_empty() || !earlier_written.is_disjoint(&writer_tables) {
                     return None;
@@ -1752,12 +1799,12 @@ impl AssetGraph {
                     return None;
                 }
                 let read_tables: BTreeSet<(String, String)> = ea
-                    .through_reads
+                    .through_read_keys
                     .iter()
                     .filter(|(k, _)| normalize_fs_key(k) == file_norm)
-                    .flat_map(|(_, tables)| tables.iter())
-                    .filter_map(|t| local_file_table_key(t, aliases))
-                    .map(|(s, t)| (s.to_string(), t.to_string()))
+                    .flat_map(|(_, keys)| keys.iter())
+                    .filter(|(alias, _, _)| aliases.contains(alias))
+                    .map(|(_, s, t)| (s.clone(), t.clone()))
                     .collect();
                 if read_tables.is_empty() || !read_tables.is_disjoint(&writer_tables) {
                     return None;
@@ -1777,23 +1824,6 @@ impl AssetGraph {
         }
 
         (!plans.is_empty()).then_some(plans)
-    }
-}
-
-/// Canonical `(schema, table)` inside a local database file for a lowercased
-/// `<alias>.[<schema>.]<table>` reference whose leading alias is in `aliases`.
-/// Two-part names (`<alias>.<table>`) normalise to `("main", "<table>")`.
-fn local_file_table_key<'a>(
-    qualified: &'a str,
-    aliases: &BTreeSet<String>,
-) -> Option<(&'a str, &'a str)> {
-    let (alias, rest) = qualified.split_once('.')?;
-    if !aliases.contains(alias) {
-        return None;
-    }
-    match rest.rsplit_once('.') {
-        Some((schema, table)) => Some((schema, table)),
-        None => Some(("main", rest)),
     }
 }
 

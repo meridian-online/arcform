@@ -3558,4 +3558,44 @@ fn read_view_relations_refuses_projection_fallback_and_collects_function_names()
             "recent".to_string(),
         ]))
     );
+
+    // Quoted identifiers with embedded dots keep exact `(schema, table)` boundaries,
+    // catalogue metadata views fail closed, and pure row-generating views remain allowed.
+    let dotted = read_view_relations(
+        "CREATE VIEW v AS SELECT * FROM main.\"a.b\"",
+        "duckdb",
+        "main",
+        &allowed,
+    )
+    .expect("quoted dotted table should parse");
+    assert_eq!(
+        dotted.relations,
+        BTreeSet::from([("main".to_string(), "a.b".to_string())])
+    );
+    assert!(
+        read_view_relations(
+            "CREATE VIEW v AS SELECT table_name FROM duckdb_tables()",
+            "duckdb",
+            "main",
+            &allowed,
+        )
+        .is_none()
+    );
+    assert!(
+        read_view_relations(
+            "CREATE VIEW v AS SELECT table_name FROM information_schema.tables",
+            "duckdb",
+            "main",
+            &allowed,
+        )
+        .is_none()
+    );
+    let generated = read_view_relations(
+        "CREATE VIEW v AS SELECT i FROM range(5) AS t(i)",
+        "duckdb",
+        "main",
+        &allowed,
+    )
+    .expect("pure row-generating view should remain allowed");
+    assert!(generated.relations.is_empty());
 }
