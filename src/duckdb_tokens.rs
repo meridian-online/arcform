@@ -1465,8 +1465,8 @@ mod tests {
     /// A `\r` before a `\n`, a line opening with `.` and a quote reach DuckDB as written,
     /// so each token starts where it starts in the text arc holds.
     #[test]
-    #[ignore = "starts the DuckDB 2.0 build ARC_DUCKDB_RECORD_BIN names; ci.yml's build \
-                job runs it"]
+    #[ignore = "starts the DuckDB 2.0 build ARC_DUCKDB_RECORD_BIN names; ci.yml's \
+                test-duckdb-lineage job runs it"]
     fn each_text_reaches_duckdb_byte_for_byte() {
         let text = "SELECT 'a\r\n.quit\n''é';\r\nINSTALL x;".to_string();
         let process = Process {
@@ -1501,8 +1501,8 @@ mod tests {
     /// A `$` DuckDB reads as an operator leaves the start of the token after it on itself,
     /// so those spans overlap and the text's words are asked for instead.
     #[test]
-    #[ignore = "starts the DuckDB 2.0 build ARC_DUCKDB_RECORD_BIN names; ci.yml's build \
-                job runs it"]
+    #[ignore = "starts the DuckDB 2.0 build ARC_DUCKDB_RECORD_BIN names; ci.yml's \
+                test-duckdb-lineage job runs it"]
     fn a_text_whose_spans_overlap_is_read_from_its_words() {
         let tokens = tokenize_file(&record_program(), b"SELECT $(1);").unwrap();
         let words: Vec<&str> = tokens.batches[0]
@@ -1543,8 +1543,8 @@ mod tests {
     /// `start` is a byte offset into the text asked about: the token after a two-byte `é`
     /// starts two bytes on.
     #[test]
-    #[ignore = "starts the DuckDB 2.0 build ARC_DUCKDB_RECORD_BIN names; ci.yml's build \
-                job runs it"]
+    #[ignore = "starts the DuckDB 2.0 build ARC_DUCKDB_RECORD_BIN names; ci.yml's \
+                test-duckdb-lineage job runs it"]
     fn a_token_starts_at_a_byte_offset() {
         let tokens = tokenize_file(&record_program(), "SELECT 'é', x;".as_bytes()).unwrap();
         let starts: Vec<(usize, &str)> = tokens.batches[0]
@@ -1633,8 +1633,8 @@ mod tests {
 
     /// Each text the recording holds is tokenised as DuckDB tokenises it now.
     #[test]
-    #[ignore = "starts the DuckDB 2.0 build ARC_DUCKDB_RECORD_BIN names; ci.yml's build \
-                job runs it"]
+    #[ignore = "starts the DuckDB 2.0 build ARC_DUCKDB_RECORD_BIN names; ci.yml's \
+                test-duckdb-lineage job runs it"]
     fn the_recorded_tokens_are_what_duckdb_answers() {
         let process = Process {
             program: record_program(),

@@ -220,8 +220,16 @@ pub(crate) fn plan_test(
         if let Some(conn) = reach.read_by(step, a) {
             let kinds: Vec<Option<&AssetKind>> =
                 a.produces.iter().map(|p| a.declared_kind.get(p)).collect();
+            let reads_connection_op = operator(step).is_some_and(|op| {
+                step.with
+                    .as_ref()
+                    .and_then(|w| op.connection(w))
+                    .is_some_and(|u| !u.writes)
+            });
             return match (a.produces.iter().next(), kinds.as_slice()) {
-                (Some(table), [Some(AssetKind::Table)]) if step.sql.is_some() => {
+                (Some(table), [Some(AssetKind::Table)])
+                    if step.sql.is_some() || reads_connection_op =>
+                {
                     Ok(StandsIn::Tables(vec![table.clone()]))
                 }
                 _ => Err(format!(
@@ -790,8 +798,15 @@ pub(super) fn inspect_protocol(
             ));
         }
         // A step DuckDB runs reads and writes what its SQL names, and so does a wait's
-        // query; a URL or a table on a remote connection there is the network.
-        if step.sql.is_some() || step.is_check() || step.is_measure() || step.wait.is_some() {
+        // query; a URL or a table on a remote connection there is the network. An operator
+        // step that reads or writes a remote connection (such as `mongodb_read@1`) reaches
+        // the network too.
+        if step.sql.is_some()
+            || step.is_check()
+            || step.is_measure()
+            || step.wait.is_some()
+            || step.op.is_some()
+        {
             let kind = |name: &String| a.declared_kind.get(name).copied();
             refuse_remote(
                 &reach,
@@ -3046,5 +3061,73 @@ steps:
             hook_escape_err.contains("hook 'on_init'") && hook_escape_err.contains("outside"),
             "{hook_escape_err}"
         );
+    }
+
+    #[test]
+    fn mongodb_read_requires_and_accepts_a_table_fixture() {
+        let yaml = "\
+name: t
+connections:
+  docs:
+    type: mongodb
+    host: db.example
+    database: app
+steps:
+  - name: read_orders
+    op: mongodb_read@1
+    with:
+      connection: docs
+      collection: orders
+      output: analytics.raw_orders
+  - name: summarize
+    sql: summarize.sql
+";
+        let files = &[(
+            "summarize.sql",
+            "CREATE TABLE summary AS SELECT count(*) AS n FROM analytics.raw_orders;\n",
+        )];
+
+        // Without a fixture, the step reading a remote MongoDB connection is refused.
+        let err = plan_manifest(yaml, files, &test_with(&[], &[]))
+            .expect_err("unfixtured mongodb_read step must be refused");
+        assert!(
+            err.contains("read_orders")
+                && err.contains("connection 'docs'")
+                && err.contains("fixtures:"),
+            "{err}"
+        );
+
+        // With a fixture keyed by step name, it plans a table placement and drops `docs`.
+        let by_step = plan_manifest(
+            yaml,
+            files,
+            &test_with(&[("read_orders", "orders.csv")], &[]),
+        )
+        .unwrap();
+        assert_eq!(by_step.removed_connections, ["docs"]);
+        assert_eq!(by_step.placements.len(), 1);
+        assert_eq!(
+            by_step.placements[0].table_target.as_deref(),
+            Some("raw_orders")
+        );
+        assert_eq!(by_step.placements[0].table_schema, ["analytics"]);
+        assert_eq!(
+            by_step.placements[0].dest,
+            ".arc-test/fixtures/read_orders.csv"
+        );
+
+        // Keying by the declared output table name also works.
+        let by_table = plan_manifest(
+            yaml,
+            files,
+            &test_with(&[("analytics.raw_orders", "orders.parquet")], &[]),
+        )
+        .unwrap();
+        assert_eq!(by_table.removed_connections, ["docs"]);
+        assert_eq!(
+            by_table.placements[0].table_target.as_deref(),
+            Some("raw_orders")
+        );
+        assert_eq!(by_table.placements[0].table_schema, ["analytics"]);
     }
 }

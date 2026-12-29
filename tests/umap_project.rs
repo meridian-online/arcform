@@ -13,7 +13,7 @@
 //! substrate, so every test here that produces a map needs `uv`. Each is `#[ignore]`d,
 //! so a plain `cargo test` reports it as `ignored` rather than as a pass that checked
 //! nothing, and running it with `--include-ignored` fails where `uv` is missing.
-//! `ci.yml`'s build job installs `uv` and runs this file with `--include-ignored`,
+//! `ci.yml`'s `test-uv-operators` job installs `uv` and runs this file with `--run-ignored all`,
 //! after its persisted-fit step has already resolved the same dependency set. The
 //! load-time refusals, the argv and the frozen-script contract are also pinned
 //! without `uv`, in `src/operator/tests/umap_project.rs`, and the script's own type
@@ -175,7 +175,7 @@ fn fit_id_of(parquet: &Path) -> String {
 /// fixture's two subjects were contiguous blocks of ids, where a row-number layout
 /// would have passed the same check.
 #[test]
-#[ignore = "needs `uv`: ci.yml's build job installs it and runs this file with --include-ignored"]
+#[ignore = "needs `uv`: ci.yml's test-uv-operators job installs it and runs this file with --run-ignored all"]
 fn a_map_of_plain_numbers_needs_no_model_and_no_text_column() {
     require_uv();
     let tmp = staged_protocol();
@@ -281,7 +281,7 @@ fn a_map_of_plain_numbers_needs_no_model_and_no_text_column() {
 /// because changing which columns are projected moves them. A projection that wrote a
 /// constant would pass the first half and fail the second.
 #[test]
-#[ignore = "needs `uv`: ci.yml's build job installs it and runs this file with --include-ignored"]
+#[ignore = "needs `uv`: ci.yml's test-uv-operators job installs it and runs this file with --run-ignored all"]
 fn two_runs_from_a_cleared_cache_emit_byte_identical_parquet() {
     require_uv();
     let tmp = staged_protocol();
@@ -333,7 +333,7 @@ fn two_runs_from_a_cleared_cache_emit_byte_identical_parquet() {
 /// run over DIFFERENT columns of the same table carries a DIFFERENT id, because an id
 /// that could not move would tell a reader nothing about whether a refit happened.
 #[test]
-#[ignore = "needs `uv`: ci.yml's build job installs it and runs this file with --include-ignored"]
+#[ignore = "needs `uv`: ci.yml's test-uv-operators job installs it and runs this file with --run-ignored all"]
 fn projection_fit_id_agrees_with_an_identical_refit_and_moves_with_a_different_one() {
     require_uv();
     let tmp = staged_protocol();
@@ -392,7 +392,7 @@ fn projection_fit_id_agrees_with_an_identical_refit_and_moves_with_a_different_o
 /// and edits a single existing value, so only a fingerprint over the actual VALUES
 /// can move.
 #[test]
-#[ignore = "needs `uv`: ci.yml's build job installs it and runs this file with --include-ignored"]
+#[ignore = "needs `uv`: ci.yml's test-uv-operators job installs it and runs this file with --run-ignored all"]
 fn projection_fit_id_moves_when_a_value_changes_with_the_shape_held_fixed() {
     require_uv();
     let tmp = staged_protocol();
@@ -445,7 +445,7 @@ fn projection_fit_id_moves_when_a_value_changes_with_the_shape_held_fixed() {
 /// too. Which way `min_dist:` and `metric:` move the layout is asserted in
 /// `operators/umap_project/test_umap_project_knobs.py`, which CI runs under `uv`.
 #[test]
-#[ignore = "needs `uv`: ci.yml's build job installs it and runs this file with --include-ignored"]
+#[ignore = "needs `uv`: ci.yml's test-uv-operators job installs it and runs this file with --run-ignored all"]
 fn the_knobs_a_manifest_sets_change_the_map_not_just_the_argv() {
     require_uv();
     let tmp = staged_protocol();
@@ -509,7 +509,7 @@ fn the_knobs_a_manifest_sets_change_the_map_not_just_the_argv() {
 /// column AND the type it found, because "that did not work" sends the author back to
 /// the schema to guess which of several columns was the problem.
 #[test]
-#[ignore = "needs `uv`: ci.yml's build job installs it and runs this file with --include-ignored"]
+#[ignore = "needs `uv`: ci.yml's test-uv-operators job installs it and runs this file with --run-ignored all"]
 fn a_column_that_is_not_a_number_is_refused_naming_the_column_and_its_type() {
     require_uv();
     let tmp = staged_protocol();
@@ -549,7 +549,7 @@ fn a_column_that_is_not_a_number_is_refused_naming_the_column_and_its_type() {
 /// Python operator reaches out. A raw socket to an IP address would still get through
 /// and nothing here would see it; that is the limit of what this test asserts.
 #[test]
-#[ignore = "needs `uv`: ci.yml's build job installs it and runs this file with --include-ignored"]
+#[ignore = "needs `uv`: ci.yml's test-uv-operators job installs it and runs this file with --run-ignored all"]
 fn the_step_completes_with_the_network_disabled_and_no_credentials() {
     require_uv();
     let tmp = staged_protocol();
@@ -633,7 +633,7 @@ fn first_48(parquet: &Path) -> Vec<(String, f64, f64)> {
 /// stronger statement than an unchanged output file: the step did not execute at all,
 /// so no `uv` was spawned and no UMAP was fitted.
 #[test]
-#[ignore = "needs `uv`: ci.yml's build job installs it and runs this file with --include-ignored"]
+#[ignore = "needs `uv`: ci.yml's test-uv-operators job installs it and runs this file with --run-ignored all"]
 fn a_protocol_that_declares_a_fit_keeps_its_map_when_rows_are_appended() {
     require_uv();
 

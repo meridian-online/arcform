@@ -9,8 +9,8 @@
 //! NONE OF THIS NEEDS A REAL `uv`. The refusal comes before `uv` is started, and where
 //! a test needs to see what arc hands `uv` it puts a stand-in first on PATH that
 //! records its arguments. Where a test needs NO `uv`, PATH holds only the `duckdb`
-//! the SQL step shells out to, because CI's `mcp` step runs this suite after `uv` is
-//! installed.
+//! the SQL step shells out to, so a machine that happens to have `uv` installed
+//! cannot mask the pre-spawn refusal.
 
 #[allow(dead_code)]
 use crate::common;

@@ -1091,7 +1091,8 @@ fn passthrough_call(
         ConnectionType::Sqlite
         | ConnectionType::Duckdb
         | ConnectionType::Ducklake
-        | ConnectionType::Motherduck => return None,
+        | ConnectionType::Motherduck
+        | ConnectionType::Mongodb => return None,
     })
 }
 

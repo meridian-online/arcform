@@ -1169,6 +1169,7 @@ where
                 crate::connection::ConnectionType::Postgres => "postgres",
                 crate::connection::ConnectionType::Mysql => "mysql",
                 crate::connection::ConnectionType::Mssql => "mssql",
+                crate::connection::ConnectionType::Mongodb => "mongodb",
                 crate::connection::ConnectionType::Snowflake => "snowflake",
                 crate::connection::ConnectionType::Bigquery => "bigquery",
                 crate::connection::ConnectionType::Ducklake

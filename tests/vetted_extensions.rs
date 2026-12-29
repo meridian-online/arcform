@@ -3152,7 +3152,7 @@ fn a_file_with_no_sql_is_not_asked_about() {
 /// the same text reads the first file's. The asset graph's trees are a second question,
 /// asked with `-json`, and are not counted here.
 #[test]
-#[ignore = "runs the DuckDB 2.0 build ARC_DUCKDB_RECORD_BIN names; ci.yml's build job runs it"]
+#[ignore = "runs the DuckDB 2.0 build ARC_DUCKDB_RECORD_BIN names; ci.yml's test-duckdb-lineage job runs it"]
 fn a_file_read_again_unchanged_is_not_asked_again() {
     let real = std::env::var_os("ARC_DUCKDB_RECORD_BIN")
         .map(PathBuf::from)

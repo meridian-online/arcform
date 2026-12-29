@@ -212,7 +212,7 @@ const HTTPFS: ExtensionSpec = ext("httpfs", "core", None, &["httpfs"]);
 /// The extension a connection type attaches through, if any.
 fn extension_for(kind: ConnectionType) -> Option<ExtensionSpec> {
     Some(match kind {
-        ConnectionType::Duckdb => return None,
+        ConnectionType::Duckdb | ConnectionType::Mongodb => return None,
         ConnectionType::Postgres => {
             ext("postgres", "core", None, &["postgres", "postgres_scanner"])
         }
@@ -276,7 +276,8 @@ pub(crate) fn ambient_secret_env_vars(conn_type: ConnectionType) -> &'static [&'
         ConnectionType::Sqlite
         | ConnectionType::Duckdb
         | ConnectionType::Bigquery
-        | ConnectionType::Mssql => &[],
+        | ConnectionType::Mssql
+        | ConnectionType::Mongodb => &[],
     }
 }
 
@@ -577,7 +578,8 @@ fn implicit_engine_connection(
         ConnectionType::Duckdb
         | ConnectionType::Ducklake
         | ConnectionType::Motherduck
-        | ConnectionType::Mssql => Some(format!(
+        | ConnectionType::Mssql
+        | ConnectionType::Mongodb => Some(format!(
             "engine: {engine} has no settings arc can take from the environment; \
                  declare connections.{engine}"
         )),
@@ -1003,6 +1005,19 @@ fn attach(
             attach_options.push(format!("TYPE {type_name}"));
             attach_options.push(format!("SECRET {secret_name}"));
             push_param(&mut attach_options, "WORKGROUP", option("workgroup"));
+        }
+        ConnectionType::Mongodb => {
+            // MongoDB is reached through Python (`pymongo`) rather than a DuckDB extension,
+            // so the DuckDB session prelude attaches nothing. Credentials declared under
+            // `credentials:` were still checked above and any password is kept for scrubbing.
+            secrets.extend(creds.get("password").cloned());
+            return Ok(Attached {
+                extensions: Vec::new(),
+                statements: Vec::new(),
+                env_vars: Vec::new(),
+                temp_files: Vec::new(),
+                secrets,
+            });
         }
     }
 

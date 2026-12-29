@@ -6,7 +6,7 @@
 //!
 //! It needs `uv` (YDF and pyarrow resolve on first use), so the test is
 //! `#[ignore]`d and fails without `uv` when asked for. CI runs it with
-//! `--include-ignored` in the job that installs `uv`.
+//! `--run-ignored all` in `test-uv-operators`.
 
 use std::process::Command;
 
@@ -49,8 +49,8 @@ steps:
 ";
 
 #[test]
-#[ignore = "needs `uv` and resolves YDF from the network: run under ci.yml's uv job, \
-            which passes --include-ignored"]
+#[ignore = "needs `uv` and resolves YDF from the network: run under ci.yml's \
+            test-uv-operators job, which passes --run-ignored all"]
 fn a_protocol_trains_a_forest_and_writes_its_predictions_and_model() {
     require_uv();
     let tmp = tempfile::tempdir().unwrap();

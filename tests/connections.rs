@@ -16,7 +16,9 @@ use crate::common;
 
 use serde_json::{Value, json};
 use std::net::TcpListener;
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::process::Command;
 
 /// The variables a test must not inherit from the shell that runs it: each would point a
@@ -1504,4 +1506,41 @@ fn generated_sql_file_with_connection_skips_on_unchanged_second_run() {
         .ok()
         .json();
     assert_eq!(rows(&answer2), &json!([[1]]));
+}
+
+#[test]
+fn sql_naming_a_mongodb_connection_points_to_mongodb_read() {
+    let expected = "'docs' is a MongoDB connection, which SQL cannot read. Use a mongodb_read \
+                    step to bring its rows in";
+
+    // DuckDB SQL reading a table qualified by a MongoDB connection name.
+    let direct = Protocol::new(
+        "name: mongo_sql\nconnections:\n  docs:\n    type: mongodb\n    host: 127.0.0.1\n    \
+         database: app\nsteps:\n  - name: pull\n    sql: pull.sql\n",
+    );
+    direct.write(
+        "pull.sql",
+        "CREATE TABLE out AS SELECT * FROM docs.orders;\n",
+    );
+    let out = direct.run();
+    assert_ne!(out.code, Some(0), "expected failure:\n{}", out.both());
+    assert!(
+        out.stderr.contains(expected) || out.stdout.contains(expected),
+        "expected refusal pointing at mongodb_read:\n{}",
+        out.both()
+    );
+
+    // A passthrough step naming a MongoDB connection via `connection:`.
+    let passthrough = Protocol::new(
+        "name: mongo_pass\nconnections:\n  docs:\n    type: mongodb\n    host: 127.0.0.1\n    \
+         database: app\nsteps:\n  - name: pull\n    connection: docs\n    sql: pull.sql\n",
+    );
+    passthrough.write("pull.sql", "SELECT * FROM orders;\n");
+    let out = passthrough.run();
+    assert_ne!(out.code, Some(0), "expected failure:\n{}", out.both());
+    assert!(
+        out.stderr.contains(expected) || out.stdout.contains(expected),
+        "expected refusal pointing at mongodb_read:\n{}",
+        out.both()
+    );
 }

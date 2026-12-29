@@ -277,6 +277,26 @@ pub(crate) fn address(
         ConnectionType::Postgres => (5432, Some("PGPORT")),
         ConnectionType::Mysql => (3306, Some("MYSQL_TCP_PORT")),
         ConnectionType::Mssql => (1433, None),
+        ConnectionType::Mongodb => {
+            fn named(value: &Option<String>) -> Option<&str> {
+                value.as_deref().filter(|v| !v.trim().is_empty())
+            }
+            let host = named(&connection.host)?;
+            if host.contains(',') || host.starts_with('/') || host.starts_with('@') {
+                return None;
+            }
+            let database = named(&connection.database)?;
+            let srv = connection
+                .options
+                .get("srv")
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"));
+            return Some(if srv {
+                format!("mongodb+srv://{}/{database}", host.to_lowercase())
+            } else {
+                let port = connection.port.unwrap_or(27017);
+                format!("mongodb://{}:{port}/{database}", host.to_lowercase())
+            });
+        }
         ConnectionType::Sqlite | ConnectionType::Duckdb => {
             let path = connection.path.as_deref()?;
             return kind
@@ -339,33 +359,120 @@ pub(crate) fn canonical(path: &Path) -> std::path::PathBuf {
 
 /// Whether `file` is `input` under another name, or a file somewhere inside the folder
 /// `input` under another name: a hard link reaches an input from outside its path.
-/// What cannot be looked at is taken to be the file. On Windows, paths alone are
-/// compared.
+/// What cannot be looked at is taken to be the file.
 pub(crate) fn same_file_within(file: &Path, input: &Path) -> bool {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
-        use std::os::unix::fs::MetadataExt;
-        let meta = match std::fs::metadata(file) {
-            Ok(meta) => meta,
+        let target = match open_file_identity(file) {
+            Ok(target) => target,
             // A file that is not there yet is no one's.
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
             Err(_) => return true,
         };
-        holds(input, (meta.dev(), meta.ino()), file)
+        #[cfg(windows)]
+        let mut visited = BTreeSet::new();
+        holds(
+            input,
+            &target,
+            #[cfg(unix)]
+            file,
+            #[cfg(windows)]
+            &mut visited,
+        )
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
         file == input
     }
 }
 
-/// Whether `path` is the file with this device and inode, or a folder with it inside.
-/// A link to a folder is not walked, so a link back up the tree ends the search: the
-/// file is inside such a folder where its own path, `at`, with links followed, is.
 #[cfg(unix)]
-fn holds(path: &Path, file: (u64, u64), at: &Path) -> bool {
+type FileId = (u64, u64);
+
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct FileId {
+    volume_serial: u32,
+    file_index: u64,
+}
+
+/// The identity of a file on disk. On Windows the handle stays open while candidates
+/// are compared so the volume cannot reuse the file index before the check finishes.
+#[cfg(any(unix, windows))]
+struct FileIdentity {
+    id: FileId,
+    #[cfg(windows)]
+    _handle: std::fs::File,
+}
+
+#[cfg(unix)]
+fn open_file_identity(path: &Path) -> std::io::Result<FileIdentity> {
     use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(path)?;
+    Ok(FileIdentity {
+        id: (meta.dev(), meta.ino()),
+    })
+}
+
+#[cfg(windows)]
+fn open_handle_for_identity(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE,
+    };
+    // `FILE_READ_ATTRIBUTES` asks only for metadata, so the open succeeds even on a file
+    // held open elsewhere or without read-data access.
+    std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+}
+
+#[cfg(windows)]
+fn file_id_from_handle(file: &std::fs::File) -> std::io::Result<FileId> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: `file` is a valid open handle and `info` is valid for writes.
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(FileId {
+        volume_serial: info.dwVolumeSerialNumber,
+        file_index: ((info.nFileIndexHigh as u64) << 32) | (info.nFileIndexLow as u64),
+    })
+}
+
+#[cfg(windows)]
+fn open_file_identity(path: &Path) -> std::io::Result<FileIdentity> {
+    let handle = open_handle_for_identity(path)?;
+    let id = file_id_from_handle(&handle)?;
+    Ok(FileIdentity {
+        id,
+        _handle: handle,
+    })
+}
+
+/// Whether `path` is the file `target` identifies, or a folder with it inside.
+/// On Unix a link to a folder is not walked, so a link back up the tree ends the search:
+/// the file is inside such a folder where its own path, `at`, with links followed, is.
+/// On Windows linked folders (symlinks and junctions) are walked and `visited` remembers
+/// each folder's identity so a loop ends while hard links inside a linked folder are still
+/// caught.
+#[cfg(any(unix, windows))]
+fn holds(
+    path: &Path,
+    target: &FileIdentity,
+    #[cfg(unix)] at: &Path,
+    #[cfg(windows)] visited: &mut BTreeSet<FileId>,
+) -> bool {
     let gone = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
+    #[cfg(unix)]
     let own = match std::fs::symlink_metadata(path) {
         Ok(own) => own,
         Err(e) => return !gone(&e),
@@ -375,19 +482,48 @@ fn holds(path: &Path, file: (u64, u64), at: &Path) -> bool {
         Err(e) => return !gone(&e),
     };
     if meta.is_file() {
-        return (meta.dev(), meta.ino()) == file;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            return (meta.dev(), meta.ino()) == target.id;
+        }
+        #[cfg(windows)]
+        {
+            return match open_file_identity(path) {
+                Ok(other) => other.id == target.id,
+                Err(e) => !gone(&e),
+            };
+        }
     }
     if !meta.is_dir() {
         return false;
     }
+    #[cfg(unix)]
     if own.file_type().is_symlink() {
         return canonical(at).starts_with(canonical(path));
+    }
+    #[cfg(windows)]
+    {
+        let dir_id = match open_file_identity(path) {
+            Ok(dir) => dir.id,
+            Err(e) => return !gone(&e),
+        };
+        if !visited.insert(dir_id) {
+            return false;
+        }
     }
     let Ok(entries) = std::fs::read_dir(path) else {
         return true;
     };
     entries.into_iter().any(|entry| match entry {
-        Ok(entry) => holds(&entry.path(), file, at),
+        Ok(entry) => holds(
+            &entry.path(),
+            target,
+            #[cfg(unix)]
+            at,
+            #[cfg(windows)]
+            visited,
+        ),
         Err(_) => true,
     })
 }
@@ -395,6 +531,64 @@ fn holds(path: &Path, file: (u64, u64), at: &Path) -> bool {
 /// Whether two column names are one, as DuckDB, which ignores case, reads them.
 fn same_name(a: &str, b: &str) -> bool {
     a.to_lowercase() == b.to_lowercase()
+}
+
+/// Refuse top-level column names that contain `.` or start with `$`, which MongoDB
+/// update operators (`$setOnInsert`) treat differently from `insert_many`.
+fn validate_mongodb_column_names(source: &[(String, String)]) -> std::result::Result<(), String> {
+    for (col, _) in source {
+        if col.contains('.') || col.starts_with('$') {
+            return Err(format!(
+                "column '{col}' cannot be written to MongoDB: top-level field names must not \
+                 contain '.' or start with '$'"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Resolve `key` column names case-insensitively against `source`'s exact spellings so
+/// `mongodb.py` looks up the exact JSON keys exported by DuckDB.
+fn resolve_mongodb_keys(keys: &[String], source: &[(String, String)]) -> Vec<String> {
+    keys.iter()
+        .map(|k| {
+            source
+                .iter()
+                .find(|(name, _)| same_name(name, k))
+                .map_or_else(|| k.clone(), |(name, _)| name.clone())
+        })
+        .collect()
+}
+
+/// Build the DuckDB `SELECT` expression for one column exported to JSON Lines for
+/// `mongodb.py`: scalar `DECIMAL`/`NUMERIC` casts to `VARCHAR` and list/array decimals
+/// (`DECIMAL(p,s)[]`, `DECIMAL(p,s)[N]`, etc.) cast to `VARCHAR[]` so every digit
+/// survives JSON without float rounding; scalar `BLOB` base64-encodes raw bytes.
+fn mongodb_export_select_expr(col: &str, ty: &str) -> String {
+    let q = ident(col);
+    let trimmed = ty.trim();
+    // Separate trailing `[...]` list/array suffixes from the base element type.
+    let mut base = trimmed;
+    while base.ends_with(']') {
+        let Some(open) = base.rfind('[') else {
+            break;
+        };
+        base = base[..open].trim_end();
+    }
+    let suffix = &trimmed[base.len()..];
+    let base_upper = base.to_ascii_uppercase();
+    if base_upper.starts_with("DECIMAL") || base_upper.starts_with("NUMERIC") {
+        format!("CAST({q} AS VARCHAR{suffix}) AS {q}")
+    } else if suffix.is_empty()
+        && matches!(
+            base_upper.as_str(),
+            "BLOB" | "BYTEA" | "BINARY" | "VARBINARY"
+        )
+    {
+        format!("base64({q}) AS {q}")
+    } else {
+        q
+    }
 }
 
 /// A quoted identifier, as DuckDB reads one.
@@ -583,10 +777,13 @@ impl Write<'_> {
             )));
         }
         let asked = self.cfg.destination()?;
+        if connection.r#type == ConnectionType::Mongodb {
+            return self.run_mongodb(&asked);
+        }
         let Some(resolved) = crate::database::resolved_name(connection, &asked) else {
             return Err(Stop::Failed(format!(
                 "connection '{name}' is a {} database, which {NAME} cannot write to: it \
-                 writes to postgres, mysql, mssql, sqlite and duckdb connections",
+                 writes to postgres, mysql, mssql, sqlite, duckdb and mongodb connections",
                 connection.r#type.canonical_name()
             )));
         };
@@ -618,6 +815,206 @@ impl Write<'_> {
             self.remember(&plan);
         }
         Ok(report)
+    }
+
+    /// Write the step's table to a MongoDB collection through `operators/mongodb/mongodb.py`.
+    ///
+    /// A new collection or one this step made is loaded into a staging collection carrying
+    /// the target's indexes and swapped atomically; a collection made elsewhere (`existing:
+    /// true`) is replaced inside a multi-document transaction (requiring a replica set).
+    /// `add_new` upserts with `$setOnInsert`, leaving existing documents untouched.
+    fn run_mongodb(&self, asked: &TableRef) -> std::result::Result<Report, Stop> {
+        let connection = &self.handed.connection;
+        let collection = crate::database::mongodb::collection_name(connection, asked)
+            .map_err(|e| Stop::Failed(e.message))?;
+        let into = TableRef::new(None, &collection);
+
+        self.in_time()?;
+        let conn = self.session()?;
+        let (source, resolved_keys, scratch, jsonl_path) =
+            within(&conn, self.deadline, &self.settling, || {
+                self.in_time()?;
+                let source = self.source_columns(&conn)?;
+                validate_mongodb_column_names(&source)?;
+                let resolved_keys = resolve_mongodb_keys(&self.cfg.key, &source);
+                self.in_time()?;
+                let rows_expr = self.rows(&conn, &source)?;
+                if self.cfg.mode == Mode::AddNew {
+                    self.check_mongodb_add_new_keys(&conn, &rows_expr, &resolved_keys)?;
+                }
+                let scratch = crate::inspect::ScratchDir::new()
+                    .map_err(|e| Stop::Failed(format!("create scratch dir: {e}")))?;
+                let jsonl_path = scratch.path().join("rows.jsonl");
+                let out_lit = format!("'{}'", jsonl_path.to_string_lossy().replace('\'', "''"));
+                // Cast scalar and list DECIMAL to VARCHAR / VARCHAR[] (so every digit
+                // survives JSON without float rounding) and scalar BLOB to base64 (so
+                // raw bytes survive JSON); mongodb.py restores native BSON types.
+                let select = source
+                    .iter()
+                    .map(|(col, ty)| mongodb_export_select_expr(col, ty))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                conn.execute_batch(&format!(
+                    "COPY (SELECT {select} FROM {rows_expr}) TO {out_lit} (FORMAT json);"
+                ))
+                .map_err(|e| {
+                    Stop::Failed(format!("export `{}` to JSON Lines: {e}", self.cfg.table))
+                })?;
+                Ok::<_, Stop>((source, resolved_keys, scratch, jsonl_path))
+            })?;
+
+        self.in_time()?;
+        let here = self.address();
+        let made_here = self.handed.made.as_ref().is_some_and(|made| {
+            here.as_deref() == Some(made.address.as_str()) && made.table == into.to_string()
+        });
+        let (conn_payload, mut secrets) =
+            crate::database::mongodb::connection_payload(connection, &self.handed.env)
+                .map_err(|e| Stop::Failed(e.message))?;
+        secrets.extend(self.handed.scrub.iter().cloned());
+
+        let timeout = match self.deadline {
+            Some(deadline) => {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(Stop::TimedOut);
+                }
+                Some(left)
+            }
+            None => None,
+        };
+        let timeout_ms =
+            timeout.map(|limit| u64::try_from(limit.as_millis()).unwrap_or(u64::MAX).max(1));
+        let req = serde_json::json!({
+            "action": "write",
+            "connection": conn_payload,
+            "collection": collection,
+            "in_path": jsonl_path.to_string_lossy(),
+            "mode": match self.cfg.mode {
+                Mode::Replace => "replace",
+                Mode::AddNew => "add_new",
+            },
+            "key": resolved_keys,
+            "existing": self.cfg.existing,
+            "made_here": made_here,
+            "connection_name": self.handed.name,
+            "step_name": self.step(),
+            "columns": source,
+            "timeout_ms": timeout_ms,
+        });
+
+        let payload = crate::database::mongodb::run_script_checked(
+            &req,
+            &secrets,
+            timeout,
+            None,
+            Some(self.ctx.strip_env),
+        )
+        .map_err(|err| match err {
+            crate::database::mongodb::ScriptError::Unsure(msg) => Stop::Unsure(msg),
+            crate::database::mongodb::ScriptError::Database(e)
+                if e.code == crate::database::DatabaseErrorCode::TimeLimit =>
+            {
+                Stop::TimedOut
+            }
+            crate::database::mongodb::ScriptError::Database(e) => Stop::Failed(e.message),
+        })?;
+        drop(scratch);
+
+        let created = payload
+            .get("created")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let deleted = payload
+            .get("deleted")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0) as usize;
+        let inserted = payload
+            .get("inserted")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0) as usize;
+        let already_present = payload
+            .get("already_present")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0) as usize;
+        let record_made = payload
+            .get("made_here")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(created);
+
+        if record_made {
+            let plan = Plan {
+                into: into.clone(),
+                create: created,
+                columns: source.iter().map(|(c, _)| c.clone()).collect(),
+                source,
+                add: Vec::new(),
+                made_here: true,
+                mssql_columns: BTreeMap::new(),
+            };
+            self.remember(&plan);
+        }
+
+        Ok(Report {
+            into,
+            created,
+            deleted,
+            inserted,
+            already_present,
+            added_columns: Vec::new(),
+        })
+    }
+
+    /// Check that an `add_new` write to MongoDB has no NULLs and no repeated values in
+    /// its `key` columns before sending anything to the server.
+    fn check_mongodb_add_new_keys(
+        &self,
+        conn: &duckdb::Connection,
+        rows_expr: &str,
+        resolved_keys: &[String],
+    ) -> std::result::Result<(), String> {
+        let null_cond = resolved_keys
+            .iter()
+            .map(|c| format!("{} IS NULL", ident(c)))
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        let nulls: i64 = conn
+            .query_row(
+                &format!("SELECT count(*) FROM {rows_expr} WHERE {null_cond}"),
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("check key columns: {e}"))?;
+        if nulls > 0 {
+            return Err(format!(
+                "`key` ({}) has NULL in {nulls} row(s) of `{}`",
+                list(resolved_keys),
+                self.cfg.table
+            ));
+        }
+        let key_cols = resolved_keys
+            .iter()
+            .map(|c| ident(c))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let dupes: i64 = conn
+            .query_row(
+                &format!(
+                    "SELECT count(*) FROM (SELECT 1 FROM {rows_expr} GROUP BY {key_cols} \
+                     HAVING count(*) > 1)"
+                ),
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("check duplicate keys: {e}"))?;
+        if dupes > 0 {
+            return Err(format!(
+                "`key` ({}) repeats a value in `{}`",
+                list(resolved_keys),
+                self.cfg.table
+            ));
+        }
+        Ok(())
     }
 
     /// Where this step's connection reaches, if that can be told. See [`address`].
@@ -2035,6 +2432,78 @@ mod tests {
         assert_eq!(left().once(true), left());
     }
 
+    /// Hard links to an input file or a file inside an input folder are recognised on
+    /// every platform where file identity is compared (Unix and Windows).
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn hard_linked_input_files_are_recognised() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        std::fs::create_dir_all(dir.join("given/deep")).unwrap();
+        let inside = dir.join("given/deep/app.db");
+        std::fs::write(&inside, b"x").unwrap();
+        let linked = dir.join("linked.db");
+        std::fs::hard_link(&inside, &linked).unwrap();
+
+        // Separate files, one with a single name and one with a second hard link of its own.
+        let single = dir.join("single.db");
+        std::fs::write(&single, b"x").unwrap();
+        let other = dir.join("other.db");
+        std::fs::write(&other, b"x").unwrap();
+        std::fs::hard_link(&other, dir.join("other-again.db")).unwrap();
+
+        let given = dir.join("given");
+        assert!(same_file_within(&linked, &given));
+        assert!(same_file_within(&linked, &inside));
+        assert!(same_file_within(&inside, &linked));
+        assert!(!same_file_within(&single, &given));
+        assert!(!same_file_within(&other, &given));
+        assert!(!same_file_within(&other, &inside));
+        assert!(!same_file_within(&other, &dir.join("missing")));
+        assert!(!same_file_within(&dir.join("not-made-yet.db"), &given));
+    }
+
+    /// On Windows a directory junction back to the input folder terminates the walk, and
+    /// a junction into another folder still catches a hard link to a file inside it.
+    #[cfg(windows)]
+    #[test]
+    fn windows_junctions_stop_cycles_and_catch_linked_files() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let given = dir.join("given");
+        let apart = dir.join("apart");
+        std::fs::create_dir_all(&given).unwrap();
+        std::fs::create_dir_all(&apart).unwrap();
+
+        let lone = apart.join("lone.db");
+        std::fs::write(&lone, b"z").unwrap();
+        let linked = dir.join("linked.db");
+        std::fs::hard_link(&lone, &linked).unwrap();
+        let other = dir.join("other.db");
+        std::fs::write(&other, b"y").unwrap();
+
+        let mk_junction = |link: &Path, target: &Path| {
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .status()
+                .expect("run cmd mklink /J");
+            assert!(status.success(), "mklink /J failed: {status}");
+        };
+
+        // A junction cycle back to `given` must not loop infinitely.
+        mk_junction(&given.join("round"), &given);
+        assert!(!same_file_within(&other, &given));
+
+        // A junction to `apart` exposes both `lone.db` and its hard link `linked.db`.
+        assert!(!same_file_within(&linked, &given));
+        mk_junction(&given.join("apart"), &apart);
+        assert!(same_file_within(&lone, &given));
+        assert!(same_file_within(&linked, &given));
+        assert!(!same_file_within(&other, &given));
+    }
+
     /// A folder of an input that cannot be looked into is taken to hold the file.
     #[cfg(unix)]
     #[test]
@@ -2205,6 +2674,70 @@ mod tests {
                  CAST(CAST(N'2026-03-01T12:30:00.123456' AS datetime2(7)) AS datetime))"
             ),
             "{sql}"
+        );
+    }
+
+    #[test]
+    fn mongodb_column_names_refuse_dots_and_leading_dollar_and_resolve_keys_case_insensitively() {
+        let ok = vec![
+            ("sku".to_string(), "VARCHAR".to_string()),
+            ("amount".to_string(), "INTEGER".to_string()),
+        ];
+        assert!(validate_mongodb_column_names(&ok).is_ok());
+
+        for bad in ["a.b", "$price"] {
+            let cols = vec![(bad.to_string(), "VARCHAR".to_string())];
+            let err = validate_mongodb_column_names(&cols).unwrap_err();
+            assert!(err.contains(bad), "{err}");
+        }
+
+        let resolved = resolve_mongodb_keys(&["SKU".to_string(), "Amount".to_string()], &ok);
+        assert_eq!(resolved, vec!["sku", "amount"]);
+    }
+
+    #[test]
+    fn mongodb_export_preserves_scalar_and_list_decimals_as_exact_json_strings() {
+        assert_eq!(
+            mongodb_export_select_expr("price", "DECIMAL(18,4)"),
+            "CAST(\"price\" AS VARCHAR) AS \"price\""
+        );
+        assert_eq!(
+            mongodb_export_select_expr("prices", "DECIMAL(18,4)[]"),
+            "CAST(\"prices\" AS VARCHAR[]) AS \"prices\""
+        );
+        assert_eq!(
+            mongodb_export_select_expr("raw", "BLOB"),
+            "base64(\"raw\") AS \"raw\""
+        );
+        assert_eq!(mongodb_export_select_expr("blobs", "BLOB[]"), "\"blobs\"");
+
+        let dir = tempfile::tempdir().unwrap();
+        let jsonl = dir.path().join("rows.jsonl");
+        let conn = crate::scratch_duckdb::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE t AS SELECT \
+               CAST('12345678901234.5678' AS DECIMAL(18,4)) AS price, \
+               [CAST('19.95' AS DECIMAL(10,2)), CAST('20.00' AS DECIMAL(10,2))] AS prices;",
+        )
+        .unwrap();
+        let select = format!(
+            "{}, {}",
+            mongodb_export_select_expr("price", "DECIMAL(18,4)"),
+            mongodb_export_select_expr("prices", "DECIMAL(10,2)[]"),
+        );
+        let lit = format!("'{}'", jsonl.to_string_lossy().replace('\'', "''"));
+        conn.execute_batch(&format!(
+            "COPY (SELECT {select} FROM t) TO {lit} (FORMAT json);"
+        ))
+        .unwrap();
+        let text = std::fs::read_to_string(&jsonl).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(text.trim()).unwrap();
+        assert_eq!(
+            parsed,
+            serde_json::json!({
+                "price": "12345678901234.5678",
+                "prices": ["19.95", "20.00"],
+            })
         );
     }
 }

@@ -1537,7 +1537,7 @@ fn the_question_turns_bail_off_and_writes_its_answer_to_the_file_it_is_given() {
 // attaches the file as: read back with `current_database()` for names DuckDB cuts or
 // reserves.
 #[test]
-#[ignore = "starts the duckdb on PATH; ci.yml's build job runs it"]
+#[ignore = "starts the duckdb on PATH; ci.yml's test-duckdb-lineage job runs it"]
 fn the_local_catalogue_name_is_the_one_duckdb_attaches_the_file_as() {
     let tmp = tempfile::tempdir().unwrap();
     for file in [
@@ -1609,7 +1609,7 @@ fn run_with_prelude(
 }
 
 #[test]
-#[ignore = "starts the duckdb on PATH; ci.yml's build job runs it"]
+#[ignore = "starts the duckdb on PATH; ci.yml's test-duckdb-lineage job runs it"]
 fn a_prelude_runs_before_the_step_and_a_failing_one_stops_it_with_its_secret_scrubbed() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
@@ -1738,7 +1738,7 @@ fn a_prelude_runs_before_the_step_and_a_failing_one_stops_it_with_its_secret_scr
 }
 
 #[test]
-#[ignore = "starts the duckdb on PATH; ci.yml's build job runs it"]
+#[ignore = "starts the duckdb on PATH; ci.yml's test-duckdb-lineage job runs it"]
 fn a_failing_step_after_a_prelude_names_its_own_line_and_the_files_are_removed() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
@@ -1796,8 +1796,8 @@ fn live(file: &[u8]) -> Vec<(ExtensionSql, usize)> {
 }
 
 #[test]
-#[ignore = "starts the DuckDB 2.0 build ARC_DUCKDB_RECORD_BIN names; ci.yml's build \
-                job runs it"]
+#[ignore = "starts the DuckDB 2.0 build ARC_DUCKDB_RECORD_BIN names; ci.yml's \
+            test-duckdb-lineage job runs it"]
 fn an_install_in_sql_duckdb_cannot_parse_is_still_refused() {
     assert_eq!(
         live(b"selec 1 frm ;; INSTALL h3x FROM community;"),
@@ -1806,8 +1806,8 @@ fn an_install_in_sql_duckdb_cannot_parse_is_still_refused() {
 }
 
 #[test]
-#[ignore = "starts the DuckDB 2.0 build ARC_DUCKDB_RECORD_BIN names; ci.yml's build \
-                job runs it"]
+#[ignore = "starts the DuckDB 2.0 build ARC_DUCKDB_RECORD_BIN names; ci.yml's \
+            test-duckdb-lineage job runs it"]
 fn an_install_inside_a_nested_comment_is_not_refused() {
     assert_eq!(
         live(b"/* a /* INSTALL h3x FROM community; */ still */ SELECT 1;"),
@@ -1816,8 +1816,8 @@ fn an_install_inside_a_nested_comment_is_not_refused() {
 }
 
 #[test]
-#[ignore = "starts the DuckDB 2.0 build ARC_DUCKDB_RECORD_BIN names; ci.yml's build \
-                job runs it"]
+#[ignore = "starts the DuckDB 2.0 build ARC_DUCKDB_RECORD_BIN names; ci.yml's \
+            test-duckdb-lineage job runs it"]
 fn a_switch_name_in_an_e_string_with_an_escaped_quote_is_refused() {
     assert_eq!(
         live(br"SELECT E'it\'s allow_parser_override_extension';"),
@@ -1829,8 +1829,8 @@ fn a_switch_name_in_an_e_string_with_an_escaped_quote_is_refused() {
 }
 
 #[test]
-#[ignore = "starts the DuckDB 2.0 build ARC_DUCKDB_RECORD_BIN names; ci.yml's build \
-                job runs it"]
+#[ignore = "starts the DuckDB 2.0 build ARC_DUCKDB_RECORD_BIN names; ci.yml's \
+            test-duckdb-lineage job runs it"]
 fn crlf_bom_and_zero_width_space_files_are_read_as_lf() {
     let lf = "SELECT 1;\n\nINSTALL h3x FROM community;\n";
     let refused = vec![(install("h3x", InstallFrom::Community), 3)];
@@ -1847,8 +1847,8 @@ fn crlf_bom_and_zero_width_space_files_are_read_as_lf() {
 }
 
 #[test]
-#[ignore = "starts the DuckDB 2.0 build ARC_DUCKDB_RECORD_BIN names; ci.yml's build \
-                job runs it"]
+#[ignore = "starts the DuckDB 2.0 build ARC_DUCKDB_RECORD_BIN names; ci.yml's \
+            test-duckdb-lineage job runs it"]
 fn a_five_megabyte_values_list_is_tokenised_within_thirty_seconds() {
     let mut sql = String::from("INSERT INTO t VALUES ");
     let mut i = 0;
@@ -2810,7 +2810,7 @@ fn check_extension_pins_uses_query_farm_source_wording_and_verifies_hash() {
 }
 
 #[test]
-#[ignore = "starts the DuckDB 2.0 build ARC_DUCKDB_RECORD_BIN names; ci.yml's build job runs it"]
+#[ignore = "starts the DuckDB 2.0 build ARC_DUCKDB_RECORD_BIN names; ci.yml's test-duckdb-lineage job runs it"]
 fn real_duckdb_reports_statically_linked_extensions() {
     let set = statically_linked_extensions_of(&record_program());
     for built_in in ["autocomplete", "core_functions", "icu", "json", "parquet"] {
@@ -2827,7 +2827,7 @@ fn real_duckdb_reports_statically_linked_extensions() {
 }
 
 #[test]
-#[ignore = "starts the DuckDB 2.0 build ARC_DUCKDB_RECORD_BIN names; ci.yml's build job runs it"]
+#[ignore = "starts the DuckDB 2.0 build ARC_DUCKDB_RECORD_BIN names; ci.yml's test-duckdb-lineage job runs it"]
 fn real_duckdb_extension_catalog_and_classifier() {
     let catalog = extension_catalog_of(&record_program()).expect("read DuckDB catalog");
     assert_eq!(
@@ -3013,7 +3013,7 @@ fn connection_extension_guard_gates_community_and_vendor_repos() {
 }
 
 #[test]
-#[ignore = "starts the DuckDB 2.0 build ARC_DUCKDB_RECORD_BIN names; ci.yml's build job runs it"]
+#[ignore = "starts the DuckDB 2.0 build ARC_DUCKDB_RECORD_BIN names; ci.yml's test-duckdb-lineage job runs it"]
 fn real_duckdb_install_and_load_guard_and_static_skip() {
     let program = record_program();
     let source = ProtocolSql {

@@ -486,11 +486,11 @@ pub enum Commands {
     /// Look inside a database other than the protocol's own, read-only: list its
     /// tables, describe one, and write a sample of one to Parquet.
     ///
-    /// Reaches PostgreSQL, MySQL, SQL Server, SQLite and DuckDB files. The database is named
-    /// either by a connection the protocol declares (`--connection`) or by one
-    /// handed over as JSON (`--connection-json`). It is always attached read-only,
-    /// whatever the connection's `read_only:` says. Each request stops after ten
-    /// seconds unless `sample` is given another limit.
+    /// Reaches PostgreSQL, MySQL, SQL Server, SQLite, DuckDB files and MongoDB. The
+    /// database is named either by a connection the protocol declares (`--connection`) or
+    /// by one handed over as JSON (`--connection-json`). It is always read-only, whatever
+    /// the connection's `read_only:` says. Each request stops after ten seconds unless
+    /// `sample` or `query` is given another limit.
     Database {
         #[command(subcommand)]
         cmd: DatabaseCmd,
@@ -542,9 +542,10 @@ pub enum DatabaseCmd {
         target: DatabaseTarget,
     },
 
-    /// Describe one table: its columns and types, its primary and unique keys, the
-    /// foreign keys that leave it and arrive at it, its triggers, and any column
-    /// statistics the database already keeps. Reads no row of the table.
+    /// Describe one table or collection: its columns and types, its primary and unique
+    /// keys, the foreign keys that leave it and arrive at it, its triggers, and any
+    /// column statistics the database already keeps. Reads no row on SQL databases; on
+    /// MongoDB, samples up to 100 documents to infer field names and types.
     Describe {
         /// The table, as `name` or `schema.name`; quote a part that holds a space
         /// or a dot: `sales."Order Items"`.
@@ -586,11 +587,13 @@ pub enum DatabaseCmd {
         target: DatabaseTarget,
     },
 
-    /// Run one read-only SELECT query and write up to `--rows` rows to `query.parquet`
+    /// Run one read-only query and write up to `--rows` rows to `query.parquet`
     /// inside `--into`.
     Query {
-        /// One read-only SELECT statement, in the database's SQL (`--in database`) or
-        /// DuckDB SQL (`--in duckdb`).
+        /// One read-only SELECT statement in the database's SQL (`--in database`) or
+        /// DuckDB SQL (`--in duckdb`). For MongoDB with `--in database`, pass a JSON
+        /// object `{"collection": "<name>", "pipeline": [...]}` holding a read-only
+        /// aggregation pipeline (`$out` and `$merge` are refused).
         sql: String,
 
         /// The folder `query.parquet` is written to; made if it is not there.

@@ -16,7 +16,7 @@ services="$root/tests/services"
 # shellcheck source=tests/services/services.env
 . "$services/services.env"
 
-names="postgres mysql mssql mongodb s3 azure hdfs ftp sftp http"
+names="postgres mysql mssql mongodb mongodb-rs s3 azure hdfs ftp sftp http"
 files_image=arc-test-files
 # How long a service has to answer, counted from when its container starts. HDFS is the
 # slowest: a Mac runs its image emulated.
@@ -67,6 +67,23 @@ start() {
       run mongodb "$ARC_TEST_MONGODB_PORT:27017" \
         --env MONGO_INITDB_ROOT_USERNAME="$ARC_TEST_USER" \
         --env MONGO_INITDB_ROOT_PASSWORD="$ARC_TEST_PASSWORD" "$ARC_TEST_MONGODB_IMAGE" ;;
+    mongodb-rs)
+      # shellcheck disable=SC2016
+      run mongodb-rs "$ARC_TEST_MONGODB_RS_PORT:$ARC_TEST_MONGODB_RS_PORT" \
+        --env MONGO_INITDB_ROOT_USERNAME="$ARC_TEST_USER" \
+        --env MONGO_INITDB_ROOT_PASSWORD="$ARC_TEST_PASSWORD" \
+        --env ARC_TEST_MONGODB_RS_NAME="$ARC_TEST_MONGODB_RS_NAME" \
+        --env ARC_TEST_MONGODB_RS_PORT="$ARC_TEST_MONGODB_RS_PORT" \
+        --entrypoint /bin/sh "$ARC_TEST_MONGODB_IMAGE" -c '
+          printf "%s\n" "YXJjLXRlc3QtbW9uZ29kYi1yZXBsaWNhLXNldC1rZXlmaWxlLXNlY3JldA==" > /tmp/mongo-keyfile
+          chmod 400 /tmp/mongo-keyfile
+          chown mongodb:mongodb /tmp/mongo-keyfile 2>/dev/null || true
+          exec docker-entrypoint.sh mongod \
+            --replSet "$ARC_TEST_MONGODB_RS_NAME" \
+            --keyFile /tmp/mongo-keyfile \
+            --port "$ARC_TEST_MONGODB_RS_PORT" \
+            --bind_ip_all
+        ' ;;
     s3)
       run s3 "$ARC_TEST_S3_PORT:7070" \
         --env ROOT_ACCESS_KEY="$ARC_TEST_USER" --env ROOT_SECRET_KEY="$ARC_TEST_PASSWORD" \
@@ -130,6 +147,28 @@ ready() {
       docker exec arc-test-mongodb sh -c 'mongosh --quiet --host "$(hostname)" \
         --username "$MONGO_INITDB_ROOT_USERNAME" --password "$MONGO_INITDB_ROOT_PASSWORD" \
         --eval "db.adminCommand({ping: 1})"' && nc -z "$ARC_TEST_HOST" "$ARC_TEST_MONGODB_PORT" ;;
+    mongodb-rs)
+      docker exec --env ARC_TEST_HOST="$ARC_TEST_HOST" arc-test-mongodb-rs sh -c '
+        mongosh --quiet --host 127.0.0.1 --port "$ARC_TEST_MONGODB_RS_PORT" \
+          --username "$MONGO_INITDB_ROOT_USERNAME" --password "$MONGO_INITDB_ROOT_PASSWORD" \
+          --authenticationDatabase admin --eval "
+            const h = db.hello();
+            if (h.isWritablePrimary && h.setName === process.env.ARC_TEST_MONGODB_RS_NAME) {
+              quit(0);
+            }
+            try {
+              const st = rs.status();
+              if (st.ok === 1) { quit(1); }
+            } catch (e) {
+              if (e.code === 94) {
+                rs.initiate({
+                  _id: process.env.ARC_TEST_MONGODB_RS_NAME,
+                  members: [{ _id: 0, host: process.env.ARC_TEST_HOST + \":\" + process.env.ARC_TEST_MONGODB_RS_PORT }]
+                });
+              }
+            }
+            quit(1);
+          "' && nc -z "$ARC_TEST_HOST" "$ARC_TEST_MONGODB_RS_PORT" ;;
     s3)
       # A folder under the store's root is a bucket.
       docker exec arc-test-s3 mkdir -p "/data/$ARC_TEST_S3_BUCKET" &&
@@ -169,8 +208,12 @@ ready() {
 # happen before the temporary one has let go of it. Started again, the container finds the
 # user made and goes straight to the real server.
 port_taken() {
-  [ "$1" = mongodb ] &&
-    [ "$(docker inspect --format '{{.State.Status}} {{.State.ExitCode}}' arc-test-mongodb 2>/dev/null)" = "exited 48" ]
+  case "$1" in
+    mongodb|mongodb-rs)
+      [ "$(docker inspect --format '{{.State.Status}} {{.State.ExitCode}}' "arc-test-$1" 2>/dev/null)" = "exited 48" ] ;;
+    *)
+      return 1 ;;
+  esac
 }
 
 bring_up() {

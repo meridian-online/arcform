@@ -7942,8 +7942,31 @@
    ],
    "kind": "operator",
    "long_name": "database_write",
-   "sentence": "Write a table to a table in a database, replacing its rows or adding the ones it does not hold yet.",
+   "sentence": "Write a table to a table or collection in a database, replacing its rows or adding the ones it does not hold yet.",
    "title": "Write to a database"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Read MongoDB"
+    },
+    {
+     "word": "MongoDB Reader"
+    },
+    {
+     "word": "MongoDB Input"
+    },
+    {
+     "word": "MongoDB Collection"
+    },
+    {
+     "word": "MongoDB Aggregation"
+    }
+   ],
+   "kind": "operator",
+   "long_name": "mongodb_read",
+   "sentence": "Read a MongoDB collection or read-only aggregation pipeline into a table, keeping nested documents and arrays.",
+   "title": "Read from MongoDB"
   },
   {
    "aliases": [
