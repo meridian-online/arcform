@@ -1232,8 +1232,8 @@ fn run_list_block(
             };
             let mut step_writes: Vec<(String, AssetKind)> = Vec::new();
             let mut step_tables: Vec<String> = Vec::new();
-            // (path, is_read, from_source_dir)
-            let mut step_local_paths: Vec<(String, bool, bool)> = Vec::new();
+            // (path, is_read, from_source_dir, is_pattern)
+            let mut step_local_paths: Vec<(String, bool, bool, bool)> = Vec::new();
             if let Some(op_ref) = &filled.op {
                 let assets = match crate::operator::assets_for(op_ref, filled.with.as_ref()) {
                     Ok(assets) => assets,
@@ -1263,7 +1263,12 @@ fn run_list_block(
                         kind,
                         AssetKind::File | AssetKind::Directory | AssetKind::Pattern
                     ) {
-                        step_local_paths.push((path.clone(), true, false));
+                        step_local_paths.push((
+                            path.clone(),
+                            true,
+                            false,
+                            kind == AssetKind::Pattern,
+                        ));
                     }
                 }
                 for path in assets.produces {
@@ -1274,7 +1279,12 @@ fn run_list_block(
                         kind,
                         AssetKind::File | AssetKind::Directory | AssetKind::Pattern
                     ) {
-                        step_local_paths.push((path.clone(), false, false));
+                        step_local_paths.push((
+                            path.clone(),
+                            false,
+                            false,
+                            kind == AssetKind::Pattern,
+                        ));
                     }
                     if matches!(kind, AssetKind::File | AssetKind::Directory) {
                         step_writes.push((path, kind));
@@ -1289,7 +1299,7 @@ fn run_list_block(
                     kind,
                     AssetKind::File | AssetKind::Directory | AssetKind::Pattern
                 ) {
-                    step_local_paths.push((path.clone(), true, false));
+                    step_local_paths.push((path.clone(), true, false, kind == AssetKind::Pattern));
                 }
             }
             for path in &filled.produces {
@@ -1298,7 +1308,7 @@ fn run_list_block(
                     kind,
                     AssetKind::File | AssetKind::Directory | AssetKind::Pattern
                 ) {
-                    step_local_paths.push((path.clone(), false, false));
+                    step_local_paths.push((path.clone(), false, false, kind == AssetKind::Pattern));
                 }
                 if matches!(kind, AssetKind::File | AssetKind::Directory)
                     && !step_writes.iter().any(|(existing, _)| existing == path)
@@ -1311,12 +1321,12 @@ fn run_list_block(
                 }
             }
             for (path, from_source) in crate::block::filled_non_asset_local_paths(inner, &filled) {
-                step_local_paths.push((path, true, from_source));
+                step_local_paths.push((path, true, from_source, false));
             }
             // Defense-in-depth: refuse any filled local read or write path that escapes
             // the Protocol (or source) folder, either lexically or via a symlinked
             // existing component, before item 1 starts. Preserve recorded staged inputs.
-            for (path, is_read, from_source) in &step_local_paths {
+            for (path, is_read, from_source, is_pattern) in &step_local_paths {
                 let root = if *from_source {
                     run.effective_source_dir
                 } else {
@@ -1336,9 +1346,7 @@ fn run_list_block(
                 let escapes_symlink = if escapes_lexically || is_staged_input {
                     false
                 } else {
-                    let is_pattern = crate::asset_kind::default_kind_for_declared_name(path)
-                        == AssetKind::Pattern;
-                    match escapes_root_via_symlink(root, path, is_pattern) {
+                    match escapes_root_via_symlink(root, path, *is_pattern) {
                         Ok(b) => b,
                         Err(e) => {
                             let err = Error::BlockFailed {
@@ -1663,6 +1671,7 @@ fn run_list_block(
         item_file_hashes: Vec<(String, Vec<(String, String)>)>,
         has_non_file_outputs: bool,
         skipped_state_keys: Vec<String>,
+        missing_produces: Vec<(String, Vec<String>)>,
     }
     let mut inner_aggs: IndexMap<String, InnerAgg> = inner_steps
         .iter()
@@ -1996,6 +2005,13 @@ fn run_list_block(
                     if non_sidecar_hashes.is_empty() {
                         agg.has_non_file_outputs = true;
                     }
+                    if step_res.entry.state == "success" {
+                        let missing =
+                            super::step_run::missing_item_declared_produces(filled, run.dir);
+                        if !missing.is_empty() {
+                            agg.missing_produces.push((scrubbed_key.clone(), missing));
+                        }
+                    }
                 } else if step_res.entry.state == "skipped" {
                     agg.skipped += 1;
                     if non_sidecar_hashes.is_empty() {
@@ -2167,150 +2183,175 @@ fn run_list_block(
                 }
             }
         };
-        let (outcome, attempts) =
-            if pipeline_timed_out.is_some() && item_failed_step.is_none() && !item_not_found {
-                let mut merged = prior_outputs.remove(&rec_key).unwrap_or_default();
-                merge_recorded(&mut merged, &owned_item_files, &item_step_keys);
-                for f in &item_files {
-                    active_run_files.push(crate::manifest::normalize_declared_path(&f.path));
+        let (outcome, attempts) = if pipeline_timed_out.is_some()
+            && item_failed_step.is_none()
+            && !item_not_found
+        {
+            let mut merged = prior_outputs.remove(&rec_key).unwrap_or_default();
+            merge_recorded(&mut merged, &owned_item_files, &item_step_keys);
+            for f in &item_files {
+                active_run_files.push(crate::manifest::normalize_declared_path(&f.path));
+            }
+            if !merged.files.is_empty()
+                || !merged.file_hashes.is_empty()
+                || !merged.step_keys.is_empty()
+            {
+                next_outputs.insert(rec_key, merged);
+            }
+            for (step_name, files) in this_item_file_hashes {
+                if let Some(agg) = inner_aggs.get_mut(&step_name) {
+                    agg.item_file_hashes.push((scrubbed_key.clone(), files));
                 }
-                if !merged.files.is_empty()
-                    || !merged.file_hashes.is_empty()
-                    || !merged.step_keys.is_empty()
-                {
-                    next_outputs.insert(rec_key, merged);
+            }
+            for (step_name, sk) in this_item_skipped_keys {
+                if let Some(agg) = inner_aggs.get_mut(&step_name) {
+                    agg.skipped_state_keys.push(sk);
                 }
-                for (step_name, files) in this_item_file_hashes {
-                    if let Some(agg) = inner_aggs.get_mut(&step_name) {
-                        agg.item_file_hashes.push((scrubbed_key.clone(), files));
-                    }
-                }
-                for (step_name, sk) in this_item_skipped_keys {
-                    if let Some(agg) = inner_aggs.get_mut(&step_name) {
-                        agg.skipped_state_keys.push(sk);
-                    }
-                }
-                counts.not_run += 1;
-                ("not_run", max_step_attempts)
-            } else if item_not_found {
-                // Defer deletion until after the item loop so an all-`not_found` fault
-                // restores earlier steps' outputs and preserves the last good outputs and state.
-                let mut files_to_clean: Vec<RecordedOutput> = Vec::new();
-                let mut keys_to_clear: Vec<String> = Vec::new();
-                if let Some(prev) = prior_outputs.remove(&rec_key) {
-                    files_to_clean.extend(prev.files);
-                    keys_to_clear.extend(prev.step_keys);
-                    if !prev.file_hashes.is_empty() {
-                        for (rel, _) in declared_writes {
-                            for cand in [rel.clone(), format!("{rel}.arcmeta")] {
-                                let norm = crate::manifest::normalize_declared_path(&cand);
-                                let marker = crate::state::content_hash(norm.as_bytes());
-                                if let Some(h) =
-                                    prev.file_hashes.iter().find(|e| e.path_hash == marker)
-                                    && !files_to_clean.iter().any(|e| e.path == norm)
-                                {
-                                    files_to_clean.push(RecordedOutput {
-                                        path: norm,
-                                        kind: h.kind,
-                                        hash: h.hash.clone(),
-                                    });
-                                }
+            }
+            counts.not_run += 1;
+            ("not_run", max_step_attempts)
+        } else if item_not_found {
+            // Defer deletion until after the item loop so an all-`not_found` fault
+            // restores earlier steps' outputs and preserves the last good outputs and state.
+            let mut files_to_clean: Vec<RecordedOutput> = Vec::new();
+            let mut keys_to_clear: Vec<String> = Vec::new();
+            if let Some(prev) = prior_outputs.remove(&rec_key) {
+                files_to_clean.extend(prev.files);
+                keys_to_clear.extend(prev.step_keys);
+                if !prev.file_hashes.is_empty() {
+                    for (rel, _) in declared_writes {
+                        for cand in [rel.clone(), format!("{rel}.arcmeta")] {
+                            let norm = crate::manifest::normalize_declared_path(&cand);
+                            let marker = crate::state::content_hash(norm.as_bytes());
+                            if let Some(h) = prev.file_hashes.iter().find(|e| e.path_hash == marker)
+                                && !files_to_clean.iter().any(|e| e.path == norm)
+                            {
+                                files_to_clean.push(RecordedOutput {
+                                    path: norm,
+                                    kind: h.kind,
+                                    hash: h.hash.clone(),
+                                });
                             }
                         }
                     }
                 }
-                for f in &owned_item_files {
-                    let rec = to_recorded(f);
-                    if all_nf_absent_files.contains(&rec.path)
-                        && !all_nf_created_outputs.iter().any(|e| e.path == rec.path)
-                    {
-                        all_nf_created_outputs.push(rec.clone());
-                    }
-                    if let Some(existing) = files_to_clean.iter_mut().find(|e| e.path == rec.path) {
-                        if !(matches!(rec.kind, RecordedKind::Dir)
-                            && prior_dirty_dirs.contains(&rec.path))
-                        {
-                            *existing = rec;
-                        }
-                    } else {
-                        files_to_clean.push(rec);
-                    }
-                }
-                for sk in &item_step_keys {
-                    if !keys_to_clear.contains(sk) {
-                        keys_to_clear.push(sk.clone());
-                    }
-                }
-                pending_not_found_cleanups.push((files_to_clean, keys_to_clear));
-                counts.not_found += 1;
-                ("not_found", max_step_attempts)
-            } else if item_failed_step.is_some() {
-                let mut merged = prior_outputs.remove(&rec_key).unwrap_or_default();
-                merge_recorded(&mut merged, &owned_item_files, &item_step_keys);
-                for f in &item_files {
-                    active_run_files.push(crate::manifest::normalize_declared_path(&f.path));
-                }
-                if !merged.files.is_empty()
-                    || !merged.file_hashes.is_empty()
-                    || !merged.step_keys.is_empty()
+            }
+            for f in &owned_item_files {
+                let rec = to_recorded(f);
+                if all_nf_absent_files.contains(&rec.path)
+                    && !all_nf_created_outputs.iter().any(|e| e.path == rec.path)
                 {
-                    next_outputs.insert(rec_key, merged);
+                    all_nf_created_outputs.push(rec.clone());
                 }
-                for (step_name, files) in this_item_file_hashes {
-                    if let Some(agg) = inner_aggs.get_mut(&step_name) {
-                        agg.item_file_hashes.push((scrubbed_key.clone(), files));
+                if let Some(existing) = files_to_clean.iter_mut().find(|e| e.path == rec.path) {
+                    if !(matches!(rec.kind, RecordedKind::Dir)
+                        && prior_dirty_dirs.contains(&rec.path))
+                    {
+                        *existing = rec;
+                    }
+                } else {
+                    files_to_clean.push(rec);
+                }
+            }
+            for sk in &item_step_keys {
+                if !keys_to_clear.contains(sk) {
+                    keys_to_clear.push(sk.clone());
+                }
+            }
+            pending_not_found_cleanups.push((files_to_clean, keys_to_clear));
+            counts.not_found += 1;
+            ("not_found", max_step_attempts)
+        } else if item_failed_step.is_some() {
+            let mut merged = prior_outputs.remove(&rec_key).unwrap_or_default();
+            merge_recorded(&mut merged, &owned_item_files, &item_step_keys);
+            for f in &item_files {
+                active_run_files.push(crate::manifest::normalize_declared_path(&f.path));
+            }
+            if !merged.files.is_empty()
+                || !merged.file_hashes.is_empty()
+                || !merged.step_keys.is_empty()
+            {
+                next_outputs.insert(rec_key, merged);
+            }
+            for (step_name, files) in this_item_file_hashes {
+                if let Some(agg) = inner_aggs.get_mut(&step_name) {
+                    agg.item_file_hashes.push((scrubbed_key.clone(), files));
+                }
+            }
+            for (step_name, sk) in this_item_skipped_keys {
+                if let Some(agg) = inner_aggs.get_mut(&step_name) {
+                    agg.skipped_state_keys.push(sk);
+                }
+            }
+            counts.failed += 1;
+            ("failed", max_step_attempts)
+        } else {
+            let current_exact: Vec<String> = item_files
+                .iter()
+                .map(|f| crate::manifest::normalize_declared_path(&f.path))
+                .collect();
+            for p in &current_exact {
+                active_run_files.push(p.clone());
+            }
+            let mut rec = RecordedItemOutputs::default();
+            let prev_opt = prior_outputs.remove(&rec_key);
+            if let Some(ref prev) = prev_opt
+                && !prior_dirty_dirs.is_empty()
+            {
+                // Carry forward the earlier recorded hash for any directory that was
+                // already modified on disk before this run touched it, so succeeding
+                // never adopts pre-existing user files as arc-owned and deletable.
+                for old in &prev.files {
+                    if matches!(old.kind, RecordedKind::Dir) && prior_dirty_dirs.contains(&old.path)
+                    {
+                        rec.files.push(old.clone());
                     }
                 }
-                for (step_name, sk) in this_item_skipped_keys {
-                    if let Some(agg) = inner_aggs.get_mut(&step_name) {
-                        agg.skipped_state_keys.push(sk);
+                for dirty_path in &prior_dirty_dirs {
+                    let marker = crate::state::content_hash(dirty_path.as_bytes());
+                    if let Some(old_h) = prev
+                        .file_hashes
+                        .iter()
+                        .find(|h| h.path_hash == marker && matches!(h.kind, RecordedKind::Dir))
+                    {
+                        rec.file_hashes.push(old_h.clone());
                     }
                 }
-                counts.failed += 1;
-                ("failed", max_step_attempts)
-            } else {
-                let current_exact: Vec<String> = item_files
-                    .iter()
-                    .map(|f| crate::manifest::normalize_declared_path(&f.path))
-                    .collect();
-                for p in &current_exact {
-                    active_run_files.push(p.clone());
-                }
-                let mut rec = RecordedItemOutputs::default();
-                merge_recorded(&mut rec, &owned_item_files, &item_step_keys);
-                if let Some(prev) = prior_outputs.remove(&rec_key) {
-                    for old in prev.files {
-                        let still_current = current_exact
-                            .iter()
-                            .any(|cur| paths_refer_to_same_or_overlap(run.dir, &old.path, cur));
-                        if !still_current {
-                            pending_moved_files.push(old);
-                        }
-                    }
-                    for old_h in prev.file_hashes {
-                        let still_current = rec
-                            .file_hashes
-                            .iter()
-                            .any(|cur| cur.path_hash == old_h.path_hash);
-                        if !still_current {
-                            pending_moved_hashes.push(old_h);
-                        }
+            }
+            merge_recorded(&mut rec, &owned_item_files, &item_step_keys);
+            if let Some(prev) = prev_opt {
+                for old in prev.files {
+                    let still_current = current_exact
+                        .iter()
+                        .any(|cur| paths_refer_to_same_or_overlap(run.dir, &old.path, cur));
+                    if !still_current {
+                        pending_moved_files.push(old);
                     }
                 }
-                next_outputs.insert(rec_key, rec);
-                for (step_name, files) in this_item_file_hashes {
-                    if let Some(agg) = inner_aggs.get_mut(&step_name) {
-                        agg.item_file_hashes.push((scrubbed_key.clone(), files));
+                for old_h in prev.file_hashes {
+                    let still_current = rec
+                        .file_hashes
+                        .iter()
+                        .any(|cur| cur.path_hash == old_h.path_hash);
+                    if !still_current {
+                        pending_moved_hashes.push(old_h);
                     }
                 }
-                for (step_name, sk) in this_item_skipped_keys {
-                    if let Some(agg) = inner_aggs.get_mut(&step_name) {
-                        agg.skipped_state_keys.push(sk);
-                    }
+            }
+            next_outputs.insert(rec_key, rec);
+            for (step_name, files) in this_item_file_hashes {
+                if let Some(agg) = inner_aggs.get_mut(&step_name) {
+                    agg.item_file_hashes.push((scrubbed_key.clone(), files));
                 }
-                counts.done += 1;
-                ("done", max_step_attempts)
-            };
+            }
+            for (step_name, sk) in this_item_skipped_keys {
+                if let Some(agg) = inner_aggs.get_mut(&step_name) {
+                    agg.skipped_state_keys.push(sk);
+                }
+            }
+            counts.done += 1;
+            ("done", max_step_attempts)
+        };
 
         let item_state_files: Vec<(String, String)> = item_files
             .into_iter()
@@ -2729,6 +2770,39 @@ fn run_list_block(
     let leaves = run.manifest.leaves();
     for inner in inner_steps {
         let agg = inner_aggs.get(&inner.name).expect("seeded for each inner");
+        if !agg.missing_produces.is_empty() {
+            let msg = if agg.missing_produces.len() == 1 {
+                let (item_key, paths) = &agg.missing_produces[0];
+                format!(
+                    "step '{}' succeeded for item '{}' but does not appear to have produced: {}",
+                    inner.name,
+                    item_key,
+                    paths.join(", ")
+                )
+            } else {
+                let shown: Vec<&str> = agg
+                    .missing_produces
+                    .iter()
+                    .take(3)
+                    .map(|(k, _)| k.as_str())
+                    .collect();
+                let more = agg.missing_produces.len().saturating_sub(shown.len());
+                let items_list = if more > 0 {
+                    format!("{}, and {more} more", shown.join(", "))
+                } else {
+                    shown.join(", ")
+                };
+                let (first_key, first_paths) = &agg.missing_produces[0];
+                format!(
+                    "step '{}' succeeded for {} items ({items_list}) but does not appear to \
+                     have produced declared outputs (e.g. item '{first_key}': {})",
+                    inner.name,
+                    agg.missing_produces.len(),
+                    first_paths.join(", ")
+                )
+            };
+            terminal::eprintln_warning_scrubbed(msg, run.scrubber);
+        }
         let step_failed_all_not_found = all_not_found && agg.not_found > 0;
         let interrupted_by_timeout = pipeline_timed_out.is_some() && agg.ran > 0;
         // An inner step that neither ran nor genuinely skipped via preconditions (for
@@ -3442,8 +3516,10 @@ fn filesystem_writes_clash(
     }
     let is_strict_parent = |parent: &str, child: &str| {
         child.len() > parent.len()
-            && child.starts_with(parent)
             && child.as_bytes()[parent.len()] == b'/'
+            && (child.starts_with(parent)
+                || (child[..parent.len()].eq_ignore_ascii_case(parent)
+                    && same_file_on_disk(&dir.join(&child[..parent.len()]), &dir.join(parent))))
     };
     (a_kind == AssetKind::File && is_strict_parent(a, b))
         || (b_kind == AssetKind::File && is_strict_parent(b, a))

@@ -5435,3 +5435,104 @@ steps:
         "outside directory must remain untouched when brace-named parent is symlinked outside root"
     );
 }
+
+#[test]
+fn user_file_added_before_successful_rerun_is_not_adopted_or_deleted_when_item_leaves() {
+    let manifest_for = |values: &str| {
+        format!(
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each: {{ values: [{values}], key: ticker }}
+    steps:
+      - name: write_dir
+        command: 'mkdir -p "build/dir_$ARC_ITEM_TICKER_FILE" && echo ok > "build/dir_$ARC_ITEM_TICKER_FILE/a.txt"'
+        produces: ["build/dir_{{{{ticker}}}}/"]
+"#
+        )
+    };
+    let dir = folder(&[("arcform.yaml", &manifest_for("ACME, APEX"))]);
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "run 1: stdout:\n{stdout}\nstderr:\n{stderr}");
+
+    // User places a personal file inside ACME's folder between Run 1 and Run 2.
+    std::fs::write(dir.path().join("build/dir_ACME/notes.txt"), "keep me").unwrap();
+
+    // Run 2 succeeds (even re-running write_dir for ACME), and must NOT adopt notes.txt.
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "run 2: stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(dir.path().join("build/dir_ACME/notes.txt").exists());
+
+    // Run 3 drops ACME; cleanup must refuse deletion and preserve notes.txt.
+    std::fs::write(dir.path().join("arcform.yaml"), manifest_for("APEX")).unwrap();
+    let (code, stdout, stderr) = run(dir.path());
+    assert_ne!(code, Some(0), "run 3: stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        stderr.contains("has changed since arc wrote it"),
+        "cleanup refusal must be reported: {stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("build/dir_ACME/notes.txt")).unwrap(),
+        "keep me"
+    );
+}
+
+#[test]
+fn list_step_warns_when_item_succeeds_without_writing_declared_produces() {
+    let yaml = r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each: { values: [ACME, APEX], key: ticker }
+    steps:
+      - name: write_one
+        command: 'mkdir -p build && if [ "$ARC_ITEM_TICKER" = "ACME" ]; then echo ok > build/ACME.csv; fi'
+        produces: ["build/{{ticker}}.csv"]
+"#;
+    let dir = folder(&[("arcform.yaml", yaml)]);
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        stderr.contains("write_one")
+            && stderr.contains("APEX")
+            && stderr.contains("build/APEX.csv")
+            && !stderr.contains("build/ACME.csv"),
+        "warning must name step, missing item, and missing declared output only: {stderr}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn typed_operator_output_in_bracket_named_symlinked_parent_is_refused_before_fetch() {
+    let site = companies_site();
+    site.pages("/ACME.csv", &[(200, "ticker,price\nACME,10\n")]);
+    let outside = tempfile::tempdir().unwrap();
+    let manifest = format!(
+        r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each: {{ values: [ACME], key: ticker }}
+    steps:
+      - name: fetch
+        op: http_fetch@1
+        with: {{ url: "{site}/{{{{ticker}}}}.csv", out: "build/[v1]/{{{{ticker}}}}.csv" }}
+"#,
+        site = site.url
+    );
+    let dir = folder(&[("arcform.yaml", &manifest)]);
+    std::fs::create_dir_all(dir.path().join("build")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), dir.path().join("build/[v1]")).unwrap();
+    let (code, stdout, stderr) = run(dir.path());
+    assert_ne!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        stderr.contains("leaves the Protocol's folder"),
+        "typed File output in bracket-named symlinked parent must be refused: {stderr}"
+    );
+    assert!(
+        !outside.path().join("ACME.csv").exists(),
+        "fetch must not run or write outside the Protocol folder"
+    );
+    assert!(site.asked().is_empty());
+}
