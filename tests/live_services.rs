@@ -2391,13 +2391,15 @@ fn mssql_is_replaced_added_to_and_refused() {
         "1",
         "cascade child row must remain untouched"
     );
-    // Even with database-level VIEW DEFINITION granted, an explicit DENY VIEW DEFINITION
-    // on the cascading child hides it from sys.foreign_keys and must still refuse replace.
+    // Even with database-level VIEW DEFINITION granted (and even if added to db_owner),
+    // an explicit DENY VIEW DEFINITION or DENY CONTROL on the cascading child hides it
+    // from sys.foreign_keys and must still refuse replace.
     server.execute(&[
         &format!(
             "GRANT VIEW DEFINITION ON DATABASE::[{}] TO [{writer}]",
             setting("ARC_TEST_DATABASE")
         ),
+        &format!("ALTER ROLE db_owner ADD MEMBER [{writer}]"),
         &format!("DENY VIEW DEFINITION ON dbo.{child_tbl} TO [{writer}]"),
     ]);
     let refused_denied = limited.run_fails_plain();
@@ -2413,7 +2415,27 @@ fn mssql_is_replaced_added_to_and_refused() {
     assert_eq!(
         server.query(&format!("SELECT COUNT(*) FROM dbo.{child_tbl}")),
         "1",
-        "cascade child row must remain untouched under DENY VIEW DEFINITION"
+        "cascade child row must remain untouched under db_owner + DENY VIEW DEFINITION"
+    );
+    server.execute(&[
+        &format!("REVOKE VIEW DEFINITION ON dbo.{child_tbl} FROM [{writer}]"),
+        &format!("ALTER ROLE db_owner DROP MEMBER [{writer}]"),
+        &format!("DENY CONTROL ON dbo.{child_tbl} TO [{writer}]"),
+    ]);
+    let refused_control = limited.run_fails_plain();
+    assert!(
+        refused_control.contains("VIEW DEFINITION"),
+        "{refused_control}"
+    );
+    assert_eq!(
+        server.query(&format!("SELECT COUNT(*) FROM dbo.{parent_tbl}")),
+        "1",
+        "parent row must remain untouched under DENY CONTROL"
+    );
+    assert_eq!(
+        server.query(&format!("SELECT COUNT(*) FROM dbo.{child_tbl}")),
+        "1",
+        "cascade child row must remain untouched under DENY CONTROL"
     );
     limited.write(
         "arcform.yaml",

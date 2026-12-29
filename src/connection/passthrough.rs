@@ -54,6 +54,23 @@ fn refuse_with_holds(step_name: &str, holds: &str, found: &str) -> Error {
     ))
 }
 
+/// Why [`extract_passthrough_select_classified`] refused a query in one dialect:
+/// either a dialect-specific syntax/token refusal (which another dialect may still
+/// accept in offline multi-dialect validation) or a semantic refusal (writes,
+/// multi-statement scripts, `CREATE TABLE`, `SELECT ... INTO`, or unplaceable cuts).
+pub(crate) enum PassthroughRejection {
+    DialectSyntax(Error),
+    Semantic(Error),
+}
+
+impl PassthroughRejection {
+    pub(crate) fn into_error(self) -> Error {
+        match self {
+            Self::DialectSyntax(e) | Self::Semantic(e) => e,
+        }
+    }
+}
+
 /// Read a passthrough step's SQL in `conn_type`'s dialect and return the one query it
 /// sends to the connection and the local table that query's result lands in.
 ///
@@ -68,6 +85,7 @@ pub(crate) fn extract_passthrough_query(
     conn_type: ConnectionType,
 ) -> Result<PassthroughQuery> {
     extract_passthrough_inner(sql, step_name, conn_type, true)
+        .map_err(PassthroughRejection::into_error)
 }
 
 /// Like [`extract_passthrough_query`], but admits only a single read-only query
@@ -80,6 +98,17 @@ pub(crate) fn extract_passthrough_select(
     conn_type: ConnectionType,
 ) -> Result<PassthroughQuery> {
     extract_passthrough_inner(sql, step_name, conn_type, false)
+        .map_err(PassthroughRejection::into_error)
+}
+
+/// Like [`extract_passthrough_select`], distinguishing dialect-specific syntax refusals
+/// from semantic refusals for offline multi-dialect validation.
+pub(crate) fn extract_passthrough_select_classified(
+    sql: &str,
+    step_name: &str,
+    conn_type: ConnectionType,
+) -> std::result::Result<PassthroughQuery, PassthroughRejection> {
+    extract_passthrough_inner(sql, step_name, conn_type, false)
 }
 
 fn extract_passthrough_inner(
@@ -87,7 +116,7 @@ fn extract_passthrough_inner(
     step_name: &str,
     conn_type: ConnectionType,
     allow_create_table: bool,
-) -> Result<PassthroughQuery> {
+) -> std::result::Result<PassthroughQuery, PassthroughRejection> {
     let holds = if allow_create_table {
         HOLDS
     } else {
@@ -97,17 +126,24 @@ fn extract_passthrough_inner(
     let sql = sql.strip_prefix('\u{feff}').unwrap_or(sql);
     let dialect = dialect_for_engine(conn_type.passthrough_dialect());
     let unreadable = |e: &dyn std::fmt::Display| {
-        refuse_here(&format!(
+        PassthroughRejection::DialectSyntax(refuse_here(&format!(
             "could not be read as {} SQL: {e}",
             conn_type.canonical_name()
-        ))
+        )))
     };
     let statements = parse_sql_guarded(dialect.as_ref(), sql).map_err(|e| unreadable(&e))?;
     let statement = match statements.as_slice() {
-        [] => return Err(refuse_here("holds no statement")),
+        [] => {
+            return Err(PassthroughRejection::DialectSyntax(refuse_here(
+                "holds no statement",
+            )));
+        }
         [one] => one,
         many => {
-            return Err(refuse_here(&format!("holds {} statements", many.len())));
+            return Err(PassthroughRejection::Semantic(refuse_here(&format!(
+                "holds {} statements",
+                many.len()
+            ))));
         }
     };
     let placed = placed_tokens(sql, dialect.as_ref());
@@ -120,25 +156,27 @@ fn extract_passthrough_inner(
 
     match statement {
         Statement::Query(query) => {
-            refuse_writes(step_name, holds, query)?;
+            refuse_writes(step_name, holds, query).map_err(PassthroughRejection::Semantic)?;
             if conn_type == ConnectionType::Mssql
                 && let ControlFlow::Break(found) = query.visit(&mut FindMssqlReservedAlias)
             {
-                return Err(refuse_here(&found));
+                return Err(PassthroughRejection::DialectSyntax(refuse_here(&found)));
             }
             let Some(all_code) = placed.as_deref() else {
-                return Err(refuse_here(
+                return Err(PassthroughRejection::Semantic(refuse_here(
                     "holds a query whose ends arc could not place in the file",
-                ));
+                )));
             };
             if conn_type == ConnectionType::Mssql
                 && let Err(found) = check_mssql_tokens(sql, dialect.as_ref(), all_code)
             {
-                return Err(refuse_here(&found));
+                return Err(PassthroughRejection::DialectSyntax(refuse_here(&found)));
             }
             let (code, leading_semi_end, trailing_semi_start) = trim_semicolons(all_code);
             let (Some(first), Some(last)) = (code.first(), code.last()) else {
-                return Err(refuse_here("holds no statement"));
+                return Err(PassthroughRejection::DialectSyntax(refuse_here(
+                    "holds no statement",
+                )));
             };
             let start = first.start;
             let end = last.end;
@@ -149,26 +187,28 @@ fn extract_passthrough_inner(
                 .flatten()
                 .filter(|slice| cut_matches(slice, query));
             let Some(slice) = slice else {
-                return Err(refuse_here(
+                return Err(PassthroughRejection::Semantic(refuse_here(
                     "holds a query whose ends arc could not place in the file",
-                ));
+                )));
             };
             Ok(PassthroughQuery {
                 target_table: step_name.to_string(),
                 remote_sql: slice.to_string(),
             })
         }
-        Statement::CreateTable(_) if !allow_create_table => Err(refuse_here(
-            "is a CREATE TABLE statement; give only the SELECT or WITH ... SELECT query, \
-             and arc lands its result under the step's name",
-        )),
+        Statement::CreateTable(_) if !allow_create_table => {
+            Err(PassthroughRejection::Semantic(refuse_here(
+                "is a CREATE TABLE statement; give only the SELECT or WITH ... SELECT query, \
+                 and arc lands its result under the step's name",
+            )))
+        }
         Statement::CreateTable(ct) => {
             let Some(query) = &ct.query else {
-                return Err(refuse(
+                return Err(PassthroughRejection::Semantic(refuse(
                     step_name,
                     "is a CREATE TABLE with no query, which creates an empty table on the \
                      connection",
-                ));
+                )));
             };
             let changed = if ct.temporary || ct.global.is_some() {
                 Some("TEMP, and a temporary table would not outlive the step")
@@ -182,33 +222,35 @@ fn extract_passthrough_inner(
                 None
             };
             if let Some(changed) = changed {
-                return Err(refuse(
+                return Err(PassthroughRejection::Semantic(refuse(
                     step_name,
                     &format!("is a CREATE TABLE ... AS with {changed}"),
-                ));
+                )));
             }
-            refuse_writes(step_name, HOLDS, query)?;
+            refuse_writes(step_name, HOLDS, query).map_err(PassthroughRejection::Semantic)?;
             if conn_type == ConnectionType::Mssql
                 && let ControlFlow::Break(found) = query.visit(&mut FindMssqlReservedAlias)
             {
-                return Err(refuse_here(&found));
+                return Err(PassthroughRejection::DialectSyntax(refuse_here(&found)));
             }
             let Some(target) = ct.name.0.last().and_then(|part| part.as_ident()) else {
-                return Err(refuse(
+                return Err(PassthroughRejection::Semantic(refuse(
                     step_name,
                     "is a CREATE TABLE ... AS whose table name arc cannot read",
-                ));
+                )));
             };
             let Some(all_code) = placed.as_deref() else {
-                return Err(refuse(
+                return Err(PassthroughRejection::Semantic(refuse(
                     step_name,
                     "is a CREATE TABLE ... AS whose query arc could not find in the file",
-                ));
+                )));
             };
             if conn_type == ConnectionType::Mssql
                 && let Err(found) = check_mssql_tokens(sql, dialect.as_ref(), all_code)
             {
-                return Err(refuse(step_name, &found));
+                return Err(PassthroughRejection::DialectSyntax(refuse(
+                    step_name, &found,
+                )));
             }
             let slice = {
                 let (code, _, trailing_semi_start) = trim_semicolons(all_code);
@@ -221,20 +263,20 @@ fn extract_passthrough_inner(
                     })
             };
             let Some(slice) = slice else {
-                return Err(refuse(
+                return Err(PassthroughRejection::Semantic(refuse(
                     step_name,
                     "is a CREATE TABLE ... AS whose query arc could not find in the file",
-                ));
+                )));
             };
             Ok(PassthroughQuery {
                 target_table: target.value.clone(),
                 remote_sql: slice.to_string(),
             })
         }
-        other => Err(refuse_here(&format!(
+        other => Err(PassthroughRejection::Semantic(refuse_here(&format!(
             "is {} statement",
             with_article(&statement_kind(other))
-        ))),
+        )))),
     }
 }
 

@@ -353,16 +353,17 @@ pub(super) fn check_query_in_database(
             let mut first_err = None;
             let mut semantic_err = None;
             for kind in ALL_PASSTHROUGH_DIALECTS {
-                match crate::connection::extract_passthrough_select(query, step_name, kind) {
+                match crate::connection::extract_passthrough_select_classified(
+                    query, step_name, kind,
+                ) {
                     Ok(_) => any_ok = true,
-                    Err(err) => {
-                        let msg = err.to_string();
-                        let is_parse_or_empty = msg.contains("could not be read as")
-                            || msg.contains("holds no statement")
-                            || msg.contains("which T-SQL does not support");
-                        if !is_parse_or_empty && semantic_err.is_none() {
+                    Err(crate::connection::PassthroughRejection::Semantic(err)) => {
+                        if semantic_err.is_none() {
                             semantic_err = Some(err);
-                        } else if first_err.is_none() {
+                        }
+                    }
+                    Err(crate::connection::PassthroughRejection::DialectSyntax(err)) => {
+                        if first_err.is_none() {
                             first_err = Some(err);
                         }
                     }
@@ -402,23 +403,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn offline_query_in_database_accepts_postgres_jsonb_delete_path_operator() {
+    fn offline_query_in_database_accepts_postgres_and_mysql_syntax_without_mssql_veto() {
         let mut args = serde_json::Map::new();
         args.insert("connection".to_string(), serde_json::json!("app_db"));
-        args.insert(
-            "query".to_string(),
-            serde_json::json!("SELECT payload #- '{a}' FROM records"),
-        );
-        check_query_in_database(&args, "recent", ManifestMode::Offline)
-            .expect("valid PostgreSQL #- operator must pass offline validation");
+        for valid in [
+            "SELECT payload #- '{a}' FROM records",
+            "SELECT min(price) AS open, max(price) AS close FROM trades",
+            "SELECT $$it's$$ AS note FROM t",
+        ] {
+            args.insert("query".to_string(), serde_json::json!(valid));
+            check_query_in_database(&args, "recent", ManifestMode::Offline)
+                .unwrap_or_else(|e| panic!("{valid} must pass offline validation: {e}"));
+        }
 
-        args.insert(
-            "query".to_string(),
-            serde_json::json!("DELETE FROM records"),
-        );
-        assert!(
-            check_query_in_database(&args, "recent", ManifestMode::Offline).is_err(),
-            "DELETE must still be refused offline"
-        );
+        for unsafe_sql in ["DELETE FROM records", "SELECT 1; DELETE FROM records"] {
+            args.insert("query".to_string(), serde_json::json!(unsafe_sql));
+            assert!(
+                check_query_in_database(&args, "recent", ManifestMode::Offline).is_err(),
+                "{unsafe_sql} must still be refused offline"
+            );
+        }
     }
 }

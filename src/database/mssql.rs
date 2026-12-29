@@ -413,9 +413,10 @@ impl Attached {
     }
 
     /// Whether the current SQL Server login can reliably see every foreign key referencing
-    /// a table in the database: `sysadmin`, `db_owner`, or database-level `VIEW DEFINITION`
-    /// with no explicit `DENY VIEW DEFINITION` applying to the caller, `public`, any role
-    /// the caller belongs to, or an unresolvable principal.
+    /// a table in the database: `sysadmin`, the `dbo` user (`DATABASE_PRINCIPAL_ID() = 1`),
+    /// or `db_owner` / database-level `VIEW DEFINITION` with no explicit `DENY VIEW
+    /// DEFINITION` (`VW`) or `DENY CONTROL` (`CL`) applying to the caller, `public`, any
+    /// role the caller belongs to, or an unresolvable principal.
     pub(super) fn mssql_can_see_all_references(
         &self,
         clock: &Clock,
@@ -424,15 +425,18 @@ impl Attached {
             clock,
             "SELECT CASE \
                WHEN IS_SRVROLEMEMBER('sysadmin') = 1 \
-                 OR IS_ROLEMEMBER('db_owner') = 1 \
+                 OR DATABASE_PRINCIPAL_ID() = 1 \
                  OR ( \
-                   HAS_PERMS_BY_NAME(QUOTENAME(DB_NAME()), 'DATABASE', 'VIEW DEFINITION') = 1 \
+                   ( \
+                     IS_ROLEMEMBER('db_owner') = 1 \
+                     OR HAS_PERMS_BY_NAME(QUOTENAME(DB_NAME()), 'DATABASE', 'VIEW DEFINITION') = 1 \
+                   ) \
                    AND NOT EXISTS ( \
                      SELECT 1 \
                      FROM sys.database_permissions p \
                      LEFT JOIN sys.database_principals pr \
                        ON pr.principal_id = p.grantee_principal_id \
-                     WHERE p.state = 'D' AND p.type = 'VW' \
+                     WHERE p.state = 'D' AND p.type IN ('VW', 'CL') \
                        AND ( \
                          p.grantee_principal_id = DATABASE_PRINCIPAL_ID() \
                          OR p.grantee_principal_id = 0 \
