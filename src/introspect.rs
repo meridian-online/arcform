@@ -3475,9 +3475,9 @@ fn next_sql_keyword(sql: &str) -> Option<(String, &str)> {
 }
 
 /// Whether `sql` starts with a DuckDB session/catalogue statement, a `CREATE [OR REPLACE]
-/// [TEMP|TEMPORARY] MACRO|FUNCTION` definition (whose body can read tables not recorded by
-/// DuckDB's `Form::NoData` frame), or `DROP [IF EXISTS] SCHEMA|DATABASE` (which can cascade
-/// across tables not listed in `destroys`).
+/// [TEMP|TEMPORARY|PERSISTENT] MACRO|FUNCTION` definition (whose body can read tables not
+/// recorded by DuckDB's `Form::NoData` frame), or `DROP [IF EXISTS] SCHEMA|DATABASE` (which
+/// can cascade across tables not listed in `destroys`).
 fn is_session_or_catalog_statement(sql: &str) -> bool {
     let Some((kw1, rest1)) = next_sql_keyword(sql) else {
         return false;
@@ -3494,7 +3494,10 @@ fn is_session_or_catalog_statement(sql: &str) -> bool {
             if matches!(kw.as_str(), "macro" | "function") {
                 return true;
             }
-            if matches!(kw.as_str(), "or" | "replace" | "temp" | "temporary") {
+            if matches!(
+                kw.as_str(),
+                "or" | "replace" | "temp" | "temporary" | "persistent"
+            ) {
                 rest = next;
                 continue;
             }

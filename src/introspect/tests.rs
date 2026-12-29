@@ -3730,10 +3730,15 @@ fn read_view_relations_refuses_projection_fallback_and_collects_function_names()
     assert!(!is_session_or_catalog_statement(
         "CREATE OR REPLACE TABLE t AS SELECT 1;"
     ));
+    assert!(!is_session_or_catalog_statement(
+        "CREATE PERSISTENT TABLE t AS SELECT 1;"
+    ));
     for macro_stmt in [
         "CREATE MACRO total() AS (SELECT 1);",
         "CREATE TEMP MACRO total() AS (SELECT 1);",
         "CREATE OR REPLACE TEMPORARY MACRO total() AS (SELECT 1);",
+        "CREATE OR REPLACE PERSISTENT MACRO total() AS (SELECT 1);",
+        "CREATE PERSISTENT FUNCTION total() AS (SELECT 1);",
         "CREATE FUNCTION total() RETURNS INT AS $$ SELECT 1 $$;",
     ] {
         assert!(

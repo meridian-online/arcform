@@ -2305,7 +2305,7 @@ fn mid_run_sql_rewrite_prevents_stale_rebaseline() {
     );
     shop2.app(
         "CREATE TABLE app_db.main.orders (id INTEGER); \
-         INSERT INTO app_db.main.orders VALUES (1); \
+         INSERT INTO app_db.main.orders VALUES (1), (2); \
          CREATE TABLE app_db.main.audit (id INTEGER);",
     );
     std::fs::write(
@@ -2324,8 +2324,18 @@ fn mid_run_sql_rewrite_prevents_stale_rebaseline() {
     assert_eq!(step_state(&rlog1, "write_audit"), "success", "{rlog1}");
     assert_eq!(shop2.protocol_rows("SELECT n FROM seen"), ["{'n': 0}"]);
 
-    // Run 2: `read_orders` re-runs (not skipped) because its executed SQL differed from
-    // the pre-run graph when it ran on run 1.
+    // Match the SQL text `read_orders` actually executed on run 1 so run 2 has a clean
+    // `sql_hash` and staleness depends strictly on whether `write_audit` advanced
+    // `read_orders`'s `artifact_hash` (blocked only by `sql_changed_from_graph` because
+    // `restore_reader` put the original `orders` query back on disk before `write_audit`).
+    std::fs::write(
+        shop2.dir.join("models/read_orders.sql"),
+        "CREATE OR REPLACE TABLE seen AS SELECT count(*)::INTEGER AS n FROM app_db.main.audit;\n",
+    )
+    .unwrap();
+
+    // Run 2: `read_orders` re-runs (not skipped) because `sql_changed_from_graph` blocked
+    // re-baselining, and sees `audit` count = 1 (distinct from both 0 and `orders`'s 2).
     let (rlog2, _) = shop2.run_log();
     assert_eq!(step_state(&rlog2, "read_orders"), "success", "{rlog2}");
     assert_eq!(step_state(&rlog2, "write_audit"), "skipped", "{rlog2}");
