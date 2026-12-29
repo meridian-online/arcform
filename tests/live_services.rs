@@ -2595,6 +2595,37 @@ fn mssql_is_replaced_added_to_and_refused() {
         "north,10\nSouth,20"
     );
     server.execute(&[&format!("DROP TABLE dbo.{ntext_tbl}")]);
+
+    // Fixed-width `binary(8)` key: SQL Server zero-pads short values on storage, so a
+    // repeat run with a 1-byte blob key reports 0 inserted and 1 already present.
+    let bin_tbl = unique("bin_key");
+    server.execute(&[&format!(
+        "CREATE TABLE dbo.{bin_tbl} (k BINARY(8) PRIMARY KEY, amount INT NOT NULL)"
+    )]);
+    let bin_p = Protocol::new(&sends_to(
+        &server,
+        &format!("dbo.{bin_tbl}"),
+        "      mode: add_new\n      key: [k]\n      existing: true\n",
+    ))
+    .env("ARC_LIVE_USER", setting("ARC_TEST_USER"))
+    .env("ARC_LIVE_PASSWORD", setting("ARC_TEST_PASSWORD"));
+    bin_p.write(
+        "summary.sql",
+        "CREATE OR REPLACE TABLE region_summary AS SELECT '\\x01'::BLOB AS k, 42 AS amount;\n",
+    );
+    bin_p.arc(&["run"]);
+    bin_p.arc(&["run"]);
+    let bin_newest = std::fs::read_dir(bin_p.path("build/.arcform/runs"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|x| x == "json"))
+        .max()
+        .expect("a run log");
+    let bin_log: Value = serde_json::from_slice(&std::fs::read(bin_newest).unwrap()).unwrap();
+    let bin_report = one(&bin_log["steps"], "name", "send")["report"].clone();
+    assert_eq!(bin_report["inserted"], 0, "{bin_report}");
+    assert_eq!(bin_report["already_present"], 1, "{bin_report}");
+    server.execute(&[&format!("DROP TABLE dbo.{bin_tbl}")]);
 }
 
 // ---------------------------------------------------------------------------------------

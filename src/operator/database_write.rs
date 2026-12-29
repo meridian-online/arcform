@@ -1014,7 +1014,12 @@ impl Write<'_> {
                     info.collation.is_some()
                         || matches!(
                             base.as_str(),
-                            "datetime" | "smalldatetime" | "datetime2" | "datetimeoffset" | "time"
+                            "binary"
+                                | "datetime"
+                                | "smalldatetime"
+                                | "datetime2"
+                                | "datetimeoffset"
+                                | "time"
                         )
                 }
                 None => plan

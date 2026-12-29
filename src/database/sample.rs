@@ -40,6 +40,10 @@ const MOST_KEY_POINTS: u64 = 10_000;
 /// whole pages and so returns more or fewer than its percentage says.
 const BLOCK_SAMPLE_MARGIN: f64 = 1.5;
 
+/// Maximum distinct parent keys sent in one SQL Server `WHERE ... IN (...)` or `OR`
+/// predicate, keeping each parent lookup well below SQL Server's expression-tree limits.
+const MSSQL_PARENT_KEY_BATCH: usize = 500;
+
 /// A link from the sampled table to a parent.
 #[derive(Debug, PartialEq, Eq)]
 struct Link {
@@ -117,7 +121,10 @@ impl Attached {
 
         for link in links {
             let parent_schema = link.parent.schema.as_deref().unwrap_or(facts.schema());
-            if only_schema(self.kind, self.connection.schema.as_deref(), parent_schema).is_some() {
+            if self.kind == Kind::Mssql
+                && only_schema(self.kind, self.connection.schema.as_deref(), parent_schema)
+                    .is_some()
+            {
                 continue;
             }
             let file = into.join(names.next(parent_schema, &link.parent.name));
@@ -421,46 +428,65 @@ impl Attached {
                         format!("{}.{}", mssql_ident(schema), mssql_ident(&link.parent.name));
                     let refs: Vec<String> =
                         link.references.iter().map(|c| mssql_ident(c)).collect();
-                    let predicate = if refs.len() == 1 {
-                        let vals: Vec<String> = values
-                            .iter()
-                            .map(|key| {
-                                format_val(
-                                    key[0].as_deref().unwrap_or_default(),
-                                    &link.columns[0],
-                                    &duck_types[0],
-                                )
-                            })
-                            .collect();
-                        format!("{} IN ({})", refs[0], vals.join(", "))
+                    let formatted_rows: Vec<Vec<String>> = values
+                        .iter()
+                        .map(|key| {
+                            key.iter()
+                                .zip(&link.columns)
+                                .zip(&duck_types)
+                                .map(|((value, column), duck_ty)| {
+                                    format_val(
+                                        value.as_deref().unwrap_or_default(),
+                                        column,
+                                        duck_ty,
+                                    )
+                                })
+                                .collect()
+                        })
+                        .collect();
+                    let predicates =
+                        mssql_parent_predicates(&refs, &formatted_rows, MSSQL_PARENT_KEY_BATCH);
+                    if predicates.len() == 1 {
+                        self.copy_remote(
+                            clock,
+                            &format!("SELECT * FROM {table} WHERE {}", predicates[0]),
+                            file,
+                        )?
                     } else {
-                        values
-                            .iter()
-                            .map(|key| {
-                                let terms: Vec<String> = refs
-                                    .iter()
-                                    .zip(key.iter())
-                                    .zip(&link.columns)
-                                    .zip(&duck_types)
-                                    .map(|(((ref_col, value), column), duck_ty)| {
-                                        let v = format_val(
-                                            value.as_deref().unwrap_or_default(),
-                                            column,
-                                            duck_ty,
-                                        );
-                                        format!("{ref_col} = {v}")
-                                    })
-                                    .collect();
-                                format!("({})", terms.join(" AND "))
-                            })
-                            .collect::<Vec<_>>()
-                            .join(" OR ")
-                    };
-                    self.copy_remote(
-                        clock,
-                        &format!("SELECT * FROM {table} WHERE {predicate}"),
-                        file,
-                    )?
+                        let mut first = true;
+                        for pred in &predicates {
+                            self.refresh_mssql_timeout(clock)?;
+                            let query = format!("SELECT * FROM {table} WHERE {pred}");
+                            let call = self.remote_call(&query);
+                            let stmt = if first {
+                                first = false;
+                                format!(
+                                    "CREATE OR REPLACE TEMP TABLE __arc_parent_rows AS \
+                                     SELECT * FROM {call}"
+                                )
+                            } else {
+                                format!(
+                                    "INSERT INTO temp.main.__arc_parent_rows SELECT * FROM {call}"
+                                )
+                            };
+                            if let Err(err) = self.guarded(clock, |conn| conn.execute_batch(&stmt))
+                            {
+                                let _ = self.conn.execute_batch(
+                                    "DROP TABLE IF EXISTS temp.main.__arc_parent_rows;",
+                                );
+                                return Err(err);
+                            }
+                        }
+                        let taken = self.copy(
+                            clock,
+                            "SELECT DISTINCT * FROM temp.main.__arc_parent_rows",
+                            file,
+                        );
+                        let _ = self
+                            .conn
+                            .execute_batch("DROP TABLE IF EXISTS temp.main.__arc_parent_rows;");
+                        taken?
+                    }
                 } else {
                     let mysql = kind == Kind::Mysql;
                     let written: Vec<String> = values
@@ -561,6 +587,39 @@ impl Attached {
             }
         }
     }
+}
+
+/// Partition formatted SQL Server parent keys into bounded `WHERE` predicates (at most
+/// `batch_size` keys per query) so large samples never hit SQL Server's expression-tree
+/// limits (errors 8623/8632).
+fn mssql_parent_predicates(
+    refs: &[String],
+    formatted_rows: &[Vec<String>],
+    batch_size: usize,
+) -> Vec<String> {
+    let chunk_size = batch_size.max(1);
+    formatted_rows
+        .chunks(chunk_size)
+        .map(|chunk| {
+            if refs.len() == 1 {
+                let vals: Vec<&str> = chunk.iter().map(|row| row[0].as_str()).collect();
+                format!("{} IN ({})", refs[0], vals.join(", "))
+            } else {
+                chunk
+                    .iter()
+                    .map(|row| {
+                        let terms: Vec<String> = refs
+                            .iter()
+                            .zip(row.iter())
+                            .map(|(ref_col, val)| format!("{ref_col} = {val}"))
+                            .collect();
+                        format!("({})", terms.join(" AND "))
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" OR ")
+            }
+        })
+        .collect()
 }
 
 /// Whether `value` is written as a whole number.
@@ -880,6 +939,38 @@ mod tests {
         assert_eq!(
             declared_links(&orders),
             vec![link("customer_id", "Our Customers", "id")]
+        );
+    }
+
+    #[test]
+    fn mssql_parent_predicates_batches_single_and_composite_keys() {
+        let single_refs = vec!["[id]".to_string()];
+        let single_rows: Vec<Vec<String>> = (1..=5).map(|i| vec![i.to_string()]).collect();
+        assert_eq!(
+            mssql_parent_predicates(&single_refs, &single_rows, 2),
+            vec![
+                "[id] IN (1, 2)".to_string(),
+                "[id] IN (3, 4)".to_string(),
+                "[id] IN (5)".to_string(),
+            ]
+        );
+        assert_eq!(
+            mssql_parent_predicates(&single_refs, &single_rows[..2], 2),
+            vec!["[id] IN (1, 2)".to_string()]
+        );
+
+        let comp_refs = vec!["[a]".to_string(), "[b]".to_string()];
+        let comp_rows = vec![
+            vec!["1".to_string(), "N'x'".to_string()],
+            vec!["2".to_string(), "N'y'".to_string()],
+            vec!["3".to_string(), "N'z'".to_string()],
+        ];
+        assert_eq!(
+            mssql_parent_predicates(&comp_refs, &comp_rows, 2),
+            vec![
+                "([a] = 1 AND [b] = N'x') OR ([a] = 2 AND [b] = N'y')".to_string(),
+                "([a] = 3 AND [b] = N'z')".to_string(),
+            ]
         );
     }
 
