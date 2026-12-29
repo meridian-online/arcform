@@ -586,10 +586,11 @@ impl AssetGraph {
         // step declares is known.
         let mut unread_calls: Vec<(&str, String)> = Vec::new();
 
-        // The files a list's steps write, each as the pattern over every item, lowercased,
-        // paired with (writer_step_name, list_read_from, block_name).
+        // The files and per-item tables a list's steps write, each as the pattern over
+        // every item, lowercased, paired with (writer_step_name, list_read_from, block_name).
         let mut list_made: BTreeMap<String, (String, Option<String>, String)> = BTreeMap::new();
-        let mut list_made_tables: BTreeMap<String, (String, String)> = BTreeMap::new();
+        let mut list_made_tables: BTreeMap<String, (String, Option<String>, String)> =
+            BTreeMap::new();
 
         // Phase 1 & 2: Infer from SQL + merge declared fields. A block has a node of its
         // own, just before its steps', holding what its list and its condition read and
@@ -932,6 +933,13 @@ impl AssetGraph {
                     .and_then(|block| block.for_each.as_ref())
                     .and_then(|list| list.file.as_deref())
                     .map(|file| crate::manifest::normalize_declared_path(file).to_lowercase());
+                let read_table = block
+                    .and_then(|block| block.for_each.as_ref())
+                    .and_then(|list| list.table.as_deref())
+                    .map(|table| {
+                        let lower = table.trim().to_lowercase();
+                        lower.strip_prefix("main.").unwrap_or(&lower).to_string()
+                    });
                 for name in &step_assets.produces {
                     match step_assets.declared_kind.get(name) {
                         Some(AssetKind::Pattern) => {
@@ -940,9 +948,9 @@ impl AssetGraph {
                             });
                         }
                         Some(AssetKind::Table) if name.contains('*') => {
-                            list_made_tables
-                                .entry(name.clone())
-                                .or_insert_with(|| (written.name.clone(), block_name.clone()));
+                            list_made_tables.entry(name.clone()).or_insert_with(|| {
+                                (written.name.clone(), read_table.clone(), block_name.clone())
+                            });
                         }
                         _ => {}
                     }
@@ -1037,7 +1045,7 @@ impl AssetGraph {
         &mut self,
         manifest: &Manifest,
         list_made: &BTreeMap<String, (String, Option<String>, String)>,
-        list_made_tables: &BTreeMap<String, (String, String)>,
+        list_made_tables: &BTreeMap<String, (String, Option<String>, String)>,
     ) {
         if list_made.is_empty() && list_made_tables.is_empty() {
             return;
@@ -1076,6 +1084,13 @@ impl AssetGraph {
             })
             .collect();
 
+        let step_pos: BTreeMap<&str, usize> = self
+            .step_order
+            .iter()
+            .enumerate()
+            .map(|(idx, name)| (name.as_str(), idx))
+            .collect();
+
         struct LinkedRead {
             read: String,
             replace: bool,
@@ -1083,6 +1098,7 @@ impl AssetGraph {
         }
         for (reader, assets) in self.steps.iter_mut() {
             let reader_block = reader_blocks.get(reader.as_str()).copied();
+            let reader_pos = step_pos.get(reader.as_str()).copied();
             let found: Vec<LinkedRead> = assets
                 .reads
                 .iter()
@@ -1095,11 +1111,26 @@ impl AssetGraph {
                         }
                         let matched: Vec<(String, AssetKind)> = list_made_tables
                             .iter()
-                            .filter(|(made, (writer, _block_name))| {
+                            .filter(|(made, (writer, read_table, block_name))| {
+                                let made_key = strip_main(made);
+                                // Keep unqualified/main table patterns (no schema dot) from
+                                // matching non-main schema-qualified reads (e.g. `staging.foo`).
+                                let same_schema_scope =
+                                    made_key.contains('.') || !read_key.contains('.');
+                                // A bare `*` table pattern (e.g. `output: "{{tbl}}"`) matches
+                                // every table name, so only link it to readers after the writer
+                                // rather than rejecting earlier reads of pre-existing tables.
+                                let allowed_order = made_key != "*"
+                                    || reader_pos
+                                        .zip(step_pos.get(writer.as_str()).copied())
+                                        .is_some_and(|(r, w)| r > w);
                                 writer != reader
+                                    && reader != block_name
+                                    && read_table.as_deref() != Some(read_key.as_str())
+                                    && same_schema_scope
+                                    && allowed_order
                                     && crate::asset_kind::component_patterns_meet(
-                                        &strip_main(made),
-                                        &read_key,
+                                        &made_key, &read_key,
                                     )
                             })
                             .map(|(made, _)| (made.clone(), AssetKind::Table))
@@ -4449,5 +4480,187 @@ steps:
         assert!(dir_sa.produces_containing_directory("build/raw_dir", AssetKind::File));
         assert!(dir_sa.produces_containing_directory("build/raw_dir/*.csv", AssetKind::Pattern));
         assert!(!dir_sa.produces_containing_directory("build/raw_dir", AssetKind::Table));
+    }
+
+    #[test]
+    fn link_reads_to_lists_excludes_list_table_block_node_and_other_schemas() {
+        let build_graph = |yaml: &str, sql_files: &[(&str, &str)]| {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("arcform.yaml"), yaml).unwrap();
+            for (name, body) in sql_files {
+                std::fs::write(dir.path().join(name), body).unwrap();
+            }
+            let manifest = Manifest::load(dir.path()).unwrap();
+            AssetGraph::build(&manifest, dir.path())
+        };
+
+        // 1. Pre-existing `for_each.table` (read by both the block and an earlier step)
+        //    is not linked to the list's own per-item table pattern (`clean_*`).
+        let graph1 = build_graph(
+            r#"name: p
+steps:
+  - name: inspect_list
+    sql: inspect.sql
+  - name: clean_parts
+    for_each: { table: clean_list, key: part }
+    steps:
+      - name: clean
+        op: convert_charset@1
+        with:
+          input: raw
+          output: "clean_{{part}}"
+          column: txt
+  - name: after
+    sql: after.sql
+"#,
+            &[
+                (
+                    "inspect.sql",
+                    "CREATE OR REPLACE TABLE seen AS SELECT * FROM clean_list;",
+                ),
+                (
+                    "after.sql",
+                    "CREATE OR REPLACE TABLE combined AS SELECT * FROM clean_a;",
+                ),
+            ],
+        );
+        graph1
+            .validate_order(&graph1.step_order)
+            .expect("pre-existing for_each.table must not self-link");
+        assert!(
+            graph1
+                .downstream_steps(&["clean".to_string()])
+                .contains(&"after".to_string()),
+            "downstream reader of clean_a must still link to clean_*"
+        );
+
+        // 2. Bare `*` table pattern (`output: "{{tbl}}"`) does not match a pre-existing
+        //    `for_each.table`, an earlier pre-existing SQL read, or a non-main
+        //    schema-qualified read (`staging.bar`), while still linking later main reads.
+        let graph2 = build_graph(
+            r#"name: p
+steps:
+  - name: read_earlier
+    sql: earlier.sql
+  - name: run_listed
+    for_each: { table: listed, key: tbl }
+    steps:
+      - name: make
+        op: convert_charset@1
+        with:
+          input: raw
+          output: "{{tbl}}"
+          column: txt
+  - name: after_staging
+    op: convert_charset@1
+    with:
+      input: staging.bar
+      output: bar_copy
+      column: txt
+  - name: after_main
+    sql: after_main.sql
+"#,
+            &[
+                (
+                    "earlier.sql",
+                    "CREATE OR REPLACE TABLE out AS SELECT * FROM preexisting;",
+                ),
+                (
+                    "after_main.sql",
+                    "CREATE OR REPLACE TABLE final_out AS SELECT * FROM made_a;",
+                ),
+            ],
+        );
+        graph2
+            .validate_order(&graph2.step_order)
+            .expect("bare * must not match for_each.table or earlier pre-existing reads");
+        let after_make = graph2.downstream_steps(&["make".to_string()]);
+        assert!(
+            !after_make.contains(&"after_staging".to_string()),
+            "unqualified * must not link non-main schema read staging.bar: {after_make:?}"
+        );
+        assert!(
+            after_make.contains(&"after_main".to_string()),
+            "downstream main read must still link to bare *: {after_make:?}"
+        );
+
+        // 3. The block's own `only_if:` reading a pre-existing table matching `clean_*`
+        //    is not linked to its own inner step's table pattern.
+        let graph3 = build_graph(
+            r#"name: p
+steps:
+  - name: gated_list
+    only_if: "SELECT count(*) > 0 FROM clean_flag"
+    for_each: { values: [a], key: part }
+    steps:
+      - name: clean
+        op: convert_charset@1
+        with:
+          input: raw
+          output: "clean_{{part}}"
+          column: txt
+"#,
+            &[],
+        );
+        graph3
+            .validate_order(&graph3.step_order)
+            .expect("block's own only_if read must not link to its inner step");
+
+        // 4. Schema-qualified pattern (`staging.clean_*`) links to `staging.clean_a`.
+        let graph4 = build_graph(
+            r#"name: p
+steps:
+  - name: run_staging
+    for_each: { values: [a], key: part }
+    steps:
+      - name: clean
+        op: convert_charset@1
+        with:
+          input: raw
+          output: "staging.clean_{{part}}"
+          column: txt
+  - name: after
+    op: convert_charset@1
+    with:
+      input: staging.clean_a
+      output: final_clean
+      column: txt
+"#,
+            &[],
+        );
+        graph4.validate_order(&graph4.step_order).unwrap();
+        assert!(
+            graph4
+                .downstream_steps(&["clean".to_string()])
+                .contains(&"after".to_string()),
+            "schema-qualified pattern must still link matching schema reads"
+        );
+
+        // 5. Out-of-order step BEFORE the block reading `clean_a` remains refused.
+        let graph5 = build_graph(
+            r#"name: p
+steps:
+  - name: too_early
+    sql: early.sql
+  - name: run_parts
+    for_each: { values: [a], key: part }
+    steps:
+      - name: clean
+        op: convert_charset@1
+        with:
+          input: raw
+          output: "clean_{{part}}"
+          column: txt
+"#,
+            &[(
+                "early.sql",
+                "CREATE OR REPLACE TABLE out AS SELECT * FROM clean_a;",
+            )],
+        );
+        let err = graph5.validate_order(&graph5.step_order).unwrap_err();
+        assert!(
+            matches!(err, crate::error::Error::DependencyOrder { .. }),
+            "expected DependencyOrder, got {err}"
+        );
     }
 }
