@@ -278,7 +278,7 @@ fn bigquery_is_browsed_joined_and_written() {
     let dir = root.path();
 
     // -----------------------------------------------------------------------
-    // 1. Describe `bigquery-public-data.samples.shakespeare`
+    // 1. List and describe `bigquery-public-data.samples.shakespeare`
     // -----------------------------------------------------------------------
     let pub_conn_json = json!({
         "type": "bigquery",
@@ -288,6 +288,33 @@ fn bigquery_is_browsed_joined_and_written() {
         "credentials": { "service_account_path": "BQ_SA_PATH" }
     })
     .to_string();
+    let listed = run_arc(
+        dir,
+        &[
+            "database",
+            "tables",
+            "--connection-json",
+            &pub_conn_json,
+            "--json",
+        ],
+        &[("BQ_SA_PATH", &sa_path)],
+        None,
+    );
+    listed.ok(&project);
+    let listed_json = listed.json(&project);
+    let shakespeare_entry = listed_json["tables"]
+        .as_array()
+        .expect("tables array")
+        .iter()
+        .find(|t| t["name"] == "shakespeare")
+        .unwrap_or_else(|| panic!("expected shakespeare in tables list: {listed_json}"));
+    assert!(
+        shakespeare_entry["estimated_rows"]
+            .as_u64()
+            .is_some_and(|n| n > 0),
+        "expected positive estimated_rows for shakespeare: {shakespeare_entry}"
+    );
+
     let described = run_arc(
         dir,
         &[

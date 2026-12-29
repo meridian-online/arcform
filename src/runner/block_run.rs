@@ -557,6 +557,7 @@ pub(super) fn run_block(
                         manifest: run.manifest,
                         dir: run.dir,
                         secret_resolver: run.secret_resolver,
+                        scrubber: run.scrubber,
                         step_name: &block.name,
                         timeout: step_timeout,
                         offline: run.assets.offline

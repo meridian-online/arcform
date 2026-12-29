@@ -549,6 +549,7 @@ impl StepRun<'_> {
                                 measures: &progress.run_measures,
                                 history: &progress.run_history,
                                 secret_resolver: self.secret_resolver,
+                                scrubber: self.scrubber,
                                 needs: step_session.needs.as_ref(),
                                 offline: self.assets.offline
                                     || crate::local_assets::run_plan::offline_from_env(),
@@ -619,6 +620,7 @@ impl StepRun<'_> {
                                 measures: &progress.run_measures,
                                 history: &progress.run_history,
                                 secret_resolver: self.secret_resolver,
+                                scrubber: self.scrubber,
                                 needs: step_session.needs.as_ref(),
                                 offline: self.assets.offline
                                     || crate::local_assets::run_plan::offline_from_env(),
@@ -688,6 +690,7 @@ impl StepRun<'_> {
                             manifest: self.manifest,
                             dir: self.dir,
                             secret_resolver: self.secret_resolver,
+                            scrubber: self.scrubber,
                             step_name: &step.name,
                             timeout: step_timeout,
                             offline: self.assets.offline
@@ -1601,6 +1604,7 @@ pub(super) struct BqViewRewriteContext<'a> {
     pub(super) manifest: &'a Manifest,
     pub(super) dir: &'a Path,
     pub(super) secret_resolver: &'a crate::secrets::SecretResolver,
+    pub(super) scrubber: &'a crate::secrets::SecretScrubber,
     pub(super) step_name: &'a str,
     pub(super) timeout: Option<Duration>,
     pub(super) offline: bool,
@@ -1710,12 +1714,12 @@ pub(super) fn rewrite_bigquery_views_in_sql(
             ) {
                 Ok(attached) => Some(attached),
                 Err(err) => {
-                    let note = format!(
+                    let note = ctx.scrubber.scrub(&format!(
                         "could not check whether BigQuery tables on '{alias}' are views or \
                          external tables (running SQL as written): {}",
                         err.message
-                    );
-                    terminal::eprintln_warning(&note);
+                    ));
+                    terminal::eprintln_warning_scrubbed(&note, ctx.scrubber);
                     step_notes.push(note);
                     None
                 }
@@ -1740,12 +1744,12 @@ pub(super) fn rewrite_bigquery_views_in_sql(
             }
             Ok(_) => {}
             Err(err) => {
-                let note = format!(
+                let note = ctx.scrubber.scrub(&format!(
                     "could not check whether BigQuery tables in '{alias}.{dataset}' are views \
                      or external tables (running SQL as written): {}",
                     err.message
-                );
-                terminal::eprintln_warning(&note);
+                ));
+                terminal::eprintln_warning_scrubbed(&note, ctx.scrubber);
                 step_notes.push(note);
             }
         }

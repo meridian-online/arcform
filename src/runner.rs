@@ -452,6 +452,7 @@ fn execute_hook(
                 manifest: context.manifest,
                 dir,
                 secret_resolver: resolver,
+                scrubber,
                 step_name: &hook.name,
                 timeout: None,
                 offline,
@@ -538,6 +539,7 @@ struct StepQuery<'a> {
     measures: &'a IndexMap<String, Option<f64>>,
     history: &'a [check::HistoryRow],
     secret_resolver: &'a crate::secrets::SecretResolver,
+    scrubber: &'a crate::secrets::SecretScrubber,
     needs: Option<&'a crate::connection::Needs>,
     offline: bool,
 }
@@ -568,6 +570,7 @@ fn run_step_query<T>(
         measures,
         history,
         secret_resolver,
+        scrubber,
         needs,
         offline,
     } = of;
@@ -579,6 +582,7 @@ fn run_step_query<T>(
                 manifest,
                 dir,
                 secret_resolver,
+                scrubber,
                 step_name: &step.name,
                 timeout,
                 offline,

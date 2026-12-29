@@ -1112,20 +1112,16 @@ impl Attached {
                 ),
             )
         })?;
-        let _proto_guard = match protocol {
-            Some(path) => Some(
-                ProtocolAttachGuard::attach(&self.conn, path, &self.secrets.borrow())
-                    .map_err(|e| map_cancel(&clock, e))?,
-            ),
-            None => None,
-        };
+        // Run the BigQuery byte cap and Protocol view/macro check before attaching the
+        // Protocol file to `self.conn` so reading `__arc_protocol` never triggers remote
+        // BigQuery catalogue calls and only one connection holds the Protocol file at a time.
         let (stmt, view_lookup_note) = if self.kind == Kind::Bigquery {
             let bq_conns = BTreeMap::from([(self.alias.clone(), &self.connection)]);
             match bigquery::prepare_duckdb_bigquery_query(
                 &self.conn,
                 &bq_conns,
                 &stmt,
-                protocol.is_some(),
+                protocol,
                 &clock,
                 limits.bytes,
                 &self.secrets.borrow(),
@@ -1142,6 +1138,13 @@ impl Attached {
             }
         } else {
             (stmt, None)
+        };
+        let _proto_guard = match protocol {
+            Some(path) => Some(
+                ProtocolAttachGuard::attach(&self.conn, path, &self.secrets.borrow())
+                    .map_err(|e| map_cancel(&clock, e))?,
+            ),
+            None => None,
         };
         let into = sample::prepare(into)?;
         let path = into.join("query.parquet");
@@ -1445,16 +1448,9 @@ pub(super) fn query_duckdb_many(
             has_mssql = true;
         }
     }
-    let _proto_guard = match req.protocol {
-        Some(path) => Some(
-            ProtocolAttachGuard::attach(&conn, path, &all_secrets)
-                .map_err(|e| map_cancel(&clock, e))?,
-        ),
-        None => None,
-    };
-
-    // Enforce the byte cap and rewrite any referenced BigQuery views/external tables
-    // before running a DuckDB query that reads BigQuery.
+    // Enforce the byte cap, inspect Protocol views/macros on a separate local-only
+    // connection, and rewrite any referenced BigQuery views/external tables before
+    // attaching the Protocol file to `conn`.
     let bq_conns: BTreeMap<String, &Connection> = req
         .connections
         .iter()
@@ -1465,7 +1461,7 @@ pub(super) fn query_duckdb_many(
         &conn,
         &bq_conns,
         &stmt,
-        req.protocol.is_some(),
+        req.protocol,
         &clock,
         req.limits.bytes,
         &all_secrets,
@@ -1473,6 +1469,13 @@ pub(super) fn query_duckdb_many(
         Ok(prepared) => prepared,
         Err(err) if err.code == DatabaseErrorCode::TimeLimit => return Ok(time_stopped()),
         Err(err) => return Err(err),
+    };
+    let _proto_guard = match req.protocol {
+        Some(path) => Some(
+            ProtocolAttachGuard::attach(&conn, path, &all_secrets)
+                .map_err(|e| map_cancel(&clock, e))?,
+        ),
+        None => None,
     };
 
     let into = sample::prepare(req.into)?;

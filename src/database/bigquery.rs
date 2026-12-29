@@ -122,6 +122,60 @@ fn bq_info_schema(project: &str, dataset: &str, view: &str) -> String {
     )
 }
 
+/// Build a BigQuery `UNION ALL` metadata query listing tables, views and columns across
+/// `datasets` in `project` in one round trip.
+fn bq_list_union_sql(project: &str, datasets: &[String], include_meta: bool) -> String {
+    let parts: Vec<String> = datasets
+        .iter()
+        .map(|dataset| {
+            let ds_lit = bq_literal(dataset);
+            let tables_view = bq_info_schema(project, dataset, "TABLES");
+            let columns_view = bq_info_schema(project, dataset, "COLUMNS");
+            if include_meta {
+                let meta_view = bq_tables_meta(project, dataset);
+                format!(
+                    "SELECT {ds_lit} AS dataset_name, t.table_name, t.table_type, \
+                     m.row_count, m.size_bytes, c.ordinal_position, c.column_name \
+                     FROM {tables_view} t \
+                     LEFT JOIN {meta_view} m ON m.table_id = t.table_name \
+                     LEFT JOIN {columns_view} c ON c.table_name = t.table_name"
+                )
+            } else {
+                format!(
+                    "SELECT {ds_lit} AS dataset_name, t.table_name, t.table_type, \
+                     CAST(NULL AS INT64) AS row_count, CAST(NULL AS INT64) AS size_bytes, \
+                     c.ordinal_position, c.column_name \
+                     FROM {tables_view} t \
+                     LEFT JOIN {columns_view} c ON c.table_name = t.table_name"
+                )
+            }
+        })
+        .collect();
+    format!(
+        "SELECT dataset_name, table_name, table_type, row_count, size_bytes, \
+         ordinal_position, column_name \
+         FROM ({}) \
+         ORDER BY dataset_name, table_name, ordinal_position",
+        parts.join(" UNION ALL ")
+    )
+}
+
+/// Build the `TimeLimit` error for `bq_list`, noting dataset progress and suggesting
+/// `schema:` when an unscoped project timed out across multiple datasets.
+fn bq_list_timeout_error(listed: usize, total: usize, scoped: bool) -> DatabaseError {
+    if !scoped && total > 1 {
+        DatabaseError::new(
+            DatabaseErrorCode::TimeLimit,
+            format!(
+                "the database did not answer within the time limit (read {listed} of \
+                 {total} datasets; set schema: on the connection to list one dataset)"
+            ),
+        )
+    } else {
+        time_limit()
+    }
+}
+
 /// A `__TABLES__` metadata view reference in `project.dataset`.
 fn bq_tables_meta(project: &str, dataset: &str) -> String {
     format!("{}.{}.__TABLES__", bq_ident(project), bq_ident(dataset))
@@ -327,7 +381,11 @@ fn bq_table_types_on(
 
 /// Append an optional view-lookup failure note to a DuckDB query error so a user who
 /// hits a Storage Read API view error sees why arc could not check `INFORMATION_SCHEMA`.
+/// User-initiated cancellations are returned untouched.
 pub(super) fn attach_view_lookup_note(err: DatabaseError, note: Option<&str>) -> DatabaseError {
+    if err.code == DatabaseErrorCode::Cancelled {
+        return err;
+    }
     match note {
         Some(note) => DatabaseError::new(err.code, format!("{} ({note})", err.message)),
         None => err,
@@ -355,7 +413,7 @@ pub(super) fn prepare_duckdb_bigquery_query(
     conn: &duckdb::Connection,
     bq_conns: &BTreeMap<String, &Connection>,
     stmt: &str,
-    protocol_attached: bool,
+    protocol: Option<&Path>,
     clock: &Clock,
     bytes_limit: u64,
     secrets: &[String],
@@ -363,8 +421,8 @@ pub(super) fn prepare_duckdb_bigquery_query(
     if bq_conns.is_empty() {
         return Ok((stmt.to_string(), None));
     }
-    if protocol_attached {
-        check_protocol_objects_over_bigquery(conn, stmt, bq_conns)?;
+    if let Some(protocol_path) = protocol {
+        check_protocol_objects_over_bigquery(protocol_path, stmt, bq_conns, clock)?;
     }
     let (matches, unresolved) = find_matched_refs_detailed(stmt, bq_conns);
     if let Some(alias) = unresolved.first() {
@@ -478,72 +536,115 @@ pub(super) fn prepare_duckdb_bigquery_query(
     Ok((rewritten, lookup_note))
 }
 
-/// Refuse if `stmt` references any view or macro in `__arc_protocol` whose definition
-/// transitively references one of `bq_conns` (or calls a `bigquery_*` function such as
-/// `bigquery_query` or `bigquery_scan`). Fails closed if the Protocol's view/macro
-/// catalogue cannot be read.
+/// Refuse if `stmt` references any view or macro in the Protocol's DuckDB file whose
+/// definition transitively references one of `bq_conns` (or calls a `bigquery_*` function
+/// such as `bigquery_query` or `bigquery_scan`).
+///
+/// Opens `protocol_path` read-only on a separate local-only in-memory DuckDB connection
+/// (never attaching BigQuery) under `clock`'s interrupt watcher so reading
+/// `duckdb_views()`/`duckdb_functions()` cannot trigger remote BigQuery catalogue calls
+/// and always honours cancellation and timeouts. Fails closed if the Protocol's
+/// view/macro catalogue cannot be read.
 fn check_protocol_objects_over_bigquery(
-    conn: &duckdb::Connection,
+    protocol_path: &Path,
     stmt: &str,
     bq_conns: &BTreeMap<String, &Connection>,
+    clock: &Clock,
 ) -> Result<(), DatabaseError> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    };
+
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum ObjKind {
         View,
         Macro,
     }
-    let mut defs: Vec<(ObjKind, String, String, String)> = Vec::new();
-    let mut read_catalogue = |kind: ObjKind, query: &str| -> Result<(), DatabaseError> {
-        let mut q = conn.prepare(query).map_err(|e| {
+
+    if clock.is_cancelled() {
+        return Err(cancelled_error());
+    }
+    let Some(left) = clock.left() else {
+        return Err(time_limit());
+    };
+    let local_conn = crate::scratch_duckdb::open_in_memory().map_err(|e| {
+        DatabaseError::new(
+            DatabaseErrorCode::Failed,
+            format!("could not read Protocol view/macro definitions for BigQuery byte cap: {e}"),
+        )
+    })?;
+    let path_str = protocol_path.to_str().ok_or_else(|| {
+        DatabaseError::new(
+            DatabaseErrorCode::Failed,
+            "could not read Protocol view/macro definitions for BigQuery byte cap: \
+             protocol path is not valid UTF-8",
+        )
+    })?;
+    let attach_sql = format!("ATTACH {} AS __arc_protocol (READ_ONLY)", literal(path_str));
+    let handle = local_conn.interrupt_handle();
+    let fired = Arc::new(AtomicBool::new(false));
+    let (done, wait) = mpsc::channel::<()>();
+    let watcher = {
+        let fired = Arc::clone(&fired);
+        std::thread::spawn(move || {
+            if wait.recv_timeout(left) == Err(mpsc::RecvTimeoutError::Timeout) {
+                fired.store(true, Ordering::SeqCst);
+                handle.interrupt();
+            }
+        })
+    };
+    let read_result = (|| -> duckdb::Result<Vec<(ObjKind, String, String, String)>> {
+        local_conn.execute_batch(&attach_sql)?;
+        let mut defs = Vec::new();
+        for (kind, query) in [
+            (
+                ObjKind::View,
+                "SELECT schema_name::VARCHAR, view_name::VARCHAR, sql::VARCHAR \
+                 FROM duckdb_views() \
+                 WHERE database_name = '__arc_protocol' AND NOT internal AND sql IS NOT NULL",
+            ),
+            (
+                ObjKind::Macro,
+                "SELECT schema_name::VARCHAR, function_name::VARCHAR, macro_definition::VARCHAR \
+                 FROM duckdb_functions() \
+                 WHERE database_name = '__arc_protocol' \
+                   AND function_type IN ('macro', 'table_macro') \
+                   AND macro_definition IS NOT NULL",
+            ),
+        ] {
+            let mut q = local_conn.prepare(query)?;
+            let rows = q.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?;
+            for row in rows {
+                let (schema, name, sql) = row?;
+                defs.push((kind, schema, name, sql));
+            }
+        }
+        Ok(defs)
+    })();
+    drop(done);
+    let _ = watcher.join();
+    let defs = read_result.map_err(|e| {
+        if clock.is_cancelled() {
+            cancelled_error()
+        } else if fired.load(Ordering::SeqCst) {
+            time_limit()
+        } else {
             DatabaseError::new(
                 DatabaseErrorCode::Failed,
                 format!(
                     "could not read Protocol view/macro definitions for BigQuery byte cap: {e}"
                 ),
             )
-        })?;
-        let rows = q
-            .query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
-            })
-            .map_err(|e| {
-                DatabaseError::new(
-                    DatabaseErrorCode::Failed,
-                    format!(
-                        "could not read Protocol view/macro definitions for BigQuery byte cap: {e}"
-                    ),
-                )
-            })?;
-        for row in rows {
-            let (schema, name, sql) = row.map_err(|e| {
-                DatabaseError::new(
-                    DatabaseErrorCode::Failed,
-                    format!(
-                        "could not read Protocol view/macro definitions for BigQuery byte cap: {e}"
-                    ),
-                )
-            })?;
-            defs.push((kind, schema, name, sql));
         }
-        Ok(())
-    };
-    read_catalogue(
-        ObjKind::View,
-        "SELECT schema_name::VARCHAR, view_name::VARCHAR, sql::VARCHAR FROM duckdb_views() \
-         WHERE database_name = '__arc_protocol' AND NOT internal AND sql IS NOT NULL",
-    )?;
-    read_catalogue(
-        ObjKind::Macro,
-        "SELECT schema_name::VARCHAR, function_name::VARCHAR, macro_definition::VARCHAR \
-         FROM duckdb_functions() \
-         WHERE database_name = '__arc_protocol' \
-           AND function_type IN ('macro', 'table_macro') \
-           AND macro_definition IS NOT NULL",
-    )?;
+    })?;
     if defs.is_empty() {
         return Ok(());
     }
@@ -878,60 +979,26 @@ impl Attached {
     }
 
     /// List tables, views and columns across the connection's visible BigQuery datasets.
-    /// Uses one combined `INFORMATION_SCHEMA` + `__TABLES__` query per dataset so listing
-    /// completes in a single BigQuery round trip, falling back to `TABLES` + `COLUMNS` if
-    /// `__TABLES__` is unavailable.
+    /// Combines all visible datasets into one `UNION ALL` metadata query so multi-dataset
+    /// projects finish in a single BigQuery round trip, falling back to per-dataset
+    /// queries when datasets span locations or a dataset lacks `__TABLES__` access.
     pub(super) fn bq_list(&self, clock: &Clock) -> Result<(Vec<Row>, Vec<Row>), DatabaseError> {
         let project = self.bq_project()?.to_string();
+        let scoped = self.connection.schema.is_some();
         let datasets = self.bq_datasets(clock)?;
+        if datasets.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+
         let mut all_tables = Vec::new();
         let mut all_columns = Vec::new();
-
-        for dataset in datasets {
-            if clock.is_cancelled() {
-                return Err(cancelled_error());
-            }
-            if clock.left().is_none() {
-                return Err(time_limit());
-            }
-            let tables_view = bq_info_schema(&project, &dataset, "TABLES");
-            let columns_view = bq_info_schema(&project, &dataset, "COLUMNS");
-            let meta_view = bq_tables_meta(&project, &dataset);
-            let combined = format!(
-                "SELECT t.table_name, t.table_type, m.row_count, m.size_bytes, \
-                 c.ordinal_position, c.column_name \
-                 FROM {tables_view} t \
-                 LEFT JOIN {meta_view} m ON m.table_id = t.table_name \
-                 LEFT JOIN {columns_view} c ON c.table_name = t.table_name \
-                 ORDER BY t.table_name, c.ordinal_position"
-            );
-            let rows = match self.bq_rows(clock, &combined) {
-                Ok(rows) => rows,
-                Err(e)
-                    if matches!(
-                        e.code,
-                        DatabaseErrorCode::TimeLimit | DatabaseErrorCode::Cancelled
-                    ) =>
-                {
-                    return Err(e);
-                }
-                Err(_) => self.bq_rows(
-                    clock,
-                    &format!(
-                        "SELECT t.table_name, t.table_type, CAST(NULL AS INT64), \
-                         CAST(NULL AS INT64), c.ordinal_position, c.column_name \
-                         FROM {tables_view} t \
-                         LEFT JOIN {columns_view} c ON c.table_name = t.table_name \
-                         ORDER BY t.table_name, c.ordinal_position"
-                    ),
-                )?,
-            };
-
+        let mut append_rows = |rows: Vec<Row>| {
             let mut seen_tables = BTreeSet::new();
             for row in rows {
-                let table_name = text(&row, 0);
-                let table_type = text(&row, 1);
-                if seen_tables.insert(table_name.clone()) {
+                let dataset_name = text(&row, 0);
+                let table_name = text(&row, 1);
+                let table_type = text(&row, 2);
+                if seen_tables.insert((dataset_name.clone(), table_name.clone())) {
                     let is_view = matches!(
                         table_type.to_ascii_uppercase().as_str(),
                         "VIEW" | "MATERIALIZED VIEW"
@@ -940,25 +1007,99 @@ impl Attached {
                     let (rows_est, bytes_est) = if is_view {
                         (None, None)
                     } else {
-                        (opt(&row, 2), opt(&row, 3))
+                        (opt(&row, 3), opt(&row, 4))
                     };
                     all_tables.push(vec![
-                        Some(dataset.clone()),
+                        Some(dataset_name.clone()),
                         Some(table_name.clone()),
                         Some(kind_word.to_string()),
                         rows_est,
                         bytes_est,
                     ]);
                 }
-                if let Some(col_name) = opt(&row, 5) {
+                if let Some(col_name) = opt(&row, 6) {
                     all_columns.push(vec![
-                        Some(dataset.clone()),
+                        Some(dataset_name),
                         Some(table_name),
-                        opt(&row, 4),
+                        opt(&row, 5),
                         Some(col_name),
                     ]);
                 }
             }
+        };
+
+        // Fast path: list all datasets in one combined BigQuery job.
+        let union_with_meta = bq_list_union_sql(&project, &datasets, true);
+        match self.bq_rows(clock, &union_with_meta) {
+            Ok(rows) => {
+                append_rows(rows);
+                return Ok((all_tables, all_columns));
+            }
+            Err(e) if e.code == DatabaseErrorCode::Cancelled => return Err(e),
+            Err(e) if e.code == DatabaseErrorCode::TimeLimit => {
+                return Err(bq_list_timeout_error(0, datasets.len(), scoped));
+            }
+            Err(_) => {}
+        }
+
+        // Fallback: query datasets individually (handles multi-location projects,
+        // datasets without `__TABLES__`, or a single inaccessible dataset in an
+        // unscoped project).
+        let total_datasets = datasets.len();
+        let mut listed_datasets = 0usize;
+        let mut last_err: Option<DatabaseError> = None;
+        for dataset in &datasets {
+            if clock.is_cancelled() {
+                return Err(cancelled_error());
+            }
+            if clock.left().is_none() {
+                return Err(bq_list_timeout_error(
+                    listed_datasets,
+                    total_datasets,
+                    scoped,
+                ));
+            }
+            let one_with_meta = bq_list_union_sql(&project, std::slice::from_ref(dataset), true);
+            let rows = match self.bq_rows(clock, &one_with_meta) {
+                Ok(rows) => Ok(rows),
+                Err(e) if e.code == DatabaseErrorCode::Cancelled => return Err(e),
+                Err(e) if e.code == DatabaseErrorCode::TimeLimit => {
+                    return Err(bq_list_timeout_error(
+                        listed_datasets,
+                        total_datasets,
+                        scoped,
+                    ));
+                }
+                Err(_) => {
+                    let one_no_meta =
+                        bq_list_union_sql(&project, std::slice::from_ref(dataset), false);
+                    match self.bq_rows(clock, &one_no_meta) {
+                        Ok(rows) => Ok(rows),
+                        Err(e) if e.code == DatabaseErrorCode::Cancelled => return Err(e),
+                        Err(e) if e.code == DatabaseErrorCode::TimeLimit => {
+                            return Err(bq_list_timeout_error(
+                                listed_datasets,
+                                total_datasets,
+                                scoped,
+                            ));
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+            };
+            match rows {
+                Ok(rows) => {
+                    listed_datasets += 1;
+                    append_rows(rows);
+                }
+                Err(e) if scoped || total_datasets == 1 => return Err(e),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        if listed_datasets == 0
+            && let Some(err) = last_err
+        {
+            return Err(err);
         }
         Ok((all_tables, all_columns))
     }
@@ -2243,26 +2384,27 @@ mod tests {
                 ))
                 .unwrap();
         }
-        let duck = crate::scratch_duckdb::open_in_memory().unwrap();
-        duck.execute_batch(&format!(
-            "ATTACH '{}' AS __arc_protocol (READ_ONLY); USE __arc_protocol;",
-            proto.display().to_string().replace('\'', "''")
-        ))
-        .unwrap();
+        let clock = Clock::with_cancel(10, None);
         let conn = bq_conn("my-proj", Some("sales"));
         let bq_conns = BTreeMap::from([("bq".to_string(), &conn)]);
-        check_protocol_objects_over_bigquery(&duck, "SELECT * FROM local_only", &bq_conns)
+        check_protocol_objects_over_bigquery(&proto, "SELECT * FROM local_only", &bq_conns, &clock)
             .expect("local table passes");
-        check_protocol_objects_over_bigquery(&duck, "SELECT * FROM local_view", &bq_conns)
+        check_protocol_objects_over_bigquery(&proto, "SELECT * FROM local_view", &bq_conns, &clock)
             .expect("local view not referencing bq passes");
         // Directly naming `bq.sales.big` or a column named `big` inside a derived table
         // is NOT falsely refused even though a Protocol view shares the name `big`.
-        check_protocol_objects_over_bigquery(&duck, "SELECT * FROM bq.sales.big", &bq_conns)
-            .expect("direct BigQuery table with same name as Protocol view passes");
         check_protocol_objects_over_bigquery(
-            &duck,
+            &proto,
+            "SELECT * FROM bq.sales.big",
+            &bq_conns,
+            &clock,
+        )
+        .expect("direct BigQuery table with same name as Protocol view passes");
+        check_protocol_objects_over_bigquery(
+            &proto,
             "SELECT * FROM (SELECT id, big FROM local_only) AS sub",
             &bq_conns,
+            &clock,
         )
         .expect("column named `big` in derived-table SELECT list passes");
         // Referencing the local Protocol view (unqualified or protocol-qualified) IS refused.
@@ -2271,26 +2413,102 @@ mod tests {
             "SELECT * FROM main.big",
             "SELECT * FROM __arc_protocol.main.big",
         ] {
-            let err = check_protocol_objects_over_bigquery(&duck, query, &bq_conns).unwrap_err();
+            let err =
+                check_protocol_objects_over_bigquery(&proto, query, &bq_conns, &clock).unwrap_err();
             assert_eq!(err.code, DatabaseErrorCode::Refused, "{query}");
             assert!(err.message.contains("big"), "{query}: {}", err.message);
         }
-        let err =
-            check_protocol_objects_over_bigquery(&duck, "SELECT * FROM nested_view", &bq_conns)
-                .unwrap_err();
+        let err = check_protocol_objects_over_bigquery(
+            &proto,
+            "SELECT * FROM nested_view",
+            &bq_conns,
+            &clock,
+        )
+        .unwrap_err();
         assert_eq!(err.code, DatabaseErrorCode::Refused);
         assert!(err.message.contains("nested_view"), "{}", err.message);
-        let err =
-            check_protocol_objects_over_bigquery(&duck, "SELECT * FROM bq_macro()", &bq_conns)
-                .unwrap_err();
+        let err = check_protocol_objects_over_bigquery(
+            &proto,
+            "SELECT * FROM bq_macro()",
+            &bq_conns,
+            &clock,
+        )
+        .unwrap_err();
         assert_eq!(err.code, DatabaseErrorCode::Refused);
         assert!(err.message.contains("bq_macro"), "{}", err.message);
         // Views created via `bigquery_query('bq', ...)` (as view rewriting produces) are caught.
-        let err =
-            check_protocol_objects_over_bigquery(&duck, "SELECT * FROM rewritten_view", &bq_conns)
-                .unwrap_err();
+        let err = check_protocol_objects_over_bigquery(
+            &proto,
+            "SELECT * FROM rewritten_view",
+            &bq_conns,
+            &clock,
+        )
+        .unwrap_err();
         assert_eq!(err.code, DatabaseErrorCode::Refused);
         assert!(err.message.contains("rewritten_view"), "{}", err.message);
+
+        // Cancelled and expired clocks stop `check_protocol_objects_over_bigquery` immediately.
+        let cancelled_clock = Clock::with_cancel(
+            10,
+            Some(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+                true,
+            ))),
+        );
+        assert_eq!(
+            check_protocol_objects_over_bigquery(
+                &proto,
+                "SELECT * FROM local_only",
+                &bq_conns,
+                &cancelled_clock,
+            )
+            .unwrap_err()
+            .code,
+            DatabaseErrorCode::Cancelled
+        );
+        let expired_clock = Clock::until(std::time::Instant::now(), None);
+        assert_eq!(
+            check_protocol_objects_over_bigquery(
+                &proto,
+                "SELECT * FROM local_only",
+                &bq_conns,
+                &expired_clock,
+            )
+            .unwrap_err()
+            .code,
+            DatabaseErrorCode::TimeLimit
+        );
+
+        // `bq_list_union_sql` combines multiple datasets into one UNION ALL query (with
+        // and without `__TABLES__`) and `bq_list_timeout_error` advises setting `schema:`
+        // only on unscoped multi-dataset timeouts.
+        let datasets = vec!["ds_a".to_string(), "ds_b".to_string()];
+        let with_meta = bq_list_union_sql("my-proj", &datasets, true);
+        assert!(with_meta.contains("UNION ALL"), "{with_meta}");
+        assert!(with_meta.contains("__TABLES__"), "{with_meta}");
+        assert!(with_meta.contains("`my-proj`.`ds_a`.INFORMATION_SCHEMA.TABLES"));
+        assert!(with_meta.contains("`my-proj`.`ds_b`.INFORMATION_SCHEMA.TABLES"));
+        let no_meta = bq_list_union_sql("my-proj", &datasets, false);
+        assert!(!no_meta.contains("__TABLES__"), "{no_meta}");
+        assert!(
+            no_meta.contains("CAST(NULL AS INT64) AS row_count"),
+            "{no_meta}"
+        );
+
+        let multi_to = bq_list_timeout_error(3, 12, false);
+        assert_eq!(multi_to.code, DatabaseErrorCode::TimeLimit);
+        assert!(
+            multi_to.message.contains("read 3 of 12 datasets")
+                && multi_to.message.contains("schema:"),
+            "{}",
+            multi_to.message
+        );
+        let scoped_to = bq_list_timeout_error(0, 1, true);
+        assert_eq!(scoped_to.code, DatabaseErrorCode::TimeLimit);
+        assert!(
+            !scoped_to.message.contains("schema:"),
+            "{}",
+            scoped_to.message
+        );
 
         // `SUMMARIZE bq.sales.big` and `SUMMARIZE TABLE bq.sales.big` alongside a matched
         // table mark `bq` unresolved so DuckDB-mode byte caps fail closed instead of
@@ -2381,6 +2599,16 @@ mod tests {
             None,
         );
         assert_eq!(without_note.message, "cannot read view");
+        let cancelled = attach_view_lookup_note(
+            cancelled_error(),
+            Some("could not check whether BigQuery tables are views: permission denied"),
+        );
+        assert_eq!(cancelled.code, DatabaseErrorCode::Cancelled);
+        assert!(
+            !cancelled.message.contains("permission denied"),
+            "{}",
+            cancelled.message
+        );
         // Non-main schema views and macros are caught under both `<schema>.<name>` and
         // `__arc_protocol.<schema>.<name>`, without refusing unrelated catalogues.
         for query in [
@@ -2389,14 +2617,25 @@ mod tests {
             "SELECT * FROM staging.bq_macro()",
             "SELECT * FROM __arc_protocol.staging.bq_macro()",
         ] {
-            let err = check_protocol_objects_over_bigquery(&duck, query, &bq_conns).unwrap_err();
+            let err =
+                check_protocol_objects_over_bigquery(&proto, query, &bq_conns, &clock).unwrap_err();
             assert_eq!(err.code, DatabaseErrorCode::Refused, "{query}");
             assert!(err.message.contains("staging."), "{query}: {}", err.message);
         }
-        check_protocol_objects_over_bigquery(&duck, "SELECT * FROM other.bq_view", &bq_conns)
-            .expect("other schema with same name passes");
-        check_protocol_objects_over_bigquery(&duck, "SELECT * FROM other.bq_macro()", &bq_conns)
-            .expect("other schema macro with same name passes");
+        check_protocol_objects_over_bigquery(
+            &proto,
+            "SELECT * FROM other.bq_view",
+            &bq_conns,
+            &clock,
+        )
+        .expect("other schema with same name passes");
+        check_protocol_objects_over_bigquery(
+            &proto,
+            "SELECT * FROM other.bq_macro()",
+            &bq_conns,
+            &clock,
+        )
+        .expect("other schema macro with same name passes");
     }
 
     #[test]
