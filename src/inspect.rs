@@ -426,8 +426,9 @@ pub(crate) fn attach_one_read_only(
     dir: &Path,
     env: &HashMap<String, String>,
     pg: PostgresSession<'_>,
+    pins: &crate::engine::ExtensionPins,
 ) -> std::result::Result<Vec<String>, String> {
-    let manifest = one_connection_manifest(name, connection);
+    let manifest = one_connection_manifest(name, connection, pins);
     let on_hand = ExtensionsOnHand::read(conn);
     let process_env = |var: &str| std::env::var(var).ok();
     let attached = attach_connections(conn, &manifest, dir, env, &process_env, &on_hand, pg);
@@ -437,15 +438,19 @@ pub(crate) fn attach_one_read_only(
     }
 }
 
-/// A manifest declaring `connection` alone, as `name`.
+/// A manifest declaring `connection` alone, as `name`, carrying `pins` so vetted
+/// third-party extensions (such as `mssql`) are checked against the Protocol's pins
+/// before loading.
 fn one_connection_manifest(
     name: &str,
     connection: &crate::connection::Connection,
+    pins: &crate::engine::ExtensionPins,
 ) -> crate::manifest::Manifest {
     let mut manifest = crate::manifest::Manifest::new_project("arc_database");
     manifest.connections = [(name.to_string(), connection.clone())]
         .into_iter()
         .collect();
+    manifest.extensions = pins.clone();
     manifest
 }
 
@@ -459,8 +464,9 @@ pub(crate) fn install_for_one(
     connection: &crate::connection::Connection,
     dir: &Path,
     env: &HashMap<String, String>,
+    pins: &crate::engine::ExtensionPins,
 ) -> std::result::Result<(), String> {
-    let manifest = one_connection_manifest(name, connection);
+    let manifest = one_connection_manifest(name, connection, pins);
     install_missing(conn, &manifest, dir, env, &ExtensionsOnHand::read(conn))
 }
 

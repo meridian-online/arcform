@@ -1082,11 +1082,21 @@ fn attach(
     }
 
     let mut statements = Vec::new();
-    // Lift the mssql extension's 30-second default query timeout in run preludes so
-    // arc's own step `timeout_sec:` is the one limit (`arc database` overrides this
-    // with its per-request time limit after attaching).
+    // Bound SQL Server connect, attach validation and query timeouts when a per-request
+    // limit is supplied (`arc database`); otherwise lift the mssql extension's 30-second
+    // default query timeout so arc's own step `timeout_sec:` is the one limit.
     if kind == ConnectionType::Mssql {
-        statements.push("SET mssql_query_timeout = 0;".to_string());
+        if let Some(ms) = pg.statement_timeout_ms {
+            let secs = ms.div_ceil(1_000).clamp(1, i32::MAX as u64);
+            let connect_secs = secs.min(10);
+            statements.push(format!("SET mssql_connection_timeout = {connect_secs};"));
+            statements.push(format!(
+                "SET mssql_attach_validation_timeout = {connect_secs};"
+            ));
+            statements.push(format!("SET mssql_query_timeout = {secs};"));
+        } else {
+            statements.push("SET mssql_query_timeout = 0;".to_string());
+        }
     }
     if !secret.is_empty() {
         statements.push(format!(
@@ -2517,6 +2527,17 @@ steps:
              trust_server_certificate: \"true\"\n    credentials:\n      user: MS_USER\n      \
              password: MS_PW\n",
         );
+        if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+            let err = prelude(
+                &yaml,
+                &[("MS_USER", "arc"), ("MS_PW", "s3cr'et")],
+                &strict(),
+            )
+            .expect_err("Intel Mac must refuse mssql")
+            .to_string();
+            assert!(err.contains("Apple silicon"), "{err}");
+            return;
+        }
         let p = prelude(
             &yaml,
             &[("MS_USER", "arc"), ("MS_PW", "s3cr'et")],
@@ -2556,6 +2577,29 @@ steps:
             "DROP TEMP SECRET __arc_conn_sqlsrv;"
         );
         assert_eq!(p.secret_values, ["s3cr'et"]);
+
+        let manifest = load(&yaml).expect("manifest loads");
+        let bounded = connection_prelude_within(
+            &manifest,
+            Path::new(PROTOCOL_DIR),
+            &env(&[("MS_USER", "arc"), ("MS_PW", "s3cr'et")]),
+            &strict(),
+            PostgresSession {
+                statement_timeout_ms: Some(4_000),
+                application_name: None,
+            },
+        )
+        .expect("builds bounded prelude");
+        assert_eq!(bounded.attach_statements[0], "LOAD mssql;");
+        assert_eq!(
+            bounded.attach_statements[1],
+            "SET mssql_connection_timeout = 4;"
+        );
+        assert_eq!(
+            bounded.attach_statements[2],
+            "SET mssql_attach_validation_timeout = 4;"
+        );
+        assert_eq!(bounded.attach_statements[3], "SET mssql_query_timeout = 4;");
 
         let no_creds = with_connection(
             "  sqlsrv:\n    type: mssql\n    host: 127.0.0.1\n    database: arc_test\n",

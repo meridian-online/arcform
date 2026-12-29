@@ -77,6 +77,12 @@ pub(crate) struct Destination {
     /// partitions or children, whose rows a delete from this table reaches. Such a key
     /// is not among those read for the table itself.
     pub(crate) partition_referenced_by: Option<String>,
+    /// True on SQL Server when the login lacks database-level `VIEW DEFINITION`, so
+    /// `sys.foreign_keys` cannot guarantee no unseen child table references this table.
+    pub(crate) unverified_references: bool,
+    /// SQL Server column types and collations (keyed by lowercased column name) for
+    /// collation-accurate `add_new` key comparisons. Empty for other databases.
+    pub(crate) mssql_columns: BTreeMap<String, super::mssql::MssqlColumnInfo>,
 }
 
 /// The schema and name `table` stands for on `connection`, where its type is one arc
@@ -186,9 +192,10 @@ fn resolve(
     Ok((schema, table.name.clone()))
 }
 
-/// The one schema a connection can see, when `asked` is another: a PostgreSQL connection
-/// that sets `schema:` is attached to that schema alone. `None` when `asked` can be seen.
-fn only_schema<'a>(kind: Kind, set: Option<&'a str>, asked: &str) -> Option<&'a str> {
+/// The one schema a connection can see, when `asked` is another: a PostgreSQL or SQL
+/// Server connection that sets `schema:` is attached to that schema alone. `None` when
+/// `asked` can be seen.
+pub(super) fn only_schema<'a>(kind: Kind, set: Option<&'a str>, asked: &str) -> Option<&'a str> {
     set.filter(|only| matches!(kind, Kind::Postgres | Kind::Mssql) && *only != asked)
 }
 
@@ -447,6 +454,13 @@ impl Attached {
                 ),
             )?),
         };
+        let unverified_references =
+            self.kind == Kind::Mssql && !self.mssql_can_see_all_references(&clock)?;
+        let mssql_columns = if self.kind == Kind::Mssql {
+            self.mssql_column_info(&clock, &schema, &name)?
+        } else {
+            BTreeMap::new()
+        };
         Ok(Some(Destination {
             is_view: facts.kind == TableKind::View,
             description: facts.description,
@@ -454,6 +468,8 @@ impl Attached {
             engine,
             is_partition,
             partition_referenced_by,
+            unverified_references,
+            mssql_columns,
         }))
     }
 
@@ -461,6 +477,7 @@ impl Attached {
     /// text: a type DuckDB lacks. DuckDB is asked what it would read each column as,
     /// which reads the table's definition and none of its rows.
     fn mark_as_text(&self, clock: &Clock, facts: &mut Facts) -> Result<(), DatabaseError> {
+        self.refresh_mssql_timeout(clock)?;
         let landing = match self.local_rows(
             clock,
             &format!(

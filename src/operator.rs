@@ -295,6 +295,8 @@ pub struct OpConnection {
     pub(crate) env: HashMap<String, String>,
     /// Every credential the prelude hands DuckDB, scrubbed from what DuckDB says back.
     pub(crate) scrub: Vec<String>,
+    /// Extension pins from the Protocol's manifest.
+    pub(crate) extensions: crate::engine::ExtensionPins,
 }
 
 /// Additional staleness digest beyond an operator's reference and serialized `with:`.

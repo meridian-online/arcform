@@ -25,7 +25,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use super::catalog::{Facts, my_ident, my_literal, pg_literal};
+use super::catalog::{Facts, my_ident, my_literal, only_schema, pg_literal};
 use super::mssql::{mssql_ident, mssql_literal};
 use super::{
     Attached, Clock, DatabaseError, DatabaseErrorCode, Kind, Limit, Limits, Sample, SampleFile,
@@ -115,7 +115,10 @@ impl Attached {
         }
 
         for link in links {
-            let parent_schema = link.parent.schema.as_deref().unwrap_or_default();
+            let parent_schema = link.parent.schema.as_deref().unwrap_or(facts.schema());
+            if only_schema(self.kind, self.connection.schema.as_deref(), parent_schema).is_some() {
+                continue;
+            }
             let file = into.join(names.next(parent_schema, &link.parent.name));
             match self
                 .within(&clock)
@@ -479,6 +482,7 @@ impl Attached {
         sql: &str,
         path: &Path,
     ) -> Result<u64, DatabaseError> {
+        self.refresh_mssql_timeout(clock)?;
         let sql = self.stoppable(clock, sql);
         self.copy(
             clock,

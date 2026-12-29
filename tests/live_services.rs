@@ -1907,6 +1907,17 @@ fn mssql_is_listed_described_and_sampled() {
              (1, '6f1c1f0e-8a4f-4c3b-9d0a-1b2c3d4e5f60'), (2, NULL)"
         ),
         &format!(
+            "CREATE TABLE [dbo].[Parent {schema}](\
+             id INT PRIMARY KEY, label NVARCHAR(30))"
+        ),
+        &format!("INSERT INTO [dbo].[Parent {schema}] VALUES (1, N'outside')"),
+        &format!(
+            "CREATE TABLE [{schema}].cross_child(\
+             id INT PRIMARY KEY, \
+             parent_id INT REFERENCES [dbo].[Parent {schema}](id))"
+        ),
+        &format!("INSERT INTO [{schema}].cross_child VALUES (1, 1)"),
+        &format!(
             "CREATE VIEW [{schema}].[Order Summary] AS \
              SELECT customer_id, COUNT(*) AS n FROM [{schema}].orders GROUP BY customer_id"
         ),
@@ -2052,16 +2063,97 @@ fn mssql_is_listed_described_and_sampled() {
     let missing_db = with("database", "no_such_database", &["tables"]);
     assert_eq!(missing_db["error"], "not_found", "{missing_db:#}");
     let listed_schema = with("schema", &schema, &["tables"]);
+    let schema_tables = listed_schema["tables"].as_array().unwrap();
     assert!(
-        listed_schema["tables"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|t| t["schema"] == schema.as_str()),
+        schema_tables.iter().all(|t| t["schema"] == schema.as_str()),
         "{listed_schema:#}"
     );
-    let other_schema = with("schema", &schema, &["describe", "dbo.anything"]);
+    assert!(
+        schema_tables.iter().any(|t| t["name"] == "orders")
+            && schema_tables.iter().any(|t| t["name"] == "customers")
+            && schema_tables.iter().all(|t| t["name"] != items_table),
+        "{listed_schema:#}"
+    );
+    let other_schema = with("schema", &schema, &["describe", &items_ref]);
     assert_eq!(other_schema["error"], "not_found", "{other_schema:#}");
+    assert!(
+        other_schema["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains(&schema),
+        "{other_schema:#}"
+    );
+    // Sampling under a schema-scoped connection must not follow a foreign key into another schema.
+    let scoped_sample = with(
+        "schema",
+        &schema,
+        &["sample", &format!("{schema}.cross_child"), "--into", dir],
+    );
+    assert_eq!(
+        scoped_sample["files"].as_array().unwrap().len(),
+        1,
+        "parent in dbo must not be sampled under schema filter: {scoped_sample:#}"
+    );
+    assert_eq!(
+        scoped_sample["files"][0]["table"],
+        format!("{schema}.cross_child")
+    );
+
+    // `arc database --connection` enforces the Protocol's `extensions:` pins before loading `mssql`.
+    let (duck_ver, duck_plat): (String, String) = {
+        let mem = duckdb::Connection::open_in_memory().unwrap();
+        let ver: String = mem.query_row("SELECT version()", [], |r| r.get(0)).unwrap();
+        let plat: String = mem
+            .query_row("SELECT platform FROM pragma_platform()", [], |r| r.get(0))
+            .unwrap();
+        (ver, plat)
+    };
+    let bogus_pin = "0".repeat(64);
+    let pinned_proto = Protocol::new(&format!(
+        "name: pinned_mssql
+extensions:
+  mssql:
+    {duck_ver}:
+      {duck_plat}: \"{bogus_pin}\"
+connections:
+  app_db:
+    type: mssql
+    host: {}
+    port: {}
+    database: {}
+    options:
+      trust_server_certificate: \"true\"
+    credentials:
+      user: ARC_LIVE_USER
+      password: ARC_LIVE_PASSWORD
+",
+        setting("ARC_TEST_HOST"),
+        setting("ARC_TEST_MSSQL_PORT"),
+        setting("ARC_TEST_DATABASE"),
+    ))
+    .env("ARC_LIVE_USER", setting("ARC_TEST_USER"))
+    .env("ARC_LIVE_PASSWORD", setting("ARC_TEST_PASSWORD"));
+    let pin_out = pinned_proto.spawn(&["database", "tables", "--connection", "app_db", "--json"]);
+    assert!(
+        !pin_out.status.success(),
+        "bogus mssql pin must be refused: {}",
+        String::from_utf8_lossy(&pin_out.stdout)
+    );
+    let pin_json: Value = serde_json::from_slice(&pin_out.stdout).unwrap_or_else(|e| {
+        panic!(
+            "{e}: stdout={} stderr={}",
+            String::from_utf8_lossy(&pin_out.stdout),
+            String::from_utf8_lossy(&pin_out.stderr)
+        )
+    });
+    assert_eq!(pin_json["error"], "refused", "{pin_json:#}");
+    assert!(
+        pin_json["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("pinned"),
+        "{pin_json:#}"
+    );
 
     // Special-character password signs in; wrong password is `sign_in`.
     let (ok, as_reader) = server.arc_as(&reader, password, &["describe", &orders]);
@@ -2101,6 +2193,8 @@ fn mssql_is_listed_described_and_sampled() {
 
     server.execute(&[
         &format!("DROP VIEW [{schema}].[Order Summary]"),
+        &format!("DROP TABLE [{schema}].cross_child"),
+        &format!("DROP TABLE [dbo].[Parent {schema}]"),
         &format!("DROP TABLE [{schema}].notes"),
         &format!("DROP TABLE [{schema}].odd"),
         &format!("DROP TABLE [dbo].[{items_table}]"),
@@ -2151,6 +2245,161 @@ fn mssql_is_replaced_added_to_and_refused() {
         |sid| format!("KILL {sid}"),
     );
     server.execute(&[&format!("DROP TABLE dbo.{table}")]);
+
+    // Restricted login without database-level VIEW DEFINITION: `mode: replace` must be
+    // refused so an unseen `ON DELETE CASCADE` child table cannot lose rows, while
+    // `mode: add_new` still succeeds.
+    let (parent_tbl, child_tbl, writer) = (unique("parent"), unique("child"), unique("writer"));
+    let writer_pw = "Writer-Pass-1!";
+    server.execute(&[
+        &format!("CREATE TABLE dbo.{parent_tbl} (id INT PRIMARY KEY, name NVARCHAR(50))"),
+        &format!("INSERT INTO dbo.{parent_tbl} VALUES (1, N'keep')"),
+        &format!(
+            "CREATE TABLE dbo.{child_tbl} (\
+             id INT PRIMARY KEY, \
+             parent_id INT REFERENCES dbo.{parent_tbl}(id) ON DELETE CASCADE)"
+        ),
+        &format!("INSERT INTO dbo.{child_tbl} VALUES (10, 1)"),
+        &format!(
+            "CREATE LOGIN [{writer}] WITH PASSWORD = N'{writer_pw}', CHECK_POLICY = OFF, \
+             DEFAULT_DATABASE = [{}]",
+            setting("ARC_TEST_DATABASE")
+        ),
+        &format!("CREATE USER [{writer}] FOR LOGIN [{writer}]"),
+        &format!("GRANT SELECT, INSERT, DELETE ON dbo.{parent_tbl} TO [{writer}]"),
+    ]);
+    let limited = Protocol::new(&sends_to(
+        &server,
+        &format!("dbo.{parent_tbl}"),
+        "      mode: replace\n      existing: true\n",
+    ))
+    .env("ARC_LIVE_USER", &writer)
+    .env("ARC_LIVE_PASSWORD", writer_pw);
+    limited.write(
+        "summary.sql",
+        "CREATE OR REPLACE TABLE region_summary AS SELECT 2 AS id, 'new' AS name;\n",
+    );
+    let refused_replace = limited.run_fails_plain();
+    assert!(
+        refused_replace.contains("VIEW DEFINITION"),
+        "{refused_replace}"
+    );
+    assert_eq!(
+        server.query(&format!("SELECT COUNT(*) FROM dbo.{child_tbl}")),
+        "1",
+        "cascade child row must remain untouched"
+    );
+    limited.write(
+        "arcform.yaml",
+        &sends_to(
+            &server,
+            &format!("dbo.{parent_tbl}"),
+            "      mode: add_new\n      key: [id]\n      existing: true\n",
+        ),
+    );
+    limited.arc(&["run"]);
+    assert_eq!(
+        server.query(&format!(
+            "SELECT id, name FROM dbo.{parent_tbl} ORDER BY id"
+        )),
+        "1,keep\n2,new"
+    );
+    server.execute(&[
+        &format!("DROP TABLE dbo.{child_tbl}"),
+        &format!("DROP TABLE dbo.{parent_tbl}"),
+        &format!("DROP USER [{writer}]"),
+        &format!("DROP LOGIN [{writer}]"),
+    ]);
+
+    // Case-insensitive and fixed-width padded keys under SQL Server's column collation:
+    // duplicates under CI/padding are refused, and matching keys are recognised as already present.
+    let ci_tbl = unique("ci_keys");
+    server.execute(&[
+        &format!(
+            "CREATE TABLE dbo.{ci_tbl} (\
+             region NVARCHAR(50) COLLATE SQL_Latin1_General_CP1_CI_AS PRIMARY KEY, \
+             code CHAR(10) COLLATE SQL_Latin1_General_CP1_CI_AS NOT NULL, \
+             amount INT NOT NULL)"
+        ),
+        &format!("INSERT INTO dbo.{ci_tbl} VALUES (N'north', 'AB', 10)"),
+    ]);
+    let ci = Protocol::new(&sends_to(
+        &server,
+        &format!("dbo.{ci_tbl}"),
+        "      mode: add_new\n      key: [region, code]\n      existing: true\n",
+    ))
+    .env("ARC_LIVE_USER", setting("ARC_TEST_USER"))
+    .env("ARC_LIVE_PASSWORD", setting("ARC_TEST_PASSWORD"));
+    ci.write(
+        "summary.sql",
+        "CREATE OR REPLACE TABLE region_summary AS \
+         SELECT * FROM (VALUES ('North', 'ab', 1), ('north   ', 'AB   ', 2)) AS t(region, code, amount);\n",
+    );
+    let dup_err = ci.run_fails_plain();
+    assert!(dup_err.contains("appear more than once"), "{dup_err}");
+
+    ci.write(
+        "summary.sql",
+        "CREATE OR REPLACE TABLE region_summary AS \
+         SELECT * FROM (VALUES ('North', 'ab   ', 99), ('South', 'CD', 20)) AS t(region, code, amount);\n",
+    );
+    ci.arc(&["run"]);
+    assert_eq!(
+        server.query(&format!(
+            "SELECT region, RTRIM(code), amount FROM dbo.{ci_tbl} ORDER BY region"
+        )),
+        "north,AB,10\nSouth,CD,20"
+    );
+    // Running again adds 0 rows.
+    ci.arc(&["run"]);
+    let ci_newest = std::fs::read_dir(ci.path("build/.arcform/runs"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|x| x == "json"))
+        .max()
+        .expect("a run log");
+    let ci_log: Value = serde_json::from_slice(&std::fs::read(ci_newest).unwrap()).unwrap();
+    let ci_report = one(&ci_log["steps"], "name", "send")["report"].clone();
+    assert_eq!(ci_report["inserted"], 0, "{ci_report}");
+    assert_eq!(ci_report["already_present"], 2, "{ci_report}");
+    server.execute(&[&format!("DROP TABLE dbo.{ci_tbl}")]);
+
+    // System-versioned temporal table: `GENERATED ALWAYS AS ROW START`/`END` period
+    // columns fill themselves and may be omitted by the step.
+    let temporal = unique("temporal");
+    server.execute(&[&format!(
+        "CREATE TABLE dbo.{temporal} (\
+         id INT PRIMARY KEY, \
+         amount INT NOT NULL, \
+         valid_from DATETIME2 GENERATED ALWAYS AS ROW START NOT NULL, \
+         valid_to DATETIME2 GENERATED ALWAYS AS ROW END NOT NULL, \
+         PERIOD FOR SYSTEM_TIME (valid_from, valid_to)\
+         ) WITH (SYSTEM_VERSIONING = ON (HISTORY_TABLE = dbo.{temporal}_history))"
+    )]);
+    let temp_p = Protocol::new(&sends_to(
+        &server,
+        &format!("dbo.{temporal}"),
+        "      mode: replace\n      existing: true\n",
+    ))
+    .env("ARC_LIVE_USER", setting("ARC_TEST_USER"))
+    .env("ARC_LIVE_PASSWORD", setting("ARC_TEST_PASSWORD"));
+    temp_p.write(
+        "summary.sql",
+        "CREATE OR REPLACE TABLE region_summary AS \
+         SELECT * FROM (VALUES (1, 100), (2, 200)) AS t(id, amount);\n",
+    );
+    temp_p.arc(&["run"]);
+    assert_eq!(
+        server.query(&format!(
+            "SELECT id, amount FROM dbo.{temporal} ORDER BY id"
+        )),
+        "1,100\n2,200"
+    );
+    server.execute(&[
+        &format!("ALTER TABLE dbo.{temporal} SET (SYSTEM_VERSIONING = OFF)"),
+        &format!("DROP TABLE dbo.{temporal}"),
+        &format!("DROP TABLE dbo.{temporal}_history"),
+    ]);
 }
 
 // ---------------------------------------------------------------------------------------

@@ -1,25 +1,36 @@
 //! SQL Server (MSSQL) specifics for `arc database`: catalogue reads over `sys.*`,
 //! `TABLESAMPLE` sampling, and T-SQL quoting.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use super::catalog::{Facts, both_ways, count, grouped, in_order, named, opt, sorted_names, text};
 use super::types::{ColumnEntry, ForeignKey};
 use super::{Attached, Clock, DatabaseError, TableDescription, TableKind};
 
-/// How many times the rows asked for a SQL Server block sample aims at, matching
-/// PostgreSQL's `TABLESAMPLE SYSTEM` margin.
-const BLOCK_SAMPLE_MARGIN: f64 = 1.5;
+/// Column metadata read from SQL Server's `sys.columns` for `database_write@1` key
+/// matching: the formatted SQL Server type, its collation name (for character columns),
+/// and whether it holds a whole number.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MssqlColumnInfo {
+    pub(crate) sql_type: String,
+    pub(crate) collation: Option<String>,
+    pub(crate) whole_number: bool,
+}
+
+/// How many times the rows asked for a SQL Server block sample aims at. SQL Server's
+/// `TABLESAMPLE` picks whole 8 KiB pages (hundreds of rows on a narrow table), so a
+/// wider margin keeps small samples from under-filling or landing on a single page.
+const BLOCK_SAMPLE_MARGIN: f64 = 3.0;
 
 /// A T-SQL identifier: wrapped in `[...]`, each `]` inside doubled.
-pub(super) fn mssql_ident(value: &str) -> String {
+pub(crate) fn mssql_ident(value: &str) -> String {
     format!("[{}]", value.replace(']', "]]"))
 }
 
 /// A T-SQL Unicode string literal: `N'...'` with `'` doubled. T-SQL treats `\` literally,
 /// so no backslash escaping is needed.
-pub(super) fn mssql_literal(value: &str) -> String {
+pub(crate) fn mssql_literal(value: &str) -> String {
     format!("N'{}'", value.replace('\'', "''"))
 }
 
@@ -79,12 +90,19 @@ fn is_whole_number(type_name: &str) -> bool {
 }
 
 impl Attached {
-    /// `AND s.name = N'<schema>'` for a connection that sets `schema:`.
+    /// `AND s.name COLLATE Latin1_General_BIN2 = N'<schema>' COLLATE Latin1_General_BIN2`
+    /// for a connection that sets `schema:`, matching `SCHEMA_FILTER` and `only_schema`'s
+    /// exact case-sensitive schema check consistently.
     fn mssql_schema_filter(&self) -> String {
         self.connection
             .schema
             .as_deref()
-            .map(|schema| format!(" AND s.name = {}", mssql_literal(schema)))
+            .map(|schema| {
+                format!(
+                    " AND s.name COLLATE Latin1_General_BIN2 = {} COLLATE Latin1_General_BIN2",
+                    mssql_literal(schema)
+                )
+            })
             .unwrap_or_default()
     }
 
@@ -109,7 +127,9 @@ impl Attached {
                  OUTER APPLY (\
                      SELECT SUM(CAST(au.total_pages AS BIGINT)) * CAST(8192 AS BIGINT) AS total_bytes \
                      FROM sys.partitions p2 \
-                     JOIN sys.allocation_units au ON au.container_id = p2.partition_id \
+                     JOIN sys.allocation_units au \
+                       ON (au.type IN (1, 3) AND au.container_id = p2.hobt_id) \
+                       OR (au.type = 2 AND au.container_id = p2.partition_id) \
                      WHERE p2.object_id = o.object_id\
                  ) a \
                  WHERE o.type IN ('U', 'V') AND o.is_ms_shipped = 0 \
@@ -137,6 +157,14 @@ impl Attached {
         schema: &str,
         name: &str,
     ) -> Result<Facts, DatabaseError> {
+        let schema_match = if self.connection.schema.is_some() {
+            format!(
+                "s.name COLLATE Latin1_General_BIN2 = {} COLLATE Latin1_General_BIN2",
+                mssql_literal(schema)
+            )
+        } else {
+            format!("s.name = {}", mssql_literal(schema))
+        };
         let obj = self.remote_rows(
             clock,
             &format!(
@@ -148,9 +176,8 @@ impl Attached {
                  ) ELSE NULL END AS est_rows \
                  FROM sys.objects o \
                  JOIN sys.schemas s ON s.schema_id = o.schema_id \
-                 WHERE s.name = {} AND o.name = {} \
+                 WHERE {schema_match} AND o.name = {} \
                  AND o.type IN ('U', 'V') AND o.is_ms_shipped = 0",
-                mssql_literal(schema),
                 mssql_literal(name)
             ),
         )?;
@@ -317,12 +344,72 @@ impl Attached {
                  JOIN sys.types t ON t.user_type_id = c.user_type_id \
                  WHERE s.name = {} AND o.name = {} \
                  AND (c.default_object_id <> 0 OR c.is_identity = 1 OR c.is_computed = 1 \
-                 OR t.name IN ('timestamp', 'rowversion'))",
+                 OR c.generated_always_type <> 0 OR t.name IN ('timestamp', 'rowversion'))",
                 mssql_literal(schema),
                 mssql_literal(name)
             ),
         )?;
         Ok(rows.iter().map(|row| text(row, 0)).collect())
+    }
+
+    /// Whether the current SQL Server login holds database-level `VIEW DEFINITION`,
+    /// which is required to guarantee `sys.foreign_keys` exposes every referencing child
+    /// table across all schemas before allowing `mode: replace`.
+    pub(super) fn mssql_can_see_all_references(
+        &self,
+        clock: &Clock,
+    ) -> Result<bool, DatabaseError> {
+        let rows = self.remote_rows(
+            clock,
+            "SELECT CAST(HAS_PERMS_BY_NAME(DB_NAME(), 'DATABASE', 'VIEW DEFINITION') AS INT) AS ok",
+        )?;
+        Ok(rows.first().is_some_and(|row| text(row, 0) == "1"))
+    }
+
+    /// Exact SQL Server column types and collations for every column of `schema.name`,
+    /// keyed by lowercased column name, so `database_write@1` `add_new` can evaluate
+    /// character-key deduplication and `NOT EXISTS` using the destination's collation.
+    pub(super) fn mssql_column_info(
+        &self,
+        clock: &Clock,
+        schema: &str,
+        name: &str,
+    ) -> Result<BTreeMap<String, MssqlColumnInfo>, DatabaseError> {
+        let rows = self.remote_rows(
+            clock,
+            &format!(
+                "SELECT c.name AS col_name, t.name AS type_name, \
+                 CAST(c.max_length AS BIGINT) AS max_len, \
+                 CAST(c.precision AS INT) AS prec, \
+                 CAST(c.scale AS INT) AS scl, \
+                 c.collation_name AS coll \
+                 FROM sys.columns c \
+                 JOIN sys.objects o ON o.object_id = c.object_id \
+                 JOIN sys.schemas s ON s.schema_id = o.schema_id \
+                 JOIN sys.types t ON t.user_type_id = c.user_type_id \
+                 WHERE s.name = {} AND o.name = {}",
+                mssql_literal(schema),
+                mssql_literal(name)
+            ),
+        )?;
+        let mut out = BTreeMap::new();
+        for row in &rows {
+            let col_name = text(row, 0);
+            let raw_type = text(row, 1);
+            let max_len = opt(row, 2).and_then(|v| v.parse::<i64>().ok());
+            let prec = count(row, 3);
+            let scl = count(row, 4);
+            let collation = opt(row, 5).filter(|v| !v.is_empty());
+            out.insert(
+                col_name.to_lowercase(),
+                MssqlColumnInfo {
+                    sql_type: format_mssql_type(&raw_type, max_len, prec, scl),
+                    collation,
+                    whole_number: is_whole_number(&raw_type),
+                },
+            );
+        }
+        Ok(out)
     }
 
     pub(super) fn take_mssql(

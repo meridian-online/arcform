@@ -54,11 +54,13 @@ start() {
       case "$(docker info --format '{{.Architecture}}' 2>/dev/null || true)" in
         aarch64|arm64)
           run mssql "$ARC_TEST_MSSQL_PORT:1433" \
-            --env ACCEPT_EULA=Y --env MSSQL_SA_PASSWORD="$ARC_TEST_MSSQL_SA_PASSWORD" \
+            --env ACCEPT_EULA=Y --env MSSQL_PID=Developer \
+            --env MSSQL_SA_PASSWORD="$ARC_TEST_MSSQL_SA_PASSWORD" \
             "$ARC_TEST_MSSQL_ARM64_IMAGE" ;;
         *)
           run mssql "$ARC_TEST_MSSQL_PORT:1433" --platform linux/amd64 \
-            --env ACCEPT_EULA=Y --env MSSQL_SA_PASSWORD="$ARC_TEST_MSSQL_SA_PASSWORD" \
+            --env ACCEPT_EULA=Y --env MSSQL_PID=Developer \
+            --env MSSQL_SA_PASSWORD="$ARC_TEST_MSSQL_SA_PASSWORD" \
             "$ARC_TEST_MSSQL_IMAGE" ;;
       esac ;;
     mongodb)
