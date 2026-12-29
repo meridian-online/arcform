@@ -6,7 +6,7 @@
 //! old to honour the pins is refused, and a timeout stops the R that uvr started.
 //!
 //! What only the real programs can show is `#[ignore]`d, and `ci.yml`'s `test-uv-operators` job
-//! installs both and runs this file with `--include-ignored`.
+//! installs both and runs this file with `--run-ignored all`.
 
 use std::path::Path;
 use std::process::Command;

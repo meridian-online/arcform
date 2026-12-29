@@ -4,7 +4,7 @@
 //! `analyse_text@1` runs inside `arc` with no network or external runtime, so its test
 //! runs in every `cargo test`. `find_topics@1` runs Python under `uv` and resolves its
 //! packages on first use, so its test is `#[ignore]`d and run by CI's `test-uv-operators` job with
-//! `--include-ignored`.
+//! `--run-ignored all`.
 
 use std::process::Command;
 

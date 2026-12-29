@@ -3637,8 +3637,8 @@ mod tests {
     );
 
     #[test]
-    #[ignore = "starts the DuckDB 2.0 build ARC_DUCKDB_RECORD_BIN names; ci.yml's build \
-                job runs it on the v2.0.1 release CLI with --include-ignored"]
+    #[ignore = "starts the DuckDB 2.0 build ARC_DUCKDB_RECORD_BIN names; ci.yml's \
+                test-duckdb-lineage job runs it on the v2.0.1 release CLI with --run-ignored all"]
     fn the_recorded_answers_are_what_duckdb_answers() {
         let mut recording = Recording {
             inner: live(),

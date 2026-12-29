@@ -1796,8 +1796,8 @@ fn live(file: &[u8]) -> Vec<(ExtensionSql, usize)> {
 }
 
 #[test]
-#[ignore = "starts the DuckDB 2.0 build ARC_DUCKDB_RECORD_BIN names; ci.yml's build \
-                job runs it"]
+#[ignore = "starts the DuckDB 2.0 build ARC_DUCKDB_RECORD_BIN names; ci.yml's \
+            test-duckdb-lineage job runs it"]
 fn an_install_in_sql_duckdb_cannot_parse_is_still_refused() {
     assert_eq!(
         live(b"selec 1 frm ;; INSTALL h3x FROM community;"),
@@ -1806,8 +1806,8 @@ fn an_install_in_sql_duckdb_cannot_parse_is_still_refused() {
 }
 
 #[test]
-#[ignore = "starts the DuckDB 2.0 build ARC_DUCKDB_RECORD_BIN names; ci.yml's build \
-                job runs it"]
+#[ignore = "starts the DuckDB 2.0 build ARC_DUCKDB_RECORD_BIN names; ci.yml's \
+            test-duckdb-lineage job runs it"]
 fn an_install_inside_a_nested_comment_is_not_refused() {
     assert_eq!(
         live(b"/* a /* INSTALL h3x FROM community; */ still */ SELECT 1;"),
@@ -1816,8 +1816,8 @@ fn an_install_inside_a_nested_comment_is_not_refused() {
 }
 
 #[test]
-#[ignore = "starts the DuckDB 2.0 build ARC_DUCKDB_RECORD_BIN names; ci.yml's build \
-                job runs it"]
+#[ignore = "starts the DuckDB 2.0 build ARC_DUCKDB_RECORD_BIN names; ci.yml's \
+            test-duckdb-lineage job runs it"]
 fn a_switch_name_in_an_e_string_with_an_escaped_quote_is_refused() {
     assert_eq!(
         live(br"SELECT E'it\'s allow_parser_override_extension';"),
@@ -1829,8 +1829,8 @@ fn a_switch_name_in_an_e_string_with_an_escaped_quote_is_refused() {
 }
 
 #[test]
-#[ignore = "starts the DuckDB 2.0 build ARC_DUCKDB_RECORD_BIN names; ci.yml's build \
-                job runs it"]
+#[ignore = "starts the DuckDB 2.0 build ARC_DUCKDB_RECORD_BIN names; ci.yml's \
+            test-duckdb-lineage job runs it"]
 fn crlf_bom_and_zero_width_space_files_are_read_as_lf() {
     let lf = "SELECT 1;\n\nINSTALL h3x FROM community;\n";
     let refused = vec![(install("h3x", InstallFrom::Community), 3)];
@@ -1847,8 +1847,8 @@ fn crlf_bom_and_zero_width_space_files_are_read_as_lf() {
 }
 
 #[test]
-#[ignore = "starts the DuckDB 2.0 build ARC_DUCKDB_RECORD_BIN names; ci.yml's build \
-                job runs it"]
+#[ignore = "starts the DuckDB 2.0 build ARC_DUCKDB_RECORD_BIN names; ci.yml's \
+            test-duckdb-lineage job runs it"]
 fn a_five_megabyte_values_list_is_tokenised_within_thirty_seconds() {
     let mut sql = String::from("INSERT INTO t VALUES ");
     let mut i = 0;
