@@ -3677,4 +3677,26 @@ fn read_view_relations_refuses_projection_fallback_and_collects_function_names()
         unnest_view.relations,
         BTreeSet::from([("main".to_string(), "history".to_string())])
     );
+    let range_subquery_view = read_view_relations(
+        "CREATE VIEW v AS SELECT i FROM range(1 + (SELECT count(*) FROM history)) AS t(i)",
+        "duckdb",
+        "main",
+        &allowed,
+    )
+    .expect("range with nested scalar subquery should parse");
+    assert_eq!(
+        range_subquery_view.relations,
+        BTreeSet::from([("main".to_string(), "history".to_string())])
+    );
+    let lateral_range_view = read_view_relations(
+        "CREATE VIEW v AS SELECT i FROM LATERAL range(1 + (SELECT count(*) FROM history)) AS t(i)",
+        "duckdb",
+        "main",
+        &allowed,
+    )
+    .expect("LATERAL range with nested scalar subquery should parse");
+    assert_eq!(
+        lateral_range_view.relations,
+        BTreeSet::from([("main".to_string(), "history".to_string())])
+    );
 }

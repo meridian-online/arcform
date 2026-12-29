@@ -3211,8 +3211,11 @@ fn record_sqlparser_function_call(
         if let Some(query) = query_argument(arg) {
             extract_inputs_from_query(query, assets, naming, scope);
             reads_a_query = true;
-        } else if let FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) = arg {
-            path_literals(expr, &mut paths);
+        } else {
+            if let FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) = arg {
+                path_literals(expr, &mut paths);
+            }
+            extract_inputs_from_visit(arg, assets, naming, scope);
         }
     }
     let positional = args
