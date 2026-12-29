@@ -10,7 +10,7 @@
 
 use std::ops::ControlFlow;
 
-use sqlparser::ast::{Query, SetExpr, Statement, Visit, Visitor};
+use sqlparser::ast::{Query, SelectItem, SetExpr, Statement, TableFactor, Visit, Visitor};
 use sqlparser::dialect::Dialect;
 use sqlparser::keywords::Keyword;
 use sqlparser::tokenizer::{Location, Token, Tokenizer, Whitespace};
@@ -121,6 +121,11 @@ fn extract_passthrough_inner(
     match statement {
         Statement::Query(query) => {
             refuse_writes(step_name, holds, query)?;
+            if conn_type == ConnectionType::Mssql
+                && let ControlFlow::Break(found) = query.visit(&mut FindMssqlReservedAlias)
+            {
+                return Err(refuse_here(&found));
+            }
             let Some(all_code) = placed.as_deref() else {
                 return Err(refuse_here(
                     "holds a query whose ends arc could not place in the file",
@@ -178,6 +183,11 @@ fn extract_passthrough_inner(
                 ));
             }
             refuse_writes(step_name, HOLDS, query)?;
+            if conn_type == ConnectionType::Mssql
+                && let ControlFlow::Break(found) = query.visit(&mut FindMssqlReservedAlias)
+            {
+                return Err(refuse_here(&found));
+            }
             let Some(target) = ct.name.0.last().and_then(|part| part.as_ident()) else {
                 return Err(refuse(
                     step_name,
@@ -245,6 +255,11 @@ pub(crate) fn extract_single_select(
                 return Err(format!("query {found}; only a read-only SELECT is allowed"));
             }
             if let ControlFlow::Break(found) = query.visit(&mut FindLock) {
+                return Err(format!("query {found}; only a read-only SELECT is allowed"));
+            }
+            if conn_type == ConnectionType::Mssql
+                && let ControlFlow::Break(found) = query.visit(&mut FindMssqlReservedAlias)
+            {
                 return Err(format!("query {found}; only a read-only SELECT is allowed"));
             }
             let Some(all_code) = placed_tokens(sql, dialect.as_ref()) else {
@@ -317,6 +332,118 @@ impl Visitor for FindWrite {
             "holds a query that writes, with {}, on the connection",
             with_article(&statement_kind(statement))
         ))
+    }
+}
+
+/// Visits every query inside a SQL Server `SELECT` and refuses unquoted aliases whose
+/// word is a T-SQL reserved statement keyword (such as `SHUTDOWN`), which sqlparser
+/// accepts as an implicit alias (`SELECT 1 SHUTDOWN`) while SQL Server executes as a
+/// second statement.
+struct FindMssqlReservedAlias;
+
+fn is_mssql_reserved_statement_word(word: &str) -> bool {
+    matches!(
+        word.to_ascii_uppercase().as_str(),
+        "ALTER"
+            | "BACKUP"
+            | "BEGIN"
+            | "BREAK"
+            | "BULK"
+            | "CHECKPOINT"
+            | "CLOSE"
+            | "COMMIT"
+            | "CONTINUE"
+            | "CREATE"
+            | "DBCC"
+            | "DEALLOCATE"
+            | "DECLARE"
+            | "DELETE"
+            | "DENY"
+            | "DROP"
+            | "DUMP"
+            | "EXEC"
+            | "EXECUTE"
+            | "FETCH"
+            | "GO"
+            | "GOTO"
+            | "GRANT"
+            | "IF"
+            | "INSERT"
+            | "KILL"
+            | "LOAD"
+            | "MERGE"
+            | "OPEN"
+            | "PRINT"
+            | "RAISERROR"
+            | "READTEXT"
+            | "RECONFIGURE"
+            | "RESTORE"
+            | "RETURN"
+            | "REVERT"
+            | "REVOKE"
+            | "ROLLBACK"
+            | "SAVE"
+            | "SETUSER"
+            | "SHUTDOWN"
+            | "TRUNCATE"
+            | "UPDATE"
+            | "UPDATETEXT"
+            | "USE"
+            | "WAITFOR"
+            | "WHILE"
+            | "WRITETEXT"
+    )
+}
+
+fn check_mssql_alias(alias: &sqlparser::ast::Ident) -> ControlFlow<String> {
+    if alias.quote_style.is_none() && is_mssql_reserved_statement_word(&alias.value) {
+        return ControlFlow::Break(format!(
+            "uses T-SQL reserved keyword '{}' as an unquoted alias",
+            alias.value
+        ));
+    }
+    ControlFlow::Continue(())
+}
+
+fn check_table_factor_alias(factor: &TableFactor) -> ControlFlow<String> {
+    let alias = match factor {
+        TableFactor::Table { alias, .. }
+        | TableFactor::Derived { alias, .. }
+        | TableFactor::TableFunction { alias, .. }
+        | TableFactor::UNNEST { alias, .. }
+        | TableFactor::JsonTable { alias, .. }
+        | TableFactor::OpenJsonTable { alias, .. }
+        | TableFactor::NestedJoin { alias, .. }
+        | TableFactor::Pivot { alias, .. }
+        | TableFactor::Unpivot { alias, .. }
+        | TableFactor::MatchRecognize { alias, .. }
+        | TableFactor::Function { alias, .. } => alias.as_ref(),
+        _ => None,
+    };
+    if let Some(alias) = alias {
+        check_mssql_alias(&alias.name)?;
+    }
+    ControlFlow::Continue(())
+}
+
+impl Visitor for FindMssqlReservedAlias {
+    type Break = String;
+
+    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<String> {
+        if let SetExpr::Select(select) = query.body.as_ref() {
+            for item in &select.projection {
+                if let SelectItem::ExprWithAlias { alias, .. } = item {
+                    check_mssql_alias(alias)?;
+                }
+            }
+            for table in &select.from {
+                check_table_factor_alias(&table.relation)?;
+                for join in &table.joins {
+                    check_table_factor_alias(&join.relation)?;
+                }
+            }
+        }
+        ControlFlow::Continue(())
     }
 }
 
@@ -1431,6 +1558,40 @@ mod tests {
         assert!(
             extract_single_select("DELETE FROM [dbo].[Order Items]", ConnectionType::Mssql)
                 .is_err()
+        );
+
+        // Trailing T-SQL statement after top-level `END` must be refused, while `CASE ... END` passes.
+        let end_bypass = "SELECT id FROM dbo.a END CONVERSATION \
+             '00000000-0000-0000-0000-000000000000' DELETE FROM dbo.orders";
+        assert!(
+            extract_single_select(end_bypass, ConnectionType::Mssql).is_err(),
+            "END CONVERSATION + DELETE must be refused in extract_single_select"
+        );
+        assert!(
+            extract_passthrough_query(end_bypass, "recent_orders", ConnectionType::Mssql).is_err(),
+            "END CONVERSATION + DELETE must be refused in extract_passthrough_query"
+        );
+
+        // Unquoted T-SQL reserved statement keyword parsed as implicit alias must be refused.
+        for bad in ["SELECT 1 SHUTDOWN", "SELECT id FROM dbo.orders SHUTDOWN"] {
+            assert!(
+                extract_single_select(bad, ConnectionType::Mssql).is_err(),
+                "{bad} must be refused in extract_single_select"
+            );
+            assert!(
+                extract_passthrough_query(bad, "recent_orders", ConnectionType::Mssql).is_err(),
+                "{bad} must be refused in extract_passthrough_query"
+            );
+        }
+
+        // Quoted `[SHUTDOWN]` alias and `CASE ... END` remain valid.
+        assert_eq!(
+            extract_single_select(
+                "SELECT CASE WHEN a = 1 THEN 2 END AS [SHUTDOWN] FROM dbo.t; -- trailing",
+                ConnectionType::Mssql
+            )
+            .expect("CASE ... END and bracketed alias must pass"),
+            "SELECT CASE WHEN a = 1 THEN 2 END AS [SHUTDOWN] FROM dbo.t"
         );
     }
 }

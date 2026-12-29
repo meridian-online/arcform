@@ -2507,6 +2507,36 @@ fn mssql_is_replaced_added_to_and_refused() {
         &format!("DROP TABLE dbo.{alias_tbl}"),
         &format!("DROP TYPE dbo.{alias_ty}"),
     ]);
+
+    // Legacy `ntext` key column: `NOT EXISTS` casts destination column to `nvarchar(max)`
+    // so SQL Server accepts `=`, and a repeat run adds 0 rows.
+    let ntext_tbl = unique("ntext_key");
+    server.execute(&[
+        &format!("CREATE TABLE dbo.{ntext_tbl} (region NTEXT NOT NULL, amount INT NOT NULL)"),
+        &format!("INSERT INTO dbo.{ntext_tbl} VALUES (N'north', 10)"),
+    ]);
+    let ntext_p = Protocol::new(&sends_to(
+        &server,
+        &format!("dbo.{ntext_tbl}"),
+        "      mode: add_new\n      key: [region]\n      existing: true\n",
+    ))
+    .env("ARC_LIVE_USER", setting("ARC_TEST_USER"))
+    .env("ARC_LIVE_PASSWORD", setting("ARC_TEST_PASSWORD"));
+    ntext_p.write(
+        "summary.sql",
+        "CREATE OR REPLACE TABLE region_summary AS \
+         SELECT * FROM (VALUES ('North', 99), ('South', 20)) AS t(region, amount);\n",
+    );
+    ntext_p.arc(&["run"]);
+    ntext_p.arc(&["run"]);
+    assert_eq!(
+        server.query(&format!(
+            "SELECT CAST(region AS NVARCHAR(50)) AS r, amount FROM dbo.{ntext_tbl} \
+             ORDER BY CAST(region AS NVARCHAR(50))"
+        )),
+        "north,10\nSouth,20"
+    );
+    server.execute(&[&format!("DROP TABLE dbo.{ntext_tbl}")]);
 }
 
 // ---------------------------------------------------------------------------------------

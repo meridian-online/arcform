@@ -514,6 +514,9 @@ struct MssqlKeySpec {
     their_col: String,
     tsql_def: String,
     format: MssqlKeyFormat,
+    /// When the destination column is a legacy `text`/`ntext` column (which SQL Server
+    /// forbids in `=`), cast `t.[col]` to `varchar(max)` / `nvarchar(max)` in `NOT EXISTS`.
+    cast_dest: Option<&'static str>,
 }
 
 /// Staged row-numbered key values read from `__arc_rows_rn` when SQL Server `add_new`
@@ -1027,7 +1030,8 @@ impl Write<'_> {
         let mut specs = Vec::with_capacity(self.cfg.key.len());
         for column in &self.cfg.key {
             let their = plan.their_name(column).to_string();
-            let (tsql_def, format) = match plan.mssql_columns.get(&their.to_lowercase()) {
+            let (tsql_def, format, cast_dest) = match plan.mssql_columns.get(&their.to_lowercase())
+            {
                 Some(info) => mssql_spec_from_column_info(info)?,
                 None => {
                     let duck_ty = plan
@@ -1036,13 +1040,15 @@ impl Write<'_> {
                         .find(|(ours, _)| same_name(ours, column))
                         .map(|(_, ty)| ty.as_str())
                         .unwrap_or("VARCHAR");
-                    mssql_spec_from_duckdb_type(duck_ty, db_collation.as_deref())
+                    let (def, fmt) = mssql_spec_from_duckdb_type(duck_ty, db_collation.as_deref());
+                    (def, fmt, None)
                 }
             };
             specs.push(MssqlKeySpec {
                 their_col: their,
                 tsql_def,
                 format,
+                cast_dest,
             });
         }
         Ok(Some(specs))
@@ -1349,10 +1355,16 @@ impl Write<'_> {
                         .iter()
                         .enumerate()
                         .map(|(i, spec)| {
-                            format!(
-                                "t.{} = k.k{i}",
-                                crate::database::mssql_ident(&spec.their_col)
-                            )
+                            let dest_col = match spec.cast_dest {
+                                Some(ty) => format!(
+                                    "CAST(t.{} AS {ty})",
+                                    crate::database::mssql_ident(&spec.their_col)
+                                ),
+                                None => {
+                                    format!("t.{}", crate::database::mssql_ident(&spec.their_col))
+                                }
+                            };
+                            format!("{dest_col} = k.k{i}")
                         })
                         .collect::<Vec<_>>()
                         .join(" AND ");
@@ -1557,23 +1569,24 @@ fn validate_mssql_collation(collation: &str) -> std::result::Result<(), String> 
 /// SQL Server column's metadata.
 fn mssql_spec_from_column_info(
     info: &crate::database::MssqlColumnInfo,
-) -> std::result::Result<(String, MssqlKeyFormat), String> {
+) -> std::result::Result<(String, MssqlKeyFormat, Option<&'static str>), String> {
     let base = info
         .sql_type
         .split(['(', ' '])
         .next()
         .unwrap_or_default()
         .to_ascii_lowercase();
-    let sql_type = match base.as_str() {
-        "text" => "varchar(max)".to_string(),
-        "ntext" => "nvarchar(max)".to_string(),
-        _ => info.sql_type.clone(),
+    let (sql_type, cast_dest) = match base.as_str() {
+        "text" => ("varchar(max)".to_string(), Some("varchar(max)")),
+        "ntext" => ("nvarchar(max)".to_string(), Some("nvarchar(max)")),
+        _ => (info.sql_type.clone(), None),
     };
     if let Some(collation) = &info.collation {
         validate_mssql_collation(collation)?;
         return Ok((
             format!("{sql_type} COLLATE {collation}"),
             MssqlKeyFormat::String,
+            cast_dest,
         ));
     }
     let format = if info.whole_number {
@@ -1592,7 +1605,7 @@ fn mssql_spec_from_column_info(
             _ => MssqlKeyFormat::String,
         }
     };
-    Ok((sql_type, format))
+    Ok((sql_type, format, cast_dest))
 }
 
 /// Derive a T-SQL table-variable column definition and literal formatter from a DuckDB

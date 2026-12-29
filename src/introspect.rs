@@ -1456,9 +1456,18 @@ pub(crate) fn parse_sql_guarded(
             "Explain must be root of the plan".to_string(),
         ));
     }
-    Parser::new(dialect)
-        .with_tokens_with_locations(tokens)
-        .parse_statements()
+    let mut parser = Parser::new(dialect).with_tokens_with_locations(tokens);
+    let statements = parser.parse_statements()?;
+    // sqlparser stops without an error when a statement-level `END` token follows a
+    // statement (e.g. T-SQL `SELECT ... END CONVERSATION ... DELETE ...`), silently
+    // dropping the remaining tokens. Require that the parser consumed all input.
+    if parser.peek_token().token != Token::EOF {
+        return Err(sqlparser::parser::ParserError::ParserError(format!(
+            "unexpected trailing token: {}",
+            parser.peek_token().token
+        )));
+    }
+    Ok(statements)
 }
 
 /// Parses `sql` in `dialect`, retrying once with `SELECT` projection lists replaced by `1`
