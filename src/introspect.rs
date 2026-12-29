@@ -833,6 +833,49 @@ pub(crate) fn read_sql_with_connections(
     from_duckdb_named(sql, duckdb_reading(sql, duckdb), duckdb, naming)
 }
 
+fn read_sql_whole_step(sql: &str, connections: &ConnectionCatalog) -> StepSql {
+    let naming = Naming {
+        connections,
+        whole_names: true,
+    };
+    #[cfg(test)]
+    if !test_reading::is_set() {
+        return sqlparser_step_with_dialect(sql, &DuckDbDialect {}, true, naming);
+    }
+    from_duckdb_named(sql, duckdb_reading(sql, None), None, naming)
+}
+
+/// Local table names a SQL query reads with their schema qualifiers kept
+/// (`staging.clean_regions`, lowercased), using the same DuckDB-first reader (with
+/// sqlparser-rs fallback) as [`read_sql_with_connections`], for check guards that need to
+/// distinguish `staging.clean_regions` from bare `clean_regions` or `audit.clean_regions`.
+pub(crate) fn read_sql_whole_table_reads(
+    sql: &str,
+    connections: &ConnectionCatalog,
+) -> BTreeSet<String> {
+    let merged = read_sql_whole_step(sql, connections).merged();
+    merged
+        .inputs
+        .into_iter()
+        .filter(|name| merged.kinds.get(name) == Some(&AssetKind::Table))
+        .collect()
+}
+
+/// Local table names a SQL step creates with their schema qualifiers kept
+/// (`staging.clean_regions`, lowercased), matching [`read_sql_whole_table_reads`].
+/// Uses `creates` only (excluding in-place `changes` and index `tracks_creates`).
+pub(crate) fn read_sql_whole_table_creates(
+    sql: &str,
+    connections: &ConnectionCatalog,
+) -> BTreeSet<String> {
+    let merged = read_sql_whole_step(sql, connections).merged();
+    merged
+        .creates
+        .into_iter()
+        .filter(|name| merged.kinds.get(name) == Some(&AssetKind::Table))
+        .collect()
+}
+
 /// The reading of a query a step sends to connection `alias`, by sqlparser-rs alone in
 /// `dialect` (an engine name, as [`dialect_for_engine`] takes it): DuckDB is not asked.
 ///
@@ -2201,7 +2244,8 @@ fn duckdb_statement_named(statement: &duckdb_lineage::Statement, naming: Naming)
             kw.as_str(),
             "use" | "set" | "reset" | "attach" | "detach" | "pragma" | "show" | "describe" | "desc"
         )
-    }) {
+    }) || is_schema_or_database_drop(&statement.text)
+    {
         assets.touches_session_or_catalog = true;
     }
     assets
@@ -2857,6 +2901,11 @@ fn extract_from_statement_in_scope(
                 for name in names {
                     assets.record_table_destroyed(naming.object(name));
                 }
+            } else if matches!(
+                object_type,
+                sqlparser::ast::ObjectType::Schema | sqlparser::ast::ObjectType::Database
+            ) {
+                assets.touches_session_or_catalog = true;
             }
         }
 
@@ -3390,9 +3439,9 @@ fn is_catalog_metadata_table(parts: &[String]) -> bool {
     })
 }
 
-/// First ASCII keyword of `sql`, lowercased, skipping leading whitespace and `--` / `/* */`
-/// SQL comments.
-fn first_sql_keyword(sql: &str) -> Option<String> {
+/// Read the next ASCII keyword of `sql`, lowercased, skipping leading whitespace and
+/// `--` / `/* */` SQL comments, returning the keyword and the remaining slice.
+fn next_sql_keyword(sql: &str) -> Option<(String, &str)> {
     let mut rest = sql.strip_prefix('\u{feff}').unwrap_or(sql);
     loop {
         rest = rest.trim_start();
@@ -3407,7 +3456,38 @@ fn first_sql_keyword(sql: &str) -> Option<String> {
     let end = rest
         .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
         .unwrap_or(rest.len());
-    (end > 0).then(|| rest[..end].to_ascii_lowercase())
+    (end > 0).then(|| (rest[..end].to_ascii_lowercase(), &rest[end..]))
+}
+
+/// First ASCII keyword of `sql`, lowercased, skipping leading whitespace and `--` / `/* */`
+/// SQL comments.
+fn first_sql_keyword(sql: &str) -> Option<String> {
+    next_sql_keyword(sql).map(|(kw, _)| kw)
+}
+
+/// Whether `sql` is a `DROP [IF EXISTS] SCHEMA|DATABASE` statement (which can cascade
+/// across tables not listed in `destroys`).
+fn is_schema_or_database_drop(sql: &str) -> bool {
+    let Some((kw1, rest1)) = next_sql_keyword(sql) else {
+        return false;
+    };
+    if kw1 != "drop" {
+        return false;
+    }
+    let Some((kw2, rest2)) = next_sql_keyword(rest1) else {
+        return false;
+    };
+    if matches!(kw2.as_str(), "schema" | "database") {
+        return true;
+    }
+    if kw2 == "if"
+        && let Some((kw3, rest3)) = next_sql_keyword(rest2)
+        && kw3 == "exists"
+        && let Some((kw4, _)) = next_sql_keyword(rest3)
+    {
+        return matches!(kw4.as_str(), "schema" | "database");
+    }
+    false
 }
 
 /// Whether a table-valued function's arguments hold a string literal or a quoted
@@ -3448,9 +3528,11 @@ fn arg_names_something(arg: &FunctionArg) -> bool {
 }
 
 /// The query an argument is, when it is one: `(SELECT src, dst FROM edges)`, named or
-/// not, and with any parentheses around it. A query nested deeper in an argument's
-/// expression is not one: arc's own reader reads a select's `FROM` and its joins, and
-/// not the subqueries an expression holds.
+/// not, and with any parentheses around it. Matches only a direct parenthesised query
+/// passed as the argument itself (so `reads_a_query` is set and its string literals stay
+/// out of [`args_name_something`]); subqueries nested deeper inside compound argument
+/// expressions are still extracted via [`extract_inputs_from_visit`] in
+/// [`record_sqlparser_function_call`].
 fn query_argument(arg: &FunctionArg) -> Option<&sqlparser::ast::Query> {
     fn query(expr: &Expr) -> Option<&sqlparser::ast::Query> {
         match expr {

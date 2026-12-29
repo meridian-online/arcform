@@ -3636,11 +3636,35 @@ fn read_view_relations_refuses_projection_fallback_and_collects_function_names()
         ]))
     );
 
-    // `DESCRIBE <query>` flags `touches_session_or_catalog` under sqlparser just as
-    // `duckdb_statement_named` and `Statement::ExplainTable` do.
+    // `DESCRIBE <query>` and `DROP SCHEMA` / `DROP DATABASE` flag
+    // `touches_session_or_catalog` under sqlparser, while `DROP INDEX` stays clear.
     let described = sqlparser_step("DESCRIBE SELECT * FROM orders;").merged();
     assert!(described.touches_session_or_catalog);
     assert_eq!(described.form, StatementForm::Query);
+    assert!(
+        sqlparser_step("DROP SCHEMA app_db.sales CASCADE;")
+            .merged()
+            .touches_session_or_catalog
+    );
+    assert!(
+        sqlparser_step("DROP DATABASE IF EXISTS app_db;")
+            .merged()
+            .touches_session_or_catalog
+    );
+    assert!(
+        !sqlparser_step("DROP INDEX idx_orders;")
+            .merged()
+            .touches_session_or_catalog
+    );
+    assert!(is_schema_or_database_drop(
+        "-- drop whole schema\nDROP SCHEMA app_db.sales CASCADE;"
+    ));
+    assert!(is_schema_or_database_drop(
+        "DROP IF EXISTS DATABASE app_db;"
+    ));
+    assert!(!is_schema_or_database_drop(
+        "DROP TABLE app_db.sales.orders;"
+    ));
 
     // `SetExpr::Table` (`TABLE <rel>`, `UNION ALL TABLE <rel>`) and `TableFactor::UNNEST`
     // subqueries are extracted rather than silently skipped in stored views and

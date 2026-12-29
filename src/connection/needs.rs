@@ -124,7 +124,6 @@ impl Definitions {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn is_unknown(&self) -> bool {
         self.unknown
     }

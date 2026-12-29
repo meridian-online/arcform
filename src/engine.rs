@@ -2455,6 +2455,8 @@ pub mod mock {
         /// Called with each command line as it runs, for a test that does in-process what an
         /// operator step would.
         pub on_command: RefCell<Option<CommandCallback>>,
+        /// When set, `execute_command` returns a non-retryable `Error::StepExecution`.
+        pub execution_error: RefCell<Option<String>>,
     }
 
     /// What a mock command does in-process, given its command line.
@@ -2516,7 +2518,13 @@ pub mod mock {
                 catalog: RefCell::new(ExtensionCatalog::default()),
                 command_writes: RefCell::new(HashMap::new()),
                 on_command: RefCell::new(None),
+                execution_error: RefCell::new(None),
             }
+        }
+
+        /// Make `execute_command` return a non-retryable `Error::StepExecution`.
+        pub fn set_execution_error(&self, message: &str) {
+            *self.execution_error.borrow_mut() = Some(message.to_string());
         }
 
         /// Make `command` write `bytes` to `path` each time it runs.
@@ -2675,6 +2683,13 @@ pub mod mock {
             if timeout.is_some() && *self.timeout_should_fire.borrow() {
                 return Err(Error::StepTimeout {
                     step: command.to_string(),
+                });
+            }
+
+            if let Some(message) = self.execution_error.borrow().clone() {
+                return Err(Error::StepExecution {
+                    step: command.to_string(),
+                    source: std::io::Error::other(message),
                 });
             }
 
