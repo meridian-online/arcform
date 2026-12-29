@@ -355,6 +355,16 @@ fn compiled_operators_refuse_symlinked_spec_and_sidecar_targets() {
             "file: in.parquet\ncatalog: build/target.dat\ntable: t",
             "arcform.yaml",
         ),
+        (
+            "ducklake_publish",
+            "file: in.parquet\ncatalog: sqlite:build/target.dat\ntable: t",
+            "arcform.yaml",
+        ),
+        (
+            "ducklake_publish",
+            "file: in.parquet\ncatalog: DUCKLAKE:DUCKDB:build/target.dat\ntable: t",
+            "arcform.yaml",
+        ),
     ];
 
     #[cfg(feature = "file-writers")]
