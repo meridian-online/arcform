@@ -5,8 +5,7 @@
 //! it, or an argument it cannot read.
 //!
 //! It needs `uv` (the packages resolve on first use), so the test is `#[ignore]`d and
-//! fails without `uv` when asked for. CI runs it with `--include-ignored` in the job that
-//! installs `uv`.
+//! fails without `uv` when asked for. CI runs it with `--run-ignored all` in `test-uv-operators`.
 
 use std::process::Command;
 
@@ -35,8 +34,8 @@ steps:
 ";
 
 #[test]
-#[ignore = "needs `uv` and resolves hmmlearn from the network: run under ci.yml's uv job, \
-            which passes --include-ignored"]
+#[ignore = "needs `uv` and resolves hmmlearn from the network: run under ci.yml's \
+            test-uv-operators job, which passes --run-ignored all"]
 fn a_protocol_finds_the_states_behind_two_sequences() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();

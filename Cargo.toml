@@ -27,6 +27,7 @@ include = [
     "/operators/frictionless_validate/frictionless_validate.py",
     "/operators/highs/highs.py",
     "/operators/hmmlearn/hmmlearn_states.py",
+    "/operators/mongodb/mongodb.py",
     "/operators/sklearn_mlp/sklearn_mlp.py",
     "/operators/rules/rules.py",
     "/operators/statsforecast/statsforecast_series.py",
@@ -254,6 +255,11 @@ ring = { version = "0.17", optional = true }
 # can stop every program its line started rather than leave them running.
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+# `database_write@1` tells hard links to a declared input apart on Windows by volume
+# serial number and file index (`GetFileInformationByHandle`).
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
 
 [features]
 default = ["cli"]

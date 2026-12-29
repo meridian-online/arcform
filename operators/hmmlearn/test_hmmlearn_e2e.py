@@ -6,6 +6,10 @@
 #   "pyarrow==26.0.1",
 #   "scikit-learn==1.10.0",
 #   "scipy==1.18.1",
+#   "joblib==1.6.0",
+#   "cloudpickle==3.1.3",
+#   "narwhals==2.31.0",
+#   "threadpoolctl==3.8.0",
 # ]
 # ///
 """Run hmmlearn_states.py end to end over small Parquet tables: `uv run operators/hmmlearn/test_hmmlearn_e2e.py`."""

@@ -5,8 +5,8 @@
 //! record being started: a script whose digest has changed starts nothing, a release too
 //! old to honour the pins is refused, and a timeout stops the R that uvr started.
 //!
-//! What only the real programs can show is `#[ignore]`d, and `ci.yml`'s `build` job
-//! installs both and runs this file with `--include-ignored`.
+//! What only the real programs can show is `#[ignore]`d, and `ci.yml`'s `test-uv-operators` job
+//! installs both and runs this file with `--run-ignored all`.
 
 use std::path::Path;
 use std::process::Command;
@@ -72,6 +72,7 @@ fn arc_run(dir: &Path, bin: Option<&Path>, env: &[(&str, &str)]) -> (Option<i32>
 }
 
 /// A stand-in for `program` that says it is `version`, and otherwise runs `body`.
+#[cfg(unix)]
 fn stand_in(dir: &Path, program: &str, version: &str, body: &str) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let bin = dir.join(".stub-bin");
@@ -89,9 +90,11 @@ fn stand_in(dir: &Path, program: &str, version: &str, body: &str) -> std::path::
     bin
 }
 
+#[cfg(unix)]
 const OPERATORS: [(&str, &str, &str); 2] =
     [("bun", "s.ts", ""), ("uvr", "s.R", "      r: 4.5.1\n")];
 
+#[cfg(unix)]
 #[test]
 fn a_script_whose_digest_has_changed_starts_nothing() {
     for (op, file, with) in OPERATORS {
@@ -112,6 +115,7 @@ fn a_script_whose_digest_has_changed_starts_nothing() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn a_release_too_old_to_honour_the_pins_is_refused() {
     for ((op, file, with), (old, oldest)) in OPERATORS.into_iter().zip([
@@ -133,6 +137,7 @@ fn a_release_too_old_to_honour_the_pins_is_refused() {
 /// uvr runs R as a child and leaves it running when it is stopped itself. The stand-in's
 /// child would write the step's output after the timeout, and the second one ignores being
 /// asked to stop, as R can inside native code.
+#[cfg(unix)]
 #[test]
 fn a_timed_out_uvr_step_stops_the_r_it_started() {
     for ignores in ["", "trap \"\" TERM; "] {
@@ -198,7 +203,7 @@ fn runs_then_skips_then_refuses_an_edit(dir: &Path, file: &str, wrote: &str) {
 /// The Protocol's folder holds what Bun would pick up by itself: a `.env`, and a
 /// `bunfig.toml` that runs a file first.
 #[test]
-#[ignore = "needs `bun` and npm — run by ci.yml's build job, which installs it"]
+#[ignore = "needs `bun` and npm — run by ci.yml's test-uv-operators job, which installs it"]
 fn a_bun_step_runs_a_pinned_script_with_its_pinned_packages() {
     require("bun");
     let tmp = tempfile::tempdir().unwrap();
@@ -229,7 +234,7 @@ await Bun.write(dest, [text, isOdd(3), version.version, process.env.FROM_DOTENV,
 
 /// Bun fetches the newest version of an undeclared import unless told not to.
 #[test]
-#[ignore = "needs `bun` — run by ci.yml's build job, which installs it"]
+#[ignore = "needs `bun` — run by ci.yml's test-uv-operators job, which installs it"]
 fn a_bun_step_does_not_fetch_a_package_it_does_not_declare() {
     require("bun");
     let tmp = tempfile::tempdir().unwrap();
@@ -246,7 +251,7 @@ fn a_bun_step_does_not_fetch_a_package_it_does_not_declare() {
 /// R6 is small and pure R, and is pinned behind its newest release to show that the pin
 /// decides.
 #[test]
-#[ignore = "needs `uvr`, and downloads R — run by ci.yml's build job, which installs it"]
+#[ignore = "needs `uvr`, and downloads R — run by ci.yml's test-uv-operators job, which installs it"]
 fn a_uvr_step_runs_a_pinned_script_with_its_pinned_r_and_packages() {
     require("uvr");
     let tmp = tempfile::tempdir().unwrap();

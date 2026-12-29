@@ -328,6 +328,17 @@ fn attach_connections(
         })
     };
     for (name, one) in one_connection_each(manifest) {
+        // MongoDB has no SQL interface or DuckDB extension; mark it skipped with the
+        // standard refusal so `Inspection::explain` points queries naming it at
+        // `mongodb_read`, while queries against Protocol tables run cleanly.
+        if one
+            .connections
+            .get(&name)
+            .is_some_and(|c| c.r#type == crate::connection::ConnectionType::Mongodb)
+        {
+            skip(&name, crate::connection::mongodb_sql_refusal(&name));
+            continue;
+        }
         // Built first as though every extension were installed, so an extension `arc run`
         // would refuse is named as `arc run` names it, installed or not.
         let build = |installed| connection_prelude_within(&one, dir, &env, &options(installed), pg);
@@ -1564,6 +1575,7 @@ impl ScratchDir {
                 "arc-profile-{}-{stamp}-{attempt}",
                 std::process::id()
             ));
+            #[cfg_attr(not(unix), allow(unused_mut))]
             let mut builder = std::fs::DirBuilder::new();
             #[cfg(unix)]
             {
@@ -2711,5 +2723,26 @@ mod tests {
         assert_eq!(got["rows_held_back"], 5);
         assert_eq!(got["rows_held_back_exact"], false);
         assert!(got.get("rows_held_back_error").is_none(), "{got}");
+    }
+
+    #[test]
+    fn inspection_explains_mongodb_connection_refusal_and_keeps_local_queries_working() {
+        let dir = protocol(
+            "connections:\n  docs:\n    type: mongodb\n    host: 127.0.0.1\n    database: app\n\
+             steps: []\n",
+            "CREATE TABLE local AS SELECT 1 AS n;",
+        );
+
+        // Querying the Protocol's own table succeeds with no error.
+        let ok = query(dir.path(), "SELECT n FROM local", 10, None).unwrap();
+        assert_eq!(ok["results"][0]["rows"], json!([[1]]), "{ok}");
+
+        // Querying the MongoDB connection names `mongodb_read` in the error.
+        let answer = query(dir.path(), "SELECT * FROM docs.orders", 10, None).unwrap();
+        let err = statement_error(&answer);
+        assert!(
+            err.contains("mongodb_read"),
+            "expected refusal pointing at mongodb_read: {err}"
+        );
     }
 }

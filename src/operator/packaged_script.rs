@@ -32,7 +32,7 @@ pub(super) fn materialize_frozen_script(name: &str, version: &str, bytes: &str) 
 /// `<name>.py`. For an operator named after the package its script imports (`dlt`):
 /// `uv run --script` puts the script's own directory first on `sys.path`, so a
 /// `dlt.py` there would be what `import dlt` finds.
-pub(super) fn materialize_frozen_script_as(
+pub(crate) fn materialize_frozen_script_as(
     name: &str,
     version: &str,
     file: &str,

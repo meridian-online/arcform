@@ -1,6 +1,12 @@
 # /// script
 # requires-python = ">=3.12,<3.13"
-# dependencies = ["ydf==0.17.0", "pyarrow==26.0.1"]
+# dependencies = [
+#   "ydf==0.17.0",
+#   "pyarrow==26.0.1",
+#   "absl-py==2.5.1",
+#   "numpy==2.6.0",
+#   "protobuf==7.37.1",
+# ]
 # ///
 """Score with models ydf_forest.py saved: `uv run operators/ydf_apply/test_ydf_apply_e2e.py`.
 

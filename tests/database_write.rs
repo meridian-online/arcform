@@ -4,8 +4,8 @@
 //!
 //! Most tests write to a DuckDB file, which needs no extension. Those in [`sqlite`] write
 //! to a SQLite file, which needs DuckDB's `sqlite` extension already installed, so they
-//! are `#[ignore]`d for the default test step and run in CI's DuckDB step
-//! (`cargo test --workspace --test tools database_write:: -- --include-ignored`). Every
+//! are `#[ignore]`d for the default test step and run in CI's `test-duckdb-lineage` job
+//! (locally: `cargo test --workspace --test tools database_write:: -- --include-ignored`). Every
 //! test runs a SQL step, so each needs a DuckDB 2 `duckdb` CLI on PATH. The same step
 //! against a PostgreSQL and a MySQL server is in `tests/live_services.rs`.
 
@@ -917,7 +917,6 @@ fn an_input_file_is_not_written_to_through_a_link() {
 }
 
 /// Nor through a second name for the input's own file.
-#[cfg(unix)]
 #[test]
 fn an_input_file_is_not_written_to_through_a_hard_link() {
     let shop = Shop::with_manifest(
@@ -948,7 +947,6 @@ fn an_input_file_is_not_written_to_through_a_hard_link() {
 }
 
 /// Nor through a second name for a file inside a folder that is an input.
-#[cfg(unix)]
 #[test]
 fn a_file_in_an_input_folder_is_not_written_to_through_a_hard_link() {
     let shop = Shop::with_manifest(
@@ -974,6 +972,39 @@ fn a_file_in_an_input_folder_is_not_written_to_through_a_hard_link() {
     );
     let tables = shop.read_at(
         &file,
+        "SELECT table_name FROM duckdb_tables() WHERE database_name = 'app_db'",
+    );
+    assert_eq!(tables, ["{'table_name': kept}"], "{said}");
+}
+
+/// Nor when `--input` stages the caller's file by hard link and a writable connection
+/// names the caller's original path.
+#[test]
+fn the_original_of_a_staged_input_is_not_written_to() {
+    let shop = Shop::with_manifest(
+        Kind::Duckdb,
+        "name: shop\nengine: duckdb\ndb: build/shop.duckdb\n\n\
+         inputs:\n  theirs:\n    path: data/staged.duckdb\n\n\
+         connections:\n  app:\n    type: duckdb\n    path: ../caller.duckdb\n    \
+         read_only: false\n\n\
+         steps:\n  - name: summary\n    sql: models/summary.sql\n  \
+         - name: send\n    op: database_write@1\n    with:\n      table: region_summary\n      \
+         connection: app\n      into: region_summary\n      mode: replace\n",
+    );
+    let caller = shop.dir.parent().unwrap().join("caller.duckdb");
+    shop.open(&caller)
+        .execute_batch("CREATE TABLE app_db.main.kept (x INTEGER);")
+        .unwrap();
+    let arg = format!("theirs={}", caller.display());
+    let (code, stdout, stderr) = shop.arc(&["run", "--input", &arg]);
+    assert_ne!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let said = format!("{stdout}{stderr}");
+    assert!(
+        said.contains("which is the declared input inputs.theirs"),
+        "{said}"
+    );
+    let tables = shop.read_at(
+        &caller,
         "SELECT table_name FROM duckdb_tables() WHERE database_name = 'app_db'",
     );
     assert_eq!(tables, ["{'table_name': kept}"], "{said}");

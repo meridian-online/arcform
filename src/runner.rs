@@ -771,12 +771,19 @@ impl ConnectionSession {
         {
             let parsed =
                 crate::introspect::read_sql_with_connections(&sql_text, "duckdb", None, &catalog);
-            hooks.push(crate::connection::needed(
-                &sql_text,
-                Some(&parsed),
-                &self.names,
-                &defs,
-            ));
+            let hook_needs =
+                crate::connection::needed(&sql_text, Some(&parsed), &self.names, &defs);
+            if let Some(mongo) = crate::connection::mongodb_connections_named(manifest, &hook_needs)
+                .into_iter()
+                .next()
+            {
+                return Err(Error::SqlReader(format!(
+                    "hook '{}': {}",
+                    init_hook.name,
+                    crate::connection::mongodb_sql_refusal(&mongo)
+                )));
+            }
+            hooks.push(hook_needs);
             defs.record_sql(&sql_text, &self.names);
         }
 
@@ -865,12 +872,20 @@ impl ConnectionSession {
                 let parsed = crate::introspect::read_sql_with_connections(
                     &sql_text, "duckdb", None, &catalog,
                 );
-                hooks.push(crate::connection::needed(
-                    &sql_text,
-                    Some(&parsed),
-                    &self.names,
-                    &defs,
-                ));
+                let hook_needs =
+                    crate::connection::needed(&sql_text, Some(&parsed), &self.names, &defs);
+                if let Some(mongo) =
+                    crate::connection::mongodb_connections_named(manifest, &hook_needs)
+                        .into_iter()
+                        .next()
+                {
+                    return Err(Error::SqlReader(format!(
+                        "hook '{}': {}",
+                        hook.name,
+                        crate::connection::mongodb_sql_refusal(&mongo)
+                    )));
+                }
+                hooks.push(hook_needs);
             }
         }
 
@@ -1121,6 +1136,14 @@ impl ConnectionSession {
         }
         let catalog = crate::connection::connection_catalog(manifest);
         let needs = compute_needs(sql_text, &catalog, &self.names, &self.definitions);
+        if let Some(mongo) = crate::connection::mongodb_connections_named(manifest, &needs)
+            .into_iter()
+            .next()
+        {
+            return Err(Error::SqlReader(crate::connection::mongodb_sql_refusal(
+                &mongo,
+            )));
+        }
         if needs.is_empty() {
             return Ok(StepConnectionPrelude {
                 needs: Some(needs),
