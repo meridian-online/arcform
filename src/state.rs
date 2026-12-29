@@ -280,9 +280,10 @@ pub trait StateBackend {
     }
 
     /// Remove any recorded state row for `step_name` (used when a list item answers
-    /// `not_found` or leaves the list, so it runs fresh if it returns later).
-    fn clear_step_state(&self, _step_name: &str) -> Result<()> {
-        Ok(())
+    /// `not_found` or leaves the list, so it runs fresh if it returns later). Returns
+    /// `true` when an existing row was deleted.
+    fn clear_step_state(&self, _step_name: &str) -> Result<bool> {
+        Ok(false)
     }
 }
 
@@ -551,14 +552,15 @@ impl StateBackend for DuckDbStateBackend {
         Ok(serde_json::from_str(&json).ok())
     }
 
-    fn clear_step_state(&self, step_name: &str) -> Result<()> {
+    fn clear_step_state(&self, step_name: &str) -> Result<bool> {
         let conn = self.open()?;
-        conn.execute(
-            "DELETE FROM _arcform_state WHERE step_name = ?1",
-            duckdb::params![step_name],
-        )
-        .map_err(|e| Error::StateBackend(e.to_string()))?;
-        Ok(())
+        let deleted = conn
+            .execute(
+                "DELETE FROM _arcform_state WHERE step_name = ?1",
+                duckdb::params![step_name],
+            )
+            .map_err(|e| Error::StateBackend(e.to_string()))?;
+        Ok(deleted > 0)
     }
 }
 
@@ -797,9 +799,8 @@ pub mod mock {
             Ok(self.made.borrow().get(step_name).cloned())
         }
 
-        fn clear_step_state(&self, step_name: &str) -> Result<()> {
-            self.states.borrow_mut().remove(step_name);
-            Ok(())
+        fn clear_step_state(&self, step_name: &str) -> Result<bool> {
+            Ok(self.states.borrow_mut().remove(step_name).is_some())
         }
 
         fn get_step_state(&self, step_name: &str) -> Result<Option<StepState>> {

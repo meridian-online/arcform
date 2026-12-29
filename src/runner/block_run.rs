@@ -1624,8 +1624,16 @@ fn run_list_block(
         let merge_recorded =
             |target: &mut RecordedItemOutputs, files: &[(String, String)], step_keys: &[String]| {
                 for (p, _) in files {
-                    // Never persist a path containing a declared secret into `_arcform_state`.
-                    if run.scrubber.scrub(p) == *p && !target.files.contains(p) {
+                    // Never persist a path containing a declared secret (raw or
+                    // `path_safe`-encoded) into `_arcform_state`; record a hash marker
+                    // instead so `not_found` can verify arc previously wrote that path.
+                    if run.scrubber.path_contains_secret(p) {
+                        let norm_lower = crate::manifest::normalize_declared_path(p).to_lowercase();
+                        let marker = crate::state::content_hash(norm_lower.as_bytes());
+                        if !target.file_hashes.contains(&marker) {
+                            target.file_hashes.push(marker);
+                        }
+                    } else if !target.files.contains(p) {
                         target.files.push(p.clone());
                     }
                 }
@@ -1644,7 +1652,10 @@ fn run_list_block(
             for (p, _) in &item_files {
                 active_run_files.push(crate::manifest::normalize_declared_path(p).to_lowercase());
             }
-            if !merged.files.is_empty() || !merged.step_keys.is_empty() {
+            if !merged.files.is_empty()
+                || !merged.file_hashes.is_empty()
+                || !merged.step_keys.is_empty()
+            {
                 next_outputs.insert(rec_key, merged);
             }
             for (step_name, files) in this_item_file_hashes {
@@ -1661,21 +1672,27 @@ fn run_list_block(
             ("not_run", max_step_attempts)
         } else if item_not_found {
             // Defer deletion until after the item loop so an all-`not_found` fault
-            // leaves the last good outputs and state rows intact. Include declared
-            // write paths from filled steps so even secret-named files (omitted from
-            // `_arcform_state`) are still cleaned up when the item answers `not_found`.
+            // leaves the last good outputs and state rows intact. Clean only outputs
+            // arc itself previously recorded (plain paths, or declared write paths
+            // matching a recorded secret-path hash marker) or wrote in earlier steps
+            // of this same item, never unrecorded pre-existing files.
             let mut files_to_clean: Vec<String> = Vec::new();
             let mut keys_to_clear: Vec<String> = Vec::new();
             if let Some(prev) = prior_outputs.remove(&rec_key) {
                 files_to_clean.extend(prev.files);
                 keys_to_clear.extend(prev.step_keys);
-            }
-            for (rel, _) in &item_files {
-                if !files_to_clean.contains(rel) {
-                    files_to_clean.push(rel.clone());
+                if !prev.file_hashes.is_empty() {
+                    for rel in declared_writes {
+                        let norm_lower =
+                            crate::manifest::normalize_declared_path(rel).to_lowercase();
+                        let marker = crate::state::content_hash(norm_lower.as_bytes());
+                        if prev.file_hashes.contains(&marker) && !files_to_clean.contains(rel) {
+                            files_to_clean.push(rel.clone());
+                        }
+                    }
                 }
             }
-            for rel in declared_writes {
+            for (rel, _) in &item_files {
                 if !files_to_clean.contains(rel) {
                     files_to_clean.push(rel.clone());
                 }
@@ -1694,7 +1711,10 @@ fn run_list_block(
             for (p, _) in &item_files {
                 active_run_files.push(crate::manifest::normalize_declared_path(p).to_lowercase());
             }
-            if !merged.files.is_empty() || !merged.step_keys.is_empty() {
+            if !merged.files.is_empty()
+                || !merged.file_hashes.is_empty()
+                || !merged.step_keys.is_empty()
+            {
                 next_outputs.insert(rec_key, merged);
             }
             for (step_name, files) in this_item_file_hashes {
@@ -1841,32 +1861,33 @@ fn run_list_block(
         let cleanup_res = (|| -> Result<()> {
             for (files, step_keys) in &pending_not_found_cleanups {
                 for rel in files {
-                    if !is_protected(rel) && remove_recorded_output(run.dir, rel)? {
+                    if !is_protected(rel) && remove_recorded_output(run.dir, &block.name, rel)? {
                         removed_any_output = true;
                     }
                 }
                 for sk in step_keys {
-                    if !active_step_keys.contains(sk.as_str()) {
-                        run.state.clear_step_state(sk)?;
+                    if !active_step_keys.contains(sk.as_str()) && run.state.clear_step_state(sk)? {
                         removed_any_output = true;
                     }
                 }
             }
             for rel in &pending_moved_files {
-                if !is_protected(rel) && remove_recorded_output(run.dir, rel)? {
+                if !is_protected(rel) && remove_recorded_output(run.dir, &block.name, rel)? {
                     removed_any_output = true;
                 }
             }
             if pipeline_timed_out.is_none() && counts.failed == 0 {
                 for (_, old) in prior_outputs {
                     for rel in &old.files {
-                        if !is_protected(rel) && remove_recorded_output(run.dir, rel)? {
+                        if !is_protected(rel) && remove_recorded_output(run.dir, &block.name, rel)?
+                        {
                             removed_any_output = true;
                         }
                     }
                     for sk in &old.step_keys {
-                        if !active_step_keys.contains(sk.as_str()) {
-                            run.state.clear_step_state(sk)?;
+                        if !active_step_keys.contains(sk.as_str())
+                            && run.state.clear_step_state(sk)?
+                        {
                             removed_any_output = true;
                         }
                     }
@@ -2402,14 +2423,20 @@ fn run_list_block(
 #[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
 struct RecordedItemOutputs {
     files: Vec<String>,
+    /// SHA-256 digests of normalised lowercase paths containing declared secrets (stored
+    /// instead of raw paths so secrets never reach `_arcform_state`, while `not_found`
+    /// can still verify arc wrote a declared write path before deleting it).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    file_hashes: Vec<String>,
     step_keys: Vec<String>,
 }
 
 /// Remove a single recorded item output path (and its `.arcmeta` sidecar, if present)
 /// strictly inside `dir`. Never follows symlinks or deletes outside `dir`. Treats an
 /// already-absent file as a no-op (`Ok(false)`), and propagates any other filesystem
-/// error so stale files cannot silently survive a successful run.
-fn remove_recorded_output(dir: &Path, rel: &str) -> Result<bool> {
+/// error with `block_name` so hooks receive `ARC_FAILED_STEP` and stale files cannot
+/// silently survive a successful run.
+fn remove_recorded_output(dir: &Path, block_name: &str, rel: &str) -> Result<bool> {
     if crate::block::leaves_the_folder(rel) {
         return Ok(false);
     }
@@ -2417,30 +2444,35 @@ fn remove_recorded_output(dir: &Path, rel: &str) -> Result<bool> {
     if norm.is_empty() || crate::block::leaves_the_folder(&norm) {
         return Ok(false);
     }
-    let canon_dir = std::fs::canonicalize(dir).map_err(|e| Error::BlockFailed {
-        step: String::new(),
-        reason: format!("could not resolve Protocol folder {}: {e}", dir.display()),
+    let fail = |msg: String| Error::BlockFailed {
+        step: block_name.to_string(),
+        reason: format!("block '{block_name}': {msg}"),
+    };
+    let canon_dir = std::fs::canonicalize(dir).map_err(|e| {
+        fail(format!(
+            "could not resolve Protocol folder {}: {e}",
+            dir.display()
+        ))
     })?;
     let remove_one = |target: &Path| -> Result<bool> {
         let meta = match std::fs::symlink_metadata(target) {
             Ok(meta) => meta,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
             Err(e) => {
-                return Err(Error::BlockFailed {
-                    step: String::new(),
-                    reason: format!("could not inspect stale output '{}': {e}", target.display()),
-                });
+                return Err(fail(format!(
+                    "could not inspect stale output '{}': {e}",
+                    target.display()
+                )));
             }
         };
         let Some(parent) = target.parent() else {
             return Ok(false);
         };
-        let canon_parent = std::fs::canonicalize(parent).map_err(|e| Error::BlockFailed {
-            step: String::new(),
-            reason: format!(
+        let canon_parent = std::fs::canonicalize(parent).map_err(|e| {
+            fail(format!(
                 "could not resolve parent folder of stale output '{}': {e}",
                 target.display()
-            ),
+            ))
         })?;
         if !canon_parent.starts_with(&canon_dir) {
             return Ok(false);
@@ -2448,9 +2480,11 @@ fn remove_recorded_output(dir: &Path, rel: &str) -> Result<bool> {
         let res = if meta.file_type().is_symlink() || meta.is_file() {
             std::fs::remove_file(target)
         } else if meta.is_dir() {
-            let canon_target = std::fs::canonicalize(target).map_err(|e| Error::BlockFailed {
-                step: String::new(),
-                reason: format!("could not resolve stale folder '{}': {e}", target.display()),
+            let canon_target = std::fs::canonicalize(target).map_err(|e| {
+                fail(format!(
+                    "could not resolve stale folder '{}': {e}",
+                    target.display()
+                ))
             })?;
             if !canon_target.starts_with(&canon_dir) || canon_target == canon_dir {
                 return Ok(false);
@@ -2462,10 +2496,10 @@ fn remove_recorded_output(dir: &Path, rel: &str) -> Result<bool> {
         match res {
             Ok(()) => Ok(true),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(e) => Err(Error::BlockFailed {
-                step: String::new(),
-                reason: format!("could not remove stale output '{}': {e}", target.display()),
-            }),
+            Err(e) => Err(fail(format!(
+                "could not remove stale output '{}': {e}",
+                target.display()
+            ))),
         }
     };
     let full = dir.join(&norm);

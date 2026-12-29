@@ -1723,6 +1723,14 @@ impl SecretScrubber {
         Self { values, forms }
     }
 
+    /// Whether `path` contains any sensitive secret form, either verbatim or after
+    /// [`crate::block::path_safe`] percent-encoding.
+    pub(crate) fn path_contains_secret(&self, path: &str) -> bool {
+        self.forms.iter().any(|form| {
+            path.contains(form.as_str()) || path.contains(&crate::block::path_safe(form))
+        })
+    }
+
     /// Build the central scrubber for one run by collecting:
     /// - every resolved `sensitive: true` secret declared anywhere in `manifest` (including
     ///   top-level `secrets:`, step/hook `secrets:`, operator `required_secrets` such as

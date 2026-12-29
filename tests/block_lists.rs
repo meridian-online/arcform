@@ -1008,8 +1008,11 @@ steps:
         }
     }
 
-    // Also verify a SUCCEEDING item that writes a file named from the secret never stores
-    // the secret value in ANY column of `_arcform_state` (including `list_outputs:<block>`).
+    // Also verify a SUCCEEDING item that writes a file named from a secret containing `/`
+    // (which `path_safe` percent-encodes as `%2F`) never stores either the raw or
+    // percent-encoded secret in ANY column of `_arcform_state`.
+    let slash_secret = "super-secret/token+998877";
+    let encoded_slash_secret = "super-secret%2Ftoken+998877";
     let ok_manifest = format!(
         r#"name: p
 db: build/p.duckdb
@@ -1019,7 +1022,7 @@ steps:
     for_each:
       key: ticker
       values:
-        - {{ ticker: "{secret}" }}
+        - {{ ticker: "{slash_secret}" }}
     steps:
       - name: write_secret_file
         command: 'echo ok > "build/$ARC_ITEM_TICKER_FILE.txt"'
@@ -1029,7 +1032,7 @@ steps:
     );
     let ok_dir = folder(&[
         ("arcform.yaml", &ok_manifest),
-        (".env", &format!("API_TOKEN={secret}\n")),
+        (".env", &format!("API_TOKEN={slash_secret}\n")),
     ]);
     let (code, stdout, stderr) = run(ok_dir.path());
     assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
@@ -1042,8 +1045,8 @@ steps:
     for row in &ok_state_rows {
         for cell in row {
             assert!(
-                !cell.contains(secret),
-                "secret leaked into _arcform_state on succeeding item: {cell}"
+                !cell.contains(slash_secret) && !cell.contains(encoded_slash_secret),
+                "secret (raw or path_safe) leaked into _arcform_state on succeeding item: {cell}"
             );
         }
     }
@@ -3578,5 +3581,71 @@ steps:
         ),
         [["2"]],
         "all-not_found fault must preserve previous per-item state rows"
+    );
+}
+
+#[test]
+fn unrecorded_file_survives_first_run_not_found_and_persistent_not_found_does_not_rerun_downstream()
+{
+    let site = companies_site();
+    site.pages("/APEX.csv", &[(404, "always gone"), (404, "always gone")]);
+    let manifest = format!(
+        r#"name: p
+db: build/p.duckdb
+steps:
+  - name: seed
+    sql: seed.sql
+  - name: company_files
+    for_each: {{ values: [ACME, APEX], key: ticker, not_found: [404] }}
+    steps:
+      - name: fetch_company
+        op: http_fetch@1
+        with: {{ url: "{site}/{{{{ticker}}}}.csv", out: "build/companies/{{{{ticker}}}}.csv" }}
+      - name: clean
+        op: convert_charset@1
+        with:
+          input: raw
+          output: "clean_{{{{ticker}}}}"
+          column: txt
+        preconditions:
+          - command: "true"
+  - name: summary
+    sql: summary.sql
+"#,
+        site = site.url
+    );
+    let dir = folder(&[
+        ("arcform.yaml", &manifest),
+        (
+            "seed.sql",
+            "CREATE OR REPLACE TABLE raw AS SELECT 'hi' AS txt;",
+        ),
+        (
+            "summary.sql",
+            "CREATE OR REPLACE TABLE summary AS SELECT txt FROM clean_acme;",
+        ),
+        // Hand-placed pre-existing file that arc never recorded writing.
+        ("build/companies/APEX.csv", "hand-placed\n"),
+    ]);
+
+    // Run 1: APEX answers 404 on first run; unrecorded hand-placed APEX.csv MUST survive.
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("build/companies/APEX.csv")).unwrap(),
+        "hand-placed\n",
+        "unrecorded pre-existing file must not be deleted on first-run not_found"
+    );
+
+    // Run 2: APEX still answers 404 (persistent not_found with no state row to delete),
+    // ACME's gated `clean` step skips, and downstream `summary` MUST stay skipped.
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let run2 = log(dir.path());
+    assert_eq!(entry(&run2, "clean")["status"]["state"], "skipped");
+    assert_eq!(
+        entry(&run2, "summary")["status"]["state"],
+        "skipped",
+        "persistent not_found item with no state row removed must not re-run downstream SQL"
     );
 }
