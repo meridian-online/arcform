@@ -70,6 +70,9 @@ pub(super) struct Progress {
     /// in this run (including files from precondition-gated skips that were not recorded
     /// in `list_outputs`), so a later list block's stale-output cleanup never deletes them.
     pub(super) list_active_files: Vec<String>,
+    /// `(block_name, table_lower)` pairs written by earlier `for_each` blocks in this run,
+    /// so a later list block filling the same concrete table name is refused before item 1.
+    pub(super) list_active_tables: Vec<(String, String)>,
     pub(super) executed: usize,
     pub(super) succeeded: usize,
     pub(super) skipped: usize,
@@ -2436,9 +2439,13 @@ fn collect_item_read_fingerprint(
         let fp = match kind {
             AssetKind::File => match std::fs::read(dir.join(&asset)) {
                 Ok(b) => crate::state::content_hash(&b),
-                Err(_) if may_be_table => {
-                    table_producer_stamps(&asset)?.unwrap_or_else(|| "<missing>".to_string())
-                }
+                Err(_) if may_be_table => match table_producer_stamps(&asset)? {
+                    Some(stamps) => stamps,
+                    None => {
+                        has_uncacheable_read = true;
+                        "<external>".to_string()
+                    }
+                },
                 Err(_) => "<missing>".to_string(),
             },
             AssetKind::Directory => crate::state::hash_directory_contents(&dir.join(&asset))
@@ -2612,6 +2619,7 @@ mod tests {
             forced_stale: std::collections::HashSet::new(),
             yes_blocks: Vec::new(),
             list_active_files: Vec::new(),
+            list_active_tables: Vec::new(),
             executed: 0,
             succeeded: 0,
             skipped: 0,

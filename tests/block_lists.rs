@@ -4494,6 +4494,35 @@ steps:
         [["v2"]],
         "precondition-gated reader of an untracked external table must not skip over edits"
     );
+
+    // Also verify a precondition-gated `command:` step with a bare `depends_on:` naming an
+    // external table (no file on disk, no earlier producer) does not skip stale.
+    let cmd_yaml = r#"name: p
+db: build/p.duckdb
+steps:
+  - name: run_all
+    for_each: { values: [A], key: part }
+    steps:
+      - name: read_ext
+        command: 'mkdir -p build && echo ran >> "build/$ARC_ITEM_PART_FILE.log"'
+        depends_on: [external_tbl]
+        produces: ["build/{{part}}.log"]
+        preconditions:
+          - command: 'test -f "build/$ARC_ITEM_PART_FILE.log"'
+"#;
+    let cmd_dir = folder(&[("arcform.yaml", cmd_yaml)]);
+    let (code, stdout, stderr) = run(cmd_dir.path());
+    assert_eq!(code, Some(0), "run 1: stdout:\n{stdout}\nstderr:\n{stderr}");
+    let (code, stdout, stderr) = run(cmd_dir.path());
+    assert_eq!(code, Some(0), "run 2: stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(
+        std::fs::read_to_string(cmd_dir.path().join("build/A.log"))
+            .unwrap()
+            .lines()
+            .count(),
+        2,
+        "gated command with bare external table depends_on must not skip"
+    );
 }
 
 #[test]
@@ -4760,6 +4789,8 @@ steps:
         with: {{ url: "{site}/{{{{ticker}}}}.csv", out: "build/{{{{ticker}}}}.csv" }}
   - name: with_asked_at
     sql: with_asked_at.sql
+  - name: from_first_report
+    sql: from_first_report.sql
   - name: without_asked_at
     sql: without_asked_at.sql
 "#,
@@ -4772,6 +4803,10 @@ steps:
             "CREATE OR REPLACE TABLE with_asked_at AS SELECT ticker, asked_at FROM company_files_items;",
         ),
         (
+            "from_first_report.sql",
+            "CREATE OR REPLACE TABLE from_first_report AS FROM company_files_items;",
+        ),
+        (
             "without_asked_at.sql",
             "CREATE OR REPLACE TABLE without_asked_at AS SELECT ticker, outcome FROM company_files_items;",
         ),
@@ -4780,6 +4815,7 @@ steps:
     let (code, stdout, stderr) = run(dir.path());
     assert_eq!(code, Some(0), "run 1: stdout:\n{stdout}\nstderr:\n{stderr}");
     let first_ts = rows(dir.path(), "SELECT asked_at FROM with_asked_at");
+    let first_from_ts = rows(dir.path(), "SELECT asked_at FROM from_first_report");
 
     // Sleep 1.1s so `now_iso()` advances to a distinct second on Run 2.
     std::thread::sleep(std::time::Duration::from_millis(1100));
@@ -4792,10 +4828,242 @@ steps:
         "reader selecting asked_at must rebuild when asked_at refreshes"
     );
     assert_eq!(
+        entry(&run2, "from_first_report")["status"]["state"],
+        "success",
+        "FROM-first reader selecting all columns must rebuild when asked_at refreshes"
+    );
+    assert_eq!(
         entry(&run2, "without_asked_at")["status"]["state"],
         "skipped",
         "reader selecting only stable columns must stay skipped"
     );
     let second_ts = rows(dir.path(), "SELECT asked_at FROM with_asked_at");
+    let second_from_ts = rows(dir.path(), "SELECT asked_at FROM from_first_report");
     assert_ne!(first_ts, second_ts);
+    assert_ne!(first_from_ts, second_from_ts);
+}
+
+#[cfg(unix)]
+#[test]
+fn all_not_found_preserves_symlinks_in_folder_output() {
+    let site = companies_site();
+    site.pages(
+        "/ACME.csv",
+        &[(200, "ticker,price\nACME,10\n"), (404, "gone")],
+    );
+    let manifest_for = |ver: &str| {
+        format!(
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each: {{ values: [ACME], key: ticker, not_found: [404] }}
+    steps:
+      - name: prep_dir
+        command: 'mkdir -p "build/dir_$ARC_ITEM_TICKER_FILE" && echo "{ver}" > "build/dir_$ARC_ITEM_TICKER_FILE/data.txt"'
+        produces: ["build/dir_{{{{ticker}}}}/"]
+      - name: fetch
+        op: http_fetch@1
+        with: {{ url: "{site}/{{{{ticker}}}}.csv", out: "build/{{{{ticker}}}}.csv" }}
+"#,
+            site = site.url
+        )
+    };
+    let dir = folder(&[("arcform.yaml", &manifest_for("v1"))]);
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "run 1: stdout:\n{stdout}\nstderr:\n{stderr}");
+    let link_path = dir.path().join("build/dir_ACME/latest");
+    std::os::unix::fs::symlink("data.txt", &link_path).unwrap();
+
+    // Run 2: change prep_dir so the folder is modified and rolled back on all_not_found.
+    std::fs::write(dir.path().join("arcform.yaml"), manifest_for("v2")).unwrap();
+    let (code, stdout, stderr) = run(dir.path());
+    assert_ne!(code, Some(0), "run 2: stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        std::fs::symlink_metadata(&link_path).is_ok_and(|m| m.file_type().is_symlink()),
+        "all_not_found folder rollback must preserve symlinks as symlinks"
+    );
+    assert_eq!(
+        std::fs::read_link(&link_path).unwrap(),
+        std::path::Path::new("data.txt")
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("build/dir_ACME/data.txt"))
+            .unwrap()
+            .trim(),
+        "v1"
+    );
+}
+
+#[test]
+fn list_writing_files_into_outside_steps_declared_folder_is_allowed() {
+    let yaml = r#"name: p
+db: build/p.duckdb
+steps:
+  - name: make_dir
+    command: 'mkdir -p build/companies'
+    produces: ["build/companies/"]
+  - name: company_files
+    for_each: { values: [ACME, APEX], key: ticker }
+    steps:
+      - name: write_company
+        command: 'echo "$ARC_ITEM_TICKER" > "build/companies/$ARC_ITEM_TICKER_FILE.csv"'
+        produces: ["build/companies/{{ticker}}.csv"]
+"#;
+    let dir = folder(&[("arcform.yaml", yaml)]);
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(dir.path().join("build/companies/ACME.csv").exists());
+    assert!(dir.path().join("build/companies/APEX.csv").exists());
+}
+
+#[test]
+fn two_conditional_blocks_both_yes_refuse_nested_dir_and_file_overlap() {
+    let dir_then_file = r#"name: p
+db: build/p.duckdb
+steps:
+  - name: live
+    only_if: "SELECT true"
+    for_each: { values: [ACME], key: ticker }
+    steps:
+      - name: make_dir
+        command: 'mkdir -p "build/out/$ARC_ITEM_TICKER_FILE" && echo live > "build/out/$ARC_ITEM_TICKER_FILE/a.csv"'
+        produces: ["build/out/{{ticker}}/"]
+  - name: fallback
+    only_if: "SELECT true"
+    steps:
+      - name: write_nested
+        command: 'mkdir -p build/out/ACME && echo fb > build/out/ACME/summary.csv'
+        produces: ["build/out/ACME/summary.csv"]
+"#;
+    let dir1 = folder(&[("arcform.yaml", dir_then_file)]);
+    let (code, stdout, stderr) = run(dir1.path());
+    assert_ne!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        stderr.contains("live") && stderr.contains("fallback"),
+        "both-yes conditional blocks colliding on dir/nested-file must name both blocks: {stderr}"
+    );
+}
+
+#[test]
+fn two_list_blocks_filling_same_table_name_refuse_second_before_first_item() {
+    let yaml = r#"name: p
+db: build/p.duckdb
+steps:
+  - name: seed
+    sql: seed.sql
+  - name: list_a
+    for_each: { values: [a, b], key: part }
+    steps:
+      - name: clean_a
+        op: convert_charset@1
+        with:
+          input: raw
+          output: "clean_{{part}}"
+          column: txt
+  - name: list_b
+    for_each: { values: [c, b], key: region }
+    steps:
+      - name: clean_b
+        op: convert_charset@1
+        with:
+          input: raw
+          output: "clean_{{region}}"
+          column: txt
+"#;
+    let dir = folder(&[
+        ("arcform.yaml", yaml),
+        (
+            "seed.sql",
+            "CREATE OR REPLACE TABLE raw AS SELECT 'hi' AS txt;",
+        ),
+    ]);
+    let (code, stdout, stderr) = run(dir.path());
+    assert_ne!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        stderr.contains("list_a") && stderr.contains("list_b"),
+        "colliding list table write must name both blocks: {stderr}"
+    );
+    assert_eq!(
+        rows(
+            dir.path(),
+            "SELECT count(*) FROM information_schema.tables WHERE table_name = 'clean_c'"
+        ),
+        [["0"]],
+        "second list block must refuse before running its first item"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn all_not_found_surfaces_rollback_error_while_restoring_remaining_items() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let site = companies_site();
+    site.pages(
+        "/ACME.csv",
+        &[(200, "ticker,price\nACME,10\n"), (404, "gone")],
+    );
+    site.pages(
+        "/APEX.csv",
+        &[(200, "ticker,price\nAPEX,20\n"), (404, "gone")],
+    );
+    let manifest_v1 = format!(
+        r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each: {{ values: [ACME, APEX], key: ticker, not_found: [404] }}
+    steps:
+      - name: prep
+        command: 'mkdir -p build && echo "v1-$ARC_ITEM_TICKER" > "build/$ARC_ITEM_TICKER_FILE.prep"'
+        produces: ["build/{{{{ticker}}}}.prep"]
+      - name: fetch
+        op: http_fetch@1
+        with: {{ url: "{site}/{{{{ticker}}}}.csv", out: "build/{{{{ticker}}}}.csv" }}
+"#,
+        site = site.url
+    );
+    let manifest_v2 = format!(
+        r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each: {{ values: [ACME, APEX], key: ticker, not_found: [404] }}
+    steps:
+      - name: prep
+        command: 'mkdir -p build && echo "v2-$ARC_ITEM_TICKER" > "build/$ARC_ITEM_TICKER_FILE.prep"; if [ "$ARC_ITEM_TICKER" = "ACME" ]; then chmod 444 "build/$ARC_ITEM_TICKER_FILE.prep"; fi'
+        produces: ["build/{{{{ticker}}}}.prep"]
+        preconditions:
+          - tool: {{ name: chmod, version: "echo 1.0" }}
+          - command: "false"
+      - name: fetch
+        op: http_fetch@1
+        with: {{ url: "{site}/{{{{ticker}}}}.csv", out: "build/{{{{ticker}}}}.csv" }}
+"#,
+        site = site.url
+    );
+    let dir = folder(&[("arcform.yaml", &manifest_v1)]);
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "run 1: stdout:\n{stdout}\nstderr:\n{stderr}");
+
+    std::fs::write(dir.path().join("arcform.yaml"), &manifest_v2).unwrap();
+    let (code, stdout, stderr) = run(dir.path());
+    // Restore write permission so tempdir cleans up cleanly even on assertion failure.
+    let _ = std::fs::set_permissions(
+        dir.path().join("build/ACME.prep"),
+        std::fs::Permissions::from_mode(0o644),
+    );
+    assert_ne!(code, Some(0), "run 2: stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        stderr.contains("rollback errors"),
+        "failed all_not_found restoration must be surfaced in block error: {stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("build/APEX.prep"))
+            .unwrap()
+            .trim(),
+        "v1-APEX",
+        "rollback failure on ACME must not prevent restoring remaining item APEX"
+    );
 }
