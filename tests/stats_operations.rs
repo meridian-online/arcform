@@ -423,6 +423,19 @@ fn fit_survival_cox_matches_lifelines_on_rossi_and_gehan() {
 
     let db = p.db();
 
+    struct CoxRow {
+        feature: String,
+        coef: f64,
+        hr: f64,
+        se: f64,
+        z: f64,
+        p: f64,
+        ci_lower: f64,
+        ci_upper: f64,
+        hr_lo: f64,
+        hr_hi: f64,
+    }
+
     let check_cox = |table: &str, expected: &[Value]| {
         let mut stmt = db
             .prepare(&format!(
@@ -430,20 +443,20 @@ fn fit_survival_cox_matches_lifelines_on_rossi_and_gehan() {
                  ci_lower, ci_upper, hazard_ratio_lower, hazard_ratio_upper FROM {table}"
             ))
             .unwrap();
-        let rows: Vec<(String, f64, f64, f64, f64, f64, f64, f64, f64, f64)> = stmt
+        let rows: Vec<CoxRow> = stmt
             .query_map([], |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                    r.get(6)?,
-                    r.get(7)?,
-                    r.get(8)?,
-                    r.get(9)?,
-                ))
+                Ok(CoxRow {
+                    feature: r.get(0)?,
+                    coef: r.get(1)?,
+                    hr: r.get(2)?,
+                    se: r.get(3)?,
+                    z: r.get(4)?,
+                    p: r.get(5)?,
+                    ci_lower: r.get(6)?,
+                    ci_upper: r.get(7)?,
+                    hr_lo: r.get(8)?,
+                    hr_hi: r.get(9)?,
+                })
             })
             .unwrap()
             .map(Result::unwrap)
@@ -451,60 +464,60 @@ fn fit_survival_cox_matches_lifelines_on_rossi_and_gehan() {
         assert_eq!(rows.len(), expected.len(), "{table}");
         for (got, exp) in rows.iter().zip(expected) {
             let f = exp["feature"].as_str().unwrap();
-            assert_eq!(got.0, f, "{table} feature order");
+            assert_eq!(got.feature, f, "{table} feature order");
             // lifelines stops Newton-Raphson at a 1e-7 delta threshold (leaving ~3e-7
             // residual on Gehan where arc converges to the exact Efron MLE within 1e-9).
             assert_close(
-                got.1,
+                got.coef,
                 exp["coefficient"].as_f64().unwrap(),
                 1e-6,
                 &format!("{table}.{f}.coef"),
             );
             assert_close(
-                got.2,
+                got.hr,
                 exp["hazard_ratio"].as_f64().unwrap(),
                 1e-6,
                 &format!("{table}.{f}.hr"),
             );
             assert_close(
-                got.3,
+                got.se,
                 exp["std_error"].as_f64().unwrap(),
                 1e-6,
                 &format!("{table}.{f}.se"),
             );
             assert_close(
-                got.4,
+                got.z,
                 exp["z_score"].as_f64().unwrap(),
                 1e-5,
                 &format!("{table}.{f}.z"),
             );
             assert_rel_close(
-                got.5,
+                got.p,
                 exp["p_value"].as_f64().unwrap(),
                 1e-5,
                 1e-9,
                 &format!("{table}.{f}.p"),
             );
             assert_close(
-                got.6,
+                got.ci_lower,
                 exp["ci_lower"].as_f64().unwrap(),
                 1e-6,
                 &format!("{table}.{f}.ci_lower"),
             );
             assert_close(
-                got.7,
+                got.ci_upper,
                 exp["ci_upper"].as_f64().unwrap(),
                 1e-6,
                 &format!("{table}.{f}.ci_upper"),
             );
             assert_close(
-                got.8,
+                got.hr_lo,
                 exp["hazard_ratio_lower"].as_f64().unwrap(),
                 1e-6,
                 &format!("{table}.{f}.hr_lo"),
             );
             assert_close(
-                got.9,
+                got.hr_hi,
                 exp["hazard_ratio_upper"].as_f64().unwrap(),
                 1e-6,
                 &format!("{table}.{f}.hr_hi"),
@@ -1242,6 +1255,18 @@ fn evaluate_distribution_matches_scipy_and_repeats_seeded_samples() {
     );
     p.record(
         "evaluate-distribution",
+        "draw_rows",
+        "sample_other_col",
+        &[
+            "distribution=normal",
+            "function=sample",
+            r#"parameters={"mean":10,"stddev":2}"#,
+            "into=draw_other",
+            "seed=42",
+        ],
+    );
+    p.record(
+        "evaluate-distribution",
         "draw_small",
         "sample_bern",
         &[
@@ -1345,6 +1370,17 @@ fn evaluate_distribution_matches_scipy_and_repeats_seeded_samples() {
         )
         .unwrap();
     assert_eq!(diff_count, 0, "seeded samples must repeat identically");
+    let cross_corr: f64 = db
+        .query_row(
+            "SELECT corr(a.draw, c.draw_other) FROM sample_a a JOIN sample_other_col c USING (i)",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        cross_corr.abs() < 0.02,
+        "different `into` columns with the same seed must be independent, got corr = {cross_corr}"
+    );
     let mean_draw: f64 = db
         .query_row("SELECT avg(draw) FROM sample_a", [], |r| r.get(0))
         .unwrap();

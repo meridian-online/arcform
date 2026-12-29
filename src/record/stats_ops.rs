@@ -1236,7 +1236,7 @@ fn evaluate_distribution_parameters() -> serde_json::Value {
             },
             "seed": {
                 "type": "number",
-                "description": "Optional random seed for repeatable `sample` draws, independent of thread count. Allowed only when `function` is `sample`.",
+                "description": "Optional random seed for repeatable `sample` draws, independent of thread count. Each row's draw depends on the seed, the output column name (`into`) and the row number, so two steps with the same seed and different `into` names produce independent draws. Allowed only when `function` is `sample`.",
             },
         }),
         &["distribution", "function", "parameters"],
@@ -1472,9 +1472,11 @@ fn evaluate_distribution_sql(recording: &Recording) -> String {
         .and_then(serde_json::Value::as_f64)
     {
         // Derive a thread-independent uniform draw in (0, 1) per row from a hash of
-        // the seed and row number, then invert with `dist_<name>_quantile`, so seeded
-        // samples repeat identically across thread counts and row-group boundaries.
+        // the seed, the output column name (`into`) and row number, then invert with
+        // `dist_<name>_quantile`, so seeded samples repeat identically across thread
+        // counts and row-group boundaries while distinct `into` columns stay independent.
         let seed_lit = sql_literal(&format!("{seed:?}"));
+        let into_lit = sql_literal(into);
         args.push("__arc_u".to_string());
         let q_call = format!("dist_{dist_name}_quantile({})", args.join(", "));
         let draw_expr = match dist_name {
@@ -1493,7 +1495,7 @@ fn evaluate_distribution_sql(recording: &Recording) -> String {
                SELECT row_number() OVER () AS __arc_rn, * FROM {from}\n\
              ),\n\
              __arc_u AS (\n  \
-               SELECT *, ((md5_number_lower(concat('arc-dist:', {seed_lit}, ':', CAST(__arc_rn AS VARCHAR))) >> 11)::DOUBLE + 0.5) / 9007199254740992.0 AS __arc_u\n  \
+               SELECT *, ((md5_number_lower(concat('arc-dist:', {seed_lit}, ':', {into_lit}, ':', CAST(__arc_rn AS VARCHAR))) >> 11)::DOUBLE + 0.5) / 9007199254740992.0 AS __arc_u\n  \
                FROM __arc_t\n\
              )\n\
              SELECT * EXCLUDE (__arc_rn, __arc_u), {draw_expr} AS __arc_val\n\
