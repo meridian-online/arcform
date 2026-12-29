@@ -1801,7 +1801,8 @@ pub enum LakeCmd {
     /// README row, or a Protocol's `engine_version` when a run log names no pin) is
     /// awaiting publish when that file changed in git after the table was published,
     /// or the table is not published yet, and main disagrees otherwise; neither fails. A
-    /// Protocol's check that reads only its own tables and folder is drift otherwise.
+    /// Protocol's check that reads only served tables of the lake and its own folder is
+    /// drift otherwise.
     /// Dating needs a full git checkout.
     ///
     /// Exits 0 with no drift, 1 with drift, 2 when the check cannot run.

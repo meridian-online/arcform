@@ -3085,6 +3085,85 @@ steps:
     }
 
     #[test]
+    fn repointing_a_fetched_copy_after_publish_is_awaiting_publish() {
+        let (f, states_url) = beside("('01', 'Alabama'), ('02', 'Alaska')");
+        // Add a second sound served table (`census.subset`) missing code `'02'`.
+        let subset_url = f.lake.server.url("census/subset.parquet");
+        let mut stored = descriptor(&subset_url);
+        stored["name"] = json!("subset");
+        stored["resources"][0]["name"] = json!("subset");
+        let stamped = embedded_form(&stored);
+        f.lake.store("census.subset", &stored);
+        let path = f.work.join("subset.parquet");
+        let conn = crate::scratch_duckdb::open_in_memory().unwrap();
+        conn.execute_batch(&format!(
+            "COPY (SELECT * FROM (VALUES ('01', 'Alabama')) t(code, name)) TO '{}' \
+             (FORMAT parquet, KV_METADATA {{'datapackage.json': '{}'}});",
+            path.display(),
+            stamped.to_string().replace('\'', "''")
+        ))
+        .unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        f.lake.run(
+            "run-3",
+            PUBLISHED,
+            &["census.subset"],
+            &[("census/subset.parquet", &bytes)],
+            &[],
+        );
+        let record_path = f.lake.root.join("runs/run-3.json");
+        let mut record: Value =
+            serde_json::from_slice(&std::fs::read(&record_path).unwrap()).unwrap();
+        record["run"] = json!({"run_id": "run-3", "engine": {"arc": "0.2.0", "duckdb": linked()}});
+        record["steps"].as_array_mut().unwrap().insert(
+            0,
+            json!({"name": "stamp", "op_ref": {"name": "parquet_export"},
+                   "resolved_with": {"descriptor": "build/stage/described.json"}}),
+        );
+        std::fs::write(&record_path, record.to_string()).unwrap();
+
+        let before = joining(&states_url);
+        let repo = protocol_repo(&f, &[("datasets/fips/arcform.yaml", &before), JOIN]);
+        // Repoint only `fetch_states`'s `url:` after publish without editing `checks/join.sql`
+        // or `check_join`: the new failing join is awaiting_publish (exit 0).
+        let after = before.replacen(&states_url, &subset_url, 1);
+        put(&repo, "datasets/fips/arcform.yaml", &after);
+        commit(&repo, AFTER);
+        let outcome = protocol_outcome(&f, &repo);
+        assert_eq!(
+            kinds(&outcome),
+            [("protocol_checks", AWAITING)],
+            "{:#?}",
+            outcome.findings
+        );
+        let opts = Options {
+            protocols: vec![repo.join("datasets")],
+            ..options(&f)
+        };
+        run(&opts, &mut Vec::new()).unwrap();
+        std::fs::remove_dir_all(&repo).unwrap();
+
+        // Editing `fetch_states` still does not date an unrelated failing check (`check_codes`).
+        let repo = protocol_repo(&f, &[("datasets/fips/arcform.yaml", &before), JOIN, FAILS]);
+        put(&repo, "datasets/fips/arcform.yaml", &after);
+        commit(&repo, AFTER);
+        let outcome = protocol_outcome(&f, &repo);
+        let codes = outcome
+            .findings
+            .iter()
+            .find(|x| x.detail.contains("step 'check_codes'"))
+            .expect("check_codes finding");
+        let join = outcome
+            .findings
+            .iter()
+            .find(|x| x.detail.contains("step 'check_join'"))
+            .expect("check_join finding");
+        assert_eq!(codes.kind, DRIFT, "{codes:#?}");
+        assert_eq!(join.kind, AWAITING, "{join:#?}");
+    }
+
+    #[test]
     fn a_check_joining_another_tables_copy_and_a_shared_file_is_main_disagrees() {
         let (f, url) = beside("('01', 'Alabama')");
         let repo = protocol_repo(
