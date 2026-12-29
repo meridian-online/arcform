@@ -1,5 +1,4 @@
-//! Live cloud database tests (BigQuery, Snowflake, Databricks), run by hand against real
-//! accounts rather than in CI.
+//! Live BigQuery tests, run by hand against a real project rather than in CI.
 //!
 //! For BigQuery, export `ARC_TEST_BIGQUERY_PROJECT`, `ARC_TEST_BIGQUERY_DATASET`, and
 //! `GOOGLE_APPLICATION_CREDENTIALS` (path to a service-account JSON file), then run:
@@ -473,6 +472,9 @@ fn bigquery_is_browsed_joined_and_written() {
                 "    sql: models/02_joined.sql\n",
                 "  - name: from_view\n",
                 "    sql: models/03_from_view.sql\n",
+                "  - name: check_view_positive\n",
+                "    check: models/03b_check_view.sql\n",
+                "    risk: BigQuery view must have no non-positive ids\n",
                 "  - name: local_rows\n",
                 "    sql: models/04_local_rows.sql\n",
                 "  - name: send_replace\n",
@@ -510,6 +512,11 @@ fn bigquery_is_browsed_joined_and_written() {
             "CREATE OR REPLACE TABLE from_view AS \
              SELECT id, label FROM test_bq.{dataset}.{view_name} WHERE id >= 2;\n"
         ),
+    )
+    .unwrap();
+    std::fs::write(
+        proto_dir.join("models/03b_check_view.sql"),
+        format!("SELECT id FROM test_bq.{dataset}.{view_name} WHERE id <= 0;\n"),
     )
     .unwrap();
     std::fs::write(
@@ -577,6 +584,23 @@ fn bigquery_is_browsed_joined_and_written() {
                 .is_some_and(|s| s.contains(&view_name) && s.contains("not applied in BigQuery"))
         }),
         "expected BigQuery view filter note, got {notes:?}"
+    );
+    let check_view_step = record1["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "check_view_positive")
+        .expect("check_view_positive step in run log");
+    assert_eq!(check_view_step["check"]["success"], json!(true));
+    let check_notes = check_view_step["notes"]
+        .as_array()
+        .expect("check_view_positive notes in run log");
+    assert!(
+        check_notes.iter().any(|n| {
+            n.as_str()
+                .is_some_and(|s| s.contains(&view_name) && s.contains("not applied in BigQuery"))
+        }),
+        "expected BigQuery view filter note on check step, got {check_notes:?}"
     );
 
     // Check `replace` run 1 created the table with 2 rows.

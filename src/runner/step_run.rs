@@ -531,6 +531,7 @@ impl StepRun<'_> {
                         )
                     })
                     .and_then(|step_session| {
+                        step_notes.clear();
                         run_step_query(
                             &SqlRun {
                                 engine: self.engine,
@@ -547,7 +548,12 @@ impl StepRun<'_> {
                                 local_catalog: self.local_catalog,
                                 measures: &progress.run_measures,
                                 history: &progress.run_history,
+                                secret_resolver: self.secret_resolver,
+                                needs: step_session.needs.as_ref(),
+                                offline: self.assets.offline
+                                    || crate::local_assets::run_plan::offline_from_env(),
                             },
+                            &mut step_notes,
                             self.extensions,
                             |query, ctx| check::run_check(step, query, ctx),
                         )
@@ -595,6 +601,7 @@ impl StepRun<'_> {
                         )
                     })
                     .and_then(|step_session| {
+                        step_notes.clear();
                         run_step_query(
                             &SqlRun {
                                 engine: self.engine,
@@ -611,7 +618,12 @@ impl StepRun<'_> {
                                 local_catalog: self.local_catalog,
                                 measures: &progress.run_measures,
                                 history: &progress.run_history,
+                                secret_resolver: self.secret_resolver,
+                                needs: step_session.needs.as_ref(),
+                                offline: self.assets.offline
+                                    || crate::local_assets::run_plan::offline_from_env(),
                             },
+                            &mut step_notes,
                             self.extensions,
                             |query, ctx| check::run_measure(step, query, ctx),
                         )
@@ -686,18 +698,8 @@ impl StepRun<'_> {
                         prepared,
                         &mut step_notes,
                     )?;
-                    let remaining_timeout = match step_timeout {
-                        Some(limit) => {
-                            let left = limit.saturating_sub(probe_start.elapsed());
-                            if left.is_zero() {
-                                return Err(Error::StepTimeout {
-                                    step: step.name.clone(),
-                                });
-                            }
-                            Some(left)
-                        }
-                        None => None,
-                    };
+                    let remaining_timeout =
+                        remaining_after_probe(step_timeout, probe_start.elapsed(), &step.name)?;
                     let sql_run = SqlRun {
                         timeout: remaining_timeout,
                         ..sql_run
@@ -1595,47 +1597,69 @@ impl StepRun<'_> {
     }
 }
 
-struct BqViewRewriteContext<'a> {
-    manifest: &'a Manifest,
-    dir: &'a Path,
-    secret_resolver: &'a crate::secrets::SecretResolver,
-    step_name: &'a str,
-    timeout: Option<Duration>,
-    offline: bool,
+pub(super) struct BqViewRewriteContext<'a> {
+    pub(super) manifest: &'a Manifest,
+    pub(super) dir: &'a Path,
+    pub(super) secret_resolver: &'a crate::secrets::SecretResolver,
+    pub(super) step_name: &'a str,
+    pub(super) timeout: Option<Duration>,
+    pub(super) offline: bool,
 }
 
-/// If a DuckDB SQL step names any BigQuery view or external table directly, rewrite each
-/// reference to `bigquery_query(...)` over the whole view/table and record a note saying
-/// that filters in the step were not applied in BigQuery.
-fn rewrite_bigquery_views_for_step(
-    ctx: &BqViewRewriteContext<'_>,
+/// Subtract `elapsed` from an optional step timeout, returning `Error::StepTimeout`
+/// when the metadata probe exhausts the budget.
+pub(super) fn remaining_after_probe(
+    timeout: Option<Duration>,
+    elapsed: Duration,
+    step_name: &str,
+) -> Result<Option<Duration>> {
+    match timeout {
+        Some(limit) => {
+            let left = limit.saturating_sub(elapsed);
+            if left.is_zero() {
+                return Err(Error::StepTimeout {
+                    step: step_name.to_string(),
+                });
+            }
+            Ok(Some(left))
+        }
+        None => Ok(None),
+    }
+}
+
+fn needed_bigquery_connections<'a>(
+    manifest: &'a Manifest,
     needs: Option<&crate::connection::Needs>,
-    source_path: &Path,
-    prepared: PreparedSql,
-    step_notes: &mut Vec<String>,
-) -> Result<PreparedSql> {
+) -> std::collections::BTreeMap<String, &'a crate::connection::Connection> {
     let Some(needs) = needs else {
-        return Ok(prepared);
+        return std::collections::BTreeMap::new();
     };
-    let bq_conns: std::collections::BTreeMap<String, &crate::connection::Connection> = ctx
-        .manifest
+    manifest
         .connections
         .iter()
         .filter(|(name, conn)| {
             conn.r#type == crate::connection::ConnectionType::Bigquery && needs.includes(name)
         })
         .map(|(name, conn)| (name.clone(), conn))
-        .collect();
+        .collect()
+}
+
+/// If a DuckDB SQL string names any BigQuery view or external table directly, rewrite
+/// each reference to `bigquery_query(...)` over the whole view/table, emit each warning,
+/// record it in `step_notes`, and return `Ok(Some(rewritten))`.
+pub(super) fn rewrite_bigquery_views_in_sql(
+    ctx: &BqViewRewriteContext<'_>,
+    needs: Option<&crate::connection::Needs>,
+    sql_text: &str,
+    step_notes: &mut Vec<String>,
+) -> Result<Option<String>> {
+    let bq_conns = needed_bigquery_connections(ctx.manifest, needs);
     if bq_conns.is_empty() {
-        return Ok(prepared);
+        return Ok(None);
     }
-    let sql_text = std::fs::read_to_string(prepared.path()).map_err(|e| Error::FileRead {
-        path: source_path.to_path_buf(),
-        source: e,
-    })?;
-    let refs = crate::database::find_bigquery_refs(&sql_text, &bq_conns);
+    let refs = crate::database::find_bigquery_refs(sql_text, &bq_conns);
     if refs.is_empty() {
-        return Ok(prepared);
+        return Ok(None);
     }
     let deadline = ctx.timeout.map(|limit| Instant::now() + limit);
     let remaining_secs = || -> Result<u64> {
@@ -1705,17 +1729,40 @@ fn rewrite_bigquery_views_for_step(
         }
     }
     if catalogue.is_empty() {
-        return Ok(prepared);
+        return Ok(None);
     }
     let (rewritten, notes) =
-        crate::database::rewrite_bigquery_views(&sql_text, &bq_conns, &catalogue);
+        crate::database::rewrite_bigquery_views(sql_text, &bq_conns, &catalogue);
     if notes.is_empty() {
-        return Ok(prepared);
+        return Ok(None);
     }
     for note in &notes {
         terminal::eprintln_warning(note);
     }
     step_notes.extend(notes);
+    Ok(Some(rewritten))
+}
+
+/// If a DuckDB SQL step or hook names any BigQuery view or external table directly,
+/// rewrite each reference to `bigquery_query(...)` over the whole view/table and record
+/// a note saying that filters in the query were not applied in BigQuery.
+pub(super) fn rewrite_bigquery_views_for_step(
+    ctx: &BqViewRewriteContext<'_>,
+    needs: Option<&crate::connection::Needs>,
+    source_path: &Path,
+    prepared: PreparedSql,
+    step_notes: &mut Vec<String>,
+) -> Result<PreparedSql> {
+    if needed_bigquery_connections(ctx.manifest, needs).is_empty() {
+        return Ok(prepared);
+    }
+    let sql_text = std::fs::read_to_string(prepared.path()).map_err(|e| Error::FileRead {
+        path: source_path.to_path_buf(),
+        source: e,
+    })?;
+    let Some(rewritten) = rewrite_bigquery_views_in_sql(ctx, needs, &sql_text, step_notes)? else {
+        return Ok(prepared);
+    };
     PreparedSql::copy(source_path, rewritten.as_bytes())
 }
 
@@ -1773,5 +1820,61 @@ fn record_failed_step_state(
             format!("could not record step '{step_name}' failure in run state: {err}"),
             scrubber,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remaining_after_probe_subtracts_elapsed_and_fails_on_expiry() {
+        assert_eq!(
+            remaining_after_probe(None, Duration::from_secs(5), "s").unwrap(),
+            None
+        );
+        assert_eq!(
+            remaining_after_probe(Some(Duration::from_secs(10)), Duration::from_secs(3), "s")
+                .unwrap(),
+            Some(Duration::from_secs(7))
+        );
+        let err = remaining_after_probe(
+            Some(Duration::from_secs(5)),
+            Duration::from_secs(5),
+            "check_view",
+        )
+        .expect_err("exhausted probe budget must time out");
+        assert!(matches!(err, Error::StepTimeout { step } if step == "check_view"));
+    }
+
+    #[test]
+    fn needed_bigquery_connections_filters_by_type_and_needs() {
+        let manifest: Manifest = serde_yaml::from_str(
+            r#"
+name: demo
+connections:
+  bq_used:
+    type: bigquery
+    database: proj-a
+  bq_unused:
+    type: bigquery
+    database: proj-b
+  pg_used:
+    type: postgres
+    host: localhost
+steps:
+  - name: s
+    command: echo ok
+"#,
+        )
+        .unwrap();
+        assert!(needed_bigquery_connections(&manifest, None).is_empty());
+        let needs = crate::connection::Needs::Only(std::collections::BTreeSet::from([
+            "bq_used".to_string(),
+            "pg_used".to_string(),
+        ]));
+        let picked = needed_bigquery_connections(&manifest, Some(&needs));
+        let keys: Vec<&str> = picked.keys().map(String::as_str).collect();
+        assert_eq!(keys, vec!["bq_used"]);
     }
 }

@@ -410,6 +410,7 @@ struct HookRun<'a> {
     db_path: &'a Path,
     dir: &'a Path,
     env: &'a HashMap<String, String>,
+    offline: bool,
 }
 
 /// Execute the lifecycle hook in `slot`.
@@ -429,6 +430,7 @@ fn execute_hook(
         db_path,
         dir,
         env,
+        offline,
     } = run;
     let StepContext {
         engine,
@@ -444,6 +446,21 @@ fn execute_hook(
         let prepared = check_and_prepare(extensions, engine, &source)?;
         let step_session =
             StepSqlSession::for_hook(hook, &source.path, &context, session, extensions)?;
+        let mut hook_notes = Vec::new();
+        let prepared = step_run::rewrite_bigquery_views_for_step(
+            &step_run::BqViewRewriteContext {
+                manifest: context.manifest,
+                dir,
+                secret_resolver: resolver,
+                step_name: &hook.name,
+                timeout: None,
+                offline,
+            },
+            step_session.needs.as_ref(),
+            &source.path,
+            prepared,
+            &mut hook_notes,
+        )?;
         execute_prepared_sql(
             &SqlRun {
                 engine,
@@ -520,6 +537,9 @@ struct StepQuery<'a> {
     local_catalog: &'a str,
     measures: &'a IndexMap<String, Option<f64>>,
     history: &'a [check::HistoryRow],
+    secret_resolver: &'a crate::secrets::SecretResolver,
+    needs: Option<&'a crate::connection::Needs>,
+    offline: bool,
 }
 
 /// Run a check or measure step's one query inside arc's wrapper. Callers run
@@ -528,6 +548,7 @@ struct StepQuery<'a> {
 fn run_step_query<T>(
     sql: &SqlRun,
     of: &StepQuery,
+    step_notes: &mut Vec<String>,
     extensions: &mut ExtensionRecheck,
     run: impl FnOnce(&check::CheckQuery, &mut check::QueryContext) -> Result<T>,
 ) -> Result<T> {
@@ -546,8 +567,32 @@ fn run_step_query<T>(
         local_catalog,
         measures,
         history,
+        secret_resolver,
+        needs,
+        offline,
     } = of;
-    let query = check::check_query(dir, manifest, step, local_catalog)?;
+    let mut query = check::check_query(dir, manifest, step, local_catalog)?;
+    let timeout = if step.connection.is_none() {
+        let probe_start = Instant::now();
+        if let Some(rewritten) = step_run::rewrite_bigquery_views_in_sql(
+            &step_run::BqViewRewriteContext {
+                manifest,
+                dir,
+                secret_resolver,
+                step_name: &step.name,
+                timeout,
+                offline,
+            },
+            needs,
+            &query.query.sql,
+            step_notes,
+        )? {
+            query.query.sql = rewritten;
+        }
+        step_run::remaining_after_probe(timeout, probe_start.elapsed(), &step.name)?
+    } else {
+        timeout
+    };
     let mut ctx = check::QueryContext {
         engine,
         db_path,
@@ -2527,6 +2572,7 @@ pub(crate) fn run_with_request(
             db_path: &db_path,
             dir,
             env: &env_map,
+            offline: assets.offline || crate::local_assets::run_plan::offline_from_env(),
         };
         if let Err(e) = execute_hook(
             "on_init",
@@ -2706,6 +2752,7 @@ pub(crate) fn run_with_request(
                     db_path: &db_path,
                     dir,
                     env: &env_map,
+                    offline: assets.offline || crate::local_assets::run_plan::offline_from_env(),
                 };
                 if let Err(e) = execute_hook(
                     "on_success",
@@ -2760,6 +2807,7 @@ pub(crate) fn run_with_request(
                     db_path: &db_path,
                     dir,
                     env: &failure_env,
+                    offline: assets.offline || crate::local_assets::run_plan::offline_from_env(),
                 };
                 if let Err(hook_err) = execute_hook(
                     "on_failure",
@@ -2929,6 +2977,7 @@ pub(crate) fn run_with_request(
             db_path: &db_path,
             dir,
             env: &exit_env,
+            offline: assets.offline || crate::local_assets::run_plan::offline_from_env(),
         };
         if let Err(exit_err) = execute_hook(
             "on_exit",

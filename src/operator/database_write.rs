@@ -2392,6 +2392,7 @@ impl Write<'_> {
             }
         };
         let applying_destination = std::cell::Cell::new(false);
+        let uncertain_ddl = std::cell::Cell::new(false);
         let bq_exec = |sql: &str,
                        settling: bool,
                        is_destination: bool|
@@ -2546,7 +2547,7 @@ impl Write<'_> {
                                 }
                                 Ok(_) => {}
                                 Err(_) => {
-                                    applying_destination.set(true);
+                                    uncertain_ddl.set(true);
                                     return Err(format!("while adding column '{column}': {msg}"));
                                 }
                             }
@@ -2649,31 +2650,13 @@ impl Write<'_> {
             }
             let altered_names: Vec<&str> =
                 altered_columns.iter().map(|(c, _)| c.as_str()).collect();
-            if applying_destination.get() && !is_confirmed_bq_rejection(&message) {
-                let suffix = if altered_names.is_empty() {
-                    String::new()
-                } else {
-                    format!(
-                        " (added column(s) {} remain on {into})",
-                        list(&altered_names)
-                    )
-                };
-                return Stop::Unsure(format!(
-                    "the write to {into} was sent, and BigQuery did not confirm it kept it, \
-                     so look at {into} before running this again{suffix}: {message}"
-                ));
-            }
-            if !altered_names.is_empty() {
-                return Stop::Left(format!(
-                    "the write to {into} failed and its rows were undone: {message}. Added \
-                     column(s) {} remain on {into}",
-                    list(&altered_names)
-                ));
-            }
-            Stop::Failed(format!(
-                "the write to {into} failed and was undone, so it holds what it held before: \
-                 {message}"
-            ))
+            classify_bq_write_error(
+                &into.to_string(),
+                &altered_names,
+                applying_destination.get(),
+                uncertain_ddl.get(),
+                &message,
+            )
         })?;
 
         Ok(Report {
@@ -2738,6 +2721,44 @@ fn is_confirmed_bq_rejection(message: &str) -> bool {
         "constraint",
     ];
     confirmed.iter().any(|s| lower.contains(s))
+}
+
+/// Classify a BigQuery write failure as `Stop::Unsure`, `Stop::Left`, or `Stop::Failed`.
+/// An explicit `uncertain_ddl` flag (set when an `ALTER TABLE` probe itself fails) always
+/// yields `Stop::Unsure` without running `is_confirmed_bq_rejection` over the formatted
+/// message, so column names containing rejection keywords cannot flip uncertainty.
+fn classify_bq_write_error(
+    into: &str,
+    altered_names: &[&str],
+    applying_destination: bool,
+    uncertain_ddl: bool,
+    message: &str,
+) -> Stop {
+    if uncertain_ddl || (applying_destination && !is_confirmed_bq_rejection(message)) {
+        let suffix = if altered_names.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " (added column(s) {} remain on {into})",
+                list(altered_names)
+            )
+        };
+        return Stop::Unsure(format!(
+            "the write to {into} was sent, and BigQuery did not confirm it kept it, \
+             so look at {into} before running this again{suffix}: {message}"
+        ));
+    }
+    if !altered_names.is_empty() {
+        return Stop::Left(format!(
+            "the write to {into} failed and its rows were undone: {message}. Added \
+             column(s) {} remain on {into}",
+            list(altered_names)
+        ));
+    }
+    Stop::Failed(format!(
+        "the write to {into} failed and was undone, so it holds what it held before: \
+         {message}"
+    ))
 }
 
 /// Verify that a SQL Server collation name contains only safe identifier characters.
@@ -3593,5 +3614,79 @@ mod tests {
                 "prices": ["19.95", "20.00"],
             })
         );
+    }
+
+    #[test]
+    fn bigquery_write_error_classification_honours_uncertain_ddl_over_column_names() {
+        // Column names containing confirmed-rejection words (`duplicate`, `constraint`)
+        // must not flip an uncertain ALTER TABLE probe failure into Failed/Left.
+        match classify_bq_write_error(
+            "ds.orders",
+            &[],
+            false,
+            true,
+            "while adding column 'duplicate_count': IO Error: HTTP 503 Service Unavailable",
+        ) {
+            Stop::Unsure(msg) => {
+                assert!(msg.contains("did not confirm"), "{msg}");
+                assert!(!msg.contains("remain on"), "{msg}");
+            }
+            other => panic!("expected Stop::Unsure, got {other:?}"),
+        }
+
+        // Uncertain DDL with earlier added columns includes the remaining-columns suffix.
+        match classify_bq_write_error(
+            "ds.orders",
+            &["first_col"],
+            false,
+            true,
+            "while adding column 'constraint_id': Connection closed",
+        ) {
+            Stop::Unsure(msg) => {
+                assert!(
+                    msg.contains("added column(s) first_col remain on ds.orders"),
+                    "{msg}"
+                );
+            }
+            other => panic!("expected Stop::Unsure, got {other:?}"),
+        }
+
+        // Destination apply with an ambiguous transport error is Unsure; with a confirmed
+        // BigQuery rejection it is Failed (or Left when earlier columns landed).
+        match classify_bq_write_error("ds.orders", &[], true, false, "IO Error: HTTP 503") {
+            Stop::Unsure(_) => {}
+            other => panic!("expected Stop::Unsure, got {other:?}"),
+        }
+        match classify_bq_write_error(
+            "ds.orders",
+            &[],
+            true,
+            false,
+            "Query Error: Required field label cannot be null",
+        ) {
+            Stop::Failed(msg) => assert!(msg.contains("was undone"), "{msg}"),
+            other => panic!("expected Stop::Failed, got {other:?}"),
+        }
+        match classify_bq_write_error(
+            "ds.orders",
+            &["extra"],
+            true,
+            false,
+            "Query Error: Required field label cannot be null",
+        ) {
+            Stop::Left(msg) => {
+                assert!(
+                    msg.contains("Added column(s) extra remain on ds.orders"),
+                    "{msg}"
+                );
+            }
+            other => panic!("expected Stop::Left, got {other:?}"),
+        }
+
+        // Pre-destination failure (not applying destination, not uncertain DDL) is Failed.
+        match classify_bq_write_error("ds.orders", &[], false, false, "IO Error: HTTP 503") {
+            Stop::Failed(_) => {}
+            other => panic!("expected Stop::Failed, got {other:?}"),
+        }
     }
 }
