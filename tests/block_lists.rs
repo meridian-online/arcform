@@ -4974,17 +4974,42 @@ steps:
 }
 
 #[test]
-fn two_conditional_blocks_both_yes_refuse_nested_dir_and_file_overlap() {
-    let dir_then_file = r#"name: p
+fn two_conditional_blocks_both_yes_apply_filesystem_writes_clash_in_both_orders() {
+    // Two plain `only_if` blocks: one declares a folder, the other writes a file inside it.
+    // Both may run together because they make different assets.
+    let plain_dir_and_file = r#"name: p
+db: build/p.duckdb
+steps:
+  - name: make_site
+    only_if: "SELECT true"
+    steps:
+      - name: mk
+        command: 'mkdir -p build/site'
+        produces: ["build/site/"]
+  - name: write_summary
+    only_if: "SELECT true"
+    steps:
+      - name: wr
+        command: 'echo ok > build/site/summary.csv'
+        produces: ["build/site/summary.csv"]
+"#;
+    let dir0 = folder(&[("arcform.yaml", plain_dir_and_file)]);
+    let (code, stdout, stderr) = run(dir0.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(dir0.path().join("build/site/summary.csv").exists());
+
+    // A file written at `build/out/ACME` clashes with a nested file `build/out/ACME/summary.csv`
+    // in both orders (conditional list before conditional non-list, and reverse).
+    let file_then_nested = r#"name: p
 db: build/p.duckdb
 steps:
   - name: live
     only_if: "SELECT true"
     for_each: { values: [ACME], key: ticker }
     steps:
-      - name: make_dir
-        command: 'mkdir -p "build/out/$ARC_ITEM_TICKER_FILE" && echo live > "build/out/$ARC_ITEM_TICKER_FILE/a.csv"'
-        produces: ["build/out/{{ticker}}/"]
+      - name: make_file
+        command: 'mkdir -p build/out && echo live > "build/out/$ARC_ITEM_TICKER_FILE"'
+        produces: ["build/out/{{ticker}}"]
   - name: fallback
     only_if: "SELECT true"
     steps:
@@ -4992,16 +5017,16 @@ steps:
         command: 'mkdir -p build/out/ACME && echo fb > build/out/ACME/summary.csv'
         produces: ["build/out/ACME/summary.csv"]
 "#;
-    let dir1 = folder(&[("arcform.yaml", dir_then_file)]);
+    let dir1 = folder(&[("arcform.yaml", file_then_nested)]);
     let (code, stdout, stderr) = run(dir1.path());
     assert_ne!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
     assert!(
         stderr.contains("live") && stderr.contains("fallback"),
-        "both-yes conditional blocks colliding on dir/nested-file must name both blocks: {stderr}"
+        "both-yes conditional blocks colliding on file/nested-file must name both blocks: {stderr}"
     );
 
-    // Reverse order: conditional non-list block precedes conditional list block.
-    let file_then_dir = r#"name: p
+    // Reverse order: conditional non-list block precedes conditional list block (same dir).
+    let dir_collision_reverse = r#"name: p
 db: build/p.duckdb
 steps:
   - name: fallback
@@ -5014,16 +5039,98 @@ steps:
     only_if: "SELECT true"
     for_each: { values: [ACME], key: ticker }
     steps:
-      - name: make_dir
-        command: 'mkdir -p "build/out/$ARC_ITEM_TICKER_FILE" && echo live > "build/out/$ARC_ITEM_TICKER_FILE/a.csv"'
-        produces: ["build/out/{{ticker}}/"]
+      - name: make_file
+        command: 'mkdir -p build/out && echo live > "build/out/$ARC_ITEM_TICKER_FILE"'
+        produces: ["build/out/{{ticker}}"]
 "#;
-    let dir2 = folder(&[("arcform.yaml", file_then_dir)]);
+    let dir2 = folder(&[("arcform.yaml", dir_collision_reverse)]);
     let (code, stdout, stderr) = run(dir2.path());
     assert_ne!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
     assert!(
-        stderr.contains("live") && stderr.contains("fallback"),
-        "both-yes conditional blocks (non-list before list) must refuse nested overlap: {stderr}"
+        stderr.contains("live") && stderr.contains("fallback") && stderr.contains("both said yes"),
+        "both-yes conditional blocks (non-list before list) must refuse file/nested-file clash with both-yes wording: {stderr}"
+    );
+
+    // Exact-path collision when conditional non-list block precedes conditional list block
+    // must also report the both-yes message (not a generic step collision).
+    let exact_file_reverse = r#"name: p
+db: build/p.duckdb
+steps:
+  - name: fallback
+    only_if: "SELECT true"
+    steps:
+      - name: write_exact
+        command: 'mkdir -p build/out && echo fb > build/out/ACME.csv'
+        produces: ["build/out/ACME.csv"]
+  - name: live
+    only_if: "SELECT true"
+    for_each: { values: [ACME], key: ticker }
+    steps:
+      - name: make_exact
+        command: 'mkdir -p build/out && echo live > "build/out/$ARC_ITEM_TICKER_FILE.csv"'
+        produces: ["build/out/{{ticker}}.csv"]
+"#;
+    let dir3 = folder(&[("arcform.yaml", exact_file_reverse)]);
+    let (code, stdout, stderr) = run(dir3.path());
+    assert_ne!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        stderr.contains("live") && stderr.contains("fallback") && stderr.contains("both said yes"),
+        "both-yes exact-file collision must report both-yes message: {stderr}"
+    );
+}
+
+#[test]
+fn single_not_found_item_cleans_up_folder_rewritten_by_earlier_step_in_same_run() {
+    let site = companies_site();
+    site.pages(
+        "/ACME.csv",
+        &[(200, "ticker,price\nACME,10\n"), (404, "gone")],
+    );
+    site.pages(
+        "/APEX.csv",
+        &[
+            (200, "ticker,price\nAPEX,20\n"),
+            (200, "ticker,price\nAPEX,21\n"),
+        ],
+    );
+    let manifest_for = |version: &str| {
+        format!(
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each: {{ values: [ACME, APEX], key: ticker, not_found: [404] }}
+    steps:
+      - name: prep_dir
+        command: 'mkdir -p "build/dir_$ARC_ITEM_TICKER_FILE" && echo "{version}" > "build/dir_$ARC_ITEM_TICKER_FILE/a.txt"'
+        produces: ["build/dir_{{{{ticker}}}}/"]
+      - name: fetch
+        op: http_fetch@1
+        with: {{ url: "{site}/{{{{ticker}}}}.csv", out: "build/{{{{ticker}}}}.csv" }}
+"#,
+            site = site.url
+        )
+    };
+    let dir = folder(&[("arcform.yaml", &manifest_for("v1"))]);
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "run 1: stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(dir.path().join("build/dir_ACME/a.txt").exists());
+    assert!(dir.path().join("build/dir_APEX/a.txt").exists());
+
+    // Run 2: step 1 rewrites both folders with v2; ACME fetches 404 while APEX succeeds.
+    // ACME's rewritten folder must be cleaned up rather than failing hash verification.
+    std::fs::write(dir.path().join("arcform.yaml"), manifest_for("v2")).unwrap();
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "run 2: stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        !dir.path().join("build/dir_ACME").exists(),
+        "ACME folder rewritten in this run before 404 must be removed cleanly"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("build/dir_APEX/a.txt"))
+            .unwrap()
+            .trim(),
+        "v2"
     );
 }
 
@@ -5262,4 +5369,69 @@ steps:
         "both item failure and cleanup refusal must be surfaced: {stderr}"
     );
     assert!(dir.path().join("build/dir_ACME/user_keep.txt").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn all_not_found_refuses_restore_through_brace_named_symlinked_parent() {
+    let site = companies_site();
+    site.pages(
+        "/ACME.csv",
+        &[(200, "ticker,price\nACME,10\n"), (404, "gone")],
+    );
+    let outside = tempfile::tempdir().unwrap();
+    let outside_dir = outside.path().join("escaped");
+    std::fs::create_dir_all(&outside_dir).unwrap();
+    let manifest_v1 = format!(
+        r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each: {{ values: [ACME], key: ticker, not_found: [404] }}
+    steps:
+      - name: prep
+        command: 'mkdir -p "build/{{v1}}" && echo v1 > "build/{{v1}}/$ARC_ITEM_TICKER_FILE.prep"'
+        produces: ["build/{{v1}}/{{{{ticker}}}}.prep"]
+      - name: fetch
+        op: http_fetch@1
+        with: {{ url: "{site}/{{{{ticker}}}}.csv", out: "build/{{{{ticker}}}}.csv" }}
+"#,
+        site = site.url
+    );
+    let manifest_v2 = format!(
+        r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each: {{ values: [ACME], key: ticker, not_found: [404] }}
+    steps:
+      - name: prep
+        preconditions:
+          - tool: {{ name: ln, version: "echo 1.0" }}
+          - command: "false"
+        command: 'rm -rf "build/{{v1}}" && ln -s "{outside}" "build/{{v1}}"'
+        produces: ["build/{{v1}}/{{{{ticker}}}}.prep"]
+      - name: fetch
+        op: http_fetch@1
+        with: {{ url: "{site}/{{{{ticker}}}}.csv", out: "build/{{{{ticker}}}}.csv" }}
+"#,
+        site = site.url,
+        outside = outside_dir.display()
+    );
+    let dir = folder(&[("arcform.yaml", &manifest_v1)]);
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "run 1: stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(dir.path().join("build/{v1}/ACME.prep").exists());
+
+    std::fs::write(dir.path().join("arcform.yaml"), &manifest_v2).unwrap();
+    let (code, stdout, stderr) = run(dir.path());
+    assert_ne!(code, Some(0), "run 2: stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        stderr.contains("escapes the Protocol's folder"),
+        "rollback must refuse parent symlink with braces: {stderr}"
+    );
+    assert!(
+        !outside_dir.join("ACME.prep").exists(),
+        "outside directory must remain untouched when brace-named parent is symlinked outside root"
+    );
 }

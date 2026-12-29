@@ -757,11 +757,12 @@ pub(super) fn run_block(
                                         *other_kind,
                                         AssetKind::File | AssetKind::Directory
                                     )
-                                    && crate::manifest::normalized_paths_overlap(
-                                        &crate::manifest::normalize_declared_path(created)
-                                            .to_lowercase(),
-                                        &crate::manifest::normalize_declared_path(other)
-                                            .to_lowercase(),
+                                    && filesystem_writes_clash(
+                                        run.dir,
+                                        &crate::manifest::normalize_declared_path(written),
+                                        *kind,
+                                        &crate::manifest::normalize_declared_path(other),
+                                        *other_kind,
                                     ))
                         })
                         .then_some(written.as_str())
@@ -816,7 +817,7 @@ pub(super) fn run_block(
         }
         let recorded_assets: Vec<(String, AssetKind)> = block_assets
             .into_iter()
-            .map(|(created, kind, _)| (created, kind))
+            .map(|(_, kind, written)| (written, kind))
             .collect();
         progress.yes_blocks.push(super::step_run::YesBlock {
             name: block.name.clone(),
@@ -1335,7 +1336,9 @@ fn run_list_block(
                 let escapes_symlink = if escapes_lexically || is_staged_input {
                     false
                 } else {
-                    match escapes_root_via_symlink(root, path) {
+                    let is_pattern = crate::asset_kind::default_kind_for_declared_name(path)
+                        == AssetKind::Pattern;
+                    match escapes_root_via_symlink(root, path, is_pattern) {
                         Ok(b) => b,
                         Err(e) => {
                             let err = Error::BlockFailed {
@@ -1433,6 +1436,40 @@ fn run_list_block(
                         condition_info,
                     ));
                 }
+                if block.only_if.is_some() {
+                    for earlier in &progress.yes_blocks {
+                        if earlier.name == block.name {
+                            continue;
+                        }
+                        let collides = earlier.assets.iter().any(|(other, other_kind)| {
+                            matches!(other_kind, AssetKind::File | AssetKind::Directory)
+                                && filesystem_writes_clash(
+                                    run.dir,
+                                    &norm,
+                                    *write_kind,
+                                    &crate::manifest::normalize_declared_path(other),
+                                    *other_kind,
+                                )
+                        });
+                        if collides {
+                            let err = Error::BlockFailed {
+                                step: block.name.clone(),
+                                reason: format!(
+                                    "blocks '{}' and '{}' both said yes, and both make '{path}': \
+                                     make their conditions opposites",
+                                    earlier.name, block.name
+                                ),
+                            };
+                            return Err(fail_early(
+                                run,
+                                progress,
+                                err,
+                                Some(list_info),
+                                condition_info,
+                            ));
+                        }
+                    }
+                }
                 for (other_step, other_path, other_kind) in &outside_file_producers {
                     if filesystem_writes_clash(run.dir, &norm, *write_kind, other_path, *other_kind)
                     {
@@ -1470,37 +1507,6 @@ fn run_list_block(
                             Some(list_info),
                             condition_info,
                         ));
-                    }
-                }
-                if block.only_if.is_some() {
-                    for earlier in &progress.yes_blocks {
-                        if earlier.name == block.name {
-                            continue;
-                        }
-                        let collides = earlier.assets.iter().any(|(other, other_kind)| {
-                            matches!(other_kind, AssetKind::File | AssetKind::Directory)
-                                && crate::manifest::normalized_paths_overlap(
-                                    &norm_lower,
-                                    &crate::manifest::normalize_declared_path(other).to_lowercase(),
-                                )
-                        });
-                        if collides {
-                            let err = Error::BlockFailed {
-                                step: block.name.clone(),
-                                reason: format!(
-                                    "blocks '{}' and '{}' both said yes, and both make '{path}': \
-                                     make their conditions opposites",
-                                    earlier.name, block.name
-                                ),
-                            };
-                            return Err(fail_early(
-                                run,
-                                progress,
-                                err,
-                                Some(list_info),
-                                condition_info,
-                            ));
-                        }
                     }
                 }
                 written_paths.insert(norm_lower, (item.key.clone(), filled.name.clone()));
@@ -1907,6 +1913,41 @@ fn run_list_block(
             }
         }
 
+        // Track any previously recorded directory output for this item that already
+        // differs on disk before this run touches it (for example a user placed a file
+        // inside it between runs), so re-running a step inside that folder never adopts
+        // pre-existing user changes as arc-owned and eligible for deletion.
+        let mut prior_dirty_dirs: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
+        if let Some(prev) = prior_outputs.get(&rec_key) {
+            for rec in &prev.files {
+                if matches!(rec.kind, RecordedKind::Dir) {
+                    let full = run.dir.join(&rec.path);
+                    if std::fs::symlink_metadata(&full).is_ok()
+                        && hash_dir_for_cleanup(&full).as_deref() != Some(rec.hash.as_str())
+                    {
+                        prior_dirty_dirs.insert(rec.path.clone());
+                    }
+                }
+            }
+            if !prev.file_hashes.is_empty() {
+                for (rel, _) in declared_writes {
+                    let norm = crate::manifest::normalize_declared_path(rel);
+                    let marker = crate::state::content_hash(norm.as_bytes());
+                    if let Some(h) = prev.file_hashes.iter().find(|e| e.path_hash == marker)
+                        && matches!(h.kind, RecordedKind::Dir)
+                    {
+                        let full = run.dir.join(&norm);
+                        if std::fs::symlink_metadata(&full).is_ok()
+                            && hash_dir_for_cleanup(&full).as_deref() != Some(h.hash.as_str())
+                        {
+                            prior_dirty_dirs.insert(norm);
+                        }
+                    }
+                }
+            }
+        }
+
         let saved_env = progress.env_map.clone();
         let saved_captured = progress.captured_hashes.clone();
         for (k, v) in crate::block::item_env(item) {
@@ -2101,13 +2142,21 @@ fn run_list_block(
                         .iter_mut()
                         .find(|e| e.path_hash == entry.path_hash)
                     {
-                        *existing = entry;
+                        if !(matches!(entry.kind, RecordedKind::Dir)
+                            && prior_dirty_dirs.contains(&rec.path))
+                        {
+                            *existing = entry;
+                        }
                     } else {
                         target.file_hashes.push(entry);
                     }
                 } else if let Some(existing) = target.files.iter_mut().find(|e| e.path == rec.path)
                 {
-                    *existing = rec;
+                    if !(matches!(rec.kind, RecordedKind::Dir)
+                        && prior_dirty_dirs.contains(&rec.path))
+                    {
+                        *existing = rec;
+                    }
                 } else {
                     target.files.push(rec);
                 }
@@ -2177,7 +2226,13 @@ fn run_list_block(
                     {
                         all_nf_created_outputs.push(rec.clone());
                     }
-                    if !files_to_clean.iter().any(|e| e.path == rec.path) {
+                    if let Some(existing) = files_to_clean.iter_mut().find(|e| e.path == rec.path) {
+                        if !(matches!(rec.kind, RecordedKind::Dir)
+                            && prior_dirty_dirs.contains(&rec.path))
+                        {
+                            *existing = rec;
+                        }
+                    } else {
                         files_to_clean.push(rec);
                     }
                 }
@@ -2327,7 +2382,7 @@ fn run_list_block(
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
             {
-                match escapes_root_via_symlink(run.dir, &parent_rel.to_string_lossy()) {
+                match escapes_root_via_symlink(run.dir, &parent_rel.to_string_lossy(), false) {
                     Ok(false) => {}
                     Ok(true) => {
                         all_nf_restore_errors.push(format!(
@@ -2378,7 +2433,7 @@ fn run_list_block(
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
             {
-                match escapes_root_via_symlink(run.dir, &parent_rel.to_string_lossy()) {
+                match escapes_root_via_symlink(run.dir, &parent_rel.to_string_lossy(), false) {
                     Ok(false) => {}
                     Ok(true) => {
                         all_nf_restore_errors.push(format!(
@@ -3533,14 +3588,16 @@ fn sql_may_read_asked_at(sql: &str) -> bool {
 
 /// Check whether `rel` under `root` resolves outside `root` through an existing symlinked
 /// component (canonicalising the deepest existing ancestor and comparing against the
-/// canonicalised `root`). Glob components (`*`, `?`, `[`, `]`, `{`) are stripped first.
-fn escapes_root_via_symlink(root: &Path, rel: &str) -> std::io::Result<bool> {
+/// canonicalised `root`). When `stop_at_glob` is true (for `AssetKind::Pattern` paths),
+/// stops before the first component carrying a glob wildcard (`*`, `?`, `[`); concrete
+/// paths check every component including names containing `{`, `}`, or `]`.
+fn escapes_root_via_symlink(root: &Path, rel: &str, stop_at_glob: bool) -> std::io::Result<bool> {
     let canon_root = std::fs::canonicalize(root)?;
     let norm = crate::manifest::normalize_declared_path(rel);
     let mut prefix = std::path::PathBuf::new();
     for comp in Path::new(&norm).components() {
         let s = comp.as_os_str().to_string_lossy();
-        if s.contains(['*', '?', '[', ']', '{', '}']) {
+        if stop_at_glob && s.contains(['*', '?', '[']) {
             break;
         }
         prefix.push(comp);

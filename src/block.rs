@@ -1612,6 +1612,24 @@ pub(crate) fn validate_block(block: &Step) -> Result<()> {
                     ));
                 }
             }
+            if let Some(op_ref) = &step.op
+                && let Ok(stood) = stand_in(step)
+                && let Ok(assets) = crate::operator::assets_for(op_ref, stood.with.as_ref())
+            {
+                for p in &assets.produces {
+                    let kind =
+                        assets.kinds.get(p).copied().unwrap_or_else(|| {
+                            crate::asset_kind::default_kind_for_declared_name(p)
+                        });
+                    if kind == crate::asset_kind::AssetKind::Pattern {
+                        let original = restore(p);
+                        return refuse(format!(
+                            "step '{}' declares a wildcard in produces: '{original}'; declare a folder (such as 'build/{{{{ticker}}}}/') instead",
+                            step.name
+                        ));
+                    }
+                }
+            }
         }
     }
 
@@ -2304,6 +2322,16 @@ mod tests {
             ),
             "invalid manifest: block 'b': step 's' declares a wildcard in produces: 'build/{{k}}/*.csv'; declare a folder (such as 'build/{{ticker}}/') instead"
         );
+        assert_eq!(
+            refusal(
+                "  - name: b\n    for_each: { values: [a], key: k }\n    steps:\n      - name: s\n        op: uv@1\n        with:\n          script: run.py\n          sha256: \"0000000000000000000000000000000000000000000000000000000000000000\"\n          reads: [\"data/{{k}}.csv\"]\n          produces: [\"build/{{k}}/*.csv\"]\n"
+            ),
+            "invalid manifest: block 'b': step 's' declares a wildcard in produces: 'build/{{k}}/*.csv'; declare a folder (such as 'build/{{ticker}}/') instead"
+        );
+        Manifest::from_yaml_str(
+            "name: p\nsteps:\n  - name: b\n    for_each: { values: [a], key: k }\n    steps:\n      - name: s\n        op: uv@1\n        with:\n          script: run.py\n          sha256: \"0000000000000000000000000000000000000000000000000000000000000000\"\n          reads: [\"data/{{k}}/*.csv\"]\n          produces: [\"build/{{k}}/\"]\n",
+        )
+        .expect("folder produces and wildcard reads in script operator inside list should load");
         assert!(
             refusal(&format!(
                 "  - name: b\n    for_each: {{ values: [a], key: k, not_found: [200] }}\n{inner}"
