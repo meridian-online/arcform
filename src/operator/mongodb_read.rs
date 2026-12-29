@@ -15,8 +15,8 @@ use crate::connection::ConnectionType;
 use crate::contract::quote_ident;
 use crate::database::DatabaseErrorCode;
 use crate::database::mongodb::{
-    connection_payload, extract_column_schema, format_read_json_columns, run_script,
-    validate_pipeline_json,
+    connection_payload, extract_column_schema, format_read_json_columns,
+    read_json_max_object_size_arg, run_script, validate_pipeline_json,
 };
 use crate::engine::StepOutput;
 use crate::error::{Error, Result};
@@ -197,6 +197,10 @@ impl Operator for MongodbRead {
 
         let expected_rows = payload.get("rows").and_then(Json::as_u64).unwrap_or(0);
         let column_schema = extract_column_schema(&payload);
+        let max_line_bytes = payload
+            .get("max_line_bytes")
+            .and_then(Json::as_u64)
+            .unwrap_or(0);
         let loaded = load_jsonl_into_table(
             ctx.db_path,
             &cfg.output,
@@ -204,6 +208,7 @@ impl Operator for MongodbRead {
             expected_rows,
             cfg.fields.as_deref(),
             &column_schema,
+            max_line_bytes,
         )?;
 
         let stderr = format!(
@@ -277,6 +282,7 @@ fn load_jsonl_into_table(
     expected_rows: u64,
     fields: Option<&[String]>,
     column_schema: &[(String, String)],
+    max_line_bytes: u64,
 ) -> Result<u64> {
     let conn = crate::scratch_duckdb::open(db_path)
         .map_err(|e| failed(NAME, format!("open db {}: {e}", db_path.display())))?;
@@ -323,10 +329,11 @@ fn load_jsonl_into_table(
 
         let path_lit = format!("'{}'", jsonl_path.to_string_lossy().replace('\'', "''"));
         let columns_expr = format_read_json_columns(&cols);
+        let max_obj_arg = read_json_max_object_size_arg(max_line_bytes);
         conn.execute_batch(&format!(
             "CREATE OR REPLACE TABLE {target} AS \
              SELECT * FROM read_json({path_lit}, format='newline_delimited', \
-             auto_detect=false, records=true, columns={columns_expr});"
+             auto_detect=false, records=true, columns={columns_expr}{max_obj_arg});"
         ))
         .map_err(|e| failed(NAME, format!("load rows into '{output}': {e}")))?;
 
@@ -443,6 +450,7 @@ mod tests {
             1,
             Some(&requested),
             &schema,
+            0,
         )
         .unwrap();
         assert_eq!(rows, 1);
@@ -471,6 +479,7 @@ mod tests {
             0,
             Some(&requested),
             &[],
+            0,
         )
         .unwrap();
         assert_eq!(empty_rows, 0);
@@ -525,7 +534,7 @@ mod tests {
         .collect();
 
         let loaded =
-            load_jsonl_into_table(&db_path, "typed", &jsonl_path, 2, None, &schema).unwrap();
+            load_jsonl_into_table(&db_path, "typed", &jsonl_path, 2, None, &schema, 0).unwrap();
         assert_eq!(loaded, 2);
 
         let conn = crate::scratch_duckdb::open(&db_path).unwrap();
@@ -584,6 +593,7 @@ mod tests {
             20,
             Some(&sparse_fields),
             &sparse_schema,
+            0,
         )
         .unwrap();
         assert_eq!(loaded_sparse, 20);
@@ -605,6 +615,31 @@ mod tests {
             )
             .unwrap();
         assert_eq!((total, non_null, sum_val), (20, 1, 5));
+        drop(conn);
+
+        // One row > 16 MiB in JSON Lines loads cleanly via `maximum_object_size`.
+        let big_path = dir.path().join("big.jsonl");
+        let big_len = 17_000_000usize;
+        let big_line = format!("{{\"blob\":\"{}\"}}\n", "B".repeat(big_len));
+        let big_bytes = big_line.len() as u64;
+        std::fs::write(&big_path, &big_line).unwrap();
+        let big_schema = vec![("blob".to_string(), "VARCHAR".to_string())];
+        let loaded_big = load_jsonl_into_table(
+            &db_path,
+            "big_orders",
+            &big_path,
+            1,
+            None,
+            &big_schema,
+            big_bytes,
+        )
+        .unwrap();
+        assert_eq!(loaded_big, 1);
+        let conn = crate::scratch_duckdb::open(&db_path).unwrap();
+        let got_len: i64 = conn
+            .query_row("SELECT length(blob) FROM big_orders", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(got_len as usize, big_len);
     }
 
     #[test]

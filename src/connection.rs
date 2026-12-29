@@ -550,7 +550,7 @@ fn validate_connection(manifest: &Manifest, name: &str, conn: &Connection) -> Re
         }
     }
     for key in conn.options.keys() {
-        if is_secret_key(key) {
+        if !kind.option_keys().contains(&key.as_str()) && is_secret_key(key) {
             return Err(refuse(format!(
                 "{at}.options.{key}: an option that looks like a secret cannot sit in the \
                  manifest; name an environment variable under credentials: instead"
@@ -1158,5 +1158,31 @@ steps:
         for engine in ["custom", "oracle", ""] {
             assert!(!engine_is_runnable(engine), "{engine}");
         }
+    }
+
+    #[test]
+    fn mongodb_accepts_documented_options_including_auth_source_and_refuses_secret_options() {
+        let m = load(&with_connection(
+            "  docs:\n    type: mongodb\n    host: db.example\n    port: 27017\n    \
+             database: app\n    options:\n      auth_source: app_auth\n      \
+             replica_set: rs0\n      tls: \"true\"\n      srv: \"false\"\n",
+        ))
+        .expect("all four documented mongodb options should validate");
+        let conn = m.connections.get("docs").unwrap();
+        assert_eq!(
+            conn.options.get("auth_source").map(String::as_str),
+            Some("app_auth")
+        );
+
+        let err = load(&with_connection(
+            "  docs:\n    type: mongodb\n    host: db.example\n    database: app\n    \
+             options:\n      auth_token: abc\n",
+        ))
+        .expect_err("secret-looking unknown option must still be refused")
+        .to_string();
+        assert!(
+            err.contains("connections.docs.options.auth_token") && err.contains("credentials:"),
+            "{err}"
+        );
     }
 }

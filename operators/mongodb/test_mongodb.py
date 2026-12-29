@@ -206,6 +206,7 @@ class ConnectionAndScrubTests(unittest.TestCase):
         self.assertEqual(kw["authSource"], "admin")
         self.assertEqual(kw["replicaSet"], "rs0")
         self.assertTrue(kw["tls"])
+        self.assertEqual(kw["datetime_conversion"], "DATETIME_AUTO")
 
         uri_srv, kw_srv = mongodb.build_client_kwargs(
             {"host": "cluster.example.net", "database": "app", "srv": True},
@@ -572,8 +573,9 @@ class PipelineOrderAndSignalTests(unittest.TestCase):
                     "sparse": 7,
                 },
             ]
-            count, col_types = mongodb._write_jsonl_atomic_core(docs, out)
+            count, col_types, max_bytes = mongodb._write_jsonl_atomic_core(docs, out)
             self.assertEqual(count, 2)
+            self.assertGreater(max_bytes, 0)
             self.assertEqual(
                 col_types,
                 [
@@ -596,7 +598,7 @@ class PipelineOrderAndSignalTests(unittest.TestCase):
                 {"email": "b@example.com"},
                 {"Email": "c1@example.com", "email": "c2@example.com"},
             ]
-            count, col_types = mongodb._write_jsonl_atomic_core(docs, out)
+            count, col_types, _ = mongodb._write_jsonl_atomic_core(docs, out)
             self.assertEqual(count, 3)
             self.assertEqual(col_types, [["Email", "VARCHAR"], ["email_1", "VARCHAR"]])
             with open(out, encoding="utf-8") as fh:
@@ -659,17 +661,56 @@ class PipelineOrderAndSignalTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             out_obj = os.path.join(tmp, "deep_obj.jsonl")
-            _, col_obj = mongodb._write_jsonl_atomic_core([wrap({"leaf": 1})], out_obj)
+            _, col_obj, _ = mongodb._write_jsonl_atomic_core([wrap({"leaf": 1})], out_obj)
             self.assertEqual(len(col_obj), 1)
             self.assertTrue(col_obj[0][1].endswith("JSON" + ")" * mongodb.MAX_SCHEMA_DEPTH), col_obj)
 
             out_scalar = os.path.join(tmp, "deep_scalar.jsonl")
-            _, col_scalar = mongodb._write_jsonl_atomic_core([wrap(5)], out_scalar)
+            _, col_scalar, _ = mongodb._write_jsonl_atomic_core([wrap(5)], out_scalar)
             self.assertEqual(len(col_scalar), 1)
             self.assertTrue(
                 col_scalar[0][1].endswith("JSON" + ")" * mongodb.MAX_SCHEMA_DEPTH),
                 col_scalar,
             )
+
+    def test_out_of_range_datetime_ms_loads_without_breaking_in_range_dates(self) -> None:
+        class FakeDatetimeMS:
+            def __init__(self, ms: int) -> None:
+                self._ms = ms
+
+            def __int__(self) -> int:
+                return self._ms
+
+        FakeDatetimeMS.__name__ = "DatetimeMS"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = os.path.join(tmp, "dates.jsonl")
+            docs = [
+                {
+                    "in_range": datetime.datetime(2026, 1, 15, 0, 0, 0),
+                    "only_oor": FakeDatetimeMS(9999999999999999),
+                    "mixed_dt": datetime.datetime(2026, 1, 15, 0, 0, 0),
+                },
+                {
+                    "in_range": datetime.datetime(2026, 6, 20, 0, 0, 0),
+                    "only_oor": FakeDatetimeMS(-9999999999999999),
+                    "mixed_dt": FakeDatetimeMS(9999999999999999),
+                },
+            ]
+            count, col_types, _ = mongodb._write_jsonl_atomic_core(docs, out)
+            self.assertEqual(count, 2)
+            self.assertEqual(
+                col_types,
+                [
+                    ["in_range", "TIMESTAMPTZ"],
+                    ["only_oor", "VARCHAR"],
+                    ["mixed_dt", "JSON"],
+                ],
+            )
+            with open(out, encoding="utf-8") as fh:
+                lines = [json.loads(line) for line in fh]
+            self.assertEqual(lines[0]["only_oor"], "DatetimeMS(9999999999999999)")
+            self.assertEqual(lines[1]["mixed_dt"], "DatetimeMS(9999999999999999)")
 
 
 class FakeOperationFailure(Exception):

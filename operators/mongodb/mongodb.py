@@ -194,6 +194,8 @@ def bson_to_json(value: Any) -> Any:
         return f"/{value.pattern}/{value.flags}"
     if cls_name == "Timestamp":
         return f"{value.time}:{value.inc}"
+    if cls_name == "DatetimeMS":
+        return f"DatetimeMS({int(value)})"
     return str(value)
 
 
@@ -231,6 +233,8 @@ def classify_bson_type(value: Any) -> tuple[str, bool]:
         return ("regex", True)
     if cls_name == "Timestamp":
         return ("timestamp", True)
+    if cls_name == "DatetimeMS":
+        return ("datetime_ms", True)
     return (cls_name.lower(), True)
 
 
@@ -636,19 +640,21 @@ class _BsonTypeNode:
 def _write_jsonl_atomic_core(
     docs_iter: Any,
     out_path: str,
-) -> tuple[int, list[list[str]]]:
+) -> tuple[int, list[list[str]], int]:
     """Stream documents as JSON Lines to `<out_path>.part`, inferring exact recursive
     DuckDB column types from the real BSON values in one pass, then rename atomically.
     Top-level keys that differ only by letter case are assigned distinct suffixed column
     names (`Email`, `email_1`) and rewritten in the emitted JSON Lines so no values are
     dropped by DuckDB's case-insensitive column binding.
-    Returns `(row_count, [[col_name, duckdb_type], ...])` preserving first-seen order.
+    Returns `(row_count, [[col_name, duckdb_type], ...], max_line_bytes)` preserving
+    first-seen order.
     """
     parent = os.path.dirname(os.path.abspath(out_path))
     if parent:
         os.makedirs(parent, exist_ok=True)
     part_path = f"{out_path}.part"
     count = 0
+    max_line_bytes = 0
     nodes: dict[str, _BsonTypeNode] = {}
     exact_to_col: dict[str, str] = {}
     used_lower: set[str] = set()
@@ -692,6 +698,9 @@ def _write_jsonl_atomic_core(
                     ensure_ascii=False,
                     allow_nan=False,
                 )
+                line_bytes = len(line.encode("utf-8"))
+                if line_bytes > max_line_bytes:
+                    max_line_bytes = line_bytes
                 fh.write(line)
                 fh.write("\n")
                 count += 1
@@ -709,12 +718,12 @@ def _write_jsonl_atomic_core(
     column_types = [
         [name, node.to_duckdb_type(top_level=True)] for name, node in nodes.items()
     ]
-    return count, column_types
+    return count, column_types, max_line_bytes
 
 
 def write_jsonl_atomic(docs_iter: Any, out_path: str) -> int:
     """Stream documents as JSON Lines to `<out_path>.part`, then rename atomically."""
-    count, _ = _write_jsonl_atomic_core(docs_iter, out_path)
+    count, _, _ = _write_jsonl_atomic_core(docs_iter, out_path)
     return count
 
 
@@ -852,6 +861,7 @@ def build_client_kwargs(
 
     kwargs: dict[str, Any] = {
         "uuidRepresentation": "standard",
+        "datetime_conversion": "DATETIME_AUTO",
     }
     if timeout_ms is not None:
         effective_timeout = max(1000, int(timeout_ms))
@@ -1080,12 +1090,13 @@ def action_sample(
         [{"$sample": {"size": rows}}],
         **_max_time_kw(deadline),
     )
-    count, column_types = _write_jsonl_atomic_core(cursor, out_path)
+    count, column_types, max_line_bytes = _write_jsonl_atomic_core(cursor, out_path)
     return {
         "rows": count,
         "method": "$sample",
         "out_path": out_path,
         "column_types": column_types,
+        "max_line_bytes": max_line_bytes,
     }
 
 
@@ -1175,11 +1186,12 @@ def action_read(
         if limit is not None:
             cursor = cursor.limit(max(1, int(limit)))
 
-    count, column_types = _write_jsonl_atomic_core(cursor, out_path)
+    count, column_types, max_line_bytes = _write_jsonl_atomic_core(cursor, out_path)
     return {
         "rows": count,
         "out_path": out_path,
         "column_types": column_types,
+        "max_line_bytes": max_line_bytes,
     }
 
 

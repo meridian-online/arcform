@@ -592,6 +592,23 @@ pub(crate) fn format_read_json_columns(columns: &[(String, String)]) -> String {
     format!("{{{entries}}}")
 }
 
+/// Optional `, maximum_object_size=<N>` clause for DuckDB `read_json` when a MongoDB
+/// document's JSON encoding approaches or exceeds DuckDB's 16 MiB default (e.g. a 13 MB
+/// BSON binary field base64-encoded to >17 MB of JSON). Ordinary collections keep the
+/// default buffer size.
+pub(crate) fn read_json_max_object_size_arg(max_line_bytes: u64) -> String {
+    const DUCKDB_DEFAULT_THRESHOLD: u64 = 16_000_000;
+    const HEADROOM: u64 = 1_048_576;
+    if max_line_bytes >= DUCKDB_DEFAULT_THRESHOLD {
+        format!(
+            ", maximum_object_size={}",
+            max_line_bytes.saturating_add(HEADROOM)
+        )
+    } else {
+        String::new()
+    }
+}
+
 fn parse_script_error_line(stdout_text: &str, secrets: &[String]) -> Option<ScriptError> {
     let line = stdout_text
         .lines()
@@ -642,6 +659,7 @@ pub(crate) fn jsonl_to_parquet(
     parquet_path: &Path,
     expected_rows: u64,
     column_schema: &[(String, String)],
+    max_line_bytes: u64,
     secrets: &[String],
 ) -> Result<u64, DatabaseError> {
     let config = duckdb::Config::default()
@@ -668,9 +686,10 @@ pub(crate) fn jsonl_to_parquet(
             column_schema
         };
         let columns_expr = format_read_json_columns(effective);
+        let max_obj_arg = read_json_max_object_size_arg(max_line_bytes);
         let sql = format!(
             "COPY (SELECT * FROM read_json({}, format='newline_delimited', auto_detect=false, \
-             records=true, columns={columns_expr})) TO {} (FORMAT parquet)",
+             records=true, columns={columns_expr}{max_obj_arg})) TO {} (FORMAT parquet)",
             literal(in_str),
             literal(out_str)
         );
@@ -921,6 +940,10 @@ impl Remote for MongoDb {
 
         let expected_rows = payload.get("rows").and_then(Value::as_u64).unwrap_or(0);
         let column_schema = extract_column_schema(&payload);
+        let max_line_bytes = payload
+            .get("max_line_bytes")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
         let method = payload
             .get("method")
             .and_then(Value::as_str)
@@ -931,6 +954,7 @@ impl Remote for MongoDb {
             &parquet_path,
             expected_rows,
             &column_schema,
+            max_line_bytes,
             &self.secrets,
         )?;
         Ok(Sample {
@@ -978,11 +1002,16 @@ impl Remote for MongoDb {
         };
         let expected_rows = payload.get("rows").and_then(Value::as_u64).unwrap_or(0);
         let column_schema = extract_column_schema(&payload);
+        let max_line_bytes = payload
+            .get("max_line_bytes")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
         let rows = jsonl_to_parquet(
             &jsonl_path,
             &parquet_path,
             expected_rows,
             &column_schema,
+            max_line_bytes,
             &self.secrets,
         )?;
         Ok(Sample {
@@ -1195,7 +1224,7 @@ mod tests {
         let jsonl = dir.path().join("rows.jsonl");
         std::fs::write(&jsonl, "{\"sku\":\"A\"}\n").unwrap();
         let schema = vec![("sku".to_string(), "VARCHAR".to_string())];
-        let rows = jsonl_to_parquet(&jsonl, &parquet_link, 1, &schema, &[]).unwrap();
+        let rows = jsonl_to_parquet(&jsonl, &parquet_link, 1, &schema, 0, &[]).unwrap();
         assert_eq!(rows, 1);
         // Symlink was replaced by a regular Parquet file; linked target is untouched.
         assert!(!parquet_link.symlink_metadata().unwrap().is_symlink());
@@ -1207,10 +1236,50 @@ mod tests {
         let failed_out = dir.path().join("failed.parquet");
         let tmp_sidecar = dir.path().join("tmp_failed.parquet");
         std::fs::write(&tmp_sidecar, b"partial").unwrap();
-        let _ = jsonl_to_parquet(&bad_jsonl, &failed_out, 1, &schema, &[])
+        let _ = jsonl_to_parquet(&bad_jsonl, &failed_out, 1, &schema, 0, &[])
             .expect_err("malformed JSON should fail");
         assert!(!failed_out.exists());
         assert!(!tmp_sidecar.exists());
+    }
+
+    #[test]
+    fn connection_payload_carries_auth_source_and_jsonl_to_parquet_handles_over_16mb_row() {
+        let manifest = crate::manifest::Manifest::from_yaml_str(
+            "name: t\nconnections:\n  docs:\n    type: mongodb\n    host: db.example\n    \
+             port: 27017\n    database: app\n    options:\n      auth_source: app_auth\n      \
+             replica_set: rs0\n      tls: \"true\"\n      srv: \"false\"\nsteps: []\n",
+        )
+        .unwrap();
+        let conn = manifest.connections.get("docs").unwrap();
+        let (payload, _) = connection_payload(conn, &HashMap::new()).unwrap();
+        assert_eq!(payload["auth_source"], "app_auth");
+        assert_eq!(payload["replica_set"], "rs0");
+        assert_eq!(payload["tls"], true);
+        assert_eq!(payload["srv"], false);
+
+        // One document > 16 MiB in JSON Lines (e.g. a 13 MB BSON binary field base64-encoded).
+        let dir = tempfile::tempdir().unwrap();
+        let jsonl = dir.path().join("big.jsonl");
+        let big_len = 17_000_000usize;
+        let line = format!("{{\"blob\":\"{}\"}}\n", "A".repeat(big_len));
+        let line_bytes = line.len() as u64;
+        std::fs::write(&jsonl, &line).unwrap();
+        let parquet = dir.path().join("big.parquet");
+        let schema = vec![("blob".to_string(), "VARCHAR".to_string())];
+        let rows = jsonl_to_parquet(&jsonl, &parquet, 1, &schema, line_bytes, &[]).unwrap();
+        assert_eq!(rows, 1);
+        let db = crate::scratch_duckdb::open_in_memory().unwrap();
+        let got_len: i64 = db
+            .query_row(
+                &format!(
+                    "SELECT length(blob) FROM read_parquet({})",
+                    literal(sample::path_text(&parquet).unwrap())
+                ),
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(got_len as usize, big_len);
     }
 
     #[test]
