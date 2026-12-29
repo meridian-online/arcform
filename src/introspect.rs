@@ -732,8 +732,9 @@ pub(crate) fn read_sql_with_connections(
 }
 
 /// Local table names a SQL query reads with their schema qualifiers kept
-/// (`staging.clean_regions`, lowercased), for check guards that need to distinguish
-/// `staging.clean_regions` from bare `clean_regions` or `audit.clean_regions`.
+/// (`staging.clean_regions`, lowercased), using the same DuckDB-first reader (with
+/// sqlparser-rs fallback) as [`read_sql_with_connections`], for check guards that need to
+/// distinguish `staging.clean_regions` from bare `clean_regions` or `audit.clean_regions`.
 pub(crate) fn read_sql_whole_table_reads(
     sql: &str,
     connections: &ConnectionCatalog,
@@ -742,8 +743,14 @@ pub(crate) fn read_sql_whole_table_reads(
         connections,
         whole_names: true,
     };
-    let step =
-        sqlparser_step_with_dialect(sql, dialect_for_engine("duckdb").as_ref(), false, naming);
+    #[cfg(test)]
+    let step = if !test_reading::is_set() {
+        sqlparser_step_with_dialect(sql, &DuckDbDialect {}, true, naming)
+    } else {
+        from_duckdb_named(sql, duckdb_reading(sql, None), None, naming)
+    };
+    #[cfg(not(test))]
+    let step = from_duckdb_named(sql, duckdb_reading(sql, None), None, naming);
     let merged = step.merged();
     merged
         .inputs

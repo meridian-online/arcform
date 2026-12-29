@@ -299,7 +299,9 @@ fn is_windows_path(p: &str) -> bool {
 /// (such as `data/2026:01.duckdb`, `./a:b.duckdb`, `/tmp/dir:1/app.duckdb` or
 /// `2026:01.duckdb`) has none of these and is treated as a local file.
 fn has_remote_prefix(p: &str) -> bool {
-    if p.len() >= 8 && p[..8].eq_ignore_ascii_case(":memory:") {
+    if p.get(..8)
+        .is_some_and(|head| head.eq_ignore_ascii_case(":memory:"))
+    {
         return true;
     }
     if let Some((scheme, _)) = p.split_once("://")
@@ -984,6 +986,8 @@ steps:
         assert!(d.is_local_file(Some("./a:b.duckdb")));
         assert!(d.is_local_file(Some("/tmp/dir:1/app.duckdb")));
         assert!(d.is_local_file(Some("2026:01.duckdb")));
+        assert!(d.is_local_file(Some("データ.duckdb")));
+        assert!(d.is_local_file(Some("data/abé.duckdb")));
         assert!(!d.is_local_file(Some("s3://bucket/x.duckdb")));
         assert!(!d.is_local_file(Some("https://host/x.duckdb")));
         assert!(!d.is_local_file(Some("md:my_db")));

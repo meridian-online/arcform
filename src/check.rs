@@ -938,6 +938,31 @@ pub(crate) fn refuse_conditional_check_reads_outer(
             if step.is_check() {
                 let check_assets = graph.steps.get(&step.name);
                 if let Some(check_assets) = check_assets {
+                    // Read the check's SQL once with schema qualifiers kept so we can
+                    // match an operator's `schema.table` (both inside this block and
+                    // outside it) only when the SQL actually names it.
+                    let whole_table_reads: Option<BTreeSet<String>> = check_assets
+                        .reads
+                        .iter()
+                        .any(|asset| {
+                            check_assets
+                                .declared_kind
+                                .get(asset)
+                                .copied()
+                                .unwrap_or(AssetKind::Table)
+                                == AssetKind::Table
+                        })
+                        .then(|| {
+                            step.sql_file()
+                                .and_then(|f| std::fs::read_to_string(dir.join(f)).ok())
+                                .map(|sql| {
+                                    crate::introspect::read_sql_whole_table_reads(
+                                        &sql,
+                                        &connections,
+                                    )
+                                })
+                        })
+                        .flatten();
                     for asset in &check_assets.reads {
                         let read_kind = check_assets
                             .declared_kind
@@ -968,42 +993,33 @@ pub(crate) fn refuse_conditional_check_reads_outer(
                         let exact_made_in_block = earlier_steps
                             .iter()
                             .any(|sa| sa.creates_or_contains(asset, read_kind));
-                        // When a SQL check reads a schema-qualified local table an earlier
-                        // operator in this block created (e.g. `staging.clean_regions`),
-                        // `check_assets.reads` holds only the bare name `clean_regions`.
-                        // Inspect the check's SQL with qualifiers kept and accept the
-                        // qualified match only when every reference to `asset` in the SQL
-                        // names a table created earlier in this block.
-                        let qualified_in_block: Option<Vec<String>> =
-                            if !exact_made_in_block && read_kind == AssetKind::Table {
-                                step.sql_file()
-                                    .and_then(|f| std::fs::read_to_string(dir.join(f)).ok())
-                                    .and_then(|sql| {
-                                        let whole = crate::introspect::read_sql_whole_table_reads(
-                                            &sql,
-                                            &connections,
-                                        );
-                                        let matching: Vec<String> = whole
-                                            .into_iter()
-                                            .filter(|name| {
-                                                name == asset
-                                                    || name.split_once('.').is_some_and(
-                                                        |(_, bare)| bare == asset.as_str(),
-                                                    )
-                                            })
-                                            .collect();
-                                        (!matching.is_empty()
-                                            && matching.iter().all(|name| {
-                                                earlier_steps.iter().any(|sa| {
-                                                    sa.creates_or_contains(name, AssetKind::Table)
-                                                })
-                                            }))
-                                        .then_some(matching)
-                                    })
-                            } else {
-                                None
-                            };
-                        let made_in_block = exact_made_in_block || qualified_in_block.is_some();
+                        let matching_whole: Vec<&str> = if read_kind == AssetKind::Table {
+                            whole_table_reads
+                                .as_ref()
+                                .map(|whole| {
+                                    whole
+                                        .iter()
+                                        .filter(|name| {
+                                            *name == asset
+                                                || name
+                                                    .split_once('.')
+                                                    .is_some_and(|(_, bare)| bare == asset.as_str())
+                                        })
+                                        .map(String::as_str)
+                                        .collect()
+                                })
+                                .unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        };
+                        let qualified_made_in_block = !exact_made_in_block
+                            && !matching_whole.is_empty()
+                            && matching_whole.iter().all(|name| {
+                                earlier_steps
+                                    .iter()
+                                    .any(|sa| sa.creates_or_contains(name, AssetKind::Table))
+                            });
+                        let made_in_block = exact_made_in_block || qualified_made_in_block;
                         let partial_in_block = !made_in_block
                             && matches!(read_kind, AssetKind::Pattern | AssetKind::Directory)
                             && earlier_steps
@@ -1014,26 +1030,32 @@ pub(crate) fn refuse_conditional_check_reads_outer(
                         // a file the check reads: otherwise the block's condition would decide
                         // whether that outer file is tested. For partial matches (block writes
                         // only one file inside a glob/folder check), refuse if ANY step outside
-                        // this block also makes a covered file.
-                        let outer_overlaps =
-                            outer_creates_overlapping(
-                                manifest,
-                                graph,
-                                &block.name,
-                                asset,
-                                read_kind,
-                                made_in_block,
-                            ) || qualified_in_block.as_ref().is_some_and(|names| {
-                                names.iter().any(|name| {
-                                    outer_creates_overlapping(
-                                        manifest,
-                                        graph,
-                                        &block.name,
-                                        name,
-                                        AssetKind::Table,
-                                        true,
-                                    )
-                                })
+                        // this block also makes a covered file. Also check any qualified local
+                        // table names the check's SQL explicitly wrote so an outer
+                        // `raw.region_summary` is refused even when the block makes bare
+                        // `region_summary`.
+                        let outer_overlaps = outer_creates_overlapping(
+                            manifest,
+                            graph,
+                            &block.name,
+                            asset,
+                            read_kind,
+                            made_in_block,
+                        ) || matching_whole
+                            .iter()
+                            .filter(|name| **name != asset.as_str())
+                            .any(|name| {
+                                let name_made_in_block = earlier_steps
+                                    .iter()
+                                    .any(|sa| sa.creates_or_contains(name, AssetKind::Table));
+                                outer_creates_overlapping(
+                                    manifest,
+                                    graph,
+                                    &block.name,
+                                    name,
+                                    AssetKind::Table,
+                                    name_made_in_block,
+                                )
                             });
                         let allowed = (made_in_block || partial_in_block) && !outer_overlaps;
                         if !allowed {
@@ -3011,5 +3033,28 @@ mod tests {
         let raw_outer_graph = AssetGraph::build(&raw_outer_manifest, p);
         refuse_conditional_check_reads_outer(&raw_outer_manifest, p, &raw_outer_graph)
             .expect("outer raw.region_summary must not clash with inner bare region_summary");
+
+        // Changing only that check's SQL to read the outer `raw.region_summary` explicitly
+        // must be refused even though the block creates bare `region_summary`.
+        std::fs::write(
+            p.join("checks/raw_outer_check.sql"),
+            "SELECT region FROM raw.region_summary WHERE amount < 0;\n",
+        )
+        .unwrap();
+        let raw_outer_read_yaml =
+            raw_outer_yaml.replace("checks/outer_summary.sql", "checks/raw_outer_check.sql");
+        let raw_outer_read_manifest = Manifest::from_yaml_str(&raw_outer_read_yaml).unwrap();
+        let raw_outer_read_graph = AssetGraph::build(&raw_outer_read_manifest, p);
+        let raw_err = refuse_conditional_check_reads_outer(
+            &raw_outer_read_manifest,
+            p,
+            &raw_outer_read_graph,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            raw_err.contains("check 'check_inner' reads 'region_summary'"),
+            "{raw_err}"
+        );
     }
 }
