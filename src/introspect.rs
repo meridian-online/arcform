@@ -731,6 +731,27 @@ pub(crate) fn read_sql_with_connections(
     from_duckdb_named(sql, duckdb_reading(sql, duckdb), duckdb, naming)
 }
 
+/// Local table names a SQL query reads with their schema qualifiers kept
+/// (`staging.clean_regions`, lowercased), for check guards that need to distinguish
+/// `staging.clean_regions` from bare `clean_regions` or `audit.clean_regions`.
+pub(crate) fn read_sql_whole_table_reads(
+    sql: &str,
+    connections: &ConnectionCatalog,
+) -> BTreeSet<String> {
+    let naming = Naming {
+        connections,
+        whole_names: true,
+    };
+    let step =
+        sqlparser_step_with_dialect(sql, dialect_for_engine("duckdb").as_ref(), false, naming);
+    let merged = step.merged();
+    merged
+        .inputs
+        .into_iter()
+        .filter(|name| merged.kinds.get(name) == Some(&AssetKind::Table))
+        .collect()
+}
+
 /// The reading of a query a step sends to connection `alias`, by sqlparser-rs alone in
 /// `dialect` (an engine name, as [`dialect_for_engine`] takes it): DuckDB is not asked.
 ///

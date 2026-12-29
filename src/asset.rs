@@ -936,17 +936,24 @@ impl AssetGraph {
         }
 
         // For `database_write`, a schema-qualified local table (`main.orders` or
-        // `staging.orders`) keeps its schema when another step produces that exact
-        // qualified name (such as another operator with `output: staging.orders`),
-        // and otherwise falls back to the bare table name a SQL step or check records.
+        // `staging.orders`) keeps its schema when an earlier step produces that exact
+        // qualified name (or when only a later step produces it and no earlier step
+        // produces the bare name, so an out-of-order operator is still refused), and
+        // otherwise falls back to the bare table name a SQL step or check records.
         // (`refuse_publish_before_error_check` expands qualified local tables to their
         // bare names when matching SQL checks, without adding a false ordering dependency.)
-        let all_produced: BTreeSet<String> = graph
-            .steps
-            .values()
-            .flat_map(|s| s.produces.iter().cloned())
+        let leaves = manifest.leaves();
+        let step_produces: Vec<BTreeSet<String>> = leaves
+            .iter()
+            .map(|s| {
+                graph
+                    .steps
+                    .get(&s.name)
+                    .map(|sa| sa.produces.clone())
+                    .unwrap_or_default()
+            })
             .collect();
-        for written in manifest.leaves() {
+        for (idx, written) in leaves.iter().enumerate() {
             if written.op.as_deref().and_then(|op| op.split('@').next()) != Some("database_write") {
                 continue;
             }
@@ -961,7 +968,11 @@ impl AssetGraph {
                         return None;
                     }
                     let (_, bare_lower) = key.split_once('.')?;
-                    if all_produced.contains(key) {
+                    let produced_before = step_produces[..idx].iter().any(|p| p.contains(key));
+                    let produced_after = step_produces[idx + 1..].iter().any(|p| p.contains(key));
+                    let bare_produced_before =
+                        step_produces[..idx].iter().any(|p| p.contains(bare_lower));
+                    if produced_before || (produced_after && !bare_produced_before) {
                         return None;
                     }
                     let bare_case = step_assets
@@ -4451,5 +4462,40 @@ steps:
                 .downstream_steps(&["later".to_string()])
                 .contains(&"send".to_string())
         );
+    }
+
+    #[test]
+    fn database_write_falls_back_to_bare_sql_producer_when_qualified_operator_runs_later() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("models")).unwrap();
+        std::fs::write(
+            root.join("models/make_sql.sql"),
+            "CREATE OR REPLACE TABLE staging.customers AS SELECT 'a' AS name;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("models/copy_raw.sql"),
+            "CREATE OR REPLACE TABLE raw_customers AS SELECT * FROM staging.customers;\n",
+        )
+        .unwrap();
+        let yaml = "name: shop\nengine: duckdb\ndb: build/shop.duckdb\n\n\
+            connections:\n  app_db:\n    type: duckdb\n    path: data/app.duckdb\n    \
+            read_only: false\n\n\
+            steps:\n  - name: make_sql\n    sql: models/make_sql.sql\n  \
+            - name: send\n    op: database_write@1\n    with:\n      \
+            table: staging.customers\n      connection: app_db\n      \
+            into: customers\n      mode: replace\n  \
+            - name: copy_raw\n    sql: models/copy_raw.sql\n  \
+            - name: later_op\n    op: encrypt_column@1\n    with:\n      \
+            input: raw_customers\n      output: staging.customers\n      \
+            column: name\n      key_env: ARC_ENC_KEY\n";
+        let manifest = crate::manifest::Manifest::from_yaml_str(yaml).unwrap();
+        let graph = AssetGraph::build(&manifest, root);
+        assert!(graph.steps["send"].reads.contains("customers"));
+        assert!(!graph.steps["send"].reads.contains("staging.customers"));
+        graph
+            .validate_order(&graph.step_order)
+            .expect("earlier SQL producer must satisfy send despite later operator output");
     }
 }

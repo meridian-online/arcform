@@ -293,11 +293,15 @@ fn is_windows_path(p: &str) -> bool {
     b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/')
 }
 
-/// Whether `p` starts with a URI scheme (`scheme://...`) or a DuckDB storage extension
-/// prefix (`<ident>:...` starting with an ASCII letter). A Unix file path carrying a
-/// colon (such as `data/2026:01.duckdb`, `./a:b.duckdb`, `/tmp/dir:1/app.duckdb` or
-/// `2026:01.duckdb`) has neither and is treated as a local file.
+/// Whether `p` starts with a URI scheme (`scheme://...`), a DuckDB in-memory database
+/// name (`:memory:` or `:memory:<name>`), or a DuckDB storage extension prefix
+/// (`<ident>:...` starting with an ASCII letter). A Unix file path carrying a colon
+/// (such as `data/2026:01.duckdb`, `./a:b.duckdb`, `/tmp/dir:1/app.duckdb` or
+/// `2026:01.duckdb`) has none of these and is treated as a local file.
 fn has_remote_prefix(p: &str) -> bool {
+    if p.len() >= 8 && p[..8].eq_ignore_ascii_case(":memory:") {
+        return true;
+    }
     if let Some((scheme, _)) = p.split_once("://")
         && !scheme.is_empty()
         && !scheme.contains('/')
@@ -983,6 +987,8 @@ steps:
         assert!(!d.is_local_file(Some("s3://bucket/x.duckdb")));
         assert!(!d.is_local_file(Some("https://host/x.duckdb")));
         assert!(!d.is_local_file(Some("md:my_db")));
+        assert!(!d.is_local_file(Some(":memory:")));
+        assert!(!d.is_local_file(Some(":memory:shared")));
         assert!(!d.is_local_file(None));
         assert!(!ConnectionType::Postgres.is_local_file(Some("x")));
         assert!(!ConnectionType::Ducklake.is_local_file(Some("postgres:dbname=meta")));
