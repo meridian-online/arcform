@@ -1234,9 +1234,7 @@ fn evaluate_distribution_parameters() -> serde_json::Value {
             },
             "seed": {
                 "type": "number",
-                "minimum": -1,
-                "maximum": 1,
-                "description": "Optional random seed in [-1, 1] passed to DuckDB `setseed` for repeatable `sample` draws. Allowed only when `function` is `sample`.",
+                "description": "Optional random seed for repeatable `sample` draws, independent of thread count. Allowed only when `function` is `sample`.",
             },
         }),
         &["distribution", "function", "parameters"],
@@ -1447,19 +1445,50 @@ fn evaluate_distribution_sql(recording: &Recording) -> String {
     }
 
     let prelude = load_extensions_sql(&["stochastic"]);
-    let seed_stmt = match recording
+    if let Some(seed) = recording
         .arguments
         .get("seed")
         .and_then(serde_json::Value::as_f64)
     {
-        Some(seed) => format!("SELECT setseed({seed});\n"),
-        None => String::new(),
-    };
+        // Derive a thread-independent uniform draw in (0, 1) per row from a hash of
+        // the seed and row number, then invert with `dist_<name>_quantile`, so seeded
+        // samples repeat identically across thread counts and row-group boundaries.
+        let seed_lit = sql_literal(&format!("{seed:?}"));
+        args.push("__arc_u".to_string());
+        let q_call = format!("dist_{dist_name}_quantile({})", args.join(", "));
+        let draw_expr = match dist_name {
+            "bernoulli" => format!("CAST({q_call} >= 1.0 AS BOOLEAN)"),
+            "geometric" | "poisson" => format!("CAST({q_call} AS BIGINT)"),
+            _ => q_call,
+        };
+        let guard = refuse_working_columns(
+            EVALUATE_DISTRIBUTION,
+            &[(recording.on, &["__arc_rn", "__arc_u", "__arc_val"])],
+        );
+        return format!(
+            "{prelude}BEGIN TRANSACTION;\n\
+             {guard}CREATE OR REPLACE TABLE {step} AS\n\
+             WITH __arc_t AS (\n  \
+               SELECT row_number() OVER () AS __arc_rn, * FROM {from}\n\
+             ),\n\
+             __arc_u AS (\n  \
+               SELECT *, ((md5_number_lower(concat('arc-dist:', {seed_lit}, ':', CAST(__arc_rn AS VARCHAR))) >> 11)::DOUBLE + 0.5) / 9007199254740992.0 AS __arc_u\n  \
+               FROM __arc_t\n\
+             )\n\
+             SELECT * EXCLUDE (__arc_rn, __arc_u), {draw_expr} AS __arc_val\n\
+             FROM __arc_u\n\
+             ORDER BY __arc_rn;\n\
+             ALTER TABLE {step} RENAME COLUMN __arc_val TO {};\n\
+             COMMIT;\n",
+            column_ident(into),
+        );
+    }
+
     let guard = refuse_working_columns(EVALUATE_DISTRIBUTION, &[(recording.on, &["__arc_val"])]);
 
     format!(
         "{prelude}BEGIN TRANSACTION;\n\
-         {guard}{seed_stmt}CREATE OR REPLACE TABLE {step} AS\n\
+         {guard}CREATE OR REPLACE TABLE {step} AS\n\
          SELECT *, dist_{dist_name}_{suffix}({}) AS __arc_val\n\
          FROM {from};\n\
          ALTER TABLE {step} RENAME COLUMN __arc_val TO {};\n\
@@ -1662,6 +1691,7 @@ fn estimate_density_sql(recording: &Recording) -> String {
         grid_points
     {
         let col_ident = column_ident(columns[0]);
+        let last_idx = grid_n - 1;
         let grid_cte = format!(
             "__arc_grid_bounds AS MATERIALIZED (\n  \
                    SELECT CASE\n    \
@@ -1672,11 +1702,13 @@ fn estimate_density_sql(recording: &Recording) -> String {
                  ),\n\
                  __arc_q AS MATERIALIZED (\n  \
                    SELECT CAST(i + 1 AS BIGINT) AS __arc_rn,\n         \
-                     [lo + (hi - lo) * CAST(i AS DOUBLE) / CAST({} AS DOUBLE)] AS qv,\n         \
+                     [CASE WHEN i = 0 THEN lo\n              \
+                           WHEN i = {last_idx} THEN hi\n              \
+                           ELSE least(hi, greatest(lo, lo + (hi - lo) * CAST(i AS DOUBLE) / CAST({last_idx} AS DOUBLE)))\n                      \
+                      END] AS qv,\n         \
                      true AS __arc_valid\n  \
                    FROM __arc_grid_bounds, range(0, {grid_n}) AS _(i)\n\
-                 )",
-            grid_n - 1
+                 )"
         );
         (
             String::new(),

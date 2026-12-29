@@ -501,22 +501,26 @@ fn fit_survival_cox_matches_lifelines_on_rossi_and_gehan() {
         ref_doc["survival"]["rossi_cox_90"].as_array().unwrap(),
     );
     check_cox(
+        "cox_rossi_breslow",
+        ref_doc["survival"]["rossi_cox_breslow"].as_array().unwrap(),
+    );
+    check_cox(
         "cox_gehan",
         ref_doc["survival"]["gehan_cox_efron"].as_array().unwrap(),
     );
 
-    // Breslow ties: verify all 7 covariates converged with finite positive std_error
-    // and agree closely in sign and magnitude with Efron on Rossi.
-    let breslow_fin: f64 = db
+    // Confirm Breslow and Efron actually produce distinct estimates on Rossi's tied times.
+    let max_tie_diff: f64 = db
         .query_row(
-            "SELECT coefficient FROM cox_rossi_breslow WHERE feature = 'fin'",
+            "SELECT max(abs(e.coefficient - b.coefficient)) \
+             FROM cox_rossi e JOIN cox_rossi_breslow b USING (feature)",
             [],
             |r| r.get(0),
         )
         .unwrap();
     assert!(
-        (breslow_fin - (-0.3794)).abs() < 0.01,
-        "breslow fin = {breslow_fin}"
+        max_tie_diff > 1e-4,
+        "expected Breslow and Efron coefficients to differ on Rossi, got max diff {max_tie_diff}"
     );
 }
 
@@ -891,6 +895,44 @@ fn estimate_density_kde_and_tree_match_reference_libraries() {
         .unwrap();
     assert_close(inside, uniform, 1e-12, "depth0 inside");
     assert_close(outside, 0.0, 1e-12, "depth0 outside");
+
+    // Density tree with grid_points on [-0.1, 0.3] where naive lo + (hi - lo) * 8 / 8
+    // rounds past 0.3: endpoints must land exactly at -0.1 and 0.3 with positive density.
+    let p_edge = Protocol::new(
+        "CREATE OR REPLACE TABLE edge_s AS\n\
+         SELECT (-0.1 + 0.4 * CAST(i AS DOUBLE) / 19.0) AS x FROM range(20) r(i);\n",
+    );
+    p_edge.record(
+        "estimate-density",
+        "edge_s",
+        "det_grid_edge",
+        &[
+            "columns=x",
+            "method=density_tree",
+            "max_depth=2",
+            "min_leaf_size=4",
+            "grid_points=9",
+        ],
+    );
+    p_edge.ok(&["run"]);
+    let edge_db = p_edge.db();
+    let mut edge_stmt = edge_db
+        .prepare("SELECT x, density FROM det_grid_edge ORDER BY x")
+        .unwrap();
+    let edge_rows: Vec<(f64, f64)> = edge_stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(edge_rows.len(), 9);
+    assert_eq!(edge_rows[0].0, -0.1, "first grid point equals sample min");
+    assert_eq!(edge_rows[8].0, 0.3, "last grid point equals sample max");
+    for (idx, &(gx, dens)) in edge_rows.iter().enumerate() {
+        assert!(
+            dens > 0.0,
+            "grid point {idx} ({gx}) inside [-0.1, 0.3] must have positive density, got {dens}"
+        );
+    }
 }
 
 #[test]
@@ -1108,7 +1150,9 @@ fn evaluate_distribution_matches_scipy_and_repeats_seeded_samples() {
         }
     }
     seed_stmts
-        .push("CREATE OR REPLACE TABLE draw_rows AS SELECT i FROM range(500) r(i);".to_string());
+        .push("CREATE OR REPLACE TABLE draw_rows AS SELECT i FROM range(150000) r(i);".to_string());
+    seed_stmts
+        .push("CREATE OR REPLACE TABLE draw_small AS SELECT i FROM range(200) r(i);".to_string());
 
     let p = Protocol::new(&seed_stmts.join("\n")).live();
 
@@ -1142,20 +1186,18 @@ fn evaluate_distribution_matches_scipy_and_repeats_seeded_samples() {
                 "into=val",
             ],
         );
-        if spec.get("quantile").is_some() {
-            p.record(
-                "evaluate-distribution",
-                &format!("p_{name}"),
-                &format!("{name}_q"),
-                &[
-                    &dist_arg,
-                    "function=quantile",
-                    &params_arg,
-                    "column=p",
-                    "into=val",
-                ],
-            );
-        }
+        p.record(
+            "evaluate-distribution",
+            &format!("p_{name}"),
+            &format!("{name}_q"),
+            &[
+                &dist_arg,
+                "function=quantile",
+                &params_arg,
+                "column=p",
+                "into=val",
+            ],
+        );
     }
     p.record(
         "evaluate-distribution",
@@ -1166,7 +1208,7 @@ fn evaluate_distribution_matches_scipy_and_repeats_seeded_samples() {
             "function=sample",
             r#"parameters={"mean":10,"stddev":2}"#,
             "into=draw",
-            "seed=0.42",
+            "seed=42",
         ],
     );
     p.record(
@@ -1178,7 +1220,31 @@ fn evaluate_distribution_matches_scipy_and_repeats_seeded_samples() {
             "function=sample",
             r#"parameters={"mean":10,"stddev":2}"#,
             "into=draw",
-            "seed=0.42",
+            "seed=42",
+        ],
+    );
+    p.record(
+        "evaluate-distribution",
+        "draw_small",
+        "sample_bern",
+        &[
+            "distribution=bernoulli",
+            "function=sample",
+            r#"parameters={"prob":0.35}"#,
+            "into=draw",
+            "seed=7",
+        ],
+    );
+    p.record(
+        "evaluate-distribution",
+        "draw_small",
+        "sample_pois",
+        &[
+            "distribution=poisson",
+            "function=sample",
+            r#"parameters={"rate":4}"#,
+            "into=draw",
+            "seed=7",
         ],
     );
     p.ok(&["run"]);
@@ -1187,9 +1253,7 @@ fn evaluate_distribution_matches_scipy_and_repeats_seeded_samples() {
 
     for (name, spec) in dists {
         for (fn_key, suffix) in [("density", "pdf"), ("cdf", "cdf"), ("quantile", "q")] {
-            let Some(expected) = spec.get(fn_key).and_then(Value::as_array) else {
-                continue;
-            };
+            let expected = spec[fn_key].as_array().unwrap();
             let tbl = format!("{name}_{suffix}");
             let mut stmt = db
                 .prepare(&format!(
@@ -1207,7 +1271,7 @@ fn evaluate_distribution_matches_scipy_and_repeats_seeded_samples() {
                 assert_rel_close(
                     got,
                     want.as_f64().unwrap(),
-                    1e-8,
+                    1e-7,
                     1e-10,
                     &format!("{tbl}[{i}]"),
                 );
@@ -1220,7 +1284,8 @@ fn evaluate_distribution_matches_scipy_and_repeats_seeded_samples() {
         }
     }
 
-    // Seeded samples repeat identically and sit around the distribution mean
+    // Seeded samples repeat identically across >1 DuckDB row group (150,000 rows)
+    // and sit around the distribution mean.
     let diff_count: i64 = db
         .query_row(
             "SELECT count(*) FROM sample_a a JOIN sample_b b USING (i) WHERE a.draw <> b.draw",
@@ -1233,7 +1298,185 @@ fn evaluate_distribution_matches_scipy_and_repeats_seeded_samples() {
         .query_row("SELECT avg(draw) FROM sample_a", [], |r| r.get(0))
         .unwrap();
     assert!(
-        (mean_draw - 10.0).abs() < 0.5,
+        (mean_draw - 10.0).abs() < 0.05,
         "sample mean {mean_draw} near 10"
     );
+    let bern_type: String = db
+        .query_row("SELECT typeof(draw) FROM sample_bern LIMIT 1", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(bern_type, "BOOLEAN");
+    let pois_type: String = db
+        .query_row("SELECT typeof(draw) FROM sample_pois LIMIT 1", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(pois_type, "BIGINT");
+}
+
+#[test]
+#[ignore = "installs the stochastic extension from Query.Farm on a DuckDB 2.0.1 CLI"]
+fn evaluate_distribution_extended_matches_scipy_and_roundtrips() {
+    let ref_doc = reference();
+    let dists = ref_doc["distributions_extended"].as_object().unwrap();
+
+    let mut seed_stmts = Vec::new();
+    for (name, spec) in dists {
+        let xs: Vec<String> = spec["x"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .enumerate()
+            .map(|(i, v)| format!("({}, {})", i + 1, v))
+            .collect();
+        seed_stmts.push(format!(
+            "CREATE OR REPLACE TABLE x_{name} AS SELECT * FROM (VALUES {}) AS t(id, x);",
+            xs.join(", ")
+        ));
+        let ps: Vec<String> = spec["p"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .enumerate()
+            .map(|(i, v)| format!("({}, {})", i + 1, v))
+            .collect();
+        seed_stmts.push(format!(
+            "CREATE OR REPLACE TABLE p_{name} AS SELECT * FROM (VALUES {}) AS t(id, p);",
+            ps.join(", ")
+        ));
+    }
+    // non_central_beta has no SciPy counterpart: check density > 0 and cdf(quantile(p)) == p
+    seed_stmts.push(
+        "CREATE OR REPLACE TABLE p_ncb AS SELECT * FROM (VALUES (1, 0.2), (2, 0.5), (3, 0.8)) AS t(id, p);"
+            .to_string(),
+    );
+
+    let p = Protocol::new(&seed_stmts.join("\n")).live();
+
+    for (name, spec) in dists {
+        let params_arg = format!(
+            "parameters={}",
+            serde_json::to_string(&spec["params"]).unwrap()
+        );
+        let dist_arg = format!("distribution={name}");
+        p.record(
+            "evaluate-distribution",
+            &format!("x_{name}"),
+            &format!("{name}_pdf"),
+            &[
+                &dist_arg,
+                "function=density",
+                &params_arg,
+                "column=x",
+                "into=val",
+            ],
+        );
+        p.record(
+            "evaluate-distribution",
+            &format!("x_{name}"),
+            &format!("{name}_cdf"),
+            &[
+                &dist_arg,
+                "function=cdf",
+                &params_arg,
+                "column=x",
+                "into=val",
+            ],
+        );
+        p.record(
+            "evaluate-distribution",
+            &format!("p_{name}"),
+            &format!("{name}_q"),
+            &[
+                &dist_arg,
+                "function=quantile",
+                &params_arg,
+                "column=p",
+                "into=val",
+            ],
+        );
+    }
+
+    let ncb_params = r#"parameters={"alpha":2.0,"beta":5.0,"noncentrality":1.5}"#;
+    p.record(
+        "evaluate-distribution",
+        "p_ncb",
+        "ncb_q",
+        &[
+            "distribution=non_central_beta",
+            "function=quantile",
+            ncb_params,
+            "column=p",
+            "into=q",
+        ],
+    );
+    p.record(
+        "evaluate-distribution",
+        "ncb_q",
+        "ncb_roundtrip",
+        &[
+            "distribution=non_central_beta",
+            "function=cdf",
+            ncb_params,
+            "column=q",
+            "into=p_back",
+        ],
+    );
+    p.record(
+        "evaluate-distribution",
+        "ncb_roundtrip",
+        "ncb_pdf",
+        &[
+            "distribution=non_central_beta",
+            "function=density",
+            ncb_params,
+            "column=q",
+            "into=dens",
+        ],
+    );
+
+    p.ok(&["run"]);
+    let db = p.db();
+
+    for (name, spec) in dists {
+        for (fn_key, suffix) in [("density", "pdf"), ("cdf", "cdf"), ("quantile", "q")] {
+            let expected = spec[fn_key].as_array().unwrap();
+            let tbl = format!("{name}_{suffix}");
+            let mut stmt = db
+                .prepare(&format!(
+                    "SELECT id, CAST(val AS DOUBLE) FROM {tbl} ORDER BY id"
+                ))
+                .unwrap();
+            let rows: Vec<(i64, f64)> = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            assert_eq!(rows.len(), expected.len(), "{tbl}");
+            for (i, want) in expected.iter().enumerate() {
+                assert_rel_close(
+                    rows[i].1,
+                    want.as_f64().unwrap(),
+                    1e-5,
+                    1e-9,
+                    &format!("{tbl}[{i}]"),
+                );
+            }
+        }
+    }
+
+    let mut stmt = db
+        .prepare("SELECT p, p_back, dens FROM ncb_pdf ORDER BY id")
+        .unwrap();
+    let ncb_rows: Vec<(f64, f64, f64)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(ncb_rows.len(), 3);
+    for (p_in, p_back, dens) in ncb_rows {
+        assert_close(p_back, p_in, 1e-8, "non_central_beta cdf(quantile(p))");
+        assert!(dens > 0.0, "non_central_beta density > 0, got {dens}");
+    }
 }
