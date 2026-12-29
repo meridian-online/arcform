@@ -393,13 +393,7 @@ pub(crate) fn same_file_within(file: &Path, input: &Path) -> bool {
             Err(_) => return true,
         };
         let mut visited = BTreeSet::new();
-        holds(
-            input,
-            &target,
-            #[cfg(unix)]
-            file,
-            &mut visited,
-        )
+        holds(input, &target, &mut visited)
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -484,18 +478,8 @@ fn open_file_identity(path: &Path) -> std::io::Result<FileIdentity> {
 /// tracking each visited folder's identity in `visited` so a loop ends while hard links
 /// inside a linked folder are still caught.
 #[cfg(any(unix, windows))]
-fn holds(
-    path: &Path,
-    target: &FileIdentity,
-    #[cfg(unix)] at: &Path,
-    visited: &mut BTreeSet<FileId>,
-) -> bool {
+fn holds(path: &Path, target: &FileIdentity, visited: &mut BTreeSet<FileId>) -> bool {
     let gone = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
-    #[cfg(unix)]
-    let own = match std::fs::symlink_metadata(path) {
-        Ok(own) => own,
-        Err(e) => return !gone(&e),
-    };
     let meta = match std::fs::metadata(path) {
         Ok(meta) => meta,
         Err(e) => return !gone(&e),
@@ -520,9 +504,6 @@ fn holds(
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if own.file_type().is_symlink() && canonical(at).starts_with(canonical(path)) {
-            return true;
-        }
         if !visited.insert((meta.dev(), meta.ino())) {
             return false;
         }
@@ -541,13 +522,7 @@ fn holds(
         return true;
     };
     entries.into_iter().any(|entry| match entry {
-        Ok(entry) => holds(
-            &entry.path(),
-            target,
-            #[cfg(unix)]
-            at,
-            visited,
-        ),
+        Ok(entry) => holds(&entry.path(), target, visited),
         Err(_) => true,
     })
 }

@@ -3277,5 +3277,92 @@ mod tests {
             passthrough_raw_err.contains("check 'check_inner' reads 'region_summary'"),
             "{passthrough_raw_err}"
         );
+
+        // Checks that read both bare `region_summary` and `staging.region_summary` require
+        // BOTH to be created in the conditional block: creating bare `region_summary` (via
+        // bare SQL, `main.region_summary` SQL, or a passthrough step) plus
+        // `staging.region_summary` must pass, while creating only `staging.region_summary`
+        // must be refused. Also a check reading `main.region_summary` after bare SQL
+        // creation must pass.
+        std::fs::write(
+            p.join("models/make_staging_region.sql"),
+            "CREATE OR REPLACE TABLE staging.region_summary AS SELECT 'north' AS region, 10 AS amount;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            p.join("models/make_main_region.sql"),
+            "CREATE OR REPLACE TABLE main.region_summary AS SELECT 'north' AS region, 10 AS amount;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            p.join("checks/join_bare_and_staging.sql"),
+            "SELECT a.region FROM region_summary a JOIN staging.region_summary b \
+             ON a.region = b.region WHERE a.amount < 0;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            p.join("checks/main_region_check.sql"),
+            "SELECT region FROM main.region_summary WHERE amount < 0;\n",
+        )
+        .unwrap();
+
+        let join_bare_sql_yaml = "name: shop\nengine: duckdb\n\
+            steps:\n  - name: b\n    only_if: \"SELECT true\"\n    steps:\n      \
+            - name: make_bare\n        sql: models/summary.sql\n      \
+            - name: make_staging\n        sql: models/make_staging_region.sql\n      \
+            - name: check_join\n        check: checks/join_bare_and_staging.sql\n        \
+            risk: bad rows\n";
+        let m = Manifest::from_yaml_str(join_bare_sql_yaml).unwrap();
+        let g = AssetGraph::build(&m, p);
+        refuse_conditional_check_reads_outer(&m, p, &g)
+            .expect("block creating bare and staging.region_summary via SQL must pass join check");
+
+        let join_main_sql_yaml =
+            join_bare_sql_yaml.replace("models/summary.sql", "models/make_main_region.sql");
+        let m = Manifest::from_yaml_str(&join_main_sql_yaml).unwrap();
+        let g = AssetGraph::build(&m, p);
+        refuse_conditional_check_reads_outer(&m, p, &g).expect(
+            "block creating main.region_summary and staging.region_summary must pass join check",
+        );
+
+        let join_passthrough_yaml = "name: shop\nengine: duckdb\n\
+            connections:\n  warehouse:\n    type: postgres\n    host: db.example\n    \
+            database: app\n\
+            steps:\n  - name: b\n    only_if: \"SELECT true\"\n    steps:\n      \
+            - name: region_summary\n        connection: warehouse\n        \
+            sql: models/passthrough_select.sql\n      \
+            - name: make_staging\n        sql: models/make_staging_region.sql\n      \
+            - name: check_join\n        check: checks/join_bare_and_staging.sql\n        \
+            risk: bad rows\n";
+        let m = Manifest::from_yaml_str(join_passthrough_yaml).unwrap();
+        let g = AssetGraph::build(&m, p);
+        refuse_conditional_check_reads_outer(&m, p, &g)
+            .expect("block creating region_summary via passthrough and staging.region_summary must pass join check");
+
+        let join_missing_bare_yaml = "name: shop\nengine: duckdb\n\
+            steps:\n  - name: b\n    only_if: \"SELECT true\"\n    steps:\n      \
+            - name: make_staging\n        sql: models/make_staging_region.sql\n      \
+            - name: check_join\n        check: checks/join_bare_and_staging.sql\n        \
+            risk: bad rows\n";
+        let m = Manifest::from_yaml_str(join_missing_bare_yaml).unwrap();
+        let g = AssetGraph::build(&m, p);
+        let missing_bare_err = refuse_conditional_check_reads_outer(&m, p, &g)
+            .expect_err("block creating only staging.region_summary must refuse join reading bare region_summary")
+            .to_string();
+        assert!(
+            missing_bare_err.contains("check 'check_join' reads 'region_summary'"),
+            "{missing_bare_err}"
+        );
+
+        let main_from_bare_sql_yaml = "name: shop\nengine: duckdb\n\
+            steps:\n  - name: b\n    only_if: \"SELECT true\"\n    steps:\n      \
+            - name: make_bare\n        sql: models/summary.sql\n      \
+            - name: check_main\n        check: checks/main_region_check.sql\n        \
+            risk: bad rows\n";
+        let m = Manifest::from_yaml_str(main_from_bare_sql_yaml).unwrap();
+        let g = AssetGraph::build(&m, p);
+        refuse_conditional_check_reads_outer(&m, p, &g).expect(
+            "block creating bare region_summary via SQL must pass check on main.region_summary",
+        );
     }
 }
