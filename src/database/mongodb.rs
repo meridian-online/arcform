@@ -8,9 +8,9 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{ChildStdout, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -219,6 +219,7 @@ pub(crate) fn connection_payload(
 /// Structured failure from running `mongodb.py`, separating `Unsure` (interrupted or
 /// lost during rename/commit or standalone rollback, never auto-retried) from ordinary
 /// `DatabaseError`s.
+#[derive(Debug)]
 pub(crate) enum ScriptError {
     Database(DatabaseError),
     Unsure(String),
@@ -240,6 +241,42 @@ pub(crate) fn run_script(
     strip_env: Option<&BTreeSet<String>>,
 ) -> Result<Value, DatabaseError> {
     run_script_checked(request, secrets, timeout, cancel, strip_env).map_err(|err| match err {
+        ScriptError::Database(e) => e,
+        ScriptError::Unsure(msg) => DatabaseError::new(DatabaseErrorCode::Failed, msg),
+    })
+}
+
+/// [`run_script`] for `arc database` browsing: starts the wall-clock `timeout` only after
+/// `mongodb.py` emits `{"progress": "started"}`, so a cold `uv` cache downloading Python
+/// or `pymongo` does not eat into the request's time limit while `cancel` still stops it.
+fn run_browsing_script(
+    request: &Value,
+    secrets: &[String],
+    timeout: Option<Duration>,
+    cancel: Option<&Arc<AtomicBool>>,
+) -> Result<Value, DatabaseError> {
+    let script_path = materialize_frozen_script_as(
+        "mongodb",
+        MONGODB_SCRIPT_VERSION,
+        MONGODB_SCRIPT_FILE,
+        MONGODB_PY,
+    )
+    .map_err(|e| DatabaseError::new(DatabaseErrorCode::Failed, e.to_string()))?;
+    run_script_with_program(
+        "uv",
+        &[
+            "run".to_string(),
+            "--script".to_string(),
+            script_path.to_string_lossy().into_owned(),
+        ],
+        request,
+        secrets,
+        timeout,
+        cancel,
+        None,
+        true,
+    )
+    .map_err(|err| match err {
         ScriptError::Database(e) => e,
         ScriptError::Unsure(msg) => DatabaseError::new(DatabaseErrorCode::Failed, msg),
     })
@@ -272,9 +309,57 @@ pub(crate) fn run_script_checked(
         timeout,
         cancel,
         strip_env,
+        false,
     )
 }
 
+/// Drain `child.stdout` line by line on a background thread so pipes never deadlock,
+/// flipping `started` as soon as `{"progress": "started"}` arrives.
+struct ScriptStdoutReader {
+    handle: Option<std::thread::JoinHandle<Vec<u8>>>,
+    started: Arc<AtomicBool>,
+}
+
+impl ScriptStdoutReader {
+    fn start(stdout: Option<ChildStdout>) -> Self {
+        let started = Arc::new(AtomicBool::new(false));
+        let started_flag = Arc::clone(&started);
+        let handle = stdout.map(|stream| {
+            std::thread::spawn(move || {
+                let mut out = Vec::new();
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match reader.read_line(&mut line) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            if !started_flag.load(Ordering::Relaxed)
+                                && let Ok(v) = serde_json::from_str::<Value>(line.trim())
+                                && v.get("progress").and_then(Value::as_str) == Some("started")
+                            {
+                                started_flag.store(true, Ordering::SeqCst);
+                            }
+                            out.extend_from_slice(line.as_bytes());
+                        }
+                    }
+                }
+                out
+            })
+        });
+        Self { handle, started }
+    }
+
+    fn is_started(&self) -> bool {
+        self.started.load(Ordering::SeqCst)
+    }
+
+    fn finish(self) -> Vec<u8> {
+        self.handle.and_then(|h| h.join().ok()).unwrap_or_default()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_script_with_program(
     program: &str,
     args: &[String],
@@ -283,6 +368,7 @@ fn run_script_with_program(
     timeout: Option<Duration>,
     cancel: Option<&Arc<AtomicBool>>,
     strip_env: Option<&BTreeSet<String>>,
+    wait_for_started: bool,
 ) -> Result<Value, ScriptError> {
     if cancel.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
         return Err(ScriptError::Database(cancelled_error()));
@@ -315,18 +401,22 @@ fn run_script_with_program(
     })?;
 
     // Drain stdout and stderr on background threads so pipes never deadlock.
-    let stdout_pipe = crate::engine::CapturedPipe::start(child.stdout.take());
+    let stdout_pipe = ScriptStdoutReader::start(child.stdout.take());
     let stderr_pipe = crate::engine::CapturedPipe::start(child.stderr.take());
 
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(&body);
     }
 
-    let deadline = timeout.map(|limit| Instant::now() + limit);
+    let mut deadline = if wait_for_started {
+        None
+    } else {
+        timeout.map(|limit| Instant::now() + limit)
+    };
     let status = loop {
         if cancel.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
             crate::engine::stop_with_descendants(&mut child);
-            let stdout_bytes = stdout_pipe.finish_failed();
+            let stdout_bytes = stdout_pipe.finish();
             let stdout_text = String::from_utf8_lossy(&stdout_bytes);
             if let Some(ScriptError::Unsure(msg)) = parse_script_error_line(&stdout_text, secrets) {
                 return Err(ScriptError::Unsure(msg));
@@ -340,6 +430,9 @@ fn run_script_with_program(
             }
             return Err(ScriptError::Database(cancelled_error()));
         }
+        if wait_for_started && deadline.is_none() && stdout_pipe.is_started() {
+            deadline = timeout.map(|limit| Instant::now() + limit);
+        }
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) => {
@@ -349,7 +442,7 @@ fn run_script_with_program(
                         // If Python had already written an `unsure` verdict or signaled an
                         // unconfirmed write/finalization, preserve `Unsure` so the runner
                         // never auto-retries.
-                        let stdout_bytes = stdout_pipe.finish_failed();
+                        let stdout_bytes = stdout_pipe.finish();
                         let stdout_text = String::from_utf8_lossy(&stdout_bytes);
                         if let Some(ScriptError::Unsure(msg)) =
                             parse_script_error_line(&stdout_text, secrets)
@@ -383,7 +476,7 @@ fn run_script_with_program(
         }
     };
 
-    let stdout_bytes = stdout_pipe.finish_failed();
+    let stdout_bytes = stdout_pipe.finish();
     let stderr_bytes = stderr_pipe.finish_failed();
     let stdout_text = String::from_utf8_lossy(&stdout_bytes);
     let stderr_text = String::from_utf8_lossy(&stderr_bytes);
@@ -557,38 +650,45 @@ pub(crate) fn jsonl_to_parquet(
     let conn = crate::scratch_duckdb::open_in_memory_with_flags(config)
         .map_err(|e| failed(&e.to_string(), secrets))?;
     let out_str = sample::path_text(parquet_path)?;
-    if expected_rows == 0 || std::fs::metadata(jsonl_path).is_ok_and(|m| m.len() == 0) {
-        conn.execute_batch(&format!(
-            "COPY (SELECT CAST(NULL AS VARCHAR) AS _id WHERE false) TO {} (FORMAT parquet)",
+    sample::remove_symlink_if_present(parquet_path)?;
+    let write_res = (|| -> Result<u64, DatabaseError> {
+        if expected_rows == 0 || std::fs::metadata(jsonl_path).is_ok_and(|m| m.len() == 0) {
+            conn.execute_batch(&format!(
+                "COPY (SELECT CAST(NULL AS VARCHAR) AS _id WHERE false) TO {} (FORMAT parquet)",
+                literal(out_str)
+            ))
+            .map_err(|e| failed(&e.to_string(), secrets))?;
+            return Ok(0);
+        }
+        let in_str = sample::path_text(jsonl_path)?;
+        let fallback = [("_id".to_string(), "VARCHAR".to_string())];
+        let effective = if column_schema.is_empty() {
+            &fallback[..]
+        } else {
+            column_schema
+        };
+        let columns_expr = format_read_json_columns(effective);
+        let sql = format!(
+            "COPY (SELECT * FROM read_json({}, format='newline_delimited', auto_detect=false, \
+             records=true, columns={columns_expr})) TO {} (FORMAT parquet)",
+            literal(in_str),
             literal(out_str)
-        ))
-        .map_err(|e| failed(&e.to_string(), secrets))?;
-        return Ok(0);
+        );
+        conn.execute_batch(&sql)
+            .map_err(|e| failed(&e.to_string(), secrets))?;
+        let rows: i64 = conn
+            .query_row(
+                &format!("SELECT count(*) FROM read_parquet({})", literal(out_str)),
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| failed(&e.to_string(), secrets))?;
+        Ok(u64::try_from(rows).unwrap_or(0))
+    })();
+    if write_res.is_err() {
+        sample::cleanup_failed_parquet(parquet_path);
     }
-    let in_str = sample::path_text(jsonl_path)?;
-    let fallback = [("_id".to_string(), "VARCHAR".to_string())];
-    let effective = if column_schema.is_empty() {
-        &fallback[..]
-    } else {
-        column_schema
-    };
-    let columns_expr = format_read_json_columns(effective);
-    let sql = format!(
-        "COPY (SELECT * FROM read_json({}, format='newline_delimited', auto_detect=false, \
-         records=true, columns={columns_expr})) TO {} (FORMAT parquet)",
-        literal(in_str),
-        literal(out_str)
-    );
-    conn.execute_batch(&sql)
-        .map_err(|e| failed(&e.to_string(), secrets))?;
-    let rows: i64 = conn
-        .query_row(
-            &format!("SELECT count(*) FROM read_parquet({})", literal(out_str)),
-            [],
-            |r| r.get(0),
-        )
-        .map_err(|e| failed(&e.to_string(), secrets))?;
-    Ok(u64::try_from(rows).unwrap_or(0))
+    write_res
 }
 
 /// An opened MongoDB browsing handle implementing [`Remote`].
@@ -651,10 +751,11 @@ impl MongoDb {
             map.insert("timeout_ms".to_string(), json!(timeout_ms));
         }
         let cancel = self.cancel.borrow().clone();
-        // Give uv a small startup buffer beyond MongoDB's own timeout so MongoDB's
-        // server-side timeout maps cleanly while still bounding total wall time.
+        // Start the wall-clock limit only once `mongodb.py` emits `{"progress": "started"}`
+        // so cold `uv` dependency installation never counts against the request's timeout,
+        // while keeping a small buffer beyond MongoDB's server-side timeout once running.
         let wall = Duration::from_secs(seconds.max(1)).saturating_add(Duration::from_secs(5));
-        run_script(&req, &self.secrets, Some(wall), cancel.as_ref(), None)
+        run_browsing_script(&req, &self.secrets, Some(wall), cancel.as_ref())
     }
 
     fn parse_query_spec(&self, sql: &str) -> Result<(String, Value), DatabaseError> {
@@ -930,6 +1031,7 @@ mod tests {
             Some(Duration::from_millis(300)),
             None,
             None,
+            false,
         )
         .expect_err("should time out");
         assert!(
@@ -967,6 +1069,7 @@ mod tests {
             Some(Duration::from_millis(300)),
             None,
             None,
+            false,
         )
         .expect_err("should return unsure after finalizing");
         assert!(
@@ -996,6 +1099,7 @@ mod tests {
             Some(Duration::from_millis(250)),
             None,
             None,
+            false,
         )
         .expect_err("hung standalone rollback must return Unsure");
         assert!(
@@ -1019,12 +1123,94 @@ mod tests {
             Some(Duration::from_millis(250)),
             None,
             None,
+            false,
         )
         .expect_err("confirmed rollback should return TimeLimit");
         assert!(
             matches!(err2, ScriptError::Database(ref e) if e.code == DatabaseErrorCode::TimeLimit),
             "expected TimeLimit after confirmed rollback"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn browsing_timeout_excludes_cold_uv_startup_before_started_marker() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Slow uv startup (450ms) past a 200ms request timeout still succeeds once
+        // `{"progress":"started"}` arrives and the script completes promptly.
+        let cold_uv = dir.path().join("cold_uv.sh");
+        std::fs::write(
+            &cold_uv,
+            "#!/bin/sh\nsleep 0.45\nprintf '{\"progress\":\"started\"}\\n'\n\
+             printf '{\"ok\":{\"tables\":[]}}\\n'\n",
+        )
+        .unwrap();
+        let ok = run_script_with_program(
+            "/bin/sh",
+            &[cold_uv.to_string_lossy().into_owned()],
+            &json!({"action": "list"}),
+            &[],
+            Some(Duration::from_millis(200)),
+            None,
+            None,
+            true,
+        )
+        .expect("cold startup should not count against request timeout");
+        assert_eq!(ok, json!({"tables": []}));
+
+        // 2. Once `{"progress":"started"}` arrives, a hung request still times out.
+        let hung_after_start = dir.path().join("hung_after_start.sh");
+        std::fs::write(
+            &hung_after_start,
+            "#!/bin/sh\nprintf '{\"progress\":\"started\"}\\n'\nsleep 30\n",
+        )
+        .unwrap();
+        let err = run_script_with_program(
+            "/bin/sh",
+            &[hung_after_start.to_string_lossy().into_owned()],
+            &json!({"action": "list"}),
+            &[],
+            Some(Duration::from_millis(200)),
+            None,
+            None,
+            true,
+        )
+        .expect_err("hung request after started must time out");
+        assert!(
+            matches!(err, ScriptError::Database(ref e) if e.code == DatabaseErrorCode::TimeLimit),
+            "expected TimeLimit after started"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn jsonl_to_parquet_replaces_symlink_without_modifying_target_and_cleans_up_on_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside.txt");
+        std::fs::write(&outside, b"keep-me-intact").unwrap();
+        let parquet_link = dir.path().join("orders.parquet");
+        std::os::unix::fs::symlink(&outside, &parquet_link).unwrap();
+
+        let jsonl = dir.path().join("rows.jsonl");
+        std::fs::write(&jsonl, "{\"sku\":\"A\"}\n").unwrap();
+        let schema = vec![("sku".to_string(), "VARCHAR".to_string())];
+        let rows = jsonl_to_parquet(&jsonl, &parquet_link, 1, &schema, &[]).unwrap();
+        assert_eq!(rows, 1);
+        // Symlink was replaced by a regular Parquet file; linked target is untouched.
+        assert!(!parquet_link.symlink_metadata().unwrap().is_symlink());
+        assert_eq!(std::fs::read(&outside).unwrap(), b"keep-me-intact");
+
+        // A failed COPY removes any partial file and tmp_ staging file.
+        let bad_jsonl = dir.path().join("bad.jsonl");
+        std::fs::write(&bad_jsonl, "{not valid json\n").unwrap();
+        let failed_out = dir.path().join("failed.parquet");
+        let tmp_sidecar = dir.path().join("tmp_failed.parquet");
+        std::fs::write(&tmp_sidecar, b"partial").unwrap();
+        let _ = jsonl_to_parquet(&bad_jsonl, &failed_out, 1, &schema, &[])
+            .expect_err("malformed JSON should fail");
+        assert!(!failed_out.exists());
+        assert!(!tmp_sidecar.exists());
     }
 
     #[test]

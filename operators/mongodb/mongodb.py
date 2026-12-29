@@ -1724,6 +1724,9 @@ def _install_sigterm_handler() -> None:
 
 def main(argv: list[str] | None = None) -> int:
     _install_sigterm_handler()
+    # Signal the Rust host that uv has finished resolving Python/pymongo and the script
+    # itself is now running, so browsing timeouts exclude cold-cache dependency install.
+    _emit_progress("started")
     parser = argparse.ArgumentParser(description="arcform MongoDB connector")
     parser.add_argument(
         "--request-file",
