@@ -303,6 +303,7 @@ mod tests {
             cache: None,
             packs: HashMap::new(),
             step_name: "lake_descriptor",
+            workspace_key: None,
             source_dir: dir,
             force: false,
             publish: false,

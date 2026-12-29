@@ -942,6 +942,97 @@ fn concise_item_error(err: &Error, scrubber: &crate::secrets::SecretScrubber) ->
         .to_string()
 }
 
+/// Read a `for_each.table` list, attaching any planned connection prelude (for tables on a
+/// declared connection or local views reading one) before exporting rows via DuckDB.
+fn read_table_list_items(
+    run: &mut StepRun,
+    block: &crate::manifest::Step,
+    table: &str,
+    key: &str,
+    progress: &Progress,
+) -> Result<Vec<crate::block::Item>> {
+    let query = crate::block::list_table_query(table).ok_or_else(|| Error::BlockFailed {
+        step: block.name.clone(),
+        reason: format!("block '{}': invalid list table name '{table}'", block.name),
+    })?;
+    let context = StepContext {
+        manifest: run.manifest,
+        engine: run.engine,
+        resolver: run.secret_resolver,
+        strip_env: run.all_declared_secret_vars,
+        scrubber: run.scrubber,
+    };
+    let step_session =
+        StepSqlSession::for_inline_sql(block, &query, &context, run.session, run.extensions)?;
+    let extra = step_session.extra();
+    if extra.prelude_sql.is_none() {
+        return crate::block::read_list(block, run.dir, run.db_path, &run.manifest.inputs);
+    }
+
+    let step_timeout = run
+        .pipeline_timeout
+        .map(|pt| pt.saturating_sub(run.pipeline_start.elapsed()));
+    let tmp = crate::engine::AnswerDir::new().ok_or_else(|| Error::BlockFailed {
+        step: block.name.clone(),
+        reason: format!(
+            "block '{}': could not create temporary folder to read list table '{table}'",
+            block.name
+        ),
+    })?;
+    let parquet_path = tmp.path().join("list.parquet");
+    let sql_path = tmp.path().join("read_list.sql");
+    let escaped = parquet_path.display().to_string().replace('\'', "''");
+    let sql = format!("COPY ({query}) TO '{escaped}' (FORMAT PARQUET);\n");
+    std::fs::write(&sql_path, sql).map_err(|e| Error::BlockFailed {
+        step: block.name.clone(),
+        reason: format!(
+            "block '{}': could not write list query for '{table}': {e}",
+            block.name
+        ),
+    })?;
+    let mut answer = None;
+    run.engine
+        .execute_sql(
+            run.db_path,
+            &sql_path,
+            &progress.env_map,
+            step_timeout,
+            &mut answer,
+            extra,
+        )
+        .map_err(|e| {
+            let e = crate::engine::scrub_error(e, extra.secrets_to_scrub);
+            let e = run.scrubber.scrub_error(e);
+            if matches!(e, Error::StepTimeout { .. })
+                && run
+                    .pipeline_timeout
+                    .is_some_and(|pt| run.pipeline_start.elapsed() >= pt)
+            {
+                return Error::PipelineTimeout {
+                    step: block.name.clone(),
+                    elapsed_sec: run.pipeline_start.elapsed().as_secs_f64(),
+                };
+            }
+            Error::BlockFailed {
+                step: block.name.clone(),
+                reason: format!(
+                    "block '{}': could not read list '{table}': {}",
+                    block.name,
+                    concise_item_error(&e, run.scrubber)
+                ),
+            }
+        })?;
+    let items =
+        crate::block_tables::read_parquet_items_with_order(block, &parquet_path, table, key, true)?;
+    if items.is_empty() {
+        return Err(Error::BlockFailed {
+            step: block.name.clone(),
+            reason: format!("block '{}': list '{table}' is empty", block.name),
+        });
+    }
+    Ok(items)
+}
+
 /// Run a `for_each` block: read the list, fill and validate every item's steps before the
 /// first item starts, run items one at a time in order, write `<block>_items`, and record
 /// the block's and inner steps' outcomes.
@@ -1000,7 +1091,12 @@ fn run_list_block(
         err
     };
 
-    let items = match crate::block::read_list(block, run.dir, run.db_path) {
+    let read_list_res = if let Some(table) = &list.table {
+        read_table_list_items(run, block, table, &list.key, progress)
+    } else {
+        crate::block::read_list(block, run.dir, run.db_path, &run.manifest.inputs)
+    };
+    let items = match read_list_res {
         Ok(items) => items,
         Err(err) => {
             return Err(fail_early(
@@ -1258,10 +1354,12 @@ fn run_list_block(
     struct InnerAgg {
         ran: usize,
         failed: usize,
+        not_found: usize,
         attempts: u32,
         first_start: Option<f64>,
         total_duration: f64,
         first_error: Option<String>,
+        first_not_found_error: Option<String>,
         packs: Vec<contract::PackUsage>,
         child_run: Option<contract::ChildRunInfo>,
         item_file_hashes: Vec<(String, Vec<(String, String)>)>,
@@ -1395,12 +1493,21 @@ fn run_list_block(
                         None => agg.child_run = Some(cr),
                     }
                 }
-                if let Some(ref err) = step_res.error
-                    && !step_res.not_found
-                {
-                    agg.failed += 1;
-                    if agg.first_error.is_none() {
-                        agg.first_error = Some(step_error_text(err, run.scrubber));
+                if let Some(ref err) = step_res.error {
+                    if step_res.not_found {
+                        agg.not_found += 1;
+                        if agg.first_not_found_error.is_none() {
+                            agg.first_not_found_error = Some(step_error_text(err, run.scrubber));
+                        }
+                    } else if matches!(err, Error::PipelineTimeout { .. })
+                        && step_res.entry.attempts == 0
+                    {
+                        // Step never started before the pipeline deadline fired.
+                    } else {
+                        agg.failed += 1;
+                        if agg.first_error.is_none() {
+                            agg.first_error = Some(step_error_text(err, run.scrubber));
+                        }
                     }
                 }
             }
@@ -1444,7 +1551,7 @@ fn run_list_block(
         let (outcome, attempts) =
             if pipeline_timed_out.is_some() && item_failed_step.is_none() && !item_not_found {
                 counts.not_run += 1;
-                ("not_run", 0)
+                ("not_run", max_step_attempts)
             } else if item_not_found {
                 counts.not_found += 1;
                 ("not_found", max_step_attempts)
@@ -1500,20 +1607,29 @@ fn run_list_block(
         }
     }
 
+    // Determine whether every item returned `not_found` before recording inner step
+    // summaries, so an all-`not_found` failure never marks inner steps as succeeded or
+    // writes a conflicting `"partial"` run outcome.
+    let all_not_found = pipeline_timed_out.is_none()
+        && counts.failed == 0
+        && counts.done == 0
+        && counts.not_found == total;
+
     // Record summary outcomes and state rows for each inner step.
     let leaves = run.manifest.leaves();
     for inner in inner_steps {
         let agg = inner_aggs.get(&inner.name).expect("seeded for each inner");
-        let state_str = if agg.failed > 0 {
+        let step_failed_all_not_found = all_not_found && agg.not_found > 0;
+        let state_str = if agg.failed > 0 || step_failed_all_not_found {
             "failed"
-        } else if agg.ran > 0 {
+        } else if agg.ran > 0 && !all_not_found {
             "success"
         } else {
             "skipped"
         };
         if agg.ran > 0 {
             progress.executed += 1;
-            if agg.failed == 0 {
+            if agg.failed == 0 && !all_not_found {
                 progress.succeeded += 1;
                 progress.live_stale.extend(downstream_for_step(
                     &inner.name,
@@ -1528,7 +1644,7 @@ fn run_list_block(
         // Record a summary state row under the inner step's plain name whenever its
         // per-item outputs changed, so downstream steps compared by `last_run_at` notice
         // changes and skip when nothing changed.
-        if agg.failed == 0 && agg.ran > 0 {
+        if agg.failed == 0 && agg.ran > 0 && !all_not_found {
             let mut summary_buf = String::new();
             for (k, files) in &agg.item_file_hashes {
                 summary_buf.push_str(k);
@@ -1571,7 +1687,11 @@ fn run_list_block(
                 state: state_str.to_string(),
                 attempts: agg.attempts,
                 skip_reason: None,
-                error: agg.first_error.clone(),
+                error: agg.first_error.clone().or_else(|| {
+                    step_failed_all_not_found
+                        .then(|| agg.first_not_found_error.clone())
+                        .flatten()
+                }),
                 start_sec: agg.first_start,
                 duration_sec: (agg.ran > 0).then_some(agg.total_duration),
                 report: None,

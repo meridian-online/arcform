@@ -278,6 +278,17 @@ pub(crate) fn read_parquet_items(
     display_name: &str,
     key: &str,
 ) -> Result<Vec<Item>> {
+    read_parquet_items_with_order(block, path, display_name, key, false)
+}
+
+/// Read rows from a `.parquet` file into [`Item`]s, optionally sorted by `key`'s native type.
+pub(crate) fn read_parquet_items_with_order(
+    block: &Step,
+    path: &Path,
+    display_name: &str,
+    key: &str,
+    order_by_key: bool,
+) -> Result<Vec<Item>> {
     let conn = duckdb::Connection::open_in_memory().map_err(|e| Error::BlockFailed {
         step: block.name.clone(),
         reason: format!(
@@ -287,7 +298,7 @@ pub(crate) fn read_parquet_items(
     })?;
     let escaped = path.display().to_string().replace('\'', "''");
     let query = format!("SELECT * FROM read_parquet('{escaped}')");
-    read_query_items(&conn, block, &query, display_name, key, false)
+    read_query_items(&conn, block, &query, display_name, key, order_by_key)
 }
 
 /// Read rows from a DuckDB query into validated [`Item`]s, optionally sorted by `key`.

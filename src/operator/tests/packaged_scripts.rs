@@ -723,6 +723,7 @@ fn dlt_refusal(yaml: &str) -> String {
         cache: None,
         packs: HashMap::new(),
         step_name: "dlt",
+        workspace_key: None,
         source_dir: dir.path(),
         force: false,
         publish: false,

@@ -127,6 +127,7 @@ fn a_transport_operator_is_described_in_every_build_and_runs_only_with_its_featu
                 cache: None,
                 packs: HashMap::new(),
                 step_name: name,
+                workspace_key: None,
                 source_dir: dir.path(),
                 force: false,
                 publish: false,

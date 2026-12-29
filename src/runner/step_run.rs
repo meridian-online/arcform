@@ -653,7 +653,7 @@ impl StepRun<'_> {
                     result
                 })
             } else if step.op.is_some() {
-                self.execute_op_once(step, step_timeout, progress)
+                self.execute_op_once(step, step_timeout, None, progress)
             } else if step.command.is_some() {
                 self.execute_command_once(step, capture_stdout, step_timeout, progress)
             } else {
@@ -1270,6 +1270,7 @@ impl StepRun<'_> {
         &mut self,
         step: &crate::manifest::Step,
         step_timeout: Option<Duration>,
+        workspace_key: Option<&str>,
         progress: &Progress,
     ) -> Result<StepOutput> {
         let op_ref = step.op.as_deref().expect("execute_op_once requires op");
@@ -1352,6 +1353,7 @@ impl StepRun<'_> {
                     cache: self.fetch_cache,
                     packs,
                     step_name: &step.name,
+                    workspace_key,
                     source_dir: self.effective_source_dir,
                     force: self.force,
                     publish: self.publish,
@@ -1494,6 +1496,7 @@ impl StepRun<'_> {
                 Ok(true) => {
                     let current_files = collect_item_produced_files(step, self.dir);
                     let current_reads = collect_item_read_fingerprint(
+                        self.manifest,
                         step,
                         item_key,
                         self.dir,
@@ -1623,6 +1626,10 @@ impl StepRun<'_> {
                         .is_some_and(|limit| outlasts(self.pipeline_start.elapsed(), delay, limit))
                     {
                         attempts_made = attempt - 1;
+                        last_error = Some(Error::PipelineTimeout {
+                            step: step.name.clone(),
+                            elapsed_sec: self.pipeline_start.elapsed().as_secs_f64(),
+                        });
                         break;
                     }
                     std::thread::sleep(delay);
@@ -1630,21 +1637,22 @@ impl StepRun<'_> {
                 progress.total_retries += 1;
             }
 
-            let step_timeout = {
+            let (step_timeout, clamped_by_pipeline) = {
                 let step_t = step.timeout_sec.map(Duration::from_secs_f64);
                 if let Some(pt) = self.pipeline_timeout {
                     let remaining = pt.saturating_sub(self.pipeline_start.elapsed());
                     match step_t {
-                        Some(st) => Some(st.min(remaining)),
-                        None => Some(remaining),
+                        Some(st) if remaining <= st => (Some(remaining), true),
+                        Some(st) => (Some(st), false),
+                        None => (Some(remaining), true),
                     }
                 } else {
-                    step_t
+                    (step_t, false)
                 }
             };
 
             let result = if step.op.is_some() {
-                self.execute_op_once(step, step_timeout, progress)
+                self.execute_op_once(step, step_timeout, Some(&state_key), progress)
             } else if step.command.is_some() {
                 self.execute_command_once(step, capture_stdout, step_timeout, progress)
             } else {
@@ -1678,6 +1686,7 @@ impl StepRun<'_> {
                     write_held_stderr(&self.scrubber.scrub(&output.stderr));
                     let files = collect_item_produced_files(step, self.dir);
                     let reads = collect_item_read_fingerprint(
+                        self.manifest,
                         step,
                         item_key,
                         self.dir,
@@ -1843,6 +1852,32 @@ impl StepRun<'_> {
                     }
                 }
                 Err(Error::StepTimeout { .. }) => {
+                    if clamped_by_pipeline
+                        && self
+                            .pipeline_timeout
+                            .is_some_and(|pt| self.pipeline_start.elapsed() >= pt)
+                    {
+                        let elapsed = step_start.elapsed().as_secs_f64();
+                        return ItemStepRun {
+                            entry: contract::ItemStep {
+                                step: step.name.clone(),
+                                state: "failed".to_string(),
+                                attempts: attempt,
+                                start_sec: Some(start_sec),
+                                duration_sec: Some(elapsed),
+                                check: None,
+                            },
+                            files: Vec::new(),
+                            asked,
+                            not_found: false,
+                            packs: Vec::new(),
+                            child_run: None,
+                            error: Some(Error::PipelineTimeout {
+                                step: step.name.clone(),
+                                elapsed_sec: self.pipeline_start.elapsed().as_secs_f64(),
+                            }),
+                        };
+                    }
                     let retry = effective_retry.is_some_and(|p| p.retries(None, ""));
                     last_error = Some(Error::StepTimeout {
                         step: step.name.clone(),
@@ -2014,6 +2049,7 @@ fn item_step_config_hash(
 /// upstream table (including per-item tables from an earlier step in the same list), or
 /// earlier step's output for that item changes.
 fn collect_item_read_fingerprint(
+    manifest: &Manifest,
     step: &crate::manifest::Step,
     item_key: &str,
     dir: &Path,
@@ -2099,10 +2135,15 @@ fn collect_item_read_fingerprint(
                         if !matched_exact && !matched_pattern {
                             return None;
                         }
-                        // A per-item table producer in a list writes its per-item state row
-                        // immediately as each item runs (its plain summary row is written
-                        // only after the whole list finishes), so read its per-item stamp.
-                        let lookup_key = if matched_pattern && !matched_exact {
+                        // A per-item table producer in the SAME list writes its per-item
+                        // state row immediately as each item runs (its plain summary row is
+                        // written only after the whole list finishes), so read its per-item
+                        // stamp. A per-item table producer in an EARLIER list has already
+                        // written its plain summary row (and may use completely different
+                        // item keys), so read its plain summary stamp.
+                        let same_block = manifest.block_of(producer).map(|b| b.name.as_str())
+                            == manifest.block_of(&step.name).map(|b| b.name.as_str());
+                        let lookup_key = if matched_pattern && !matched_exact && same_block {
                             item_state_key(producer, item_key, scrubber)
                         } else {
                             producer.clone()
@@ -2340,8 +2381,15 @@ steps:
         let graph = AssetGraph::build(&manifest, dir.path());
         let scrubber = crate::secrets::SecretScrubber::new(Vec::new());
         let files = collect_item_produced_files(&filled_a, dir.path());
-        let reads =
-            collect_item_read_fingerprint(&filled_a, "ACME", dir.path(), &graph, &state, &scrubber);
+        let reads = collect_item_read_fingerprint(
+            &manifest,
+            &filled_a,
+            "ACME",
+            dir.path(),
+            &graph,
+            &state,
+            &scrubber,
+        );
         let artifact_hash = hash_item_state(&reads, &files);
         state
             .record_step(

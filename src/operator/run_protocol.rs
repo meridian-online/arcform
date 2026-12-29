@@ -288,7 +288,7 @@ impl Operator for RunProtocol {
 
         let resolved_inputs = resolve_parent_inputs(&cfg, &child_manifest, ctx)?;
 
-        let step_key = step_workspace_key(ctx.step_name);
+        let step_key = step_workspace_key(ctx.workspace_key.unwrap_or(ctx.step_name));
         let subflows_root = ctx.dir.join("build").join(".arcform").join("subflows");
         let _ = canonicalize_inside(ctx.dir, &subflows_root)?;
         let step_root = subflows_root.join(&step_key);
@@ -1774,6 +1774,7 @@ mod tests {
             cache: None,
             packs: HashMap::new(),
             step_name: "run_child",
+            workspace_key: None,
             source_dir,
             force: false,
             publish: false,

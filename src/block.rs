@@ -484,7 +484,12 @@ fn json_item_to_row(
 /// Typed values and files preserve the order written; table rows run in key order.
 /// Refuses an empty list, a missing key column, a reserved column name, an empty key, or
 /// a repeated key before any item starts.
-pub(crate) fn read_list(block: &Step, dir: &Path, db: &Path) -> Result<Vec<Item>> {
+pub(crate) fn read_list(
+    block: &Step,
+    dir: &Path,
+    db: &Path,
+    inputs: &indexmap::IndexMap<String, crate::manifest::InputSpec>,
+) -> Result<Vec<Item>> {
     let Some(list) = &block.for_each else {
         return Err(Error::BlockFailed {
             step: block.name.clone(),
@@ -512,7 +517,19 @@ pub(crate) fn read_list(block: &Step, dir: &Path, db: &Path) -> Result<Vec<Item>
         let items = crate::block_tables::read_table_items(block, db, table, &list.key)?;
         (items, Some(table.as_str()))
     } else if let Some(file) = &list.file {
-        let full = dir.join(file);
+        let raw_full = dir.join(file);
+        let norm_file = crate::manifest::normalize_declared_path(file);
+        let full = match crate::subflow::canonicalize_inside(dir, &raw_full) {
+            Ok(canon) => canon,
+            Err(_) => match crate::subflow::resolve_staged_input(dir, inputs, &norm_file) {
+                Ok(Some(staged)) => staged,
+                Ok(None) | Err(_) => {
+                    return Err(fail(format!(
+                        "list file '{file}' points outside the Protocol's folder"
+                    )));
+                }
+            },
+        };
         if !full.exists() {
             return Err(fail(format!("list file '{file}' was not found")));
         }

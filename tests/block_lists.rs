@@ -1886,3 +1886,309 @@ steps:
         );
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn symlinked_list_file_outside_folder_is_refused() {
+    let outside = tempfile::tempdir().unwrap();
+    let secret_file = outside.path().join("outside.txt");
+    std::fs::write(&secret_file, "SECRET_ROW\n").unwrap();
+
+    let yaml = r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each: { file: list.txt, key: ticker }
+    steps:
+      - name: work
+        command: 'echo "$ARC_ITEM_TICKER" >> build/ran.txt'
+"#;
+    let dir = folder(&[("arcform.yaml", yaml)]);
+    std::os::unix::fs::symlink(&secret_file, dir.path().join("list.txt")).unwrap();
+
+    let (code, stdout, stderr) = run(dir.path());
+    assert_ne!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        !dir.path().join("build/ran.txt").exists(),
+        "symlinked outside file must never be read into items"
+    );
+    let combined = format!("{stdout}\n{stderr}");
+    assert!(
+        combined.contains("outside") || combined.contains("list.txt"),
+        "{combined}"
+    );
+}
+
+#[test]
+fn run_protocol_inside_list_isolates_workspace_and_db_per_item() {
+    let child_yaml = r#"name: child
+db: build/child.duckdb
+params:
+  k:
+    type: text
+    required: true
+outputs:
+  - build/out.txt
+steps:
+  - name: append_row
+    sql: append.sql
+  - name: dump_rows
+    sql: dump.sql
+"#;
+    let parent_yaml = r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each: { values: [ACME, APEX], key: k }
+    steps:
+      - name: run_child
+        op: run_protocol@1
+        with:
+          protocol: ./child
+          params:
+            k: "{{k}}"
+          outputs:
+            build/out.txt: "build/{{k}}.txt"
+"#;
+    let dir = folder(&[
+        ("arcform.yaml", parent_yaml),
+        ("child/arcform.yaml", child_yaml),
+        (
+            "child/append.sql",
+            "CREATE TABLE IF NOT EXISTS seen (k VARCHAR); INSERT INTO seen VALUES (getenv('ARC_PARAM_K'));",
+        ),
+        (
+            "child/dump.sql",
+            "COPY (SELECT count(*)::VARCHAR || ':' || string_agg(k, ',' ORDER BY k) AS s FROM seen) TO 'build/out.txt' (HEADER false);",
+        ),
+    ]);
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("build/ACME.txt"))
+            .unwrap()
+            .trim(),
+        "1:ACME"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("build/APEX.txt"))
+            .unwrap()
+            .trim(),
+        "1:APEX",
+        "each item's run_protocol workspace and child db must be isolated"
+    );
+}
+
+#[test]
+fn table_list_reads_from_declared_duckdb_connection_and_view() {
+    let dir = folder(&[]);
+    let ext_db = dir.path().join("ext.duckdb");
+    {
+        let conn = duckdb::Connection::open(&ext_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE tickers (ticker VARCHAR); INSERT INTO tickers VALUES ('APEX'), ('ACME');",
+        )
+        .unwrap();
+    }
+
+    // 1. Direct `for_each: { table: ext.tickers }` over a declared DuckDB connection.
+    let direct_yaml = r#"name: p
+db: build/p.duckdb
+connections:
+  ext:
+    type: duckdb
+    path: ext.duckdb
+steps:
+  - name: items
+    for_each: { table: ext.tickers, key: ticker }
+    steps:
+      - name: work
+        command: 'echo "$ARC_ITEM_TICKER" >> build/direct.txt'
+"#;
+    std::fs::write(dir.path().join("arcform.yaml"), direct_yaml).unwrap();
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("build/direct.txt"))
+            .unwrap()
+            .lines()
+            .collect::<Vec<_>>(),
+        vec!["ACME", "APEX"]
+    );
+
+    // 2. Local view over the declared DuckDB connection.
+    let view_yaml = r#"name: p
+db: build/p.duckdb
+connections:
+  ext:
+    type: duckdb
+    path: ext.duckdb
+steps:
+  - name: make_view
+    sql: make_view.sql
+  - name: items_from_view
+    for_each: { table: v_tickers, key: ticker }
+    steps:
+      - name: work_view
+        command: 'echo "$ARC_ITEM_TICKER" >> build/from_view.txt'
+"#;
+    std::fs::write(dir.path().join("arcform.yaml"), view_yaml).unwrap();
+    std::fs::write(
+        dir.path().join("make_view.sql"),
+        "CREATE OR REPLACE VIEW v_tickers AS SELECT ticker FROM ext.tickers;",
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("build/from_view.txt"))
+            .unwrap()
+            .lines()
+            .collect::<Vec<_>>(),
+        vec!["ACME", "APEX"]
+    );
+}
+
+#[test]
+fn all_not_found_records_error_outcome_everywhere() {
+    let site = companies_site();
+    site.pages("/MISSING_A.csv", &[(404, "not found")]);
+    site.pages("/MISSING_B.csv", &[(404, "not found")]);
+    let manifest = format!(
+        r#"name: p
+db: build/p.duckdb
+steps:
+  - name: company_files
+    for_each:
+      values: [MISSING_A, MISSING_B]
+      key: ticker
+      not_found: [404]
+    steps:
+      - name: fetch_company
+        op: http_fetch@1
+        with: {{ url: "{site}/{{{{ticker}}}}.csv", out: "build/{{{{ticker}}}}.csv" }}
+"#,
+        site = site.url
+    );
+    let dir = folder(&[("arcform.yaml", &manifest)]);
+    let (code, stdout, stderr) = run(dir.path());
+    assert_ne!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+
+    let run_log = log(dir.path());
+    assert_eq!(
+        run_log["run"]["outcome"], "error",
+        "all-not_found must record error, not partial"
+    );
+    assert_eq!(
+        entry(&run_log, "fetch_company")["status"]["state"],
+        "failed"
+    );
+    assert_eq!(
+        entry(&run_log, "company_files")["status"]["state"],
+        "failed"
+    );
+
+    let events = stream_lines(dir.path());
+    let complete = events
+        .iter()
+        .find(|e| e["event"] == "run_complete")
+        .expect("run_complete event");
+    assert_eq!(complete["outcome"], "error");
+}
+
+#[test]
+fn gated_step_in_second_list_reruns_when_first_list_rebuilds_per_item_table() {
+    let yaml = r#"name: p
+db: build/p.duckdb
+steps:
+  - name: seed
+    sql: seed.sql
+  - name: first_list
+    for_each: { values: [a, b], key: part }
+    steps:
+      - name: clean_part
+        op: convert_charset@1
+        with:
+          input: raw
+          output: "notes_{{part}}"
+          column: txt
+          from: utf-8
+          to: utf-8
+  - name: second_list
+    for_each: { values: [x], key: out_name }
+    steps:
+      - name: export_out
+        op: parquet_export@1
+        with:
+          input: notes_a
+          dest: "build/{{out_name}}.parquet"
+        preconditions:
+          - command: 'test -f "build/$ARC_ITEM_OUT_NAME_FILE.parquet"'
+"#;
+    let dir = folder(&[
+        ("arcform.yaml", yaml),
+        ("data.csv", "txt\nhello\n"),
+        (
+            "seed.sql",
+            "CREATE OR REPLACE TABLE raw AS SELECT txt FROM read_csv('data.csv')",
+        ),
+    ]);
+    let out_path = dir.path().join("build/x.parquet");
+    let query = format!("SELECT txt FROM read_parquet('{}')", out_path.display());
+
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(rows(dir.path(), &query), [["hello"]]);
+
+    std::fs::write(dir.path().join("data.csv"), "txt\nupdated\n").unwrap();
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(
+        rows(dir.path(), &query),
+        [["updated"]],
+        "second list using different keys must see first list's summary stamp move"
+    );
+}
+
+#[test]
+fn pipeline_timeout_during_item_step_records_timeout_without_retrying() {
+    let site = companies_site();
+    site.stall("/ONLY_ONE.csv");
+    let manifest = format!(
+        r#"name: p
+db: build/p.duckdb
+timeout_sec: 1
+steps:
+  - name: slow_items
+    for_each: {{ values: [ONLY_ONE], key: ticker }}
+    steps:
+      - name: fetch_slow
+        op: http_fetch@1
+        timeout_sec: 10
+        retry: {{ max_attempts: 3, backoff_sec: 0.01 }}
+        with: {{ url: "{site}/{{{{ticker}}}}.csv", out: "build/{{{{ticker}}}}.csv" }}
+"#,
+        site = site.url
+    );
+    let dir = folder(&[("arcform.yaml", &manifest)]);
+    let (code, stdout, stderr) = run(dir.path());
+    assert_ne!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+
+    let run_log = log(dir.path());
+    assert_eq!(run_log["run"]["outcome"], "error");
+    let err_text = run_log["run"]["error"].as_str().unwrap_or("");
+    assert!(
+        err_text.to_lowercase().contains("timeout"),
+        "expected pipeline timeout error in run log, got: {err_text}"
+    );
+    assert_eq!(
+        rows(dir.path(), "SELECT outcome FROM _arcform_runs"),
+        [["timeout"]],
+        "pipeline timeout during item step must record state outcome timeout, not failed"
+    );
+    assert_eq!(
+        site.asked().len(),
+        1,
+        "pipeline timeout must not retry the timed-out item step"
+    );
+}

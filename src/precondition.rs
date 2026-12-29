@@ -1301,6 +1301,7 @@ mod tests {
                     cache,
                     packs: HashMap::new(),
                     step_name: "fetch",
+                    workspace_key: None,
                     source_dir: dir,
                     force: false,
                     publish: false,
