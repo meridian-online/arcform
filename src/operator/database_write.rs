@@ -353,6 +353,7 @@ pub(crate) fn same_file_within(file: &Path, input: &Path) -> bool {
         holds(
             input,
             &target,
+            #[cfg(unix)]
             file,
             #[cfg(windows)]
             &mut visited,
@@ -437,16 +438,20 @@ fn open_file_identity(path: &Path) -> std::io::Result<FileIdentity> {
 }
 
 /// Whether `path` is the file `target` identifies, or a folder with it inside.
-/// A link to a folder is not walked, so a link back up the tree ends the search: the
-/// file is inside such a folder where its own path, `at`, with links followed, is.
+/// On Unix a link to a folder is not walked, so a link back up the tree ends the search:
+/// the file is inside such a folder where its own path, `at`, with links followed, is.
+/// On Windows linked folders (symlinks and junctions) are walked and `visited` remembers
+/// each folder's identity so a loop ends while hard links inside a linked folder are still
+/// caught.
 #[cfg(any(unix, windows))]
 fn holds(
     path: &Path,
     target: &FileIdentity,
-    at: &Path,
+    #[cfg(unix)] at: &Path,
     #[cfg(windows)] visited: &mut BTreeSet<FileId>,
 ) -> bool {
     let gone = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
+    #[cfg(unix)]
     let own = match std::fs::symlink_metadata(path) {
         Ok(own) => own,
         Err(e) => return !gone(&e),
@@ -472,12 +477,10 @@ fn holds(
     if !meta.is_dir() {
         return false;
     }
+    #[cfg(unix)]
     if own.file_type().is_symlink() {
         return canonical(at).starts_with(canonical(path));
     }
-    // On Windows a directory junction is a reparse point whose `file_type().is_symlink()`
-    // is false; remembering each folder's identity stops a junction loop while still
-    // walking junctions into other folders.
     #[cfg(windows)]
     {
         let dir_id = match open_file_identity(path) {
@@ -495,6 +498,7 @@ fn holds(
         Ok(entry) => holds(
             &entry.path(),
             target,
+            #[cfg(unix)]
             at,
             #[cfg(windows)]
             visited,
