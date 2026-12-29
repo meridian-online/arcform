@@ -4897,24 +4897,80 @@ steps:
 
 #[test]
 fn list_writing_files_into_outside_steps_declared_folder_is_allowed() {
-    let yaml = r#"name: p
+    let manifest_for = |values: &str| {
+        format!(
+            r#"name: p
 db: build/p.duckdb
 steps:
   - name: make_dir
     command: 'mkdir -p build/companies'
     produces: ["build/companies/"]
   - name: company_files
-    for_each: { values: [ACME, APEX], key: ticker }
+    for_each: {{ values: [{values}], key: ticker }}
     steps:
       - name: write_company
         command: 'echo "$ARC_ITEM_TICKER" > "build/companies/$ARC_ITEM_TICKER_FILE.csv"'
-        produces: ["build/companies/{{ticker}}.csv"]
-"#;
-    let dir = folder(&[("arcform.yaml", yaml)]);
+        produces: ["build/companies/{{{{ticker}}}}.csv"]
+"#
+        )
+    };
+    let dir = folder(&[("arcform.yaml", &manifest_for("ACME, APEX"))]);
     let (code, stdout, stderr) = run(dir.path());
-    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(code, Some(0), "run 1: stdout:\n{stdout}\nstderr:\n{stderr}");
     assert!(dir.path().join("build/companies/ACME.csv").exists());
     assert!(dir.path().join("build/companies/APEX.csv").exists());
+
+    // Run 2: drop ACME; its file inside `make_dir`'s declared folder MUST be deleted
+    // while `build/companies/` and APEX.csv stay intact.
+    std::fs::write(dir.path().join("arcform.yaml"), manifest_for("APEX")).unwrap();
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "run 2: stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        !dir.path().join("build/companies/ACME.csv").exists(),
+        "removed item's file inside outside step's declared directory must be cleaned up"
+    );
+    assert!(dir.path().join("build/companies/APEX.csv").exists());
+}
+
+#[test]
+fn moving_uppercase_item_from_list_to_outside_step_preserves_outside_file() {
+    let run1_yaml = r#"name: p
+db: build/p.duckdb
+steps:
+  - name: company_files
+    for_each: { values: [ACME, APEX], key: ticker }
+    steps:
+      - name: write_company
+        command: 'mkdir -p build && echo "list-$ARC_ITEM_TICKER" > "build/$ARC_ITEM_TICKER_FILE.csv"'
+        produces: ["build/{{ticker}}.csv"]
+"#;
+    let run2_yaml = r#"name: p
+db: build/p.duckdb
+steps:
+  - name: make_acme
+    command: 'mkdir -p build && echo "outside-ACME" > build/ACME.csv'
+    produces: ["build/ACME.csv"]
+  - name: company_files
+    for_each: { values: [APEX], key: ticker }
+    steps:
+      - name: write_company
+        command: 'mkdir -p build && echo "list-$ARC_ITEM_TICKER" > "build/$ARC_ITEM_TICKER_FILE.csv"'
+        produces: ["build/{{ticker}}.csv"]
+"#;
+    let dir = folder(&[("arcform.yaml", run1_yaml)]);
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "run 1: stdout:\n{stdout}\nstderr:\n{stderr}");
+
+    std::fs::write(dir.path().join("arcform.yaml"), run2_yaml).unwrap();
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "run 2: stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("build/ACME.csv"))
+            .unwrap()
+            .trim(),
+        "outside-ACME",
+        "ordinary step's uppercase output must survive list cleanup on case-sensitive filesystems"
+    );
 }
 
 #[test]
@@ -4942,6 +4998,32 @@ steps:
     assert!(
         stderr.contains("live") && stderr.contains("fallback"),
         "both-yes conditional blocks colliding on dir/nested-file must name both blocks: {stderr}"
+    );
+
+    // Reverse order: conditional non-list block precedes conditional list block.
+    let file_then_dir = r#"name: p
+db: build/p.duckdb
+steps:
+  - name: fallback
+    only_if: "SELECT true"
+    steps:
+      - name: write_nested
+        command: 'mkdir -p build/out/ACME && echo fb > build/out/ACME/summary.csv'
+        produces: ["build/out/ACME/summary.csv"]
+  - name: live
+    only_if: "SELECT true"
+    for_each: { values: [ACME], key: ticker }
+    steps:
+      - name: make_dir
+        command: 'mkdir -p "build/out/$ARC_ITEM_TICKER_FILE" && echo live > "build/out/$ARC_ITEM_TICKER_FILE/a.csv"'
+        produces: ["build/out/{{ticker}}/"]
+"#;
+    let dir2 = folder(&[("arcform.yaml", file_then_dir)]);
+    let (code, stdout, stderr) = run(dir2.path());
+    assert_ne!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        stderr.contains("live") && stderr.contains("fallback"),
+        "both-yes conditional blocks (non-list before list) must refuse nested overlap: {stderr}"
     );
 }
 
@@ -5066,4 +5148,118 @@ steps:
         "v1-APEX",
         "rollback failure on ACME must not prevent restoring remaining item APEX"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn all_not_found_unlinks_symlink_replaced_file_instead_of_following_it() {
+    let outside = tempfile::tempdir().unwrap();
+    let victim = outside.path().join("victim.txt");
+    std::fs::write(&victim, "untouched-outside\n").unwrap();
+
+    let site = companies_site();
+    site.pages(
+        "/ACME.csv",
+        &[(200, "ticker,price\nACME,10\n"), (404, "gone")],
+    );
+    let manifest_v1 = format!(
+        r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each: {{ values: [ACME], key: ticker, not_found: [404] }}
+    steps:
+      - name: prep
+        command: 'mkdir -p build && echo "v1-ACME" > "build/$ARC_ITEM_TICKER_FILE.prep"'
+        produces: ["build/{{{{ticker}}}}.prep"]
+      - name: fetch
+        op: http_fetch@1
+        with: {{ url: "{site}/{{{{ticker}}}}.csv", out: "build/{{{{ticker}}}}.csv" }}
+"#,
+        site = site.url
+    );
+    let manifest_v2 = format!(
+        r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each: {{ values: [ACME], key: ticker, not_found: [404] }}
+    steps:
+      - name: prep
+        command: 'rm -f "build/$ARC_ITEM_TICKER_FILE.prep" && ln -s "{victim}" "build/$ARC_ITEM_TICKER_FILE.prep"'
+        produces: ["build/{{{{ticker}}}}.prep"]
+        preconditions:
+          - tool: {{ name: ln, version: "echo 1.0" }}
+          - command: "false"
+      - name: fetch
+        op: http_fetch@1
+        with: {{ url: "{site}/{{{{ticker}}}}.csv", out: "build/{{{{ticker}}}}.csv" }}
+"#,
+        site = site.url,
+        victim = victim.display()
+    );
+    let dir = folder(&[("arcform.yaml", &manifest_v1)]);
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "run 1: stdout:\n{stdout}\nstderr:\n{stderr}");
+
+    std::fs::write(dir.path().join("arcform.yaml"), &manifest_v2).unwrap();
+    let (code, stdout, stderr) = run(dir.path());
+    assert_ne!(code, Some(0), "run 2: stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(
+        std::fs::read_to_string(&victim).unwrap(),
+        "untouched-outside\n",
+        "all_not_found rollback must never follow a symlink to overwrite outside targets"
+    );
+    let prep_path = dir.path().join("build/ACME.prep");
+    assert!(
+        std::fs::symlink_metadata(&prep_path).is_ok_and(|m| m.is_file()),
+        "symlink at ACME.prep must be unlinked and replaced with the restored regular file"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&prep_path).unwrap().trim(),
+        "v1-ACME"
+    );
+}
+
+#[test]
+fn cleanup_error_is_surfaced_alongside_item_failure() {
+    let site = companies_site();
+    site.pages(
+        "/ACME.csv",
+        &[(200, "ticker,price\nACME,10\n"), (404, "gone")],
+    );
+    site.pages(
+        "/APEX.csv",
+        &[(200, "ticker,price\nAPEX,20\n"), (500, "server error")],
+    );
+    let manifest = format!(
+        r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each: {{ values: [ACME, APEX], key: ticker, not_found: [404] }}
+    steps:
+      - name: prep_dir
+        command: 'mkdir -p "build/dir_$ARC_ITEM_TICKER_FILE" && echo ok > "build/dir_$ARC_ITEM_TICKER_FILE/a.txt"'
+        produces: ["build/dir_{{{{ticker}}}}/"]
+      - name: fetch
+        op: http_fetch@1
+        with: {{ url: "{site}/{{{{ticker}}}}.csv", out: "build/{{{{ticker}}}}.csv" }}
+"#,
+        site = site.url
+    );
+    let dir = folder(&[("arcform.yaml", &manifest)]);
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "run 1: stdout:\n{stdout}\nstderr:\n{stderr}");
+
+    // Add a user file inside ACME's folder so cleanup refuses to delete it on Run 2's 404,
+    // while APEX fails with 500 in the same run.
+    std::fs::write(dir.path().join("build/dir_ACME/user_keep.txt"), "keep").unwrap();
+    let (code, stdout, stderr) = run(dir.path());
+    assert_ne!(code, Some(0), "run 2: stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        stderr.contains("cleanup error") && stderr.contains("APEX"),
+        "both item failure and cleanup refusal must be surfaced: {stderr}"
+    );
+    assert!(dir.path().join("build/dir_ACME/user_keep.txt").exists());
 }

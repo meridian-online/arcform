@@ -1601,6 +1601,18 @@ pub(crate) fn validate_block(block: &Step) -> Result<()> {
                 measure.name
             ));
         }
+        for step in steps {
+            for p in &step.produces {
+                if crate::asset_kind::default_kind_for_declared_name(&with_tokens(p))
+                    == crate::asset_kind::AssetKind::Pattern
+                {
+                    return refuse(format!(
+                        "step '{}' declares a wildcard in produces: '{p}'; declare a folder (such as 'build/{{{{ticker}}}}/') instead",
+                        step.name
+                    ));
+                }
+            }
+        }
     }
 
     if let Some(retry) = &block.retry
@@ -2286,6 +2298,12 @@ mod tests {
                 format!("invalid manifest: {message}")
             );
         }
+        assert_eq!(
+            refusal(
+                "  - name: b\n    for_each: { values: [a], key: k }\n    steps:\n      - name: s\n        command: true\n        produces: [\"build/{{k}}/*.csv\"]\n"
+            ),
+            "invalid manifest: block 'b': step 's' declares a wildcard in produces: 'build/{{k}}/*.csv'; declare a folder (such as 'build/{{ticker}}/') instead"
+        );
         assert!(
             refusal(&format!(
                 "  - name: b\n    for_each: {{ values: [a], key: k, not_found: [200] }}\n{inner}"

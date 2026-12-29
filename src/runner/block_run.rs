@@ -1472,6 +1472,37 @@ fn run_list_block(
                         ));
                     }
                 }
+                if block.only_if.is_some() {
+                    for earlier in &progress.yes_blocks {
+                        if earlier.name == block.name {
+                            continue;
+                        }
+                        let collides = earlier.assets.iter().any(|(other, other_kind)| {
+                            matches!(other_kind, AssetKind::File | AssetKind::Directory)
+                                && crate::manifest::normalized_paths_overlap(
+                                    &norm_lower,
+                                    &crate::manifest::normalize_declared_path(other).to_lowercase(),
+                                )
+                        });
+                        if collides {
+                            let err = Error::BlockFailed {
+                                step: block.name.clone(),
+                                reason: format!(
+                                    "blocks '{}' and '{}' both said yes, and both make '{path}': \
+                                     make their conditions opposites",
+                                    earlier.name, block.name
+                                ),
+                            };
+                            return Err(fail_early(
+                                run,
+                                progress,
+                                err,
+                                Some(list_info),
+                                condition_info,
+                            ));
+                        }
+                    }
+                }
                 written_paths.insert(norm_lower, (item.key.clone(), filled.name.clone()));
                 item_declared_writes.push((norm, *write_kind));
             }
@@ -2016,10 +2047,10 @@ fn run_list_block(
 
         // Re-hash any owned directory outputs now that all inner steps of this item have
         // finished, so files written into that folder by a later step of the same item are
-        // covered by the recorded folder hash.
+        // covered by the recorded folder hash (including `.arcmeta` sidecars and symlinks).
         for f in &mut owned_item_files {
             if f.is_dir
-                && let Some(fresh) = crate::state::hash_directory_contents(&run.dir.join(&f.path))
+                && let Some(fresh) = hash_dir_for_cleanup(&run.dir.join(&f.path))
             {
                 f.hash = fresh;
             }
@@ -2292,6 +2323,25 @@ fn run_list_block(
         // remaining outputs or state rows unrestored, and surface all accumulated errors
         // on the `all_not_found` block error.
         for (rel, bytes) in all_nf_saved_files {
+            if let Some(parent_rel) = Path::new(&rel)
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+            {
+                match escapes_root_via_symlink(run.dir, &parent_rel.to_string_lossy()) {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        all_nf_restore_errors.push(format!(
+                            "refusing to restore '{rel}': parent escapes the Protocol's folder"
+                        ));
+                        continue;
+                    }
+                    Err(e) => {
+                        all_nf_restore_errors
+                            .push(format!("could not verify parent of '{rel}': {e}"));
+                        continue;
+                    }
+                }
+            }
             let full = run.dir.join(&rel);
             if std::fs::symlink_metadata(&full).is_ok_and(|m| m.is_file())
                 && std::fs::read(&full).is_ok_and(|cur| cur == bytes)
@@ -2304,23 +2354,57 @@ fn run_list_block(
                 all_nf_restore_errors.push(format!("could not restore parent of '{rel}': {e}"));
                 continue;
             }
-            if let Ok(meta) = std::fs::symlink_metadata(&full)
-                && meta.is_dir()
-                && let Err(e) = std::fs::remove_dir_all(&full)
-            {
-                all_nf_restore_errors.push(format!("could not replace directory at '{rel}': {e}"));
-                continue;
+            if let Ok(meta) = std::fs::symlink_metadata(&full) {
+                if meta.file_type().is_symlink() {
+                    if let Err(e) = std::fs::remove_file(&full) {
+                        all_nf_restore_errors
+                            .push(format!("could not unlink symlink at '{rel}': {e}"));
+                        continue;
+                    }
+                } else if meta.is_dir()
+                    && let Err(e) = std::fs::remove_dir_all(&full)
+                {
+                    all_nf_restore_errors
+                        .push(format!("could not replace directory at '{rel}': {e}"));
+                    continue;
+                }
             }
             if let Err(e) = std::fs::write(&full, bytes) {
                 all_nf_restore_errors.push(format!("could not restore '{rel}': {e}"));
             }
         }
         for (rel, backup_src) in all_nf_saved_dirs {
+            if let Some(parent_rel) = Path::new(&rel)
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+            {
+                match escapes_root_via_symlink(run.dir, &parent_rel.to_string_lossy()) {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        all_nf_restore_errors.push(format!(
+                            "refusing to restore folder '{rel}': parent escapes the Protocol's folder"
+                        ));
+                        continue;
+                    }
+                    Err(e) => {
+                        all_nf_restore_errors
+                            .push(format!("could not verify parent of folder '{rel}': {e}"));
+                        continue;
+                    }
+                }
+            }
             let full = run.dir.join(&rel);
             if dir_trees_equal(&backup_src, &full) {
                 continue;
             }
             match std::fs::symlink_metadata(&full) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    if let Err(e) = std::fs::remove_file(&full) {
+                        all_nf_restore_errors
+                            .push(format!("could not unlink symlink at '{rel}': {e}"));
+                        continue;
+                    }
+                }
                 Ok(meta) if meta.is_dir() => {
                     if let Err(e) = std::fs::remove_dir_all(&full) {
                         all_nf_restore_errors
@@ -2378,8 +2462,13 @@ fn run_list_block(
     } else {
         // Protect every path owned by a surviving item in this run, a declared `inputs:`
         // entry, or a step outside this block before deleting any recorded path.
-        let mut protected_paths: Vec<String> =
+        // Outside steps keep their declared case and `AssetKind` so files a list wrote
+        // inside an outside step's declared `Directory` are still cleaned up when their
+        // item leaves, while an outside step's exact file or directory (including uppercase
+        // names on case-sensitive volumes) is preserved.
+        let mut protected_overlap: Vec<String> =
             normalized_inputs.iter().map(|(_, p)| p.clone()).collect();
+        let mut protected_outside: Vec<(String, AssetKind)> = Vec::new();
         for (step_name, sa) in &run.asset_graph.steps {
             if run.manifest.block_of(step_name).map(|b| b.name.as_str())
                 == Some(block.name.as_str())
@@ -2393,17 +2482,29 @@ fn run_list_block(
                     .copied()
                     .unwrap_or_else(|| crate::asset_kind::default_kind_for_declared_name(p));
                 if matches!(kind, AssetKind::File | AssetKind::Directory) {
-                    protected_paths.push(crate::manifest::normalize_declared_path(p));
+                    if let Some(spellings) = sa.declared_case.get(p)
+                        && !spellings.is_empty()
+                    {
+                        for raw in spellings {
+                            protected_outside
+                                .push((crate::manifest::normalize_declared_path(raw), kind));
+                        }
+                    } else {
+                        protected_outside.push((
+                            crate::manifest::normalize_declared_path(sa.as_written(p)),
+                            kind,
+                        ));
+                    }
                 }
             }
         }
-        protected_paths.extend(progress.list_active_files.iter().cloned());
-        protected_paths.extend(active_run_files.iter().cloned());
+        protected_overlap.extend(progress.list_active_files.iter().cloned());
+        protected_overlap.extend(active_run_files.iter().cloned());
         let mut protected_hashes: std::collections::BTreeSet<String> =
             std::collections::BTreeSet::new();
         for rec in next_outputs.values() {
             for f in &rec.files {
-                protected_paths.push(crate::manifest::normalize_declared_path(&f.path));
+                protected_overlap.push(crate::manifest::normalize_declared_path(&f.path));
             }
             for h in &rec.file_hashes {
                 protected_hashes.insert(h.path_hash.clone());
@@ -2424,19 +2525,51 @@ fn run_list_block(
                 }
                 for rec in load_recorded_outputs(run.state, &other_block.name)?.values() {
                     for f in &rec.files {
-                        protected_paths.push(crate::manifest::normalize_declared_path(&f.path));
+                        protected_overlap.push(crate::manifest::normalize_declared_path(&f.path));
                     }
                     for h in &rec.file_hashes {
                         protected_hashes.insert(h.path_hash.clone());
                     }
                 }
             }
-            let is_protected = |rel: &str| {
+            let is_protected = |rel: &str, rec_kind: RecordedKind| {
                 let norm = crate::manifest::normalize_declared_path(rel);
-                protected_paths
+                if protected_overlap
                     .iter()
                     .any(|owned| paths_refer_to_same_or_overlap(run.dir, &norm, owned))
                     || protected_hashes.contains(&crate::state::content_hash(norm.as_bytes()))
+                {
+                    return true;
+                }
+                let is_strict_parent = |parent: &str, child: &str| {
+                    child.len() > parent.len()
+                        && child.starts_with(parent)
+                        && child.as_bytes()[parent.len()] == b'/'
+                };
+                protected_outside
+                    .iter()
+                    .any(|(owned, owned_kind)| match rec_kind {
+                        RecordedKind::File => filesystem_writes_clash(
+                            run.dir,
+                            &norm,
+                            AssetKind::File,
+                            owned,
+                            *owned_kind,
+                        ),
+                        RecordedKind::Dir => {
+                            let child_of_outside_dir = *owned_kind == AssetKind::Directory
+                                && (is_strict_parent(owned, &norm)
+                                    || (norm.len() > owned.len()
+                                        && norm.as_bytes()[owned.len()] == b'/'
+                                        && norm[..owned.len()].eq_ignore_ascii_case(owned)
+                                        && same_file_on_disk(
+                                            &run.dir.join(&norm[..owned.len()]),
+                                            &run.dir.join(owned),
+                                        )));
+                            paths_refer_to_same_or_overlap(run.dir, &norm, owned)
+                                && !child_of_outside_dir
+                        }
+                    })
             };
             let remove_batch = |recs: &[RecordedOutput]| -> Result<bool> {
                 let mut removed_any = false;
@@ -2448,7 +2581,7 @@ fn run_list_block(
                         if matches!(rec.kind, RecordedKind::Dir) != want_dir {
                             continue;
                         }
-                        if !is_protected(&rec.path)
+                        if !is_protected(&rec.path, rec.kind)
                             && remove_recorded_output(
                                 run.dir,
                                 &block.name,
@@ -2747,6 +2880,18 @@ fn run_list_block(
 
     if let Some(err) = pipeline_timed_out {
         let err = run.scrubber.scrub_error(err);
+        let mut outcome_err = step_error_text(&err, run.scrubber);
+        if let Some(cleanup_err) = inner_state_err {
+            let cleanup_msg = step_error_text(&cleanup_err, run.scrubber);
+            terminal::eprintln_warning_scrubbed(
+                format!(
+                    "warning: block '{}': cleanup error: {cleanup_msg}",
+                    block.name
+                ),
+                run.scrubber,
+            );
+            outcome_err.push_str(&format!("; cleanup error: {cleanup_msg}"));
+        }
         let elapsed = block_start.elapsed();
         println!(
             "{}",
@@ -2766,7 +2911,7 @@ fn run_list_block(
                 state: "failed".to_string(),
                 attempts: 1,
                 skip_reason: None,
-                error: Some(step_error_text(&err, run.scrubber)),
+                error: Some(outcome_err),
                 start_sec: Some(start_sec),
                 duration_sec: Some(elapsed.as_secs_f64()),
                 report: None,
@@ -2781,11 +2926,27 @@ fn run_list_block(
     }
 
     if counts.failed > 0 {
+        let mut first = first_failure.unwrap_or_default();
+        if let Some(cleanup_err) = inner_state_err {
+            let cleanup_msg = step_error_text(&cleanup_err, run.scrubber);
+            terminal::eprintln_warning_scrubbed(
+                format!(
+                    "warning: block '{}': cleanup error: {cleanup_msg}",
+                    block.name
+                ),
+                run.scrubber,
+            );
+            if first.is_empty() {
+                first = format!("cleanup error: {cleanup_msg}");
+            } else {
+                first.push_str(&format!("; cleanup error: {cleanup_msg}"));
+            }
+        }
         let err = run.scrubber.scrub_error(Error::ItemsFailed {
             block: block.name.clone(),
             failed: counts.failed,
             total,
-            first: first_failure.unwrap_or_default(),
+            first,
         });
         let elapsed = block_start.elapsed();
         let detail = run
@@ -3096,7 +3257,7 @@ enum RecordedKind {
 struct RecordedOutput {
     path: String,
     kind: RecordedKind,
-    /// For `Dir`: `hash_directory_contents` when arc wrote the directory. Empty for `File`.
+    /// For `Dir`: `hash_dir_for_cleanup` when arc wrote the directory. Empty for `File`.
     hash: String,
 }
 
@@ -3558,6 +3719,55 @@ fn load_recorded_outputs(
     }
 }
 
+/// Hash every entry inside `dir` (regular files including `.arcmeta`, symlinks by their
+/// raw link target without following, subdirectories, and any other entry) so stale-folder
+/// cleanup refuses to delete a directory if anything (even a `.arcmeta` file or symlink)
+/// was added or modified after arc wrote it.
+fn hash_dir_for_cleanup(dir: &Path) -> Option<String> {
+    let mut entries: Vec<(char, String, String)> = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        let read_dir = std::fs::read_dir(&current).ok()?;
+        for entry in read_dir {
+            let entry = entry.ok()?;
+            let path = entry.path();
+            let rel = path
+                .strip_prefix(dir)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace(std::path::MAIN_SEPARATOR, "/");
+            let file_type = entry.file_type().ok()?;
+            if file_type.is_symlink() {
+                let target = std::fs::read_link(&path).ok()?;
+                entries.push((
+                    'L',
+                    rel,
+                    crate::state::content_hash(target.to_string_lossy().as_bytes()),
+                ));
+            } else if file_type.is_dir() {
+                entries.push(('D', rel, String::new()));
+                stack.push(path);
+            } else if file_type.is_file() {
+                let bytes = std::fs::read(&path).ok()?;
+                entries.push(('F', rel, crate::state::content_hash(&bytes)));
+            } else {
+                entries.push(('O', rel, String::new()));
+            }
+        }
+    }
+    entries.sort();
+    let mut buf = String::new();
+    for (kind, rel, hash) in &entries {
+        buf.push(*kind);
+        buf.push('\0');
+        buf.push_str(rel);
+        buf.push('\0');
+        buf.push_str(hash);
+        buf.push('\n');
+    }
+    Some(crate::state::content_hash(buf.as_bytes()))
+}
+
 /// Remove a single recorded item output strictly inside `dir`, verifying kind and (for
 /// directories) matching `expected_hash` so user-added files or kind swaps are preserved
 /// and reported rather than recursively deleted. Never follows symlinks or deletes outside
@@ -3642,7 +3852,7 @@ fn remove_recorded_output(
             if !canon_target.starts_with(&canon_dir) || canon_target == canon_dir {
                 return Ok(false);
             }
-            let current_hash = crate::state::hash_directory_contents(&canon_target);
+            let current_hash = hash_dir_for_cleanup(&canon_target);
             if current_hash.as_deref() != Some(expected_hash) {
                 return Err(fail(format!(
                     "stale folder '{norm}' has changed since arc wrote it; refusing to remove"
@@ -3777,11 +3987,12 @@ mod tests {
         assert!(matches!(err, Error::BlockFailed { .. }));
         assert!(dir.path().join("build/a.csv/user.txt").exists());
 
-        // A recorded directory with a user-added file must be preserved and reported.
+        // A recorded directory with a user-added file, `.arcmeta` sidecar, or symlink must
+        // be preserved and reported.
         let d = dir.path().join("build/item_dir");
         std::fs::create_dir_all(&d).unwrap();
         std::fs::write(d.join("arc.csv"), "a\n").unwrap();
-        let orig_hash = crate::state::hash_directory_contents(&d).unwrap();
+        let orig_hash = hash_dir_for_cleanup(&d).unwrap();
         std::fs::write(d.join("user_extra.txt"), "do not delete").unwrap();
         let err = remove_recorded_output(
             dir.path(),
@@ -3793,9 +4004,36 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, Error::BlockFailed { .. }));
         assert!(d.join("user_extra.txt").exists());
-
-        // Once the user-added file is gone and the hash matches, directory removal succeeds.
         std::fs::remove_file(d.join("user_extra.txt")).unwrap();
+
+        std::fs::write(d.join("arc.csv.arcmeta"), "{}").unwrap();
+        let err = remove_recorded_output(
+            dir.path(),
+            "fetch_all",
+            "build/item_dir",
+            RecordedKind::Dir,
+            &orig_hash,
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::BlockFailed { .. }));
+        std::fs::remove_file(d.join("arc.csv.arcmeta")).unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(d.join("arc.csv"), d.join("link.csv")).unwrap();
+            let err = remove_recorded_output(
+                dir.path(),
+                "fetch_all",
+                "build/item_dir",
+                RecordedKind::Dir,
+                &orig_hash,
+            )
+            .unwrap_err();
+            assert!(matches!(err, Error::BlockFailed { .. }));
+            std::fs::remove_file(d.join("link.csv")).unwrap();
+        }
+
+        // Once all added entries are gone and the hash matches, directory removal succeeds.
         assert!(
             remove_recorded_output(
                 dir.path(),
