@@ -242,6 +242,42 @@ impl ProtectedTargets {
         }
         None
     }
+
+    /// Whether replacing or clearing `target_dir` would remove a spec or version log:
+    /// either a file of a protected name inside `target_dir`, or any hop or resolved
+    /// target of a protected symlink that lies inside `target_dir`.
+    pub(crate) fn check_dir(&self, target_dir: &Path) -> Option<&'static str> {
+        if let Some(own) = dir_holds_protected(target_dir) {
+            return Some(own);
+        }
+        if self.links.is_empty() {
+            return None;
+        }
+        let canon_dir = crate::subflow::follow(target_dir).end?;
+        for (own, trail) in &self.links {
+            let mut places = trail.links.iter().chain(&trail.end);
+            if places.any(|place| path_within(place, &canon_dir)) {
+                return Some(*own);
+            }
+        }
+        None
+    }
+}
+
+/// Whether `path` is `dir` or sits below it, compared component-by-component without
+/// regard to case (matching [`crate::subflow::same_place`]).
+fn path_within(path: &Path, dir: &Path) -> bool {
+    let mut path_parts = path.components();
+    for dir_part in dir.components() {
+        let Some(part) = path_parts.next() else {
+            return false;
+        };
+        let folded = |c: std::path::Component<'_>| c.as_os_str().to_string_lossy().to_lowercase();
+        if folded(part) != folded(dir_part) {
+            return false;
+        }
+    }
+    true
 }
 
 /// Whether `dir` (without following linked folders) holds a spec or version log anywhere

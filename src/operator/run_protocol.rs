@@ -241,23 +241,22 @@ impl Operator for RunProtocol {
             return test_run_hook::run(with, ctx);
         }
         let cfg = RunProtocolConfig::parse_and_validate(with)?;
-        let dests: Vec<(&str, &str)> = cfg
-            .outputs
-            .values()
-            .map(|dest| ("outputs", dest.as_str()))
-            .collect();
-        super::packaged_script::refuse_protected_writes(NAME, &dests, ctx.dir)?;
+        let protected = crate::protocol_files::ProtectedTargets::scan(ctx.dir);
         for parent_dest in cfg.outputs.values() {
-            if parent_dest.ends_with('/') {
-                let dst = ctx.dir.join(parent_dest.trim_end_matches('/'));
-                if dst.is_dir()
-                    && let Some(own) = crate::protocol_files::dir_holds_protected(&dst)
-                {
-                    return Err(Error::ManifestValidation(format!(
-                        "{NAME}: `outputs: {parent_dest}` holds a Protocol's {own}, and the step \
-                         does not write over a spec or a version log"
-                    )));
-                }
+            let dst = ctx.dir.join(parent_dest.trim_end_matches('/'));
+            if let Some(own) = protected.check(&dst) {
+                return Err(Error::ManifestValidation(format!(
+                    "{NAME}: `outputs: {parent_dest}` is a Protocol's {own}, and the step does \
+                     not write over a spec or a version log"
+                )));
+            }
+            if std::fs::symlink_metadata(&dst).is_ok_and(|m| m.file_type().is_dir())
+                && let Some(own) = protected.check_dir(&dst)
+            {
+                return Err(Error::ManifestValidation(format!(
+                    "{NAME}: `outputs: {parent_dest}` holds a Protocol's {own}, and the step does \
+                     not write over a spec or a version log"
+                )));
             }
         }
         let proto_ref = parse_protocol_ref(&cfg.protocol)?;
@@ -1494,16 +1493,16 @@ fn hand_back_requested_outputs(
                  write over a spec or a version log"
             )));
         }
+        if std::fs::symlink_metadata(&dst).is_ok_and(|m| m.file_type().is_dir())
+            && let Some(own) = protected.check_dir(&dst)
+        {
+            return Err(Error::ManifestValidation(format!(
+                "{NAME}: `outputs: {parent_dest}` holds a Protocol's {own}, and the step does not \
+                 write over a spec or a version log"
+            )));
+        }
         if is_dir {
             if let Some(own) = crate::protocol_files::dir_holds_protected(&src) {
-                return Err(Error::ManifestValidation(format!(
-                    "{NAME}: `outputs: {parent_dest}` holds a Protocol's {own}, and the step does \
-                     not write over a spec or a version log"
-                )));
-            }
-            if dst.is_dir()
-                && let Some(own) = crate::protocol_files::dir_holds_protected(&dst)
-            {
                 return Err(Error::ManifestValidation(format!(
                     "{NAME}: `outputs: {parent_dest}` holds a Protocol's {own}, and the step does \
                      not write over a spec or a version log"

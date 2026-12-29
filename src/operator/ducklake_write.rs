@@ -395,6 +395,44 @@ impl DucklakeWriteConfig {
             .collect()
     }
 
+    /// Refuse any local fallback destination (`local_catalog`, each `readable_copy`, and
+    /// each expanded `files[].to` under `local_catalog`'s parent folder) that would write
+    /// over a spec or version log. Live publishes write those keys to remote object
+    /// storage and do not call this.
+    #[cfg(feature = "http-fetch")]
+    fn check_local_destinations(&self, dir: &Path) -> Result<()> {
+        let catalog = dir.join(&self.local_catalog);
+        let folder = catalog.parent().unwrap_or(dir);
+        let protected = crate::protocol_files::ProtectedTargets::scan(dir);
+        if let Some(own) = protected.check(&catalog) {
+            return Err(Error::ManifestValidation(format!(
+                "{NAME}: `local_catalog: {}` is a Protocol's {own}, and the step does not write \
+                 over a spec or a version log",
+                self.local_catalog
+            )));
+        }
+        for (_, key) in self.readable_copies(dir) {
+            if let Some(own) = protected.check(&folder.join(&key)) {
+                return Err(Error::ManifestValidation(format!(
+                    "{NAME}: `readable_copy: {key}` is a Protocol's {own}, and the step does not \
+                     write over a spec or a version log"
+                )));
+            }
+        }
+        for (from, to) in self.extra_files(dir) {
+            let extra = ExtraFile { from, to };
+            for (_, key) in crate::lake::publish::expand(&extra)? {
+                if let Some(own) = protected.check(&folder.join(&key)) {
+                    return Err(Error::ManifestValidation(format!(
+                        "{NAME}: `files.to: {key}` is a Protocol's {own}, and the step does not \
+                         write over a spec or a version log"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// The key the run log is uploaded to.
     fn log_key(&self, run_id: &str) -> String {
         format!("{}{run_id}.json", self.runs)
@@ -1111,15 +1149,16 @@ impl Operator for DucklakeWrite {
         let credential = cfg.credential.resolve(lookup);
         // Before anything is read: a required publish that cannot go live fails here,
         // naming only the variables.
-        if let Err(missing) = &credential
-            && ctx.env.get(PUBLISH_ENV).is_some_and(|v| v == "required")
-        {
-            return Err(failed(format!(
-                "--publish requires the live lake, and {} {} unset or empty; set {} and re-run",
-                missing.join(", "),
-                if missing.len() == 1 { "is" } else { "are" },
-                if missing.len() == 1 { "it" } else { "them" },
-            )));
+        if let Err(missing) = &credential {
+            if ctx.env.get(PUBLISH_ENV).is_some_and(|v| v == "required") {
+                return Err(failed(format!(
+                    "--publish requires the live lake, and {} {} unset or empty; set {} and re-run",
+                    missing.join(", "),
+                    if missing.len() == 1 { "is" } else { "are" },
+                    if missing.len() == 1 { "it" } else { "them" },
+                )));
+            }
+            cfg.check_local_destinations(ctx.dir)?;
         }
         let prepared = cfg
             .tables

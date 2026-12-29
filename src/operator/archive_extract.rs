@@ -337,6 +337,15 @@ fn check_dest_can_be_cleared(plan: &Extraction, ctx: &OpContext) -> Result<()> {
             return Err(refuse(format!("it holds the {} {}", what, path.display())));
         }
     }
+    if dest.is_dir()
+        && let Some(own) = crate::protocol_files::ProtectedTargets::scan(ctx.dir).check_dir(&dest)
+    {
+        return Err(Error::ManifestValidation(format!(
+            "archive_extract: `remove_stale` cannot clear `dest` {}: it holds a Protocol's {own}, \
+             and the step does not remove a spec or a version log",
+            plan.dest.display()
+        )));
+    }
     Ok(())
 }
 

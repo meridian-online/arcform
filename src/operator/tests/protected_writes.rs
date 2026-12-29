@@ -612,3 +612,215 @@ fn fetches_and_compiled_writers_still_follow_symlinked_output_folders() {
         );
     }
 }
+
+#[cfg(feature = "http-fetch")]
+#[test]
+fn ducklake_write_local_fallback_refuses_protected_copies_and_extra_files() {
+    let protocol = tempfile::tempdir().unwrap();
+    let dir = protocol.path();
+    let spec = dir.join("arcform.yaml");
+    std::fs::write(&spec, "name: p\n").unwrap();
+    std::fs::create_dir_all(dir.join("data/dir")).unwrap();
+    std::fs::write(dir.join("data/a.txt"), "hi\n").unwrap();
+    std::fs::write(dir.join("data/dir/arcform.yaml"), "hijacked\n").unwrap();
+
+    // Unset credentials so `ducklake_write` takes the local fallback path.
+    let env = HashMap::new();
+    let ctx = test_ctx(dir, &env);
+
+    // 1. `readable_copy: arcform.yaml` beside `local_catalog: test.ducklake` (folder = dir).
+    let with: Value = serde_yaml::from_str(
+        "public_base: https://lake.example/\ncatalog: catalog/t.ducklake\ndata_path: lake/\n\
+         local_catalog: test.ducklake\ntables:\n  - table: demo.codes\n    \
+         from: data/codes.parquet\n    descriptor: codes.json\n    readable_copy: arcform.yaml\n\
+         credential:\n  type: r2\n  bucket: b\n  \
+         env: { key_id: ARC_TEST_UNSET_K, secret: ARC_TEST_UNSET_S, account_id: ARC_TEST_UNSET_A }",
+    )
+    .unwrap();
+    let err = resolve("ducklake_write")
+        .unwrap()
+        .run(&with, &ctx)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("is a Protocol's arcform.yaml"), "{err}");
+
+    // 2. `files[].to: arcform.yaml` beside `local_catalog: test.ducklake`.
+    let with: Value = serde_yaml::from_str(
+        "public_base: https://lake.example/\ncatalog: catalog/t.ducklake\ndata_path: lake/\n\
+         local_catalog: test.ducklake\ntables:\n  - table: demo.codes\n    \
+         from: data/codes.parquet\n    descriptor: codes.json\n\
+         files:\n  - from: data/a.txt\n    to: arcform.yaml\n\
+         credential:\n  type: r2\n  bucket: b\n  \
+         env: { key_id: ARC_TEST_UNSET_K, secret: ARC_TEST_UNSET_S, account_id: ARC_TEST_UNSET_A }",
+    )
+    .unwrap();
+    let err = resolve("ducklake_write")
+        .unwrap()
+        .run(&with, &ctx)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("is a Protocol's arcform.yaml"), "{err}");
+
+    // 3. Expanded directory `files` containing a nested `arcform.yaml` under `build/`.
+    let with: Value = serde_yaml::from_str(
+        "public_base: https://lake.example/\ncatalog: catalog/t.ducklake\ndata_path: lake/\n\
+         local_catalog: new_lake/test.ducklake\ntables:\n  - table: demo.codes\n    \
+         from: data/codes.parquet\n    descriptor: codes.json\n\
+         files:\n  - from: data/dir/\n    to: sub/\n\
+         credential:\n  type: r2\n  bucket: b\n  \
+         env: { key_id: ARC_TEST_UNSET_K, secret: ARC_TEST_UNSET_S, account_id: ARC_TEST_UNSET_A }",
+    )
+    .unwrap();
+    let err = resolve("ducklake_write")
+        .unwrap()
+        .run(&with, &ctx)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("is a Protocol's arcform.yaml"), "{err}");
+    assert!(!dir.join("new_lake").exists());
+
+    // 4. Symlinked spec pointing at a `readable_copy` target under `local_catalog`'s folder.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let link_dir = tempfile::tempdir().unwrap();
+        let ldir = link_dir.path();
+        symlink("build/demo/codes.parquet", ldir.join("arcform.yaml")).unwrap();
+        let lctx = test_ctx(ldir, &env);
+        let with: Value = serde_yaml::from_str(
+            "public_base: https://lake.example/\ncatalog: catalog/t.ducklake\ndata_path: lake/\n\
+             local_catalog: build/test.ducklake\ntables:\n  - table: demo.codes\n    \
+             from: data/codes.parquet\n    descriptor: codes.json\n    \
+             readable_copy: demo/codes.parquet\n\
+             credential:\n  type: r2\n  bucket: b\n  \
+             env: { key_id: ARC_TEST_UNSET_K, secret: ARC_TEST_UNSET_S, account_id: ARC_TEST_UNSET_A }",
+        )
+        .unwrap();
+        let err = resolve("ducklake_write")
+            .unwrap()
+            .run(&with, &lctx)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("is a Protocol's arcform.yaml"), "{err}");
+        assert!(!ldir.join("build").exists());
+    }
+
+    assert_eq!(std::fs::read_to_string(&spec).unwrap(), "name: p\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn run_protocol_and_archive_extract_and_model_store_refuse_directory_and_inner_protected_targets() {
+    use std::io::Write;
+    use std::os::unix::fs::symlink;
+
+    let protocol = tempfile::tempdir().unwrap();
+    let dir = protocol.path();
+    std::fs::create_dir_all(dir.join("nested")).unwrap();
+    std::fs::create_dir_all(dir.join("out")).unwrap();
+    std::fs::create_dir_all(dir.join("clean_out")).unwrap();
+    std::fs::write(dir.join("nested/arcform.yaml"), "name: nested\n").unwrap();
+    std::fs::write(dir.join("out/spec.yaml"), "name: root\n").unwrap();
+    std::fs::write(dir.join("clean_out/stale.tsv"), "old\n").unwrap();
+    symlink("out/spec.yaml", dir.join("arcform.yaml")).unwrap();
+
+    let env = HashMap::new();
+    let ctx = test_ctx(dir, &env);
+
+    // 1. `run_protocol` file output (no trailing `/`) targeting an existing directory holding
+    //    a nested spec, or holding the target of a protected symlink.
+    for (dest, label) in [
+        ("nested", "file output over nested Protocol dir"),
+        ("out", "file output over symlink target dir"),
+        ("out/", "dir output over symlink target dir"),
+    ] {
+        let with: Value = serde_yaml::from_str(&format!(
+            "protocol: ./child\noutputs:\n  build/out.parquet: {dest}"
+        ))
+        .unwrap();
+        let err = resolve("run_protocol")
+            .unwrap()
+            .run(&with, &ctx)
+            .expect_err(label)
+            .to_string();
+        assert!(
+            err.contains("holds a Protocol's arcform.yaml"),
+            "{label}: {err}"
+        );
+    }
+
+    // 2. `archive_extract` with `remove_stale: true` refuses clearing a folder holding a
+    //    nested spec or a symlinked spec target, while still clearing an ordinary folder.
+    let zip_path = dir.join("ok.zip");
+    {
+        let file = std::fs::File::create(&zip_path).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        zip.start_file("ok.tsv", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(b"fresh\n").unwrap();
+        zip.finish().unwrap();
+    }
+    for (dest, kept) in [
+        ("nested", dir.join("nested/arcform.yaml")),
+        ("out", dir.join("out/spec.yaml")),
+    ] {
+        let with: Value = serde_yaml::from_str(&format!(
+            "archive: ok.zip\nmembers: [ok.tsv]\ndest: {dest}\nremove_stale: true"
+        ))
+        .unwrap();
+        let err = resolve("archive_extract")
+            .unwrap()
+            .run(&with, &ctx)
+            .expect_err(dest)
+            .to_string();
+        assert!(
+            err.contains("holds a Protocol's arcform.yaml"),
+            "{dest}: {err}"
+        );
+        assert!(kept.is_file(), "{dest} removed protected file");
+        assert!(!dir.join(dest).join("ok.tsv").exists());
+    }
+    let clean: Value = serde_yaml::from_str(
+        "archive: ok.zip\nmembers: [ok.tsv]\ndest: clean_out\nremove_stale: true",
+    )
+    .unwrap();
+    resolve("archive_extract")
+        .unwrap()
+        .run(&clean, &ctx)
+        .unwrap();
+    assert!(!dir.join("clean_out/stale.tsv").exists());
+    assert_eq!(
+        std::fs::read_to_string(dir.join("clean_out/ok.tsv")).unwrap(),
+        "fresh\n"
+    );
+
+    // 3. `model_store` refuses when a spec or version log links to `model.parquet` or
+    //    `model.json` inside the store folder.
+    let ms_dir = tempfile::tempdir().unwrap();
+    let mdir = ms_dir.path();
+    std::fs::create_dir_all(mdir.join("nested")).unwrap();
+    symlink("build/m1/model.parquet", mdir.join("arcform.yaml")).unwrap();
+    symlink(
+        "../build/m2/model.json",
+        mdir.join("nested/protocol-versions.jsonl"),
+    )
+    .unwrap();
+    let mctx = test_ctx(mdir, &env);
+    for (store, expected_own) in [
+        ("build/m1", "arcform.yaml"),
+        ("build/m2", "protocol-versions.jsonl"),
+    ] {
+        let with: Value = serde_yaml::from_str(&format!("table: m\nstore: {store}")).unwrap();
+        let err = resolve("model_store")
+            .unwrap()
+            .run(&with, &mctx)
+            .expect_err(store)
+            .to_string();
+        assert!(
+            err.contains(&format!("is a Protocol's {expected_own}")),
+            "{store}: {err}"
+        );
+        assert!(!mdir.join("build").exists());
+    }
+}
