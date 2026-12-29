@@ -328,6 +328,7 @@ fn a_steps_retry_is_for_its_item() {
     let manifest = format!(
         r#"name: p
 db: build/p.duckdb
+timeout_sec: 30
 steps:
   - name: company_files
     for_each: {{ values: [ACME, APEX, ZETA], key: ticker }}
@@ -1500,7 +1501,7 @@ steps:
         1
     );
 
-    // Unchanged non-key column skips via precondition.
+    // Unchanged non-key column skips via precondition and records the inner step as skipped.
     let (code, stdout, stderr) = run(dir.path());
     assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
     assert_eq!(
@@ -1510,6 +1511,18 @@ steps:
             .count(),
         1,
         "unchanged item should skip"
+    );
+    let skipped_log = log(dir.path());
+    assert_eq!(
+        entry(&skipped_log, "write_note")["status"]["state"],
+        "skipped"
+    );
+    let skipped_stream = stream_lines(dir.path());
+    assert!(
+        skipped_stream
+            .iter()
+            .any(|e| e["step"] == "write_note" && e["state"] == "skipped"),
+        "all-skipped list step must emit a skipped step event: {skipped_stream:?}"
     );
 
     // Changing only the non-key column invalidates the item hash and re-runs the command.
@@ -2067,6 +2080,9 @@ steps:
       - name: fetch_company
         op: http_fetch@1
         with: {{ url: "{site}/{{{{ticker}}}}.csv", out: "build/{{{{ticker}}}}.csv" }}
+      - name: after_fetch
+        command: 'echo "$ARC_ITEM_TICKER" > "build/$ARC_ITEM_TICKER_FILE.after"'
+        produces: ["build/{{{{ticker}}}}.after"]
 "#,
         site = site.url
     );
@@ -2089,6 +2105,16 @@ steps:
     );
 
     let events = stream_lines(dir.path());
+    assert!(
+        events
+            .iter()
+            .any(|e| e["step"] == "fetch_company" && e["state"] == "failed"),
+        "failed inner step must appear on the stream: {events:?}"
+    );
+    assert!(
+        !events.iter().any(|e| e["step"] == "after_fetch"),
+        "unreached inner step must not be emitted as skipped on the stream: {events:?}"
+    );
     let complete = events
         .iter()
         .find(|e| e["event"] == "run_complete")
