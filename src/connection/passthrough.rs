@@ -781,12 +781,6 @@ fn check_set_expr_mssql_aliases(body: &SetExpr) -> ControlFlow<String> {
                     check_mssql_alias(alias)?;
                 }
             }
-            for table in &select.from {
-                check_table_factor_alias(&table.relation)?;
-                for join in &table.joins {
-                    check_table_factor_alias(&join.relation)?;
-                }
-            }
             ControlFlow::Continue(())
         }
         SetExpr::SetOperation { left, right, .. } => {
@@ -802,6 +796,10 @@ impl Visitor for FindMssqlReservedAlias {
 
     fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<String> {
         check_set_expr_mssql_aliases(&query.body)
+    }
+
+    fn pre_visit_table_factor(&mut self, table_factor: &TableFactor) -> ControlFlow<String> {
+        check_table_factor_alias(table_factor)
     }
 }
 
@@ -823,57 +821,23 @@ fn mssql_remote_rowset_name(name: &ObjectName) -> Option<String> {
     .then_some(upper)
 }
 
-fn check_table_factor_mssql_rowset(factor: &TableFactor) -> ControlFlow<String> {
-    match factor {
-        TableFactor::Table {
+impl Visitor for FindMssqlRemoteRowset {
+    type Break = String;
+
+    fn pre_visit_table_factor(&mut self, table_factor: &TableFactor) -> ControlFlow<String> {
+        if let TableFactor::Table {
             name,
             args: Some(_),
             ..
         }
-        | TableFactor::Function { name, .. } => {
-            if let Some(func) = mssql_remote_rowset_name(name) {
-                return ControlFlow::Break(format!(
-                    "calls {func}, which sends SQL on to another server that arc cannot check"
-                ));
-            }
+        | TableFactor::Function { name, .. } = table_factor
+            && let Some(func) = mssql_remote_rowset_name(name)
+        {
+            return ControlFlow::Break(format!(
+                "calls {func}, which sends SQL on to another server that arc cannot check"
+            ));
         }
-        TableFactor::NestedJoin {
-            table_with_joins, ..
-        } => {
-            check_table_factor_mssql_rowset(&table_with_joins.relation)?;
-            for join in &table_with_joins.joins {
-                check_table_factor_mssql_rowset(&join.relation)?;
-            }
-        }
-        _ => {}
-    }
-    ControlFlow::Continue(())
-}
-
-fn check_set_expr_mssql_rowset(body: &SetExpr) -> ControlFlow<String> {
-    match body {
-        SetExpr::Select(select) => {
-            for table in &select.from {
-                check_table_factor_mssql_rowset(&table.relation)?;
-                for join in &table.joins {
-                    check_table_factor_mssql_rowset(&join.relation)?;
-                }
-            }
-            ControlFlow::Continue(())
-        }
-        SetExpr::SetOperation { left, right, .. } => {
-            check_set_expr_mssql_rowset(left)?;
-            check_set_expr_mssql_rowset(right)
-        }
-        _ => ControlFlow::Continue(()),
-    }
-}
-
-impl Visitor for FindMssqlRemoteRowset {
-    type Break = String;
-
-    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<String> {
-        check_set_expr_mssql_rowset(&query.body)
+        ControlFlow::Continue(())
     }
 
     fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<String> {
@@ -2113,6 +2077,8 @@ mod tests {
             "SELECT * FROM (OPENQUERY([linked_srv], 'DELETE FROM t') AS q JOIN dbo.a ON 1 = 1)",
             "SELECT 1 AS a UNION ALL SELECT * FROM OPENQUERY([linked_srv], 'DELETE FROM t')",
             "SELECT * FROM OPENQUERY([linked_srv], 'DELETE FROM t') UNION ALL SELECT 1 AS a",
+            "SELECT * FROM OPENQUERY([linked_srv], 'SET NOCOUNT ON; DELETE FROM shop.dbo.orders; SELECT 1 AS v, 2 AS k') AS q PIVOT (SUM(v) FOR k IN ([1], [2])) AS p",
+            "SELECT * FROM OPENQUERY([linked_srv], 'DELETE FROM t') AS q UNPIVOT (v FOR k IN (a, b)) AS u",
             "SELECT OPENDATASOURCE('SQLNCLI', 'Data Source=x')",
         ] {
             let err = extract_single_select(remote, ConnectionType::Mssql)
@@ -2127,6 +2093,7 @@ mod tests {
             "SELECT * FROM OPENJSON('[1,2]')",
             "SELECT * FROM linked_srv.db.dbo.orders",
             "SELECT * FROM dbo.OPENQUERY(1)",
+            "SELECT * FROM dbo.sales PIVOT (SUM(amount) FOR region IN ([north], [south])) AS p",
         ] {
             assert_eq!(
                 extract_single_select(allowed, ConnectionType::Mssql)
