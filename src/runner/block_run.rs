@@ -1141,8 +1141,10 @@ fn run_list_block(
         })
         .collect();
 
+    let mut filled_writes: Vec<Vec<String>> = Vec::with_capacity(total);
     for item in &items {
         let mut item_steps = Vec::with_capacity(inner_steps.len());
+        let mut item_declared_writes: Vec<String> = Vec::new();
         for inner in inner_steps {
             let filled = match crate::block::fill(inner, item) {
                 Ok(filled) => filled,
@@ -1299,6 +1301,7 @@ fn run_list_block(
                     }
                 }
                 written_paths.insert(norm_lower, (item.key.clone(), filled.name.clone()));
+                item_declared_writes.push(norm);
             }
             for table in &step_tables {
                 steps_writing_tables.insert(filled.name.clone());
@@ -1345,6 +1348,7 @@ fn run_list_block(
             item_steps.push(filled);
         }
         filled_all.push(item_steps);
+        filled_writes.push(item_declared_writes);
     }
 
     // Run items one at a time, in order.
@@ -1382,22 +1386,54 @@ fn run_list_block(
     let mut first_failure: Option<String> = None;
     let mut pipeline_timed_out: Option<Error> = None;
 
-    // Load prior recorded outputs per item so items that become `not_found` or leave
-    // the list have their earlier files (and `.arcmeta` sidecars) and per-item state
-    // rows removed cleanly, inside the Protocol folder only.
+    // Load prior recorded outputs per item fail-closed so items that become `not_found`,
+    // move their output path, or leave the list have their earlier files (and `.arcmeta`
+    // sidecars) and per-item state rows removed cleanly, inside the Protocol folder only.
     let outputs_state_key = format!("list_outputs:{}", block.name);
-    let mut prior_outputs: std::collections::BTreeMap<String, RecordedItemOutputs> = run
-        .state
-        .get_step_state(&outputs_state_key)
-        .ok()
-        .flatten()
-        .and_then(|s| serde_json::from_str(&s.artifact_hash).ok())
-        .unwrap_or_default();
+    let mut prior_outputs: std::collections::BTreeMap<String, RecordedItemOutputs> =
+        match run.state.get_step_state(&outputs_state_key) {
+            Ok(Some(state)) if !state.artifact_hash.is_empty() => {
+                match serde_json::from_str(&state.artifact_hash) {
+                    Ok(parsed) => parsed,
+                    Err(e) => {
+                        let err = Error::StateBackend(format!(
+                            "block '{}': could not parse recorded item outputs: {e}",
+                            block.name
+                        ));
+                        return Err(fail_early(
+                            run,
+                            progress,
+                            err,
+                            Some(list_info),
+                            condition_info,
+                        ));
+                    }
+                }
+            }
+            Ok(_) => std::collections::BTreeMap::new(),
+            Err(err) => {
+                return Err(fail_early(
+                    run,
+                    progress,
+                    err,
+                    Some(list_info),
+                    condition_info,
+                ));
+            }
+        };
     let mut next_outputs: std::collections::BTreeMap<String, RecordedItemOutputs> =
         std::collections::BTreeMap::new();
+    let mut active_run_files: Vec<String> = Vec::new();
+    let mut pending_not_found_cleanups: Vec<(Vec<String>, Vec<String>)> = Vec::new();
+    let mut pending_moved_files: Vec<String> = Vec::new();
     let mut removed_any_output = false;
 
-    for (idx, (item, filled_steps)) in items.iter().zip(filled_all.iter()).enumerate() {
+    for (idx, ((item, filled_steps), declared_writes)) in items
+        .iter()
+        .zip(filled_all.iter())
+        .zip(filled_writes.iter())
+        .enumerate()
+    {
         let rec_key = super::step_run::item_state_key(&block.name, &item.key, run.scrubber);
         let item_step_keys: Vec<String> = filled_steps
             .iter()
@@ -1462,6 +1498,8 @@ fn run_list_block(
 
         let mut this_item_steps: Vec<ItemStep> = Vec::with_capacity(filled_steps.len());
         let mut item_files: Vec<(String, String)> = Vec::new();
+        let mut this_item_file_hashes: Vec<(String, Vec<(String, String)>)> = Vec::new();
+        let mut this_item_skipped_keys: Vec<(String, String)> = Vec::new();
         let mut item_failed_step: Option<String> = None;
         let mut item_not_found = false;
         let mut item_message: Option<String> = None;
@@ -1488,10 +1526,9 @@ fn run_list_block(
                     if step_res.files.is_empty() {
                         agg.has_non_file_outputs = true;
                     }
-                    agg.skipped_state_keys.push(super::step_run::item_state_key(
-                        &filled.name,
-                        &item.key,
-                        run.scrubber,
+                    this_item_skipped_keys.push((
+                        filled.name.clone(),
+                        super::step_run::item_state_key(&filled.name, &item.key, run.scrubber),
                     ));
                 }
                 if agg.first_start.is_none() {
@@ -1501,8 +1538,7 @@ fn run_list_block(
                     agg.total_duration += dur;
                 }
                 if !step_res.files.is_empty() {
-                    agg.item_file_hashes
-                        .push((scrubbed_key.clone(), step_res.files.clone()));
+                    this_item_file_hashes.push((filled.name.clone(), step_res.files.clone()));
                 }
                 for pack in step_res.packs {
                     if !agg.packs.iter().any(|p| p.pack_id == pack.pack_id) {
@@ -1585,55 +1621,127 @@ fn run_list_block(
             .map(|s| s.attempts)
             .max()
             .unwrap_or(0);
-        let (outcome, attempts) =
-            if pipeline_timed_out.is_some() && item_failed_step.is_none() && !item_not_found {
-                if let Some(prev) = prior_outputs.remove(&rec_key) {
-                    next_outputs.insert(rec_key, prev);
-                }
-                counts.not_run += 1;
-                ("not_run", max_step_attempts)
-            } else if item_not_found {
-                // Remove any files (and `.arcmeta` sidecars) arc recorded for this item's
-                // earlier success (or earlier steps in this run), and clear its per-item
-                // state rows so it fetches fresh if it returns on a later run.
-                let prev = prior_outputs.remove(&rec_key);
-                if let Some(prev) = &prev {
-                    for rel in &prev.files {
-                        remove_recorded_output(run.dir, rel);
-                        removed_any_output = true;
-                    }
-                    for sk in &prev.step_keys {
-                        let _ = run.state.clear_step_state(sk);
+        let merge_recorded =
+            |target: &mut RecordedItemOutputs, files: &[(String, String)], step_keys: &[String]| {
+                for (p, _) in files {
+                    // Never persist a path containing a declared secret into `_arcform_state`.
+                    if run.scrubber.scrub(p) == *p && !target.files.contains(p) {
+                        target.files.push(p.clone());
                     }
                 }
-                for (rel, _) in &item_files {
-                    remove_recorded_output(run.dir, rel);
-                    removed_any_output = true;
+                for sk in step_keys {
+                    if !target.step_keys.contains(sk) {
+                        target.step_keys.push(sk.clone());
+                    }
                 }
-                for sk in &item_step_keys {
-                    let _ = run.state.clear_step_state(sk);
-                }
-                counts.not_found += 1;
-                ("not_found", max_step_attempts)
-            } else if item_failed_step.is_some() {
-                if let Some(prev) = prior_outputs.remove(&rec_key) {
-                    next_outputs.insert(rec_key, prev);
-                }
-                counts.failed += 1;
-                ("failed", max_step_attempts)
-            } else {
-                prior_outputs.remove(&rec_key);
-                let files: Vec<String> = item_files.iter().map(|(p, _)| p.clone()).collect();
-                next_outputs.insert(
-                    rec_key,
-                    RecordedItemOutputs {
-                        files,
-                        step_keys: item_step_keys,
-                    },
-                );
-                counts.done += 1;
-                ("done", max_step_attempts)
             };
+        let (outcome, attempts) = if pipeline_timed_out.is_some()
+            && item_failed_step.is_none()
+            && !item_not_found
+        {
+            let mut merged = prior_outputs.remove(&rec_key).unwrap_or_default();
+            merge_recorded(&mut merged, &item_files, &item_step_keys);
+            for (p, _) in &item_files {
+                active_run_files.push(crate::manifest::normalize_declared_path(p).to_lowercase());
+            }
+            if !merged.files.is_empty() || !merged.step_keys.is_empty() {
+                next_outputs.insert(rec_key, merged);
+            }
+            for (step_name, files) in this_item_file_hashes {
+                if let Some(agg) = inner_aggs.get_mut(&step_name) {
+                    agg.item_file_hashes.push((scrubbed_key.clone(), files));
+                }
+            }
+            for (step_name, sk) in this_item_skipped_keys {
+                if let Some(agg) = inner_aggs.get_mut(&step_name) {
+                    agg.skipped_state_keys.push(sk);
+                }
+            }
+            counts.not_run += 1;
+            ("not_run", max_step_attempts)
+        } else if item_not_found {
+            // Defer deletion until after the item loop so an all-`not_found` fault
+            // leaves the last good outputs and state rows intact. Include declared
+            // write paths from filled steps so even secret-named files (omitted from
+            // `_arcform_state`) are still cleaned up when the item answers `not_found`.
+            let mut files_to_clean: Vec<String> = Vec::new();
+            let mut keys_to_clear: Vec<String> = Vec::new();
+            if let Some(prev) = prior_outputs.remove(&rec_key) {
+                files_to_clean.extend(prev.files);
+                keys_to_clear.extend(prev.step_keys);
+            }
+            for (rel, _) in &item_files {
+                if !files_to_clean.contains(rel) {
+                    files_to_clean.push(rel.clone());
+                }
+            }
+            for rel in declared_writes {
+                if !files_to_clean.contains(rel) {
+                    files_to_clean.push(rel.clone());
+                }
+            }
+            for sk in &item_step_keys {
+                if !keys_to_clear.contains(sk) {
+                    keys_to_clear.push(sk.clone());
+                }
+            }
+            pending_not_found_cleanups.push((files_to_clean, keys_to_clear));
+            counts.not_found += 1;
+            ("not_found", max_step_attempts)
+        } else if item_failed_step.is_some() {
+            let mut merged = prior_outputs.remove(&rec_key).unwrap_or_default();
+            merge_recorded(&mut merged, &item_files, &item_step_keys);
+            for (p, _) in &item_files {
+                active_run_files.push(crate::manifest::normalize_declared_path(p).to_lowercase());
+            }
+            if !merged.files.is_empty() || !merged.step_keys.is_empty() {
+                next_outputs.insert(rec_key, merged);
+            }
+            for (step_name, files) in this_item_file_hashes {
+                if let Some(agg) = inner_aggs.get_mut(&step_name) {
+                    agg.item_file_hashes.push((scrubbed_key.clone(), files));
+                }
+            }
+            for (step_name, sk) in this_item_skipped_keys {
+                if let Some(agg) = inner_aggs.get_mut(&step_name) {
+                    agg.skipped_state_keys.push(sk);
+                }
+            }
+            counts.failed += 1;
+            ("failed", max_step_attempts)
+        } else {
+            for (p, _) in &item_files {
+                active_run_files.push(crate::manifest::normalize_declared_path(p).to_lowercase());
+            }
+            let current_lower: std::collections::BTreeSet<String> = item_files
+                .iter()
+                .map(|(p, _)| crate::manifest::normalize_declared_path(p).to_lowercase())
+                .collect();
+            if let Some(prev) = prior_outputs.remove(&rec_key) {
+                for old_rel in prev.files {
+                    let old_lower =
+                        crate::manifest::normalize_declared_path(&old_rel).to_lowercase();
+                    if !current_lower.contains(&old_lower) {
+                        pending_moved_files.push(old_rel);
+                    }
+                }
+            }
+            let mut rec = RecordedItemOutputs::default();
+            merge_recorded(&mut rec, &item_files, &item_step_keys);
+            next_outputs.insert(rec_key, rec);
+            for (step_name, files) in this_item_file_hashes {
+                if let Some(agg) = inner_aggs.get_mut(&step_name) {
+                    agg.item_file_hashes.push((scrubbed_key.clone(), files));
+                }
+            }
+            for (step_name, sk) in this_item_skipped_keys {
+                if let Some(agg) = inner_aggs.get_mut(&step_name) {
+                    agg.skipped_state_keys.push(sk);
+                }
+            }
+            counts.done += 1;
+            ("done", max_step_attempts)
+        };
 
         item_entries.push(ItemEntry {
             key: scrubbed_key.clone(),
@@ -1679,47 +1787,119 @@ fn run_list_block(
         }
     }
 
-    // Remove recorded outputs and per-item state rows for items that left the list since
-    // the previous run, once this run finished without a failure or pipeline timeout.
-    if pipeline_timed_out.is_none() && counts.failed == 0 {
-        for (_, old) in prior_outputs {
-            for rel in &old.files {
-                remove_recorded_output(run.dir, rel);
-                removed_any_output = true;
-            }
-            for sk in &old.step_keys {
-                let _ = run.state.clear_step_state(sk);
-                removed_any_output = true;
-            }
-        }
-    } else {
-        for (old_key, old) in prior_outputs {
-            next_outputs.entry(old_key).or_insert(old);
-        }
-    }
-    if let Ok(json) = serde_json::to_string(&next_outputs) {
-        let _ = run.state.record_step(
-            &outputs_state_key,
-            RanWith {
-                sql_hash: "list:outputs",
-                artifact_hash: &json,
-                ..RanWith::default()
-            },
-            StepStatus::Success,
-        );
-    }
-
-    // Determine whether every item returned `not_found` before recording inner step
-    // summaries, so an all-`not_found` failure never marks inner steps as succeeded or
-    // writes a conflicting `"partial"` run outcome.
+    // Determine whether every item returned `not_found` before carrying out any deferred
+    // file/state cleanup or recording inner step summaries: an all-`not_found` fault
+    // preserves the last good outputs, state rows, and `list_outputs` record untouched.
     let all_not_found = pipeline_timed_out.is_none()
         && counts.failed == 0
         && counts.done == 0
         && counts.not_found == total;
 
+    let mut inner_state_err: Option<Error> = None;
+    if !all_not_found {
+        // Protect every path owned by a surviving item in this run, a declared `inputs:`
+        // entry, or a step outside this block before deleting any recorded path.
+        let mut protected_paths: Vec<String> = normalized_inputs
+            .iter()
+            .map(|(_, p)| p.to_lowercase())
+            .collect();
+        for (step_name, sa) in &run.asset_graph.steps {
+            if run.manifest.block_of(step_name).map(|b| b.name.as_str())
+                == Some(block.name.as_str())
+            {
+                continue;
+            }
+            for p in &sa.produces {
+                let kind = sa
+                    .declared_kind
+                    .get(p)
+                    .copied()
+                    .unwrap_or_else(|| crate::asset_kind::default_kind_for_declared_name(p));
+                if matches!(kind, AssetKind::File | AssetKind::Directory) {
+                    protected_paths
+                        .push(crate::manifest::normalize_declared_path(p).to_lowercase());
+                }
+            }
+        }
+        protected_paths.extend(active_run_files);
+        for rec in next_outputs.values() {
+            for p in &rec.files {
+                protected_paths.push(crate::manifest::normalize_declared_path(p).to_lowercase());
+            }
+        }
+        let is_protected = |rel: &str| {
+            let norm = crate::manifest::normalize_declared_path(rel).to_lowercase();
+            protected_paths
+                .iter()
+                .any(|owned| crate::manifest::normalized_paths_overlap(&norm, owned))
+        };
+        let active_step_keys: std::collections::BTreeSet<String> = next_outputs
+            .values()
+            .flat_map(|r| r.step_keys.iter().cloned())
+            .collect();
+
+        let cleanup_res = (|| -> Result<()> {
+            for (files, step_keys) in &pending_not_found_cleanups {
+                for rel in files {
+                    if !is_protected(rel) && remove_recorded_output(run.dir, rel)? {
+                        removed_any_output = true;
+                    }
+                }
+                for sk in step_keys {
+                    if !active_step_keys.contains(sk.as_str()) {
+                        run.state.clear_step_state(sk)?;
+                        removed_any_output = true;
+                    }
+                }
+            }
+            for rel in &pending_moved_files {
+                if !is_protected(rel) && remove_recorded_output(run.dir, rel)? {
+                    removed_any_output = true;
+                }
+            }
+            if pipeline_timed_out.is_none() && counts.failed == 0 {
+                for (_, old) in prior_outputs {
+                    for rel in &old.files {
+                        if !is_protected(rel) && remove_recorded_output(run.dir, rel)? {
+                            removed_any_output = true;
+                        }
+                    }
+                    for sk in &old.step_keys {
+                        if !active_step_keys.contains(sk.as_str()) {
+                            run.state.clear_step_state(sk)?;
+                            removed_any_output = true;
+                        }
+                    }
+                }
+            } else {
+                for (old_key, old) in prior_outputs {
+                    next_outputs.entry(old_key).or_insert(old);
+                }
+            }
+            let json = serde_json::to_string(&next_outputs).map_err(|e| {
+                Error::StateBackend(format!(
+                    "block '{}': could not serialize recorded item outputs: {e}",
+                    block.name
+                ))
+            })?;
+            run.state.record_step(
+                &outputs_state_key,
+                RanWith {
+                    sql_hash: "list:outputs",
+                    artifact_hash: &json,
+                    ..RanWith::default()
+                },
+                StepStatus::Success,
+            )?;
+            Ok(())
+        })();
+        if let Err(err) = cleanup_res {
+            inner_state_err = Some(run.scrubber.scrub_error(err));
+        }
+    }
+
     // Record summary outcomes and state rows for each inner step.
     let leaves = run.manifest.leaves();
-    let mut inner_state_err: Option<Error> = None;
     for inner in inner_steps {
         let agg = inner_aggs.get(&inner.name).expect("seeded for each inner");
         let step_failed_all_not_found = all_not_found && agg.not_found > 0;
@@ -1802,7 +1982,7 @@ fn run_list_block(
                     }
                     return Ok(behind);
                 }
-                if !prior_same || run.force {
+                if !prior_same || removed_any_output || run.force {
                     run.state.record_step(
                         &inner.name,
                         RanWith {
@@ -2226,47 +2406,74 @@ struct RecordedItemOutputs {
 }
 
 /// Remove a single recorded item output path (and its `.arcmeta` sidecar, if present)
-/// strictly inside `dir`. Never follows symlinks or deletes outside `dir`.
-fn remove_recorded_output(dir: &Path, rel: &str) {
+/// strictly inside `dir`. Never follows symlinks or deletes outside `dir`. Treats an
+/// already-absent file as a no-op (`Ok(false)`), and propagates any other filesystem
+/// error so stale files cannot silently survive a successful run.
+fn remove_recorded_output(dir: &Path, rel: &str) -> Result<bool> {
     if crate::block::leaves_the_folder(rel) {
-        return;
+        return Ok(false);
     }
     let norm = crate::manifest::normalize_declared_path(rel);
     if norm.is_empty() || crate::block::leaves_the_folder(&norm) {
-        return;
+        return Ok(false);
     }
-    let Ok(canon_dir) = std::fs::canonicalize(dir) else {
-        return;
-    };
-    let remove_one = |target: &Path| {
-        let Ok(meta) = std::fs::symlink_metadata(target) else {
-            return;
+    let canon_dir = std::fs::canonicalize(dir).map_err(|e| Error::BlockFailed {
+        step: String::new(),
+        reason: format!("could not resolve Protocol folder {}: {e}", dir.display()),
+    })?;
+    let remove_one = |target: &Path| -> Result<bool> {
+        let meta = match std::fs::symlink_metadata(target) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => {
+                return Err(Error::BlockFailed {
+                    step: String::new(),
+                    reason: format!("could not inspect stale output '{}': {e}", target.display()),
+                });
+            }
         };
         let Some(parent) = target.parent() else {
-            return;
+            return Ok(false);
         };
-        let Ok(canon_parent) = std::fs::canonicalize(parent) else {
-            return;
-        };
+        let canon_parent = std::fs::canonicalize(parent).map_err(|e| Error::BlockFailed {
+            step: String::new(),
+            reason: format!(
+                "could not resolve parent folder of stale output '{}': {e}",
+                target.display()
+            ),
+        })?;
         if !canon_parent.starts_with(&canon_dir) {
-            return;
+            return Ok(false);
         }
-        if meta.file_type().is_symlink() || meta.is_file() {
-            let _ = std::fs::remove_file(target);
+        let res = if meta.file_type().is_symlink() || meta.is_file() {
+            std::fs::remove_file(target)
         } else if meta.is_dir() {
-            let Ok(canon_target) = std::fs::canonicalize(target) else {
-                return;
-            };
-            if canon_target.starts_with(&canon_dir) && canon_target != canon_dir {
-                let _ = std::fs::remove_dir_all(&canon_target);
+            let canon_target = std::fs::canonicalize(target).map_err(|e| Error::BlockFailed {
+                step: String::new(),
+                reason: format!("could not resolve stale folder '{}': {e}", target.display()),
+            })?;
+            if !canon_target.starts_with(&canon_dir) || canon_target == canon_dir {
+                return Ok(false);
             }
+            std::fs::remove_dir_all(&canon_target)
+        } else {
+            return Ok(false);
+        };
+        match res {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(Error::BlockFailed {
+                step: String::new(),
+                reason: format!("could not remove stale output '{}': {e}", target.display()),
+            }),
         }
     };
     let full = dir.join(&norm);
-    remove_one(&full);
+    let removed_main = remove_one(&full)?;
     let mut sidecar = full.as_os_str().to_os_string();
     sidecar.push(".arcmeta");
-    remove_one(Path::new(&sidecar));
+    let removed_sidecar = remove_one(Path::new(&sidecar))?;
+    Ok(removed_main || removed_sidecar)
 }
 
 #[cfg(test)]

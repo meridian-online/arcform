@@ -993,12 +993,57 @@ steps:
             );
         }
     }
-    let state_rows = rows(dir.path(), "SELECT step_name FROM _arcform_state");
+    let state_rows = rows(
+        dir.path(),
+        "SELECT step_name, coalesce(sql_hash, ''), coalesce(artifact_hash, ''), \
+         coalesce(pack_hash, ''), coalesce(param_hash, ''), coalesce(remote_state, ''), \
+         coalesce(input_hash, '') FROM _arcform_state",
+    );
     for row in &state_rows {
         for cell in row {
             assert!(
                 !cell.contains(secret),
                 "secret leaked into _arcform_state: {cell}"
+            );
+        }
+    }
+
+    // Also verify a SUCCEEDING item that writes a file named from the secret never stores
+    // the secret value in ANY column of `_arcform_state` (including `list_outputs:<block>`).
+    let ok_manifest = format!(
+        r#"name: p
+db: build/p.duckdb
+dotenv: [.env]
+steps:
+  - name: ok_items
+    for_each:
+      key: ticker
+      values:
+        - {{ ticker: "{secret}" }}
+    steps:
+      - name: write_secret_file
+        command: 'echo ok > "build/$ARC_ITEM_TICKER_FILE.txt"'
+        produces: ["build/{{{{ticker}}}}.txt"]
+        secrets: [API_TOKEN]
+"#
+    );
+    let ok_dir = folder(&[
+        ("arcform.yaml", &ok_manifest),
+        (".env", &format!("API_TOKEN={secret}\n")),
+    ]);
+    let (code, stdout, stderr) = run(ok_dir.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let ok_state_rows = rows(
+        ok_dir.path(),
+        "SELECT step_name, coalesce(sql_hash, ''), coalesce(artifact_hash, ''), \
+         coalesce(pack_hash, ''), coalesce(param_hash, ''), coalesce(remote_state, ''), \
+         coalesce(input_hash, '') FROM _arcform_state",
+    );
+    for row in &ok_state_rows {
+        for cell in row {
+            assert!(
+                !cell.contains(secret),
+                "secret leaked into _arcform_state on succeeding item: {cell}"
             );
         }
     }
@@ -3371,5 +3416,167 @@ steps:
         entry(&log(dir.path()), "upload")["status"]["state"],
         "success",
         "precondition-gated list step with remote produces must not skip without probing validators"
+    );
+}
+
+#[test]
+fn changing_list_key_preserves_files_written_at_same_path() {
+    let site = companies_site();
+    let make_manifest = |key: &str| {
+        format!(
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: company_files
+    for_each:
+      key: {key}
+      values:
+        - {{ ticker: ACME, cik: "0001" }}
+        - {{ ticker: APEX, cik: "0002" }}
+    steps:
+      - name: fetch_company
+        op: http_fetch@1
+        with: {{ url: "{site}/{{{{ticker}}}}.csv", out: "build/companies/{{{{ticker}}}}.csv" }}
+"#,
+            site = site.url
+        )
+    };
+    let dir = folder(&[("arcform.yaml", &make_manifest("ticker"))]);
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(dir.path().join("build/companies/ACME.csv").exists());
+    assert!(dir.path().join("build/companies/APEX.csv").exists());
+
+    // Switch `key:` from `ticker` to `cik` while keeping the same output paths: the
+    // removed-items cleanup must not delete the freshly written files now owned by cik keys.
+    std::fs::write(dir.path().join("arcform.yaml"), make_manifest("cik")).unwrap();
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        dir.path().join("build/companies/ACME.csv").exists(),
+        "changing key: must not delete file still owned by a current item"
+    );
+    assert!(dir.path().join("build/companies/ACME.csv.arcmeta").exists());
+    assert!(dir.path().join("build/companies/APEX.csv").exists());
+    assert!(dir.path().join("build/companies/APEX.csv.arcmeta").exists());
+}
+
+#[test]
+fn failed_step2_item_and_moved_path_item_are_cleaned_up() {
+    // Part A: item `b` succeeds in step 1 (writing build/b.txt) and fails in step 2.
+    // When `b` is removed from the list on Run 2, build/b.txt must be deleted.
+    let make_a = |values: &str| {
+        format!(
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each: {{ values: [{values}], key: name }}
+    steps:
+      - name: step1
+        command: 'echo "$ARC_ITEM_NAME" > "build/$ARC_ITEM_NAME_FILE.txt"'
+        produces: ["build/{{{{name}}}}.txt"]
+      - name: step2
+        command: '[ "$ARC_ITEM_NAME" != "b" ]'
+"#
+        )
+    };
+    let dir = folder(&[("arcform.yaml", &make_a("a, b"))]);
+    let (code, stdout, stderr) = run(dir.path());
+    assert_ne!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(dir.path().join("build/b.txt").exists());
+
+    std::fs::write(dir.path().join("arcform.yaml"), make_a("a")).unwrap();
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(dir.path().join("build/a.txt").exists());
+    assert!(
+        !dir.path().join("build/b.txt").exists(),
+        "step 1 output of an item that failed in step 2 must be deleted once the item leaves the list"
+    );
+
+    // Part B: item keeps key `A` while its path column `slug` moves from `old` to `new`;
+    // `build/old.txt` must be deleted and `build/new.txt` kept.
+    let make_b = |slug: &str| {
+        format!(
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each:
+      key: id
+      values:
+        - {{ id: A, slug: {slug} }}
+    steps:
+      - name: write_slug
+        command: 'echo "$ARC_ITEM_SLUG" > "build/$ARC_ITEM_SLUG_FILE.txt"'
+        produces: ["build/{{{{slug}}}}.txt"]
+"#
+        )
+    };
+    let dir_b = folder(&[("arcform.yaml", &make_b("old"))]);
+    let (code, stdout, stderr) = run(dir_b.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(dir_b.path().join("build/old.txt").exists());
+
+    std::fs::write(dir_b.path().join("arcform.yaml"), make_b("new")).unwrap();
+    let (code, stdout, stderr) = run(dir_b.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(dir_b.path().join("build/new.txt").exists());
+    assert!(
+        !dir_b.path().join("build/old.txt").exists(),
+        "old file from moved path column must be removed"
+    );
+}
+
+#[test]
+fn all_not_found_preserves_previous_outputs_and_state() {
+    let site = companies_site();
+    site.pages(
+        "/ACME.csv",
+        &[(200, "ticker,price\nACME,10\n"), (404, "gone")],
+    );
+    site.pages(
+        "/APEX.csv",
+        &[(200, "ticker,price\nAPEX,20\n"), (404, "gone")],
+    );
+    let manifest = format!(
+        r#"name: p
+db: build/p.duckdb
+steps:
+  - name: company_files
+    for_each: {{ values: [ACME, APEX], key: ticker, not_found: [404] }}
+    steps:
+      - name: fetch_company
+        op: http_fetch@1
+        with: {{ url: "{site}/{{{{ticker}}}}.csv", out: "build/companies/{{{{ticker}}}}.csv" }}
+"#,
+        site = site.url
+    );
+    let dir = folder(&[("arcform.yaml", &manifest)]);
+
+    // Run 1: both items succeed.
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(dir.path().join("build/companies/ACME.csv").exists());
+    assert!(dir.path().join("build/companies/APEX.csv").exists());
+
+    // Run 2: every item answers 404 (all-not_found fault); the block fails AND Run 1's
+    // files, sidecars, and per-item state rows must stay intact.
+    let (code, stdout, stderr) = run(dir.path());
+    assert_ne!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        dir.path().join("build/companies/ACME.csv").exists(),
+        "all-not_found fault must preserve previous good outputs"
+    );
+    assert!(dir.path().join("build/companies/APEX.csv").exists());
+    assert!(dir.path().join("build/companies/ACME.csv.arcmeta").exists());
+    assert_eq!(
+        rows(
+            dir.path(),
+            "SELECT count(*) FROM _arcform_state WHERE step_name IN ('fetch_company:ACME', 'fetch_company:APEX')"
+        ),
+        [["2"]],
+        "all-not_found fault must preserve previous per-item state rows"
     );
 }
