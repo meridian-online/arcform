@@ -930,7 +930,7 @@ fn estimate_density_kde_and_tree_match_reference_libraries() {
     // rounds past 0.3: endpoints must land exactly at -0.1 and 0.3 with positive density.
     let p_edge = Protocol::new(
         "CREATE OR REPLACE TABLE edge_s AS\n\
-         SELECT (-0.1 + 0.4 * CAST(i AS DOUBLE) / 19.0) AS x FROM range(20) r(i);\n",
+         SELECT CASE WHEN i = 0 THEN -0.1 WHEN i = 19 THEN 0.3 ELSE -0.1 + 0.4 * CAST(i AS DOUBLE) / 19.0 END AS x FROM range(20) r(i);\n",
     );
     p_edge.record(
         "estimate-density",

@@ -123,7 +123,7 @@ pub(super) const ESTIMATE_DENSITY_OP: Operation = Operation {
             required: false,
             of: None,
             min_items: None,
-            description: "Optional table of query points at which to evaluate the fitted density. When omitted, evaluates at the rows of `table` (or on an evenly spaced grid when `grid_points` is set).",
+            description: "Optional table of query points at which to evaluate the fitted density; when omitted, evaluates at the rows of `table` or on an evenly spaced grid when `grid_points` is set.",
         },
     ],
     writes: &[STEP_TABLE],
