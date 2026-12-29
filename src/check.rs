@@ -964,9 +964,11 @@ pub(crate) fn refuse_conditional_check_reads_outer(
                             }
                             continue;
                         }
-                        let made_in_block = earlier_steps
-                            .iter()
-                            .any(|sa| sa.creates_or_contains(asset, read_kind));
+                        let made_in_block = earlier_steps.iter().any(|sa| {
+                            sa.creates_or_contains(asset, read_kind)
+                                || (read_kind == AssetKind::Table
+                                    && step_creates_local_table_named(sa, asset).next().is_some())
+                        });
                         let partial_in_block = !made_in_block
                             && matches!(read_kind, AssetKind::Pattern | AssetKind::Directory)
                             && earlier_steps
@@ -1151,6 +1153,10 @@ fn outer_creates_overlapping(
         };
         if sa.creates_or_contains(read_asset, read_kind)
             || !sa.creates_covered_by(read_asset, read_kind).is_empty()
+            || (read_kind == AssetKind::Table
+                && step_creates_local_table_named(sa, read_asset)
+                    .next()
+                    .is_some())
         {
             return true;
         }
@@ -1261,6 +1267,25 @@ fn query_at(text: &str, start: usize, end: usize) -> StepQuery {
     }
 }
 
+/// Local table names in `assets.creates` that match a SQL check's bare table read `bare`:
+/// either `bare` itself, or a schema-qualified local table (`schema.bare`) whose last
+/// segment equals `bare`.
+fn step_creates_local_table_named<'a>(
+    assets: &'a crate::asset::StepAssets,
+    bare: &'a str,
+) -> impl Iterator<Item = &'a str> {
+    assets.creates.iter().filter_map(move |created| {
+        if assets.declared_kind.get(created) != Some(&AssetKind::Table) {
+            return None;
+        }
+        let matches = created == bare
+            || created
+                .split_once('.')
+                .is_some_and(|(_, table)| table == bare);
+        matches.then_some(created.as_str())
+    })
+}
+
 /// True when a SQL step creates at least one remote URL output (such as `s3://`,
 /// `r2://`, `gs://`, or `azblob://`), excluding local `file://` URLs and remote
 /// connection tables.
@@ -1361,6 +1386,13 @@ pub(crate) fn refuse_publish_before_error_check(
             // created by an operator against the bare name a SQL check records.
             let made_in_own_block = |asset: &String| {
                 own_block.is_some_and(|block| {
+                    let outer_creates_bare = steps[..at].iter().any(|s| {
+                        conditional_block(s) != Some(block)
+                            && graph
+                                .steps
+                                .get(&s.name)
+                                .is_some_and(|sa| sa.creates.contains(asset))
+                    });
                     steps
                         .iter()
                         .take_while(|s| s.name != check.name)
@@ -1368,13 +1400,15 @@ pub(crate) fn refuse_publish_before_error_check(
                         .filter_map(|s| graph.steps.get(&s.name))
                         .any(|made| {
                             made.creates.contains(asset)
-                                || made.creates.iter().any(|created| {
+                                || step_creates_local_table_named(made, asset).any(|created| {
                                     guarded.contains(created)
-                                        && made.declared_kind.get(created)
-                                            == Some(&crate::asset_kind::AssetKind::Table)
-                                        && created
-                                            .split_once('.')
-                                            .is_some_and(|(_, bare)| bare == asset.as_str())
+                                        || (!outer_creates_bare
+                                            && steps[..at].iter().any(|s| {
+                                                conditional_block(s) != Some(block)
+                                                    && graph.steps.get(&s.name).is_some_and(|sa| {
+                                                        sa.creates.contains(created)
+                                                    })
+                                            }))
                                 })
                         })
                 })
@@ -2826,9 +2860,39 @@ mod tests {
         let blocks_graph = AssetGraph::build(&blocks_manifest, p);
         refuse_publish_before_error_check(&blocks_manifest, &blocks_graph)
             .expect("sibling block creating staging.clean_regions must keep its exemption");
+        refuse_conditional_check_reads_outer(&blocks_manifest, p, &blocks_graph)
+            .expect("conditional check reading its own block's staging.clean_regions must pass");
+
+        // Same sibling-block exemption when the first branch publishes via SQL COPY
+        // (which records bare `clean_regions` in `guarded` rather than `staging.clean_regions`).
+        std::fs::write(
+            p.join("models/copy_clean.sql"),
+            "COPY staging.clean_regions TO 's3://bucket/clean.parquet' (FORMAT PARQUET);\n",
+        )
+        .unwrap();
+        let copy_blocks_yaml = "name: shop\nengine: duckdb\n\
+            steps:\n  - name: summary\n    sql: models/summary.sql\n  \
+            - name: first_branch\n    only_if: \"SELECT true\"\n    steps:\n      \
+            - name: make_first\n        op: encrypt_column@1\n        with:\n          \
+            input: region_summary\n          output: staging.clean_regions\n          \
+            column: region\n          key_env: ARC_ENC_KEY\n      \
+            - name: copy_first\n        sql: models/copy_clean.sql\n  \
+            - name: second_branch\n    only_if: \"SELECT false\"\n    steps:\n      \
+            - name: make_second\n        op: encrypt_column@1\n        with:\n          \
+            input: region_summary\n          output: staging.clean_regions\n          \
+            column: region\n          key_env: ARC_ENC_KEY\n      \
+            - name: check_second\n        check: checks/clean_check.sql\n        \
+            risk: bad rows\n";
+        let copy_blocks_manifest = Manifest::from_yaml_str(copy_blocks_yaml).unwrap();
+        let copy_blocks_graph = AssetGraph::build(&copy_blocks_manifest, p);
+        refuse_publish_before_error_check(&copy_blocks_manifest, &copy_blocks_graph)
+            .expect("SQL COPY sibling branch must also preserve the own-block exemption");
+        refuse_conditional_check_reads_outer(&copy_blocks_manifest, p, &copy_blocks_graph)
+            .expect("conditional check on sibling branch's staging.clean_regions must pass");
 
         // An operator creating `audit.region_summary` inside a conditional block must not
-        // exempt a late check on the outer `region_summary` that was published earlier.
+        // exempt a late check on the outer `region_summary` that was published earlier,
+        // and the conditional check guard must refuse it as well.
         std::fs::write(
             p.join("checks/outer_summary.sql"),
             "SELECT region FROM region_summary WHERE amount < 0;\n",
@@ -2855,6 +2919,13 @@ mod tests {
         assert!(
             err.contains("step 'send' publishes before the error check 'late_outer'"),
             "{err}"
+        );
+        let outer_err = refuse_conditional_check_reads_outer(&outer_manifest, p, &outer_graph)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            outer_err.contains("check 'late_outer' reads 'region_summary'"),
+            "{outer_err}"
         );
     }
 }
