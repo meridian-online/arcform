@@ -349,6 +349,13 @@ steps:
         site.asked(),
         ["/ACME.csv", "/APEX.csv", "/APEX.csv", "/ZETA.csv"]
     );
+    assert_eq!(
+        rows(
+            dir.path(),
+            "SELECT ticker, attempts FROM company_files_items ORDER BY ticker"
+        ),
+        [["ACME", "1"], ["APEX", "2"], ["ZETA", "1"]]
+    );
 }
 
 #[test]
@@ -1793,4 +1800,52 @@ steps:
         combined.contains("summary") && combined.contains("clean_part"),
         "{combined}"
     );
+}
+
+#[test]
+fn gated_list_step_reading_earlier_per_item_table_reruns_on_change() {
+    let yaml = r#"name: p
+db: build/p.duckdb
+steps:
+  - name: seed
+    sql: seed.sql
+  - name: parts
+    for_each: { values: [a], key: part }
+    steps:
+      - name: clean_part
+        op: convert_charset@1
+        with:
+          input: raw
+          output: "notes_{{part}}"
+          column: txt
+          from: utf-8
+          to: utf-8
+      - name: export_part
+        op: parquet_export@1
+        with:
+          input: "notes_{{part}}"
+          dest: "build/{{part}}.parquet"
+        preconditions:
+          - command: 'test -f "build/$ARC_ITEM_PART_FILE.parquet"'
+"#;
+    let dir = folder(&[
+        ("arcform.yaml", yaml),
+        ("data.csv", "txt\nhello\n"),
+        (
+            "seed.sql",
+            "CREATE OR REPLACE TABLE raw AS SELECT txt FROM read_csv('data.csv')",
+        ),
+    ]);
+    let parquet_path = dir.path().join("build/a.parquet");
+    let query = format!("SELECT txt FROM read_parquet('{}')", parquet_path.display());
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(rows(dir.path(), &query), [["hello"]]);
+
+    // Changing data.csv rebuilds `raw` -> `notes_a` -> gated `export_part` must re-run
+    // on the same run and rewrite `build/a.parquet` with `updated`.
+    std::fs::write(dir.path().join("data.csv"), "txt\nupdated\n").unwrap();
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(rows(dir.path(), &query), [["updated"]]);
 }

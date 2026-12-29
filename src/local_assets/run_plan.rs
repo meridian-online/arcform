@@ -685,6 +685,46 @@ fn stderr_progress() -> impl FnMut(DownloadEvent) {
 }
 
 #[cfg(test)]
+impl PackPlan {
+    /// Build a single-pack plan in tests with a pinned installed digest for `step`.
+    pub(crate) fn for_step_digest(step: &str, pack_id: &str, sha256: &str) -> Self {
+        let mut plan = Self::default();
+        plan.by_step.insert(
+            step.to_string(),
+            vec![PackRequirement {
+                pack_id: pack_id.to_string(),
+                reason: "test".to_string(),
+            }],
+        );
+        plan.targets.insert(
+            pack_id.to_string(),
+            PackTarget {
+                def: PackDef {
+                    id: pack_id.to_string(),
+                    name: pack_id.to_string(),
+                    description: String::new(),
+                    operators: vec![],
+                    policy: PackPolicy::Rolling,
+                    revisions: vec![],
+                },
+                pin: None,
+                revision: None,
+                installed: Some(InstalledRevision {
+                    rev: "r1".to_string(),
+                    pack_sha256: sha256.to_string(),
+                    installed_bytes: 1,
+                    installed_at: "t".to_string(),
+                    installed_via: InstalledVia::Rolling,
+                    path: PathBuf::from("/test-pack"),
+                }),
+                steps: vec![(step.to_string(), "test".to_string())],
+            },
+        );
+        plan
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

@@ -1436,19 +1436,24 @@ fn run_list_block(
         let scrubbed_key = run.scrubber.scrub(&item.key);
         let item_message = item_message.map(|m| run.scrubber.scrub(&m));
 
+        let max_step_attempts = this_item_steps
+            .iter()
+            .map(|s| s.attempts)
+            .max()
+            .unwrap_or(0);
         let (outcome, attempts) =
             if pipeline_timed_out.is_some() && item_failed_step.is_none() && !item_not_found {
                 counts.not_run += 1;
                 ("not_run", 0)
             } else if item_not_found {
                 counts.not_found += 1;
-                ("not_found", 1)
+                ("not_found", max_step_attempts)
             } else if item_failed_step.is_some() {
                 counts.failed += 1;
-                ("failed", 1)
+                ("failed", max_step_attempts)
             } else {
                 counts.done += 1;
-                ("done", 1)
+                ("done", max_step_attempts)
             };
 
         item_entries.push(ItemEntry {

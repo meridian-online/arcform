@@ -102,7 +102,7 @@ pub(crate) fn write_items_table(db: &Path, block: &Step, items: &[ItemState]) ->
             let mut all_i64 = true;
             let mut all_num = true;
             for item in items {
-                let Some(val) = item.values.get(col) else {
+                let Some(val) = lookup_column_ci(&item.values, col) else {
                     continue;
                 };
                 if val.is_null() {
@@ -176,7 +176,7 @@ pub(crate) fn write_items_table(db: &Path, block: &Step, items: &[ItemState]) ->
         for item in items {
             let mut params: Vec<duckdb::types::Value> = Vec::with_capacity(col_defs.len());
             for (col, ty) in columns.iter().zip(&col_types) {
-                let val = item.values.get(col);
+                let val = lookup_column_ci(&item.values, col);
                 let cell = match (val, ty) {
                     (None, _) if col.eq_ignore_ascii_case(list_key) => {
                         duckdb::types::Value::Text(item.key.clone())
@@ -462,5 +462,97 @@ pub(crate) fn json_value_as_string(value: &Value) -> String {
         Value::Number(n) => n.to_string(),
         Value::String(s) => s.clone(),
         other => serde_json::to_string(other).unwrap_or_default(),
+    }
+}
+
+/// Look up a column value by exact name first, falling back to a case-insensitive match
+/// so rows that spell the same column in different case (`Note` vs `note`) still populate
+/// the deduplicated items-table column.
+fn lookup_column_ci<'a>(
+    values: &'a serde_json::Map<String, Value>,
+    col: &str,
+) -> Option<&'a Value> {
+    values.get(col).or_else(|| {
+        values
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(col))
+            .map(|(_, v)| v)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_items_table_matches_mixed_case_columns() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("t.duckdb");
+        let block = crate::manifest::Manifest::from_yaml_str(
+            r#"name: p
+steps:
+  - name: items
+    for_each: { values: [ACME, APEX], key: ticker }
+    steps:
+      - name: s
+        command: "true"
+"#,
+        )
+        .unwrap()
+        .top_level_steps()[0]
+            .clone();
+
+        let mut v1 = serde_json::Map::new();
+        v1.insert("ticker".to_string(), Value::String("ACME".into()));
+        v1.insert("Note".to_string(), Value::String("x".into()));
+        v1.insert("Count".to_string(), serde_json::json!(1));
+        let mut v2 = serde_json::Map::new();
+        v2.insert("ticker".to_string(), Value::String("APEX".into()));
+        v2.insert("note".to_string(), Value::String("y".into()));
+        v2.insert("count".to_string(), serde_json::json!(2));
+
+        let states = vec![
+            ItemState {
+                key: "ACME".into(),
+                values: v1,
+                outcome: "done".into(),
+                failed_step: None,
+                message: None,
+                attempts: 1,
+                asked_at: None,
+                files: Vec::new(),
+            },
+            ItemState {
+                key: "APEX".into(),
+                values: v2,
+                outcome: "done".into(),
+                failed_step: None,
+                message: None,
+                attempts: 2,
+                asked_at: None,
+                files: Vec::new(),
+            },
+        ];
+
+        write_items_table(&db, &block, &states).unwrap();
+
+        let conn = duckdb::Connection::open(&db).unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT ticker, \"Note\", \"Count\", attempts FROM items_items ORDER BY ticker",
+            )
+            .unwrap();
+        let got: Vec<(String, String, i64, i64)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("ACME".to_string(), "x".to_string(), 1, 1),
+                ("APEX".to_string(), "y".to_string(), 2, 2),
+            ]
+        );
     }
 }

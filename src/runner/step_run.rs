@@ -1433,14 +1433,7 @@ impl StepRun<'_> {
         progress: &mut Progress,
     ) -> ItemStepRun {
         let item_key = item.key.as_str();
-        // Never write a declared secret value into `_arcform_state` or `tools.json`: hash
-        // the key when scrubbing alters it so distinct secret keys still stay distinct.
-        let state_key = if self.scrubber.scrub(item_key) == item_key {
-            format!("{}:{item_key}", step.name)
-        } else {
-            let digest = crate::state::content_hash(item_key.as_bytes());
-            format!("{}:sha256:{}", step.name, &digest[..16])
-        };
+        let state_key = item_state_key(&step.name, item_key, self.scrubber);
         let asked = step
             .op
             .as_deref()
@@ -1474,21 +1467,8 @@ impl StepRun<'_> {
         }
 
         let step_always_runs = super::staleness::always_runs(step);
-        let config_hash: Option<String> = if step.op.is_some() {
-            if step_always_runs {
-                None
-            } else {
-                op_config_hash(step, self.effective_source_dir)
-            }
-        } else if step.command.is_some() {
-            // Commands read item columns through `ARC_ITEM_*`, so fold a SHA-256 hash of
-            // the item's values (never storing raw secrets) into the config hash.
-            let item_bytes = serde_json::to_vec(&item.values).unwrap_or_default();
-            let item_hash = crate::state::content_hash(&item_bytes);
-            Some(format!("{}:{item_hash}", command_config_hash(step)))
-        } else {
-            Some(String::new())
-        };
+        let config_hash: Option<String> =
+            item_step_config_hash(step, item, self.effective_source_dir, step_always_runs);
         let sql_hash = config_hash.as_deref().unwrap_or_default();
         let param_hash = with_captures(
             step_param_fingerprint(step, self.dir, &self.manifest.params, self.resolved_params),
@@ -1513,8 +1493,14 @@ impl StepRun<'_> {
             ) {
                 Ok(true) => {
                     let current_files = collect_item_produced_files(step, self.dir);
-                    let current_reads =
-                        collect_item_read_fingerprint(step, self.dir, self.asset_graph, self.state);
+                    let current_reads = collect_item_read_fingerprint(
+                        step,
+                        item_key,
+                        self.dir,
+                        self.asset_graph,
+                        self.state,
+                        self.scrubber,
+                    );
                     let current_artifact_hash = hash_item_state(&current_reads, &current_files);
                     let prior = match self.state.get_step_state(&state_key) {
                         Ok(prior) => prior,
@@ -1549,6 +1535,10 @@ impl StepRun<'_> {
                                         .is_some_and(|ch| !ch.is_empty() && prev.sql_hash == ch)
                                     && prev.param_hash == param_hash
                                     && prev.artifact_hash == current_artifact_hash
+                                    && self
+                                        .pack_plan
+                                        .staleness_reason(&step.name, &prev.pack_hash)
+                                        .is_none()
                             }
                             None => step.command.is_some(),
                         }
@@ -1678,8 +1668,14 @@ impl StepRun<'_> {
                     }
                     write_held_stderr(&self.scrubber.scrub(&output.stderr));
                     let files = collect_item_produced_files(step, self.dir);
-                    let reads =
-                        collect_item_read_fingerprint(step, self.dir, self.asset_graph, self.state);
+                    let reads = collect_item_read_fingerprint(
+                        step,
+                        item_key,
+                        self.dir,
+                        self.asset_graph,
+                        self.state,
+                        self.scrubber,
+                    );
                     let artifact_hash = hash_item_state(&reads, &files);
                     let (pack_usages, pack_hash) = self.pack_plan.usage_for_step(&step.name);
                     if step.output.is_some() {
@@ -1951,16 +1947,77 @@ fn collect_item_produced_files(step: &crate::manifest::Step, dir: &Path) -> Vec<
     recorded
 }
 
+/// Never write a declared secret value into `_arcform_state` or `tools.json`: hash
+/// `item_key` when scrubbing alters it so distinct secret keys still stay distinct.
+fn item_state_key(
+    step_name: &str,
+    item_key: &str,
+    scrubber: &crate::secrets::SecretScrubber,
+) -> String {
+    if scrubber.scrub(item_key) == item_key {
+        format!("{step_name}:{item_key}")
+    } else {
+        let digest = crate::state::content_hash(item_key.as_bytes());
+        format!("{step_name}:sha256:{}", &digest[..16])
+    }
+}
+
+/// Config hash for one filled item step. Folds a SHA-256 hash of `item.values` (never
+/// storing raw secrets) for `command:` steps and carried-script operators (`uv@1`, `bun@1`,
+/// `uvr@1`), since both receive every item column through `ARC_ITEM_*`.
+fn item_step_config_hash(
+    step: &crate::manifest::Step,
+    item: &crate::block::Item,
+    source_dir: &Path,
+    step_always_runs: bool,
+) -> Option<String> {
+    let item_values_hash = || {
+        let bytes = serde_json::to_vec(&item.values).unwrap_or_default();
+        crate::state::content_hash(&bytes)
+    };
+    if let Some(op_ref) = step.op.as_deref() {
+        if step_always_runs {
+            return None;
+        }
+        let base = op_config_hash(step, source_dir)?;
+        let runs_script = op_ref
+            .split('@')
+            .next()
+            .is_some_and(crate::operator::pinned_script::runs_a_carried_script);
+        if runs_script {
+            Some(format!("{base}:{}", item_values_hash()))
+        } else {
+            Some(base)
+        }
+    } else if step.command.is_some() {
+        Some(format!(
+            "{}:{}",
+            command_config_hash(step),
+            item_values_hash()
+        ))
+    } else {
+        Some(String::new())
+    }
+}
+
 /// Collect `(asset, fingerprint)` for everything a filled item step reads (`depends_on:`
 /// and operator reads) so a precondition-gated list step re-runs when a script, input file,
-/// upstream table, or earlier step's output for that item changes.
+/// upstream table (including per-item tables from an earlier step in the same list), or
+/// earlier step's output for that item changes.
 fn collect_item_read_fingerprint(
     step: &crate::manifest::Step,
+    item_key: &str,
     dir: &Path,
     asset_graph: &AssetGraph,
     state: &dyn StateBackend,
+    scrubber: &crate::secrets::SecretScrubber,
 ) -> Vec<(String, String)> {
     use crate::asset_kind::{AssetKind, default_kind_for_declared_name};
+
+    let strip_main = |name: &str| {
+        let lower = name.to_lowercase();
+        lower.strip_prefix("main.").unwrap_or(&lower).to_string()
+    };
 
     let mut reads: std::collections::BTreeMap<String, AssetKind> =
         std::collections::BTreeMap::new();
@@ -2007,25 +2064,47 @@ fn collect_item_read_fingerprint(
                     .unwrap_or_else(|| "<unreadable>".to_string())
             }
             AssetKind::Table => {
-                let lower = asset.to_lowercase();
+                let read_key = strip_main(&asset);
                 let mut stamps: Vec<String> = asset_graph
                     .steps
                     .iter()
-                    .filter(|(producer, sa)| {
-                        *producer != &step.name
-                            && sa.produces.iter().any(|p| {
-                                sa.declared_kind.get(p) == Some(&AssetKind::Table)
-                                    && p.to_lowercase() == lower
-                            })
-                    })
-                    .map(|(producer, _)| {
+                    .filter_map(|(producer, sa)| {
+                        if producer == &step.name {
+                            return None;
+                        }
+                        let mut matched_exact = false;
+                        let mut matched_pattern = false;
+                        for p in &sa.produces {
+                            if sa.declared_kind.get(p) != Some(&AssetKind::Table) {
+                                continue;
+                            }
+                            let prod_key = strip_main(p);
+                            if prod_key == read_key {
+                                matched_exact = true;
+                            } else if p.contains('*')
+                                && crate::asset_kind::component_patterns_meet(&prod_key, &read_key)
+                            {
+                                matched_pattern = true;
+                            }
+                        }
+                        if !matched_exact && !matched_pattern {
+                            return None;
+                        }
+                        // A per-item table producer in a list writes its per-item state row
+                        // immediately as each item runs (its plain summary row is written
+                        // only after the whole list finishes), so read its per-item stamp.
+                        let lookup_key = if matched_pattern && !matched_exact {
+                            item_state_key(producer, item_key, scrubber)
+                        } else {
+                            producer.clone()
+                        };
                         let ts = state
-                            .get_step_state(producer)
+                            .get_step_state(&lookup_key)
                             .ok()
                             .flatten()
                             .map(|s| s.last_run_at)
                             .unwrap_or_else(|| "<none>".to_string());
-                        format!("{producer}@{ts}")
+                        Some(format!("{lookup_key}@{ts}"))
                     })
                     .collect();
                 stamps.sort();
@@ -2092,6 +2171,246 @@ fn record_failed_step_state(
         terminal::eprintln_warning_scrubbed(
             format!("could not record step '{step_name}' failure in run state: {err}"),
             scrubber,
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::mock::MockEngine;
+    use crate::state::mock::MockStateBackend;
+
+    fn run_one_item_step(
+        manifest: &Manifest,
+        dir: &Path,
+        filled: &crate::manifest::Step,
+        item: &crate::block::Item,
+        state: &MockStateBackend,
+        pack_plan: &PackPlan,
+    ) -> ItemStepRun {
+        let engine = MockEngine::new();
+        let graph = AssetGraph::build(manifest, dir);
+        let all_produced = super::super::staleness::all_produced_assets(&graph);
+        let staleness = super::super::staleness::Staleness {
+            stale: std::collections::HashSet::new(),
+            skip_reasons: HashMap::new(),
+            stale_reasons: HashMap::new(),
+            undecided: std::collections::HashSet::new(),
+            propagated: HashMap::new(),
+            op_config_hashes: std::collections::BTreeMap::new(),
+        };
+        let descriptors = Vec::new();
+        let step_needs = HashMap::new();
+        let mut session = ConnectionSession::default();
+        let resolved_params = HashMap::new();
+        let dotenv_vars = HashMap::new();
+        let secret_resolver = crate::secrets::SecretResolver::new(None, HashMap::new());
+        let all_declared_secret_vars = std::collections::BTreeSet::new();
+        let forwarded_secrets = std::sync::Mutex::new(Vec::new());
+        let mut synced_forwarded_len = 0;
+        let mut scrubber = crate::secrets::SecretScrubber::new(Vec::new());
+        let mut extensions = ExtensionRecheck::default();
+        let mut stream = contract::RunStream::create(dir, "test-run");
+        let overrides = RunOverrides::default();
+        let db_path = dir.join("build/p.duckdb");
+
+        let mut step_run = StepRun {
+            manifest,
+            dir,
+            effective_source_dir: dir,
+            db_path: &db_path,
+            local_catalog: "p",
+            engine: &engine,
+            state,
+            asset_graph: &graph,
+            all_produced: &all_produced,
+            staleness: &staleness,
+            descriptors: &descriptors,
+            step_needs: &step_needs,
+            session: &mut session,
+            pack_plan,
+            fetch_cache: None,
+            resolved_params: &resolved_params,
+            dotenv_vars: &dotenv_vars,
+            secret_resolver: &secret_resolver,
+            all_declared_secret_vars: &all_declared_secret_vars,
+            forwarded_secrets: &forwarded_secrets,
+            synced_forwarded_len: &mut synced_forwarded_len,
+            scrubber: &mut scrubber,
+            extensions: &mut extensions,
+            stream: &mut stream,
+            overrides: &overrides,
+            assets: AssetRunOptions::default(),
+            force: false,
+            publish: false,
+            pipeline_start: Instant::now(),
+            pipeline_timeout: None,
+            stdout_style: terminal::Style::plain(),
+        };
+
+        let mut env_map = HashMap::new();
+        for (k, v) in crate::block::item_env(item) {
+            env_map.insert(k, v);
+        }
+        let mut progress = Progress {
+            env_map,
+            captured_hashes: HashMap::new(),
+            step_outcomes: HashMap::new(),
+            run_measures: IndexMap::new(),
+            run_history: Vec::new(),
+            run_written: Vec::new(),
+            live_stale: std::collections::HashSet::new(),
+            yes_blocks: Vec::new(),
+            executed: 0,
+            succeeded: 0,
+            skipped: 0,
+            total_retries: 0,
+        };
+        step_run.run_item_step(filled, item, &[], &mut progress)
+    }
+
+    #[test]
+    fn carried_script_item_step_skips_when_unchanged_and_reruns_when_env_column_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = b"print('hi')\n";
+        std::fs::write(dir.path().join("run.py"), script).unwrap();
+        std::fs::write(dir.path().join("in.txt"), b"input\n").unwrap();
+        std::fs::create_dir_all(dir.path().join("build")).unwrap();
+        std::fs::write(dir.path().join("build/ACME.csv"), b"v1\n").unwrap();
+        let sha = crate::state::content_hash(script);
+
+        let yaml = format!(
+            r#"name: p
+steps:
+  - name: items
+    for_each:
+      key: ticker
+      values:
+        - {{ ticker: ACME, url: "https://a.example" }}
+    steps:
+      - name: run_uv
+        op: uv@1
+        with:
+          script: run.py
+          sha256: "{sha}"
+          reads: ["in.txt"]
+          produces: ["build/{{{{ticker}}}}.csv"]
+        preconditions:
+          - command: 'test -f "build/$ARC_ITEM_TICKER_FILE.csv"'
+"#
+        );
+        let manifest = Manifest::from_yaml_str(&yaml).unwrap();
+        let inner = &manifest.top_level_steps()[0].steps.as_ref().unwrap()[0];
+
+        let mut vals_a = IndexMap::new();
+        vals_a.insert("ticker".to_string(), serde_json::json!("ACME"));
+        vals_a.insert("url".to_string(), serde_json::json!("https://a.example"));
+        let item_a = crate::block::Item {
+            key: "ACME".to_string(),
+            values: vals_a,
+        };
+        let mut vals_b = IndexMap::new();
+        vals_b.insert("ticker".to_string(), serde_json::json!("ACME"));
+        vals_b.insert("url".to_string(), serde_json::json!("https://b.example"));
+        let item_b = crate::block::Item {
+            key: "ACME".to_string(),
+            values: vals_b,
+        };
+
+        let filled_a = crate::block::fill(inner, &item_a).unwrap();
+        let filled_b = crate::block::fill(inner, &item_b).unwrap();
+        let hash_a = item_step_config_hash(&filled_a, &item_a, dir.path(), false).unwrap();
+        let hash_b = item_step_config_hash(&filled_b, &item_b, dir.path(), false).unwrap();
+        assert_ne!(
+            hash_a, hash_b,
+            "changing an env-only item column must change a carried-script step's config hash"
+        );
+
+        let state = MockStateBackend::new();
+        let graph = AssetGraph::build(&manifest, dir.path());
+        let scrubber = crate::secrets::SecretScrubber::new(Vec::new());
+        let files = collect_item_produced_files(&filled_a, dir.path());
+        let reads =
+            collect_item_read_fingerprint(&filled_a, "ACME", dir.path(), &graph, &state, &scrubber);
+        let artifact_hash = hash_item_state(&reads, &files);
+        state
+            .record_step(
+                "run_uv:ACME",
+                RanWith {
+                    sql_hash: &hash_a,
+                    artifact_hash: &artifact_hash,
+                    ..RanWith::default()
+                },
+                StepStatus::Success,
+            )
+            .unwrap();
+
+        let packs = PackPlan::default();
+        // Unchanged item skips via precondition.
+        let skipped = run_one_item_step(&manifest, dir.path(), &filled_a, &item_a, &state, &packs);
+        assert_eq!(skipped.entry.state, "skipped");
+        assert_eq!(skipped.entry.attempts, 0);
+
+        // Changing only `url` (read via `ARC_ITEM_URL`) prevents skipping and attempts to run.
+        let rerun = run_one_item_step(&manifest, dir.path(), &filled_b, &item_b, &state, &packs);
+        assert_ne!(rerun.entry.state, "skipped");
+        assert_eq!(rerun.entry.attempts, 1);
+    }
+
+    #[test]
+    fn gated_item_step_reruns_when_pack_digest_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("in.txt"), b"hello\n").unwrap();
+
+        let yaml = r#"name: p
+steps:
+  - name: items
+    for_each: { values: [ACME], key: ticker }
+    steps:
+      - name: pack_it
+        op: archive_create@1
+        with:
+          files: ["in.txt"]
+          dest: "build/{{ticker}}.zip"
+        preconditions:
+          - command: 'test -f "build/$ARC_ITEM_TICKER_FILE.zip"'
+"#;
+        let manifest = Manifest::from_yaml_str(yaml).unwrap();
+        let inner = &manifest.top_level_steps()[0].steps.as_ref().unwrap()[0];
+        let mut vals = IndexMap::new();
+        vals.insert("ticker".to_string(), serde_json::json!("ACME"));
+        let item = crate::block::Item {
+            key: "ACME".to_string(),
+            values: vals,
+        };
+        let filled = crate::block::fill(inner, &item).unwrap();
+
+        let state = MockStateBackend::new();
+        let pack_v1 = PackPlan::for_step_digest("pack_it", "p", "aaa");
+        let pack_v2 = PackPlan::for_step_digest("pack_it", "p", "bbb");
+
+        // Run 1: zip does not exist yet -> runs and records pack_hash `p@aaa`.
+        let r1 = run_one_item_step(&manifest, dir.path(), &filled, &item, &state, &pack_v1);
+        assert_eq!(r1.entry.state, "success", "{:?}", r1.error);
+        assert_eq!(r1.entry.attempts, 1);
+
+        // Run 2: same pack digest -> precondition passes and step skips.
+        let r2 = run_one_item_step(&manifest, dir.path(), &filled, &item, &state, &pack_v1);
+        assert_eq!(r2.entry.state, "skipped", "{:?}", r2.error);
+        assert_eq!(r2.entry.attempts, 0);
+
+        // Run 3: updated pack digest -> pack staleness invalidates skip and step re-runs.
+        let r3 = run_one_item_step(&manifest, dir.path(), &filled, &item, &state, &pack_v2);
+        assert_eq!(r3.entry.state, "success", "{:?}", r3.error);
+        assert_eq!(r3.entry.attempts, 1);
+        assert_eq!(
+            state
+                .get_step_state("pack_it:ACME")
+                .unwrap()
+                .unwrap()
+                .pack_hash,
+            "p@bbb"
         );
     }
 }
