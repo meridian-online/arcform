@@ -792,19 +792,25 @@ fn bigquery_function_connection(
 /// (`SUMMARIZE`, `SUMMARIZE TABLE`, `PIVOT`, `UNPIVOT`, `PIVOT_WIDER`, `PIVOT_LONGER`)
 /// whose target cannot be rewritten in place but still reads the named relation.
 fn opens_duckdb_table_statement(tokens: &[SpanToken<'_>], i: usize) -> bool {
-    i > 0
-        && (is_keyword(
-            &tokens[i - 1],
-            &[
-                "SUMMARIZE",
-                "PIVOT",
-                "UNPIVOT",
-                "PIVOT_WIDER",
-                "PIVOT_LONGER",
-            ],
-        ) || (i > 1
-            && is_keyword(&tokens[i - 1], &["TABLE"])
-            && is_keyword(&tokens[i - 2], &["SUMMARIZE"])))
+    let Some(prev) = i.checked_sub(1).and_then(|k| tokens.get(k)) else {
+        return false;
+    };
+    if is_keyword(
+        prev,
+        &[
+            "SUMMARIZE",
+            "PIVOT",
+            "UNPIVOT",
+            "PIVOT_WIDER",
+            "PIVOT_LONGER",
+        ],
+    ) {
+        return true;
+    }
+    is_keyword(prev, &["TABLE"])
+        && i.checked_sub(2)
+            .and_then(|k| tokens.get(k))
+            .is_some_and(|prev2| is_keyword(prev2, &["SUMMARIZE"]))
 }
 
 /// Whether `stmt` references local Protocol view `schema_name.view_name` in
@@ -2591,6 +2597,19 @@ mod tests {
 
         // `SUMMARIZE`, `SUMMARIZE TABLE`, and `PIVOT` over a BigQuery alias alongside a
         // matched table mark `bq` unresolved so DuckDB-mode byte caps fail closed.
+        assert!(!opens_duckdb_table_statement(&scan_sql_tokens("big"), 0));
+        assert!(!opens_duckdb_table_statement(
+            &scan_sql_tokens("TABLE big"),
+            1
+        ));
+        assert!(!opens_duckdb_table_statement(
+            &scan_sql_tokens("DROP TABLE big"),
+            2
+        ));
+        assert!(opens_duckdb_table_statement(
+            &scan_sql_tokens("SUMMARIZE TABLE big"),
+            2
+        ));
         for summarize_q in [
             "SELECT * FROM bq.sales.small JOIN (SUMMARIZE bq.sales.big) s ON true",
             "SELECT * FROM bq.sales.small JOIN (SUMMARIZE TABLE bq.sales.big) s ON true",

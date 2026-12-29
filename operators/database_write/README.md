@@ -23,7 +23,7 @@ Each is checked before anything is written, and the step fails naming the cause:
 - For SQL tables, the step has a column the table lacks, or lacks one the table needs: one that may not be empty and has no default.
 - For MongoDB collections, a top-level column name contains `.` or starts with `$`, or `replace` targets an existing collection made elsewhere on a standalone server (which has no multi-document transactions).
 - `replace`, where other tables point at the table's rows by foreign key: deleting them could delete theirs.
-- `replace` on SQL Server when the login lacks database-level `VIEW DEFINITION`, so arc cannot verify that no other table points at the table's rows. Use `mode: add_new`, or grant `VIEW DEFINITION` on the database.
+- `replace` on SQL Server when the login lacks database-level `VIEW DEFINITION`, or on BigQuery when arc cannot read the dataset's `INFORMATION_SCHEMA` constraint views, so arc cannot verify that no other table points at the table's rows. Use `mode: add_new`, or grant read access to those views (`VIEW DEFINITION` on SQL Server).
 - A MySQL table whose storage engine has no transactions (MyISAM), which could not undo a failed write. A table the step creates on a server that makes new tables that way is left empty and refused the same way.
 - `add_new`, where a row of the step holds NULL in a key column, or two rows share a key. An empty text is a value like any other.
 - `replace`, where `into` is one partition of a PostgreSQL table. Replace the whole table, or use `add_new`.
