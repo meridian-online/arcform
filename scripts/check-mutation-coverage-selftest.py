@@ -3266,6 +3266,156 @@ def _() -> None:
         mc.run_suite = real
 
 
+@case("nextest output parsing reads counts, failing targets, and stdout/stderr")
+def _() -> None:
+    out = (
+        "        FAIL [   0.012s] (1/2) arcform::cli alpha::first\n"
+        "--- STDOUT:              arcform::cli alpha::first ---\n"
+        "stdout line\n"
+        "--- STDERR:              arcform::cli alpha::first ---\n"
+        "thread 'alpha::first' panicked at tests/cli.rs:10:5:\n"
+        f"{mc.PROBE_MESSAGE}\n"
+        "        FAIL [   0.008s] arcform beta::second\n"
+        "--- STDERR:              arcform beta::second ---\n"
+        "assertion failed\n"
+        "     Summary [   0.045s] 10 tests run: 8 passed, 2 failed, 3 skipped\n"
+    )
+    run = mc.run_suite(
+        Path.cwd(),
+        [sys.executable, "-c", f"import sys; sys.stdout.write({out!r}); sys.exit(100)"],
+        30,
+    )
+    check("exit code", run.exit_code == 100, run.exit_code)
+    check("passed", run.passed == 8, run.passed)
+    check("failed", run.failed == 2, run.failed)
+    check("skipped mapped to ignored", run.ignored == 3, run.ignored)
+    check("failing names", run.failing_tests == ["alpha::first", "beta::second"], run.failing_tests)
+    check("failing target", run.failing_target == ("test-name", "cli"), run.failing_target)
+    check("probe detected", run.probe_fired, run.probe_fired)
+    check("stdout+stderr joined", "stdout line" in run.failure_output.get("alpha::first", ""), run.failure_output)
+    check("panic in stderr", mc.PROBE_MESSAGE in run.failure_output.get("alpha::first", ""), run.failure_output)
+    check("second test captured", "assertion failed" in run.failure_output.get("beta::second", ""), run.failure_output)
+
+
+@case("sharding splits candidates round-robin with no gaps or duplicates")
+def _() -> None:
+    check("parse valid shard", mc.parse_shard("2/3") == (2, 3))
+    for bad in ("0/3", "4/3", "1/0", "abc", "1/2/3"):
+        raised = False
+        try:
+            mc.parse_shard(bad)
+        except ValueError:
+            raised = True
+        check(f"rejects {bad!r}", raised)
+    items = [
+        mc.Mutant("src/a.rs", i, i, "T", "a", "b", None, f"f{i}")
+        for i in range(7)
+    ]
+    shards = [mc.select_shard(items, k, 3) for k in (1, 2, 3)]
+    check("sizes balanced", [len(s) for s in shards] == [3, 2, 2], [len(s) for s in shards])
+    flat = [m.start for s in shards for m in s]
+    check("covers every candidate once", sorted(flat) == list(range(7)), flat)
+
+
+@case("staged execution under nextest uses --fail-fast, remembers nextest targets, and keeps doctests on cargo test")
+def _() -> None:
+    pkg = mc.PackageLayout(
+        name="demo",
+        rel_root="",
+        has_lib=True,
+        has_enabled_bin=True,
+        has_test_examples=False,
+        integration_tests=[("alpha_cli", "tests/alpha_cli.rs")],
+        lib_tests={"alpha::tests::k1"},
+    )
+    layout = mc.WorkspaceLayout(
+        packages=[pkg],
+        changed_tests={"alpha_cli"},
+        has_doctests=True,
+        has_bin_tests=False,
+    )
+    m = mc.Mutant("src/alpha.rs", 1, 1, "GUARD_FALSE", "if a {\n", "if false {\n", None, "f")
+    real = mc.run_suite
+    seen: list[list[str]] = []
+    try:
+        # 1) Nextest integration failure remembers target by test-name.
+        def stub_kill(_root, cmd, _timeout):
+            seen.append(cmd)
+            if "nextest" in cmd and "--test" in cmd and "alpha_cli" in cmd:
+                return mc.SuiteRun(100, 0, 1, ["cli_checks_it"], False, False, 0.1, failing_target=("test-name", "alpha_cli"))
+            return mc.SuiteRun(0, 1, 0, [], False, False, 0.1)
+
+        mc.run_suite = stub_kill
+        killers: dict[tuple[str, str], object] = {}
+        run, stage = mc.run_staged(Path("."), layout, [], ["cargo", "nextest", "run"], m, killers, 60, use_nextest=True)
+        check("killed by nextest integration target", run.exit_code == 100 and stage == "test:alpha_cli", (run.exit_code, stage))
+        check("remembered nextest target", killers[("src/alpha.rs", "f")] == ("test", "alpha_cli", "cli_checks_it"), killers)
+        check("nextest commands carry --fail-fast and --no-tests pass",
+              all("--fail-fast" in c and "--no-tests" in c for c in seen if "nextest" in c), seen)
+
+        # 2) Survivor still runs doctests via cargo test --doc.
+        seen.clear()
+        killers.clear()
+        mc.run_suite = lambda _root, cmd, _timeout: (seen.append(cmd), mc.SuiteRun(0, 1, 0, [], False, False, 0.1))[1]
+        run, stage = mc.run_staged(Path("."), layout, [], ["cargo", "nextest", "run"], m, killers, 60, use_nextest=True)
+        check("survivor exits 0", run.exit_code == 0 and stage == "full", (run.exit_code, stage))
+        check("doctests ran via cargo test --doc", seen[-1] == ["cargo", "test", "-p", "demo", "--doc"], seen)
+    finally:
+        mc.run_suite = real
+
+
+@case("run_baseline with nextest partitions baseline and merges doctests")
+def _() -> None:
+    real = mc.run_suite
+    seen: list[list[str]] = []
+    try:
+        def stub(_root, cmd, _timeout):
+            seen.append(cmd)
+            if "--doc" in cmd:
+                return mc.SuiteRun(0, 2, 0, [], False, False, 1.0, doctests=2)
+            return mc.SuiteRun(0, 10, 0, [], False, False, 5.0, ignored=3)
+
+        mc.run_suite = stub
+        run, display = mc.run_baseline(Path("."), ["--features", "mcp"], 60, use_nextest=True, partition=(2, 3))
+        check("merged passed", run.passed == 12, run.passed)
+        check("merged ignored", run.ignored == 3, run.ignored)
+        check("doctests preserved", run.doctests == 2, run.doctests)
+        check("partition passed to nextest", "--partition" in seen[0] and "count:2/3" in seen[0], seen)
+        check("doctests ran second", seen[1] == ["cargo", "test", "--workspace", "--features", "mcp", "--doc"], seen)
+        check("display names partition", "count:2/3" in display, display)
+    finally:
+        mc.run_suite = real
+
+
+@case("END TO END: sharding splits mutants cleanly and empty shards exit 0")
+def _() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        build_fixture_crate(root)
+        code1, out1 = run_gate(root, "--list-only", "--shard", "1/2")
+        code2, out2 = run_gate(root, "--list-only", "--shard", "2/2")
+        code_all, out_all = run_gate(root, "--list-only")
+        check("all list-only runs exit 0", code1 == 0 and code2 == 0 and code_all == 0, (code1, code2, code_all))
+        keys1 = {line.split()[-1] for line in out1.splitlines() if line.startswith("  src/")}
+        keys2 = {line.split()[-1] for line in out2.splitlines() if line.startswith("  src/")}
+        keys_all = {line.split()[-1] for line in out_all.splitlines() if line.startswith("  src/")}
+        check("shards are disjoint", not (keys1 & keys2), (keys1, keys2))
+        check("shards cover all candidates", (keys1 | keys2) == keys_all and len(keys_all) >= 2, (keys1, keys2, keys_all))
+        code_empty, out_empty = run_gate(root, "--shard", "99/99")
+        check("empty shard exits 0 without running baseline", code_empty == 0 and "nothing to run" in out_empty, out_empty)
+        code_bad, _ = run_gate(root, "--shard", "0/3")
+        check("invalid shard exits 2", code_bad == 2, code_bad)
+
+
+@case("END TO END: --runner cargo-test works explicitly alongside default runner")
+def _() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        build_fixture_crate(root)
+        code, out = run_gate(root, "--quiet", "--runner", "cargo-test")
+        check("cargo-test catches unpinned survivor", code == 1 and "UNPINNED" in out, out[-1500:])
+
+
 # --------------------------------------------------------------------------- #
 
 def main() -> int:

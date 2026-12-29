@@ -448,6 +448,78 @@ expect("an embed in a file gated #![cfg(test)] is test code", code, out, 0)
 code, out = run(**{"src__engine.rs": ENGINE + "\n}\n"})
 expect("an unbalanced file is an error, not a pass", code, out, 2, "unbalanced")
 
+# cargo nextest run commands are checked alongside cargo test.
+code, out = run(**{
+    ".github/workflows/ci.yml": """jobs:
+  build:
+    steps:
+      - run: cargo nextest run --workspace --no-fail-fast --partition count:${{ matrix.shard }}/2
+      - run: |
+          cargo nextest run --workspace --lib --run-ignored all -- engine::extension_tests protocol_test
+          cargo nextest run --workspace --test uv_operator --run-ignored=all
+"""
+})
+expect("cargo nextest run with --run-ignored all and --partition passes", code, out, 0)
+
+code, out = run(**{
+    ".github/workflows/ci.yml": """jobs:
+  build:
+    steps:
+      - run: cargo nextest run --workspace --no-fail-fast
+      - run: |
+          cargo nextest run --workspace --lib -- engine::extension_tests protocol_test
+          cargo nextest run --workspace --test uv_operator --run-ignored all
+"""
+})
+expect("cargo nextest run without --run-ignored does not cover ignored tests", code, out, 1, "real_duckdb_answers")
+
+code, out = run(**{
+    ".github/workflows/ci.yml": """jobs:
+  build:
+    steps:
+      - run: cargo nextest run --workspace --no-fail-fast
+      - run: |
+          cargo nextest run --workspace --lib --run-ignored all -- engine::extension_tests protocol_test
+          cargo nextest run --workspace --test uv_operator --run-ignored only -- a_uv_step_runs
+"""
+})
+expect("cargo nextest run with --run-ignored only covers ignored tests", code, out, 0)
+
+code, out = run(**{
+    ".github/workflows/ci.yml": """jobs:
+  build:
+    steps:
+      - run: cargo nextest run --workspace --no-fail-fast
+      - run: |
+          cargo nextest run --workspace --lib --run-ignored all -- engine::extension_tests protocol_test
+          cargo nextest run --workspace --test uv_operator --run-ignored all -- no_such_nextest_filter
+"""
+})
+expect("a misspelt filter in cargo nextest run is refused", code, out, 1, "no_such_nextest_filter")
+
+code, out = run(**{
+    ".github/workflows/ci.yml": """jobs:
+  build:
+    steps:
+      - run: cargo nextest run --workspace --no-run
+      - run: |
+          cargo nextest run --workspace --lib --run-ignored all -- engine::extension_tests protocol_test
+          cargo nextest run --workspace --test uv_operator --run-ignored all --no-run
+"""
+})
+expect("cargo nextest run --no-run covers no tests", code, out, 1, "a_uv_step_runs")
+
+code, out = run(**{
+    ".github/workflows/ci.yml": WORKFLOW + """
+      - run: |
+          cat <<EOF
+          hello
+          EOF
+          cargo nextest run --lib enginee
+"""
+})
+expect("a heredoc in a step that runs `cargo nextest run` is refused", code, out, 2)
+
 if failures:
     print(f"\n{len(failures)} case(s) failed")
     sys.exit(1)

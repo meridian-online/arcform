@@ -1,0 +1,8 @@
+# cargo-nextest settings for CI and local runs.
+#
+# Terminate any individual test that hangs rather than holding a CI runner until
+# the whole job times out. Normal tests get 10 minutes (5 x 120s), leaving ample
+# headroom for slow DuckDB, UMAP and bundled-release tests while still bounding
+# a genuine hang.
+[profile.default]
+slow-timeout = { period = "120s", terminate-after = 5 }

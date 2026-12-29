@@ -1957,6 +1957,36 @@ FAILURE_LIST = re.compile(r"^failures:\n((?:    \S+\n)+)", re.M)
 # The end of one failing test's captured output: the next test's header, or the
 # list of names libtest prints after every captured output.
 FAILURE_SECTION_END = re.compile(r"^(?:---- \S+ stdout ----|failures:)$", re.M)
+# Nextest output patterns (cargo-nextest 0.9.x, invoked with --color never and
+# --no-output-indent --failure-output immediate --status-level fail).
+NEXTEST_SUMMARY = re.compile(
+    r"^\s*Summary\s+\[[^\]]+\]\s+(\d+)\s+tests?\s+run:\s+(.+)$", re.M
+)
+NEXTEST_FAIL = re.compile(
+    r"^\s*(?:FAIL|TIMEOUT|LEAK)\s+\[[^\]]+\]\s+(?:\(\d+/\d+\)\s+)?(\S+)\s+(\S+)\s*$",
+    re.M,
+)
+NEXTEST_OUTPUT_HEADER = re.compile(
+    r"^--- (?:STDOUT|STDERR):\s+\S+\s+(\S+)\s+---$", re.M
+)
+NEXTEST_OUTPUT_END = re.compile(
+    r"^(?:--- (?:STDOUT|STDERR):|\s*(?:PASS|FAIL|SKIP|TIMEOUT|LEAK|SLOW|RETRY|Cancelling|Summary)\s+\[|\s*error:)",
+    re.M,
+)
+NEXTEST_FLAGS = [
+    "--color",
+    "never",
+    "--no-input-handler",
+    "--show-progress",
+    "none",
+    "--status-level",
+    "fail",
+    "--final-status-level",
+    "none",
+    "--failure-output",
+    "immediate",
+    "--no-output-indent",
+]
 # The most lines of one failing test's output the baseline report repeats.
 FAILURE_OUTPUT_LINES = 60
 RUNNING_BANNER = re.compile(r"^\s*Running (?:(unittests) )?(\S+) \(")
@@ -1983,22 +2013,58 @@ GENERIC_PATH_TOKENS = {
 
 def failure_output(out: str) -> dict[str, str]:
     """Each failing test's captured output (its panic message and anything it
-    printed), by name, as libtest prints it between `---- <name> stdout ----` and
-    the next such header or the `failures:` list."""
+    printed), by name, from libtest (`---- <name> stdout ----`) or cargo-nextest
+    (`--- STDOUT/STDERR: <binary> <name> ---`)."""
     sections: dict[str, str] = {}
     for header in FAILED_TEST.finditer(out):
         rest = out[header.end():]
         end = FAILURE_SECTION_END.search(rest)
         sections[header.group(1)] = (rest[: end.start()] if end else rest).strip("\n")
+    if sections:
+        return sections
+    for header in NEXTEST_OUTPUT_HEADER.finditer(out):
+        name = header.group(1)
+        rest = out[header.end():]
+        end = NEXTEST_OUTPUT_END.search(rest)
+        body = (rest[: end.start()] if end else rest).strip("\n")
+        if not body:
+            continue
+        sections[name] = f"{sections[name]}\n{body}" if name in sections else body
     return sections
 
 
+def _parse_nextest_counts(out: str) -> tuple[int, int, int]:
+    """Parse `(passed, failed, ignored)` totals from cargo-nextest Summary lines."""
+    passed = failed = ignored = 0
+    for m in NEXTEST_SUMMARY.finditer(out):
+        tail = m.group(2)
+        if pm := re.search(r"(\d+)\s+passed\b", tail):
+            passed += int(pm.group(1))
+        if fm := re.search(r"(\d+)\s+failed\b", tail):
+            failed += int(fm.group(1))
+        if tm := re.search(r"(\d+)\s+timed out\b", tail):
+            failed += int(tm.group(1))
+        if sm := re.search(r"(\d+)\s+skipped\b", tail):
+            ignored += int(sm.group(1))
+    return passed, failed, ignored
+
+
+def _parse_nextest_target(binary_id: str) -> tuple[str, str]:
+    """Classify a cargo-nextest binary id (`pkg`, `pkg::bin/name`, `pkg::test`)."""
+    if "::" not in binary_id:
+        return ("lib", binary_id)
+    _, suffix = binary_id.split("::", 1)
+    if suffix.startswith("bin/"):
+        return ("bin", suffix)
+    return ("test-name", suffix)
+
+
 def parse_target_summary(out: str) -> tuple[tuple[str, str] | None, int, int]:
-    """Parse Cargo's test target banners from `out`.
+    """Parse Cargo's test target banners (or cargo-nextest FAIL lines) from `out`.
 
     Returns `(failing_target, doctest_count, bin_test_count)`.  `failing_target`
-    is `(kind, src_path)` for the first target whose `test result:` failed,
-    where `kind` is `"lib"`, `"bin"`, `"test"` or `"doc"`.
+    is `(kind, src_path_or_name)` for the first target that failed, where `kind`
+    is `"lib"`, `"bin"`, `"test"`, `"test-name"` or `"doc"`.
     """
     current: tuple[str, str] | None = None
     failed_in: tuple[str, str] | None = None
@@ -2028,6 +2094,9 @@ def parse_target_summary(out: str) -> tuple[tuple[str, str] | None, int, int]:
             continue
         if line.startswith("test result: FAILED.") and failed_in is None:
             failed_in = current
+    if failed_in is None:
+        if nm := NEXTEST_FAIL.search(ANSI_ESCAPE.sub("", out)):
+            failed_in = _parse_nextest_target(nm.group(1))
     return failed_in, doctests, bin_tests
 
 
@@ -2242,11 +2311,21 @@ def run_suite(root: Path, command: list[str], timeout: int | float) -> SuiteRun:
     passed = sum(int(m.group(1)) for m in TEST_RESULT.finditer(out))
     failed = sum(int(m.group(2)) for m in TEST_RESULT.finditer(out))
     ignored = sum(int(m.group(3) or 0) for m in TEST_RESULT.finditer(out))
+    np, nf, ni = _parse_nextest_counts(out)
+    passed += np
+    failed += nf
+    ignored += ni
     names = FAILED_TEST.findall(out)
     if not names:
         m = FAILURE_LIST.search(out)
         if m:
             names = [n.strip() for n in m.group(1).splitlines()]
+    if not names:
+        seen_names: list[str] = []
+        for nm in NEXTEST_FAIL.finditer(out):
+            if nm.group(2) not in seen_names:
+                seen_names.append(nm.group(2))
+        names = seen_names
     failed_target, doctests, bin_tests = parse_target_summary(out)
     return SuiteRun(
         exit_code=code,
@@ -2807,12 +2886,24 @@ def _list_lib_tests(root: Path, pkg_name: str, feature_args: list[str]) -> set[s
     return tests
 
 
+def _has_bin_tests(root: Path, pkg_name: str, feature_args: list[str]) -> bool:
+    """True when `pkg_name`'s `--bins` target has at least one unit test."""
+    cmd = ["cargo", "test", "-p", pkg_name, "--bins", *feature_args, "--", "--list"]
+    env = dict(os.environ)
+    env.setdefault("CARGO_INCREMENTAL", "1")
+    proc = subprocess.run(cmd, cwd=root, env=env, capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        return False
+    return any(line.endswith(": test") for line in proc.stdout.splitlines())
+
+
 def discover_workspace_layout(
     root: Path,
     base: str,
     feature_args: list[str],
     baseline: SuiteRun,
     mutated_paths: set[str],
+    use_nextest: bool = False,
 ) -> WorkspaceLayout | None:
     """Inspect Cargo targets and unit-test names so mutants can run in stages.
 
@@ -2893,11 +2984,19 @@ def discover_workspace_layout(
             elif rel_src in changed:
                 changed_tests.add(name)
 
+    has_bin_tests = baseline.bin_tests > 0
+    if not has_bin_tests and use_nextest:
+        has_bin_tests = any(
+            _has_bin_tests(root, pkg.name, feature_args)
+            for pkg in packages
+            if pkg.has_enabled_bin
+        )
+
     layout = WorkspaceLayout(
         packages=packages,
         changed_tests=changed_tests,
         has_doctests=baseline.doctests > 0,
-        has_bin_tests=baseline.bin_tests > 0,
+        has_bin_tests=has_bin_tests,
     )
     touched_pkgs = {
         pkg.name
@@ -3011,6 +3110,17 @@ def _chunks(items: list[str], size: int) -> list[list[str]]:
 Killer = tuple[str, str, str]
 
 
+def _failed_test_target_name(run: SuiteRun, pkg: PackageLayout) -> str:
+    if not run.failing_target:
+        return ""
+    kind, ref = run.failing_target
+    if kind == "test":
+        return pkg.test_name_for_src(ref) or ""
+    if kind == "test-name":
+        return ref
+    return ""
+
+
 def _killer_from_run(
     run: SuiteRun, stage_kind: str, stage_target: str, pkg: PackageLayout
 ) -> Killer | None:
@@ -3020,11 +3130,95 @@ def _killer_from_run(
     if stage_kind == "lib":
         return ("lib", "", test_name) if test_name in pkg.lib_tests else None
     if stage_kind == "test":
-        target = stage_target
-        if not target and run.failing_target and run.failing_target[0] == "test":
-            target = pkg.test_name_for_src(run.failing_target[1]) or ""
+        target = stage_target or _failed_test_target_name(run, pkg)
         return ("test", target, test_name) if target else None
     return None
+
+
+def resolve_runner(choice: str) -> str:
+    """Resolve `--runner` (`auto`, `nextest`, `cargo-test`) to the active runner."""
+    if choice == "cargo-test":
+        return "cargo-test"
+    has_nextest = shutil.which("cargo-nextest") is not None
+    if choice == "nextest":
+        if not has_nextest:
+            raise Harness("`--runner nextest` was requested, but `cargo-nextest` is not on PATH")
+        return "nextest"
+    return "nextest" if has_nextest else "cargo-test"
+
+
+def parse_shard(spec: str) -> tuple[int, int]:
+    """Parse a 1-indexed shard spec like `1/3` into `(index, total)`."""
+    m = re.fullmatch(r"(\d+)/(\d+)", spec.strip())
+    if not m:
+        raise ValueError(f"invalid --shard {spec!r}: expected K/N such as 1/3")
+    index, total = int(m.group(1)), int(m.group(2))
+    if total < 1 or index < 1 or index > total:
+        raise ValueError(f"invalid --shard {spec!r}: require 1 <= K <= N")
+    return index, total
+
+
+def select_shard(mutants: list[Mutant], shard_index: int, shard_total: int) -> list[Mutant]:
+    """Round-robin slice of prioritised mutants for shard `shard_index` of `shard_total`."""
+    return mutants[shard_index - 1 :: shard_total]
+
+
+def run_baseline(
+    root: Path,
+    feature_args: list[str],
+    timeout: int | float,
+    use_nextest: bool,
+    partition: tuple[int, int] | None = None,
+) -> tuple[SuiteRun, list[str]]:
+    """Run the unmutated baseline suite and return `(SuiteRun, display_command)`."""
+    if not use_nextest:
+        command = ["cargo", "test", "--workspace", *feature_args]
+        return run_suite(root, command, timeout), command
+
+    nextest_cmd = [
+        "cargo",
+        "nextest",
+        "run",
+        "--workspace",
+        *feature_args,
+        *NEXTEST_FLAGS,
+        "--no-fail-fast",
+        "--no-tests",
+        "pass",
+    ]
+    if partition is not None:
+        nextest_cmd.extend(["--partition", f"count:{partition[0]}/{partition[1]}"])
+    display_cmd = ["cargo", "nextest", "run", "--workspace", *feature_args]
+    if partition is not None:
+        display_cmd.extend(["--partition", f"count:{partition[0]}/{partition[1]}"])
+
+    started = time.monotonic()
+    first = run_suite(root, nextest_cmd, timeout)
+    if first.timed_out or first.compile_error or first.exit_code != 0:
+        return first, display_cmd
+
+    remaining = timeout - (time.monotonic() - started)
+    if remaining <= 0:
+        first.timed_out = True
+        first.exit_code = 124
+        return first, display_cmd
+    doc = run_suite(root, ["cargo", "test", "--workspace", *feature_args, "--doc"], remaining)
+    merged = SuiteRun(
+        exit_code=doc.exit_code,
+        passed=first.passed + doc.passed,
+        failed=first.failed + doc.failed,
+        failing_tests=doc.failing_tests,
+        compile_error=doc.compile_error,
+        timed_out=doc.timed_out,
+        seconds=first.seconds + doc.seconds,
+        probe_fired=first.probe_fired or doc.probe_fired,
+        failure_output=doc.failure_output,
+        ignored=first.ignored + doc.ignored,
+        failing_target=doc.failing_target,
+        doctests=doc.doctests,
+        bin_tests=first.bin_tests,
+    )
+    return merged, display_cmd
 
 
 def run_staged(
@@ -3035,6 +3229,7 @@ def run_staged(
     mutant: Mutant,
     killers: dict[tuple[str, str], Killer],
     timeout: int | float,
+    use_nextest: bool = False,
 ) -> tuple[SuiteRun, str]:
     """Run the test suite in stages from cheapest to widest, stopping on any failure.
 
@@ -3046,7 +3241,22 @@ def run_staged(
         return run_suite(root, full_command, timeout), "workspace"
 
     started = time.monotonic()
-    pkg_base = ["cargo", "test", "-p", pkg.name, *feature_args]
+    if use_nextest:
+        pkg_base = [
+            "cargo",
+            "nextest",
+            "run",
+            "-p",
+            pkg.name,
+            *feature_args,
+            *NEXTEST_FLAGS,
+            "--fail-fast",
+            "--no-tests",
+            "pass",
+        ]
+    else:
+        pkg_base = ["cargo", "test", "-p", pkg.name, *feature_args]
+    doc_base = ["cargo", "test", "-p", pkg.name, *feature_args]
     bins_fresh = not pkg.has_enabled_bin
     ran_tests: set[str] = set()
     total_passed = 0
@@ -3105,11 +3315,7 @@ def run_staged(
             bins_fresh = True
             if run.timed_out or run.compile_error or run.exit_code != 0:
                 single = batch[0] if len(batch) == 1 else ""
-                failed_name = single or (
-                    (pkg.test_name_for_src(run.failing_target[1]) or "")
-                    if run.failing_target and run.failing_target[0] == "test"
-                    else ""
-                )
+                failed_name = single or _failed_test_target_name(run, pkg)
                 label = (
                     f"test:{failed_name}"
                     if failed_name
@@ -3230,7 +3436,7 @@ def run_staged(
 
     # Stage 5: doctests, tested examples, and any other workspace packages.
     if layout.has_doctests and pkg.has_lib:
-        run = exec_stage([*pkg_base, "--doc"])
+        run = exec_stage([*doc_base, "--doc"])
         if run.timed_out or run.compile_error or run.exit_code != 0:
             return finish_failure(run, "doc")
         total_passed += run.passed
@@ -3244,11 +3450,36 @@ def run_staged(
         total_ignored += run.ignored
 
     if len(layout.packages) > 1:
-        run = exec_stage(["cargo", "test", "--workspace", "--exclude", pkg.name, *feature_args])
+        other_cmd = (
+            [
+                "cargo",
+                "nextest",
+                "run",
+                "--workspace",
+                "--exclude",
+                pkg.name,
+                *feature_args,
+                *NEXTEST_FLAGS,
+                "--fail-fast",
+                "--no-tests",
+                "pass",
+            ]
+            if use_nextest
+            else ["cargo", "test", "--workspace", "--exclude", pkg.name, *feature_args]
+        )
+        run = exec_stage(other_cmd)
         if run.timed_out or run.compile_error or run.exit_code != 0:
             return finish_failure(run, "workspace:other")
         total_passed += run.passed
         total_ignored += run.ignored
+        if use_nextest and layout.has_doctests:
+            run = exec_stage(
+                ["cargo", "test", "--workspace", "--exclude", pkg.name, *feature_args, "--doc"]
+            )
+            if run.timed_out or run.compile_error or run.exit_code != 0:
+                return finish_failure(run, "workspace:other:doc")
+            total_passed += run.passed
+            total_ignored += run.ignored
 
     return (
         SuiteRun(
@@ -3306,6 +3537,7 @@ def evaluate(
     verbose: bool,
     layout: WorkspaceLayout | None = None,
     feature_args: list[str] | None = None,
+    use_nextest: bool = False,
 ) -> tuple[list[Mutant], list[Mutant]]:
     """Run each mutant until the budget runs out.  Returns (run, not-run)."""
     started = time.monotonic()
@@ -3320,7 +3552,14 @@ def evaluate(
         try:
             if layout is not None:
                 run, stage = run_staged(
-                    tree.root, layout, features, command, mutant, killers, timeout
+                    tree.root,
+                    layout,
+                    features,
+                    command,
+                    mutant,
+                    killers,
+                    timeout,
+                    use_nextest=use_nextest,
                 )
             else:
                 run, stage = run_suite(tree.root, command, timeout), ""
@@ -3347,6 +3586,7 @@ def evaluate(
                 layout=layout,
                 feature_args=features,
                 killers=killers,
+                use_nextest=use_nextest,
             )
         done.append(mutant)
     return done, []
@@ -3361,6 +3601,7 @@ def probe_reachability(
     layout: WorkspaceLayout | None = None,
     feature_args: list[str] | None = None,
     killers: dict[tuple[str, str], Killer] | None = None,
+    use_nextest: bool = False,
 ) -> tuple[str, str]:
     """Does any test execute this line at all?  Returns (answer, why not).
 
@@ -3389,6 +3630,7 @@ def probe_reachability(
                 mutant,
                 dict(killers or {}),
                 timeout,
+                use_nextest=use_nextest,
             )
         else:
             run = run_suite(tree.root, command, timeout)
@@ -3473,6 +3715,8 @@ def report(
     elapsed: float,
     strict: bool,
     deleted: int = 0,
+    shard: tuple[int, int] | None = None,
+    total_candidates: int | None = None,
 ) -> int:
     unpinned: list[Mutant] = []
     unreached: list[Mutant] = []
@@ -3509,6 +3753,9 @@ def report(
     print(f"baseline          {baseline_line(baseline)}")
     if baseline.ignored:
         print("                  (an ignored test holds nothing below; `cargo test -- --list --ignored` names them)")
+    if shard is not None:
+        total = total_candidates if total_candidates is not None else len(mutants) + len(skipped)
+        print(f"shard             {shard[0]}/{shard[1]} ({len(mutants) + len(skipped)} of {total} candidates)")
     print(f"mutations run     {len(mutants)} in {elapsed / 60:.1f} min")
     print(f"  killed          {sum(killed.values())}")
     print(f"    by a test         {killed['test']}")
@@ -3784,9 +4031,27 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--fixtures", help="run the recorded fixture set at --ref")
     parser.add_argument("--ref", help="the name the fixture table records verdicts under")
+    parser.add_argument(
+        "--runner",
+        choices=("auto", "nextest", "cargo-test"),
+        default="auto",
+        help="test runner to drive (auto prefers cargo-nextest when on PATH)",
+    )
+    parser.add_argument(
+        "--shard",
+        help="run only shard K/N (1-indexed, e.g. 1/3) of the prioritised candidates",
+    )
     parser.add_argument("--list-only", action="store_true", help="print candidates, run none")
     parser.add_argument("--quiet", action="store_true")
     args = parser.parse_args(argv)
+
+    shard: tuple[int, int] | None = None
+    if args.shard:
+        try:
+            shard = parse_shard(args.shard)
+        except ValueError as exc:
+            print(f"usage: {exc}", file=sys.stderr)
+            return 2
 
     root = Path(
         subprocess.run(
@@ -3854,6 +4119,13 @@ def main(argv: list[str] | None = None) -> int:
         print(f"changed files     {len(changed)}")
         print(f"changed lines     {sum(len(v) for v in changed.values())}")
         print(f"candidates        {len(mutants)}")
+        total_candidates = len(mutants)
+        active_shards = 1
+        if shard is not None:
+            shard_index, shard_total = shard
+            active_shards = min(shard_total, total_candidates)
+            mutants = select_shard(mutants, shard_index, shard_total)
+            print(f"shard             {shard_index}/{shard_total} ({len(mutants)} of {total_candidates} candidates)")
         if args.list_only:
             for m in mutants:
                 print(f"  {m.path}:{m.start + 1} fn {m.function} [{m.operator}] {m.key}")
@@ -3861,13 +4133,32 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"      + {m.one_line_after()[:120]}")
             return 0
         if not mutants:
-            print("No mutable code on the changed lines.")
+            if shard is not None and total_candidates > 0:
+                print(
+                    f"No candidates assigned to shard {shard[0]}/{shard[1]} "
+                    f"({total_candidates} total) — nothing to run."
+                )
+            else:
+                print("No mutable code on the changed lines.")
             return 0
 
+        runner = resolve_runner(args.runner)
+        use_nextest = runner == "nextest"
         feature_args, unknown_features = features_for(root, changed)
-        command = ["cargo", "test", "--workspace", *feature_args]
-        print(f"test command      {' '.join(command)}")
-        for label, state in environment(command):
+        partition = (shard[0], active_shards) if (use_nextest and shard is not None and active_shards > 1) else None
+        full_command = (
+            ["cargo", "nextest", "run", "--workspace", *feature_args, *NEXTEST_FLAGS, "--fail-fast"]
+            if use_nextest
+            else ["cargo", "test", "--workspace", *feature_args]
+        )
+        display_command = (
+            ["cargo", "nextest", "run", "--workspace", *feature_args]
+            + (["--partition", f"count:{partition[0]}/{partition[1]}"] if partition else [])
+            if use_nextest
+            else ["cargo", "test", "--workspace", *feature_args]
+        )
+        print(f"test command      {' '.join(display_command)}")
+        for label, state in environment(display_command):
             print(f"{label:<18}{state}")
         if unknown_features:
             print(
@@ -3875,7 +4166,13 @@ def main(argv: list[str] | None = None) -> int:
                 f"{', '.join(unknown_features)}, which Cargo.toml does not declare"
             )
         print("baseline          running...", flush=True)
-        baseline = run_suite(root, command, args.baseline_timeout)
+        baseline, display_command = run_baseline(
+            root,
+            feature_args,
+            args.baseline_timeout,
+            use_nextest=use_nextest,
+            partition=partition,
+        )
         if baseline.timed_out:
             print(stopped_at_limit(args.baseline_timeout))
             return 3
@@ -3898,7 +4195,27 @@ def main(argv: list[str] | None = None) -> int:
         print(f"baseline          {baseline_line(baseline)} in {baseline.seconds:.0f}s")
 
         layout = discover_workspace_layout(
-            root, args.base, feature_args, baseline, {m.path for m in mutants}
+            root,
+            args.base,
+            feature_args,
+            baseline,
+            {m.path for m in mutants},
+            use_nextest=use_nextest,
+        )
+
+        baseline_for_timeout = (
+            SuiteRun(
+                exit_code=baseline.exit_code,
+                passed=baseline.passed,
+                failed=baseline.failed,
+                failing_tests=baseline.failing_tests,
+                compile_error=baseline.compile_error,
+                timed_out=baseline.timed_out,
+                seconds=baseline.seconds * active_shards,
+                ignored=baseline.ignored,
+            )
+            if partition is not None
+            else baseline
         )
 
         tree = Tree(root)
@@ -3907,19 +4224,29 @@ def main(argv: list[str] | None = None) -> int:
             done, skipped = evaluate(
                 tree,
                 mutants,
-                command,
-                mutant_timeout(args.timeout, baseline),
+                full_command,
+                mutant_timeout(args.timeout, baseline_for_timeout),
                 args.budget_seconds,
                 args.max_mutants,
                 verbose,
                 layout=layout,
                 feature_args=feature_args,
+                use_nextest=use_nextest,
             )
         finally:
             tree.cleanup()
         elapsed = time.monotonic() - started
         return report(
-            done, skipped, rulings, baseline, command, elapsed, args.strict, deleted
+            done,
+            skipped,
+            rulings,
+            baseline,
+            display_command,
+            elapsed,
+            args.strict,
+            deleted,
+            shard=shard,
+            total_candidates=total_candidates,
         )
     except Harness as exc:
         print(f"SETUP: {exc}", file=sys.stderr)
