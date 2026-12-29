@@ -776,7 +776,7 @@ fn attach(
             let local = kind.is_local_file(Some(path));
             attach_target = format!("ducklake:{}", local_path(protocol_dir, path, local));
             let data_path = option("data_path").map(|p| {
-                let local = !p.contains(':') || is_windows_path(p);
+                let local = ConnectionType::Duckdb.is_local_file(Some(p));
                 local_path(protocol_dir, p, local)
             });
             if let Some(data_path) = &data_path {
@@ -1976,6 +1976,27 @@ steps:
             ]
         );
         assert!(p.secret_values.contains(&"lakesecret".to_string()));
+    }
+
+    #[test]
+    fn ducklake_local_data_path_with_colon_joins_protocol_dir() {
+        let yaml = with_connection(
+            "  lake:
+    type: ducklake
+    path: ducklake:meta.ducklake
+    options:
+      data_path: data/2026:01/
+",
+        );
+        let p = prelude(&yaml, &[], &strict()).expect("builds");
+        assert_eq!(
+            p.attach_statements,
+            [
+                "LOAD ducklake;",
+                "ATTACH 'ducklake:/work/shop/meta.ducklake' AS \"lake\" \
+                 (DATA_PATH '/work/shop/data/2026:01/', READ_ONLY);",
+            ]
+        );
     }
 
     #[test]

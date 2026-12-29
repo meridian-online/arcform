@@ -254,14 +254,16 @@ impl Operator for DatabaseWrite {
 }
 
 /// Where a connection's database is, as arc remembers the tables a step made there:
-/// `<type>://<host>:<port>/<database>` for a PostgreSQL or MySQL server, or the
-/// canonical path of a SQLite or DuckDB file on this machine. `ambient` reads the
-/// environment the database's client reads.
+/// `<type>://<host>:<port>/<database>` for a PostgreSQL or MySQL server, or
+/// `<type>://<canonical path>` for a SQLite or DuckDB file on this machine. `ambient`
+/// reads the environment the database's client reads.
 ///
 /// `None` where that cannot be told: a server whose host or database the connection
-/// leaves to the client's environment, or whose port is a variable that holds no
-/// number. A table is then never taken to be one the step made. A port the connection
-/// leaves out is the one the client will use: its variable's, else its type's own.
+/// leaves to the client's environment, a host list or socket folder, MySQL `localhost`
+/// (which connects via Unix socket ignoring `port:` and `MYSQL_TCP_PORT`), or a port
+/// variable that holds no number. A table is then never taken to be one the step made. A
+/// port the connection leaves out is the one the client will use: its variable's, else
+/// its type's own.
 pub(crate) fn address(
     connection: &Connection,
     dir: &Path,
@@ -1342,9 +1344,14 @@ impl Write<'_> {
         // earlier insert batches commit on a partial failure. Run MySQL DDL before
         // `BEGIN TRANSACTION` so the row fill runs inside a genuine transaction.
         if mysql && plan.create {
+            self.in_time()?;
             if let Err(message) = run(&format!(
                 "CREATE TABLE {write_target} AS SELECT {select} FROM {rows} s LIMIT 0"
             )) {
+                // Stop the timeout watcher before asking the server whether the table
+                // was created, so a late interrupt does not turn a clean timeout into
+                // an ambiguous `Stop::Unsure`.
+                self.settling.store(true, Ordering::SeqCst);
                 // MySQL may have made the table though the request to make it failed: it
                 // keeps a table it creates, whatever follows. It is not dropped, since a
                 // table there now may be one someone else made in the same moment.

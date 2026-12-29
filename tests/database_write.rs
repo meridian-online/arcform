@@ -1115,6 +1115,37 @@ fn an_operator_table_with_a_schema_is_ordered_before_database_write() {
     );
 }
 
+/// An error check placed after `database_write` still guards a `schema.table` produced
+/// by an earlier operator, even though the SQL check records the bare table name.
+#[test]
+fn an_error_check_guards_database_write_of_an_operator_table_with_a_schema() {
+    let shop = Shop::with_manifest(
+        Kind::Duckdb,
+        "name: shop\nengine: duckdb\ndb: build/shop.duckdb\n\n\
+         connections:\n  app_db:\n    type: duckdb\n    path: data/app.duckdb\n    \
+         read_only: false\n\n\
+         steps:\n  - name: summary\n    sql: models/summary.sql\n  \
+         - name: make_clean\n    op: encrypt_column@1\n    with:\n      \
+         input: region_summary\n      output: staging.clean_regions\n      \
+         column: region\n      key_env: ARC_ENC_KEY\n  \
+         - name: send\n    op: database_write@1\n    with:\n      \
+         table: staging.clean_regions\n      connection: app_db\n      \
+         into: region_summary\n      mode: replace\n  \
+         - name: late_check\n    check: checks/late.sql\n    risk: bad rows sent\n",
+    );
+    std::fs::create_dir_all(shop.dir.join("checks")).unwrap();
+    std::fs::write(
+        shop.dir.join("checks/late.sql"),
+        "SELECT region FROM staging.clean_regions WHERE amount < 0;\n",
+    )
+    .unwrap();
+    let said = shop.run_fails();
+    assert!(
+        said.contains("step 'send' publishes before the error check 'late_check'"),
+        "{said}"
+    );
+}
+
 /// A Unix DuckDB path carrying a colon is still treated as a local file and refused when
 /// it names one of the Protocol's declared inputs.
 #[cfg(unix)]

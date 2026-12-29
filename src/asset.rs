@@ -933,9 +933,11 @@ impl AssetGraph {
         }
 
         // For `database_write`, a schema-qualified local table (`main.orders` or
-        // `staging.orders`) keeps its schema when another step produces that exact
-        // qualified name (such as another operator with `output: staging.orders`),
-        // and otherwise falls back to the bare table name a SQL step or check records.
+        // `staging.orders`) keeps its schema alongside the bare table name when another
+        // step produces that exact qualified name (such as another operator with
+        // `output: staging.orders`), so both the producing operator and SQL steps or
+        // error checks (which record bare names) meet it; otherwise it resolves to the
+        // bare table name alone.
         let all_produced: BTreeSet<String> = graph
             .steps
             .values()
@@ -948,7 +950,7 @@ impl AssetGraph {
             let Some(step_assets) = graph.steps.get_mut(&written.name) else {
                 continue;
             };
-            let to_bare: Vec<(String, String)> = step_assets
+            let to_bare: Vec<(String, String, bool)> = step_assets
                 .reads
                 .iter()
                 .filter_map(|key| {
@@ -956,23 +958,23 @@ impl AssetGraph {
                         return None;
                     }
                     let (_, bare_lower) = key.split_once('.')?;
-                    if all_produced.contains(key) {
-                        return None;
-                    }
+                    let keep_qualified = all_produced.contains(key);
                     let bare_case = step_assets
                         .declared_case
                         .get(key)
                         .and_then(|set| set.iter().next())
                         .and_then(|raw| raw.split_once('.').map(|(_, t)| t.to_string()))
                         .unwrap_or_else(|| bare_lower.to_string());
-                    Some((key.clone(), bare_case))
+                    Some((key.clone(), bare_case, keep_qualified))
                 })
                 .collect();
-            for (old_key, bare_case) in to_bare {
-                step_assets.reads.remove(&old_key);
-                if !step_assets.produces.contains(&old_key) {
-                    step_assets.declared_case.remove(&old_key);
-                    step_assets.declared_kind.remove(&old_key);
+            for (old_key, bare_case, keep_qualified) in to_bare {
+                if !keep_qualified {
+                    step_assets.reads.remove(&old_key);
+                    if !step_assets.produces.contains(&old_key) {
+                        step_assets.declared_case.remove(&old_key);
+                        step_assets.declared_kind.remove(&old_key);
+                    }
                 }
                 StepAssets::record(
                     &mut step_assets.reads,
