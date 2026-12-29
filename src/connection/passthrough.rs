@@ -10,7 +10,9 @@
 
 use std::ops::ControlFlow;
 
-use sqlparser::ast::{Query, SelectItem, SetExpr, Statement, TableFactor, Visit, Visitor};
+use sqlparser::ast::{
+    Expr, ObjectName, Query, SelectItem, SetExpr, Statement, TableFactor, Visit, Visitor,
+};
 use sqlparser::dialect::Dialect;
 use sqlparser::keywords::Keyword;
 use sqlparser::tokenizer::{Location, Token, Tokenizer, Whitespace};
@@ -317,6 +319,11 @@ pub(crate) fn extract_single_select(
             }
             if conn_type == ConnectionType::Mssql
                 && let ControlFlow::Break(found) = query.visit(&mut FindMssqlReservedAlias)
+            {
+                return Err(format!("query {found}; only a read-only SELECT is allowed"));
+            }
+            if conn_type == ConnectionType::Mssql
+                && let ControlFlow::Break(found) = query.visit(&mut FindMssqlRemoteRowset)
             {
                 return Err(format!("query {found}; only a read-only SELECT is allowed"));
             }
@@ -795,6 +802,89 @@ impl Visitor for FindMssqlReservedAlias {
 
     fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<String> {
         check_set_expr_mssql_aliases(&query.body)
+    }
+}
+
+/// Visits every table factor and function call inside a SQL Server browsing `SELECT` and
+/// refuses T-SQL remote rowset functions (`OPENQUERY`, `OPENROWSET`, `OPENDATASOURCE`)
+/// that pass arbitrary SQL text to another server where arc cannot verify it is read-only.
+struct FindMssqlRemoteRowset;
+
+fn mssql_remote_rowset_name(name: &ObjectName) -> Option<String> {
+    if name.0.len() != 1 {
+        return None;
+    }
+    let ident = name.0[0].as_ident()?;
+    let upper = ident.value.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "OPENQUERY" | "OPENROWSET" | "OPENDATASOURCE"
+    )
+    .then_some(upper)
+}
+
+fn check_table_factor_mssql_rowset(factor: &TableFactor) -> ControlFlow<String> {
+    match factor {
+        TableFactor::Table {
+            name,
+            args: Some(_),
+            ..
+        }
+        | TableFactor::Function { name, .. } => {
+            if let Some(func) = mssql_remote_rowset_name(name) {
+                return ControlFlow::Break(format!(
+                    "calls {func}, which sends SQL on to another server that arc cannot check"
+                ));
+            }
+        }
+        TableFactor::NestedJoin {
+            table_with_joins, ..
+        } => {
+            check_table_factor_mssql_rowset(&table_with_joins.relation)?;
+            for join in &table_with_joins.joins {
+                check_table_factor_mssql_rowset(&join.relation)?;
+            }
+        }
+        _ => {}
+    }
+    ControlFlow::Continue(())
+}
+
+fn check_set_expr_mssql_rowset(body: &SetExpr) -> ControlFlow<String> {
+    match body {
+        SetExpr::Select(select) => {
+            for table in &select.from {
+                check_table_factor_mssql_rowset(&table.relation)?;
+                for join in &table.joins {
+                    check_table_factor_mssql_rowset(&join.relation)?;
+                }
+            }
+            ControlFlow::Continue(())
+        }
+        SetExpr::SetOperation { left, right, .. } => {
+            check_set_expr_mssql_rowset(left)?;
+            check_set_expr_mssql_rowset(right)
+        }
+        _ => ControlFlow::Continue(()),
+    }
+}
+
+impl Visitor for FindMssqlRemoteRowset {
+    type Break = String;
+
+    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<String> {
+        check_set_expr_mssql_rowset(&query.body)
+    }
+
+    fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<String> {
+        if let Expr::Function(func) = expr
+            && let Some(name) = mssql_remote_rowset_name(&func.name)
+        {
+            return ControlFlow::Break(format!(
+                "calls {name}, which sends SQL on to another server that arc cannot check"
+            ));
+        }
+        ControlFlow::Continue(())
     }
 }
 
@@ -2010,6 +2100,39 @@ mod tests {
                 expected
             );
             assert_eq!(extract(input, ConnectionType::Mssql).remote_sql, expected);
+        }
+
+        // Remote rowset functions (`OPENQUERY`, `OPENROWSET`, `OPENDATASOURCE`) can run
+        // arbitrary SQL on another server and must be refused in read-only browsing.
+        for remote in [
+            "SELECT * FROM OPENQUERY([linked_srv], 'SET NOCOUNT ON; DELETE FROM shop.dbo.orders; SELECT 1 AS ok')",
+            "WITH c AS (SELECT * FROM [OPENQUERY]([linked_srv], 'DELETE FROM t')) SELECT * FROM c",
+            "SELECT * FROM OPENROWSET('SQLNCLI', 'Server=x;', 'DELETE FROM t')",
+            "SELECT * FROM dbo.a JOIN OPENQUERY([linked_srv], 'DELETE FROM t') AS q ON 1 = 1",
+            "SELECT * FROM (dbo.a JOIN OPENQUERY([linked_srv], 'DELETE FROM t') AS q ON 1 = 1)",
+            "SELECT * FROM (OPENQUERY([linked_srv], 'DELETE FROM t') AS q JOIN dbo.a ON 1 = 1)",
+            "SELECT 1 AS a UNION ALL SELECT * FROM OPENQUERY([linked_srv], 'DELETE FROM t')",
+            "SELECT * FROM OPENQUERY([linked_srv], 'DELETE FROM t') UNION ALL SELECT 1 AS a",
+            "SELECT OPENDATASOURCE('SQLNCLI', 'Data Source=x')",
+        ] {
+            let err = extract_single_select(remote, ConnectionType::Mssql)
+                .expect_err("remote rowset function must be refused");
+            assert!(
+                err.contains("another server"),
+                "expected remote-server refusal for {remote:?}, got: {err}"
+            );
+        }
+        for allowed in [
+            "SELECT * FROM dbo.my_function(1)",
+            "SELECT * FROM OPENJSON('[1,2]')",
+            "SELECT * FROM linked_srv.db.dbo.orders",
+            "SELECT * FROM dbo.OPENQUERY(1)",
+        ] {
+            assert_eq!(
+                extract_single_select(allowed, ConnectionType::Mssql)
+                    .unwrap_or_else(|e| panic!("{allowed} must pass: {e}")),
+                allowed
+            );
         }
     }
 }
