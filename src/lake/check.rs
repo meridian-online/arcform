@@ -27,7 +27,7 @@
 //! `engine_version`) is **awaiting publish** when that file changed in git after the
 //! table was published, or the table is not published yet, and **main disagrees**
 //! otherwise: the repository is behind the lake, or wrong on its own. A Protocol's check
-//! that reads nothing but its tables and its own folder is drift otherwise.
+//! that reads nothing but served tables of the lake and its own folder is drift otherwise.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
@@ -1216,6 +1216,9 @@ fn check_protocols(
         }
         // A fetch of another table's readable copy would read this lake's, already read. A
         // file the publishing step reads is the Protocol's own table, whatever else wrote it.
+        // Two served tables of the same lake disagreeing on a join is the lake contradicting
+        // itself (drift), not a shared repository input, so `others` stays false while
+        // `table` stays `None` (making no step downstream of this Protocol's own tables).
         let at = |path: &str| crate::manifest::normalize_declared_path(path).to_lowercase();
         let taken: BTreeSet<String> = placed.iter().map(|p| at(&p.path)).collect();
         for fetch in fetches(steps) {
@@ -1225,7 +1228,7 @@ fn check_protocols(
                 placed.push(Placed {
                     path: fetch.out,
                     file,
-                    others: true,
+                    others: false,
                     table: None,
                 });
             }
@@ -2918,19 +2921,26 @@ steps:
          USING (code);",
     );
 
-    /// `sound`, with a second table, `census.states`, holding `rows`.
+    /// `sound`, with a second sound table, `census.states`, holding `rows`.
     fn beside(rows: &str) -> (Fixture, String) {
         let f = sound();
         let url = f.lake.server.url("census/states.parquet");
-        f.lake.store("census.states", &descriptor(&url));
+        let mut stored = descriptor(&url);
+        stored["name"] = json!("states");
+        stored["resources"][0]["name"] = json!("states");
+        let stamped = embedded_form(&stored);
+        f.lake.store("census.states", &stored);
         let path = f.work.join("states.parquet");
         let conn = crate::scratch_duckdb::open_in_memory().unwrap();
         conn.execute_batch(&format!(
-            "COPY (SELECT * FROM (VALUES {rows}) t(code, name)) TO '{}' (FORMAT parquet);",
-            path.display()
+            "COPY (SELECT * FROM (VALUES {rows}) t(code, name)) TO '{}' \
+             (FORMAT parquet, KV_METADATA {{'datapackage.json': '{}'}});",
+            path.display(),
+            stamped.to_string().replace('\'', "''")
         ))
         .unwrap();
         let bytes = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
         f.lake.run(
             "run-2",
             PUBLISHED,
@@ -2938,6 +2948,16 @@ steps:
             &[("census/states.parquet", &bytes)],
             &[],
         );
+        let record_path = f.lake.root.join("runs/run-2.json");
+        let mut record: Value =
+            serde_json::from_slice(&std::fs::read(&record_path).unwrap()).unwrap();
+        record["run"] = json!({"run_id": "run-2", "engine": {"arc": "0.2.0", "duckdb": linked()}});
+        record["steps"].as_array_mut().unwrap().insert(
+            0,
+            json!({"name": "stamp", "op_ref": {"name": "parquet_export"},
+                   "resolved_with": {"descriptor": "build/stage/described.json"}}),
+        );
+        std::fs::write(&record_path, record.to_string()).unwrap();
         (f, url)
     }
 
@@ -2986,13 +3006,110 @@ steps:
     }
 
     #[test]
-    fn a_check_that_fails_against_another_tables_copy_is_main_disagrees() {
+    fn a_check_that_fails_against_another_tables_copy_is_drift() {
         let (f, url) = beside("('01', 'Alabama')");
-        let (found, _) = joined(&f, &joining(&url));
-        assert_eq!(found.len(), 1, "{found:#?}");
-        assert_eq!(found[0].kind, MAIN);
-        assert_eq!(found[0].tables, ["census.fips"]);
-        assert!(found[0].detail.ends_with("1 row: code\n  02"), "{found:#?}");
+        let repo = protocol_repo(&f, &[("datasets/fips/arcform.yaml", &joining(&url)), JOIN]);
+        let outcome = protocol_outcome(&f, &repo);
+        assert_eq!(
+            kinds(&outcome),
+            [("protocol_checks", DRIFT)],
+            "{:#?}",
+            outcome.findings
+        );
+        let found = &outcome.findings[0];
+        assert_eq!(found.tables, ["census.fips"]);
+        assert!(!found.crash);
+        assert!(found.detail.ends_with("1 row: code\n  02"), "{found:#?}");
+        let opts = Options {
+            protocols: vec![repo.join("datasets")],
+            ..options(&f)
+        };
+        let err = run(&opts, &mut Vec::new()).unwrap_err();
+        assert!(matches!(err, Error::LakeCheckDrift(_)), "{err}");
+        assert_eq!(err.exit_code(), 1);
+    }
+
+    #[test]
+    fn a_check_against_another_tables_copy_changed_after_publish_is_awaiting_publish() {
+        let (f, url) = beside("('01', 'Alabama')");
+        let manifest = joining(&url);
+        let repo = protocol_repo(
+            &f,
+            &[
+                ("datasets/fips/arcform.yaml", &manifest),
+                (
+                    JOIN.0,
+                    "SELECT s.code FROM served s ANTI JOIN read_parquet('build/states.parquet') o \
+                     USING (code) WHERE s.code = '01';",
+                ),
+            ],
+        );
+        // Editing the check SQL after the publish makes the failing join awaiting_publish.
+        put(&repo, JOIN.0, JOIN.1);
+        commit(&repo, AFTER);
+        let outcome = protocol_outcome(&f, &repo);
+        assert_eq!(
+            kinds(&outcome),
+            [("protocol_checks", AWAITING)],
+            "{:#?}",
+            outcome.findings
+        );
+        let opts = Options {
+            protocols: vec![repo.join("datasets")],
+            ..options(&f)
+        };
+        run(&opts, &mut Vec::new()).unwrap();
+        std::fs::remove_dir_all(&repo).unwrap();
+
+        // Editing the check's lines in arcform.yaml after the publish does the same.
+        let repo = protocol_repo(&f, &[("datasets/fips/arcform.yaml", &manifest), JOIN]);
+        let edited = manifest.replacen(
+            "risk: a code is in no state of the other table",
+            "risk: a code is missing from states",
+            1,
+        );
+        put(&repo, "datasets/fips/arcform.yaml", &edited);
+        commit(&repo, AFTER);
+        let outcome = protocol_outcome(&f, &repo);
+        assert_eq!(
+            kinds(&outcome),
+            [("protocol_checks", AWAITING)],
+            "{:#?}",
+            outcome.findings
+        );
+        let opts = Options {
+            protocols: vec![repo.join("datasets")],
+            ..options(&f)
+        };
+        run(&opts, &mut Vec::new()).unwrap();
+    }
+
+    #[test]
+    fn a_check_joining_another_tables_copy_and_a_shared_file_is_main_disagrees() {
+        let (f, url) = beside("('01', 'Alabama')");
+        let repo = protocol_repo(
+            &f,
+            &[
+                ("datasets/fips/arcform.yaml", &joining(&url)),
+                (
+                    JOIN.0,
+                    "SELECT s.code FROM served s ANTI JOIN read_parquet('build/states.parquet') o \
+                     USING (code), read_text('../../notices.json') n WHERE n.content != '';",
+                ),
+            ],
+        );
+        let outcome = protocol_outcome(&f, &repo);
+        assert_eq!(
+            kinds(&outcome),
+            [("protocol_checks", MAIN)],
+            "{:#?}",
+            outcome.findings
+        );
+        let opts = Options {
+            protocols: vec![repo.join("datasets")],
+            ..options(&f)
+        };
+        run(&opts, &mut Vec::new()).unwrap();
     }
 
     #[test]

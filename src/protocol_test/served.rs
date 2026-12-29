@@ -44,7 +44,8 @@ pub(crate) struct Placed {
     /// says what the lake holds, or is another table's data, which makes no step downstream
     /// of the published tables.
     pub table: Option<String>,
-    /// Whether it describes or holds tables other than the ones this Protocol publishes.
+    /// Whether it describes tables other than the ones this Protocol publishes (such as a
+    /// `lake_descriptor` bundle), marking steps reading it as `shared`.
     pub others: bool,
 }
 
@@ -64,7 +65,8 @@ pub(crate) struct Judged {
     /// The lines of the manifest that define those steps, 1-based and inclusive. `None`
     /// when one cannot be told from its neighbours, so the manifest counts whole.
     pub lines: Option<Vec<(usize, usize)>>,
-    /// Whether it reads anything beyond its tables and its Protocol's folder.
+    /// Whether it reads anything shared beyond served tables of the lake and its Protocol's
+    /// folder.
     pub shared: bool,
 }
 
