@@ -1019,6 +1019,8 @@ impl AssetGraph {
             }
         }
 
+        graph.link_reads_to_lists(manifest, &list_made, &list_made_tables);
+
         // For `database_write`, a schema-qualified local table (`main.orders` or
         // `staging.orders`) keeps its schema when an earlier step produces that exact
         // qualified name (or when only a later step produces it and no earlier step
@@ -1097,8 +1099,6 @@ impl AssetGraph {
                 }
             }
         }
-
-        graph.link_reads_to_lists(manifest, &list_made, &list_made_tables);
 
         // A table function called with a string or a quoted identifier records no input
         // (see `SqlAssets::unread_table_functions`), so arc cannot tell what the step
@@ -4916,6 +4916,112 @@ steps:
         assert!(
             matches!(err, crate::error::Error::DependencyOrder { .. }),
             "expected DependencyOrder, got {err}"
+        );
+
+        // 8. `database_write` reading `staging.clean_a` links to a list producing
+        //    `staging.clean_{{part}}` (both downstream and out-of-order), and does NOT
+        //    link to a list producing unqualified `clean_{{part}}`.
+        let graph_dw_after = build_graph(
+            r#"name: p
+connections:
+  app_db:
+    type: duckdb
+    path: data/app.duckdb
+    read_only: false
+steps:
+  - name: run_staging
+    for_each: { values: [a], key: part }
+    steps:
+      - name: clean
+        op: convert_charset@1
+        with:
+          input: raw
+          output: "staging.clean_{{part}}"
+          column: txt
+  - name: send
+    op: database_write@1
+    with:
+      table: staging.clean_a
+      connection: app_db
+      into: clean_a
+      mode: replace
+"#,
+            &[],
+        );
+        graph_dw_after
+            .validate_order(&graph_dw_after.step_order)
+            .unwrap();
+        assert!(
+            graph_dw_after
+                .downstream_steps(&["clean".to_string()])
+                .contains(&"send".to_string()),
+            "database_write reading staging.clean_a must link downstream of staging.clean_*"
+        );
+
+        let graph_dw_before = build_graph(
+            r#"name: p
+connections:
+  app_db:
+    type: duckdb
+    path: data/app.duckdb
+    read_only: false
+steps:
+  - name: send
+    op: database_write@1
+    with:
+      table: staging.clean_a
+      connection: app_db
+      into: clean_a
+      mode: replace
+  - name: run_staging
+    for_each: { values: [a], key: part }
+    steps:
+      - name: clean
+        op: convert_charset@1
+        with:
+          input: raw
+          output: "staging.clean_{{part}}"
+          column: txt
+"#,
+            &[],
+        );
+        assert!(matches!(
+            graph_dw_before.validate_order(&graph_dw_before.step_order),
+            Err(crate::error::Error::DependencyOrder { .. })
+        ));
+
+        let graph_dw_other_schema = build_graph(
+            r#"name: p
+connections:
+  app_db:
+    type: duckdb
+    path: data/app.duckdb
+    read_only: false
+steps:
+  - name: run_main
+    for_each: { values: [a], key: part }
+    steps:
+      - name: clean
+        op: convert_charset@1
+        with:
+          input: raw
+          output: "clean_{{part}}"
+          column: txt
+  - name: send
+    op: database_write@1
+    with:
+      table: staging.clean_a
+      connection: app_db
+      into: clean_a
+      mode: replace
+"#,
+            &[],
+        );
+        assert!(
+            !graph_dw_other_schema
+                .downstream_steps(&["clean".to_string()])
+                .contains(&"send".to_string()),
+            "database_write reading staging.clean_a must not link to unqualified clean_*"
         );
     }
 

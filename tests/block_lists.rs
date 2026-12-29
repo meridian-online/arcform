@@ -2714,3 +2714,92 @@ steps:
     );
     assert!(!sentinel.exists(), "must refuse before item 1 runs");
 }
+
+#[test]
+fn precondition_gated_list_op_reruns_when_command_table_producer_updates() {
+    let yaml = r#"name: p
+db: build/p.duckdb
+params:
+  ver:
+    type: text
+    default: v1
+steps:
+  - name: make_raw
+    command: 'printf "%s\n" "$ARC_PARAM_VER" > build/ver.txt'
+    produces: [raw]
+    preconditions:
+      - command: 'test -f build/ver.txt && [ "$(cat build/ver.txt)" = "$ARC_PARAM_VER" ]'
+  - name: export_parts
+    for_each: { values: [a], key: part }
+    steps:
+      - name: export_part
+        op: parquet_export@1
+        with:
+          input: raw
+          dest: "build/{{part}}.parquet"
+        preconditions:
+          - command: 'test -f "build/$ARC_ITEM_PART_FILE.parquet"'
+"#;
+    let dir = folder(&[("arcform.yaml", yaml)]);
+    std::fs::create_dir_all(dir.path().join("build")).unwrap();
+    {
+        let conn = duckdb::Connection::open(dir.path().join("build/p.duckdb")).unwrap();
+        conn.execute_batch("CREATE OR REPLACE TABLE raw AS SELECT 'v1' AS txt;")
+            .unwrap();
+    }
+
+    let run_with_ver = |ver: &str| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_arc"))
+            .args(["run", "--param", &format!("ver={ver}")])
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    // Run 1: exports 'v1'.
+    let (code, stdout, stderr) = run_with_ver("v1");
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let parquet_path = dir.path().join("build/a.parquet");
+    assert_eq!(
+        rows(
+            dir.path(),
+            &format!("SELECT txt FROM read_parquet('{}')", parquet_path.display())
+        ),
+        [["v1"]]
+    );
+
+    // Run 2 (same param): command producer stays fresh, so precondition skips export_part.
+    let (code, stdout, stderr) = run_with_ver("v1");
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(
+        entry(&log(dir.path()), "export_part")["status"]["state"],
+        "skipped"
+    );
+
+    // Update table `raw` and bump `ver` so `make_raw` re-runs with a new `last_run_at`.
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    {
+        let conn = duckdb::Connection::open(dir.path().join("build/p.duckdb")).unwrap();
+        conn.execute_batch("CREATE OR REPLACE TABLE raw AS SELECT 'v2' AS txt;")
+            .unwrap();
+    }
+    let (code, stdout, stderr) = run_with_ver("v2");
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(
+        entry(&log(dir.path()), "export_part")["status"]["state"],
+        "success",
+        "export_part must re-run after command producer updates raw"
+    );
+    assert_eq!(
+        rows(
+            dir.path(),
+            &format!("SELECT txt FROM read_parquet('{}')", parquet_path.display())
+        ),
+        [["v2"]]
+    );
+}

@@ -1280,12 +1280,7 @@ fn run_list_block(
                     ));
                 }
                 for (slot, input_norm) in &normalized_inputs {
-                    let input_prefix = format!("{}/", input_norm.trim_end_matches('/'));
-                    let path_prefix = format!("{}/", norm.trim_end_matches('/'));
-                    if norm == *input_norm
-                        || norm.starts_with(&input_prefix)
-                        || input_norm.starts_with(&path_prefix)
-                    {
+                    if crate::manifest::normalized_paths_overlap(&norm, input_norm) {
                         let err = Error::BlockFailed {
                             step: block.name.clone(),
                             reason: format!(

@@ -3410,14 +3410,13 @@ with:
 
         // Non-path top-level string settings (such as `opendal_fetch.from`) must never be
         // path_safe-encoded even when they are non-HTTP schemes and partial placeholders,
-        // and unrelated operators must return no entries from `filled_non_asset_local_paths`.
+        // while declared path assets (`opendal_fetch.to`) ARE path_safe-encoded.
         let od: Step = serde_yaml::from_str(
             r#"name: fetch
 op: opendal_fetch@1
 with:
   from: "s3://bucket/{{name}}.csv"
   to: "build/{{name}}.csv"
-  catalog: "../{{name}}"
 "#,
         )
         .unwrap();
@@ -3426,6 +3425,25 @@ with:
             filled_od.with.as_ref().unwrap()["from"].as_str(),
             Some("s3://bucket/a/b.csv")
         );
+        assert_eq!(
+            filled_od.with.as_ref().unwrap()["to"].as_str(),
+            Some("build/a%2Fb.csv")
+        );
         assert!(filled_non_asset_local_paths(&od, &filled_od).is_empty());
+
+        // Unrelated operators with a top-level `catalog` key return no entries from
+        // `filled_non_asset_local_paths`.
+        let other_catalog: Step = serde_yaml::from_str(
+            r#"name: other
+op: http_fetch@1
+with:
+  url: "https://example.com/{{name}}.csv"
+  out: "build/{{name}}.csv"
+  catalog: "../{{name}}"
+"#,
+        )
+        .unwrap();
+        let filled_other = fill(&other_catalog, &slash_item).unwrap();
+        assert!(filled_non_asset_local_paths(&other_catalog, &filled_other).is_empty());
     }
 }

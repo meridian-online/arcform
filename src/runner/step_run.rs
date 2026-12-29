@@ -2138,13 +2138,23 @@ fn collect_item_read_fingerprint(
                         let mut matched_exact = false;
                         let mut matched_pattern = false;
                         for p in &sa.produces {
-                            if sa.declared_kind.get(p) != Some(&AssetKind::Table) {
-                                continue;
-                            }
-                            let prod_key = strip_main(p);
-                            if prod_key == read_key {
+                            let prod_kind = sa.declared_kind.get(p).copied().unwrap_or_else(|| {
+                                crate::asset_kind::default_kind_for_declared_name(p)
+                            });
+                            let prod_key = if prod_kind == AssetKind::Table {
+                                strip_main(p)
+                            } else {
+                                p.clone()
+                            };
+                            if crate::asset::assets_match(
+                                &prod_key,
+                                prod_kind,
+                                &read_key,
+                                AssetKind::Table,
+                            ) {
                                 matched_exact = true;
-                            } else if p.contains('*')
+                            } else if prod_kind == AssetKind::Table
+                                && p.contains('*')
                                 && crate::asset_kind::component_patterns_meet(&prod_key, &read_key)
                             {
                                 matched_pattern = true;
