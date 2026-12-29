@@ -859,8 +859,8 @@ jobs:
           cargo test --workspace --lib operator::database_write::tests::
           cargo test --workspace --test tools database_write::
 
-  # tests/live_services.rs: Protocols run against a real PostgreSQL, MySQL, MongoDB,
-  # S3-compatible store, FTP server, SFTP server and HTTP echo server, which
+  # tests/live_services.rs: Protocols run against a real PostgreSQL, MySQL, SQL Server,
+  # MongoDB, S3-compatible store, FTP server, SFTP server and HTTP echo server, which
   # scripts/test-services.sh starts in Docker as it does on a developer's machine. Every
   # test there is #[ignore]d, so the other jobs report them by name as ignored; this one
   # runs them all, and a service that does not start or answer is a red step.
@@ -896,12 +896,12 @@ jobs:
           echo "$HOME/duckdb" >> "$GITHUB_PATH"
       # arc installs these itself; staged first so a registry that serves nothing is a red
       # step here, and the tests do not each download one at once.
-      - name: Stage the postgres, mysql, ducklake, httpfs and webbed DuckDB extensions
+      - name: Stage the postgres, mysql, mssql, ducklake, httpfs and webbed DuckDB extensions
         run: |
           set -euo pipefail
-          "$HOME/duckdb/duckdb" -c "INSTALL postgres; INSTALL mysql; INSTALL ducklake; INSTALL httpfs; INSTALL webbed FROM community;"
+          "$HOME/duckdb/duckdb" -c "INSTALL postgres; INSTALL mysql; INSTALL mssql FROM community; INSTALL ducklake; INSTALL httpfs; INSTALL webbed FROM community;"
           dir="$HOME/.duckdb/extensions/${DUCKDB_VERSION}/linux_amd64"
-          for name in postgres_scanner mysql_scanner ducklake httpfs webbed; do
+          for name in postgres_scanner mysql_scanner mssql ducklake httpfs webbed; do
             test -f "$dir/$name.duckdb_extension"
           done
       - name: Install uv

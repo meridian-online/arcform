@@ -486,9 +486,9 @@ pub enum Commands {
     /// Look inside a database other than the protocol's own, read-only: list its
     /// tables, describe one, and write a sample of one to Parquet.
     ///
-    /// Reaches PostgreSQL, MySQL, SQLite, DuckDB files and MongoDB. The database is
-    /// named either by a connection the protocol declares (`--connection`) or by one
-    /// handed over as JSON (`--connection-json`). It is always read-only, whatever
+    /// Reaches PostgreSQL, MySQL, SQL Server, SQLite, DuckDB files and MongoDB. The
+    /// database is named either by a connection the protocol declares (`--connection`) or
+    /// by one handed over as JSON (`--connection-json`). It is always read-only, whatever
     /// the connection's `read_only:` says. Each request stops after ten seconds unless
     /// `sample` or `query` is given another limit.
     Database {
@@ -535,7 +535,7 @@ pub struct DatabaseTarget {
 #[derive(Subcommand)]
 pub enum DatabaseCmd {
     /// List the database's tables and views, each with its column names and, where
-    /// the database keeps them, its row count and size. A PostgreSQL or MySQL count
+    /// the database keeps them, its row count and size. A PostgreSQL, MySQL or SQL Server count
     /// is the server's estimate; a file's tables are counted.
     Tables {
         #[command(flatten)]
