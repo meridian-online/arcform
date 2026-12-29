@@ -278,6 +278,12 @@ pub trait StateBackend {
     fn made_table(&self, _step_name: &str) -> Result<Option<MadeTable>> {
         Ok(None)
     }
+
+    /// Remove any recorded state row for `step_name` (used when a list item answers
+    /// `not_found` or leaves the list, so it runs fresh if it returns later).
+    fn clear_step_state(&self, _step_name: &str) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// DuckDB-backed state backend using the `duckdb` crate.
@@ -544,6 +550,16 @@ impl StateBackend for DuckDbStateBackend {
         // that was already there, which refuses the write and never loses a row.
         Ok(serde_json::from_str(&json).ok())
     }
+
+    fn clear_step_state(&self, step_name: &str) -> Result<()> {
+        let conn = self.open()?;
+        conn.execute(
+            "DELETE FROM _arcform_state WHERE step_name = ?1",
+            duckdb::params![step_name],
+        )
+        .map_err(|e| Error::StateBackend(e.to_string()))?;
+        Ok(())
+    }
 }
 
 impl DuckDbStateBackend {
@@ -779,6 +795,11 @@ pub mod mock {
 
         fn made_table(&self, step_name: &str) -> Result<Option<MadeTable>> {
             Ok(self.made.borrow().get(step_name).cloned())
+        }
+
+        fn clear_step_state(&self, step_name: &str) -> Result<()> {
+            self.states.borrow_mut().remove(step_name);
+            Ok(())
         }
 
         fn get_step_state(&self, step_name: &str) -> Result<Option<StepState>> {

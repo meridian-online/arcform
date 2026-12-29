@@ -170,14 +170,15 @@ impl StepAssets {
     }
 }
 
-/// The asset graph together with the per-step SQL readings computed while building it.
+/// The list step that makes a per-item table pattern, and the block and table its list
+/// is read from.
 struct ListTableProducer {
     writer: String,
     read_table: Option<String>,
     block_name: String,
-    produced_kind: AssetKind,
 }
 
+/// The asset graph together with the per-step SQL readings computed while building it.
 pub(crate) struct BuiltAssetGraph {
     pub(crate) graph: AssetGraph,
     pub(crate) sql_steps: BTreeMap<String, introspect::StepSql>,
@@ -1030,7 +1031,6 @@ impl AssetGraph {
                                         writer: written.name.clone(),
                                         read_table: read_table.clone(),
                                         block_name: block_name.clone(),
-                                        produced_kind: AssetKind::Pattern,
                                     }
                                 });
                             }
@@ -1041,7 +1041,6 @@ impl AssetGraph {
                                     writer: written.name.clone(),
                                     read_table: read_table.clone(),
                                     block_name: block_name.clone(),
-                                    produced_kind: AssetKind::Table,
                                 }
                             });
                         }
@@ -1370,7 +1369,7 @@ impl AssetGraph {
                             && !defer_to_earlier_bare
                             && crate::asset_kind::component_patterns_meet(&made_key, read_key)
                     })
-                    .map(|(made, producer)| (made.clone(), producer.produced_kind))
+                    .map(|(made, _)| (made.clone(), AssetKind::Table))
                     .collect()
             };
             let found: Vec<LinkedRead> = assets
@@ -2000,7 +1999,10 @@ pub(crate) fn assets_match(a: &str, a_kind: AssetKind, b: &str, b_kind: AssetKin
     } else if a_kind == b_kind
         || matches!(
             (a_kind, b_kind),
-            (AssetKind::Table, AssetKind::File) | (AssetKind::File, AssetKind::Table)
+            (AssetKind::Table, AssetKind::File)
+                | (AssetKind::File, AssetKind::Table)
+                | (AssetKind::Table, AssetKind::Pattern)
+                | (AssetKind::Pattern, AssetKind::Table)
         )
     {
         a.to_lowercase() == b.to_lowercase()

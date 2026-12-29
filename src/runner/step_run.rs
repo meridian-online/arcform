@@ -1539,12 +1539,13 @@ impl StepRun<'_> {
                         })
                     });
                     // Never skip a step that declares `output:` (so later steps of the same
-                    // item always receive its captured `$ARC_PARAM_<NAME>` value) or reads a
-                    // remote URL (since remote validators are not probed per item).
+                    // item always receive its captured `$ARC_PARAM_<NAME>` value) or reads
+                    // or writes a remote URL (since remote validators are not probed per item).
                     let can_skip = if step_always_runs
                         || step.output.is_some()
                         || op_stale_for_inputs
                         || has_remote_read
+                        || step_has_remote_produces(step)
                     {
                         false
                     } else {
@@ -2014,6 +2015,34 @@ fn collect_item_produced_files(step: &crate::manifest::Step, dir: &Path) -> Vec<
     recorded
 }
 
+/// Whether a filled item step declares any remote output (`produces:` or operator
+/// `assets.produces` with `AssetKind::Remote`), so a precondition-gated list step does
+/// not skip without probing remote validators.
+fn step_has_remote_produces(step: &crate::manifest::Step) -> bool {
+    use crate::asset_kind::{AssetKind, default_kind_for_declared_name};
+
+    if step
+        .produces
+        .iter()
+        .any(|p| default_kind_for_declared_name(p) == AssetKind::Remote)
+    {
+        return true;
+    }
+    if let Some(op_ref) = &step.op
+        && let Ok(assets) = operator::assets_for(op_ref, step.with.as_ref())
+    {
+        return assets.produces.iter().any(|p| {
+            assets
+                .kinds
+                .get(p)
+                .copied()
+                .unwrap_or_else(|| default_kind_for_declared_name(p))
+                == AssetKind::Remote
+        });
+    }
+    false
+}
+
 /// Never write a declared secret value into `_arcform_state` or `tools.json`: hash
 /// `item_key` when scrubbing alters it so distinct secret keys still stay distinct.
 pub(super) fn item_state_key(
@@ -2167,11 +2196,6 @@ fn collect_item_read_fingerprint(
                         sa.declared_kind.get(p).copied().unwrap_or_else(|| {
                             crate::asset_kind::default_kind_for_declared_name(p)
                         });
-                    let prod_key = if prod_kind == AssetKind::Table {
-                        strip_main(p)
-                    } else {
-                        p.clone()
-                    };
                     let is_bare_untyped_pattern = prod_kind == AssetKind::Pattern
                         && producer_untyped
                         && !p.contains(['/', '\\'])
@@ -2179,6 +2203,11 @@ fn collect_item_read_fingerprint(
                             .declared_case
                             .get(p)
                             .is_some_and(|raws| raws.iter().any(|r| !r.contains(['/', '\\'])));
+                    let prod_key = if prod_kind == AssetKind::Table || is_bare_untyped_pattern {
+                        strip_main(p)
+                    } else {
+                        p.clone()
+                    };
                     if crate::asset::assets_match(&prod_key, prod_kind, &read_key, AssetKind::Table)
                     {
                         matched_exact = true;

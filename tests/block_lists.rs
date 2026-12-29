@@ -3191,3 +3191,185 @@ steps:
         "precondition-gated list step with a remote depends_on must not skip with stale output"
     );
 }
+
+#[test]
+fn not_found_and_removed_items_delete_prior_outputs_and_drop_downstream_rows() {
+    let site = companies_site();
+    site.pages(
+        "/APEX.csv",
+        &[(200, "ticker,price\nAPEX,20\n"), (404, "gone")],
+    );
+    let make_manifest = |values: &str| {
+        format!(
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: company_files
+    for_each: {{ values: [{values}], key: ticker, not_found: [404] }}
+    steps:
+      - name: fetch_company
+        op: http_fetch@1
+        with: {{ url: "{site}/{{{{ticker}}}}.csv", out: "build/companies/{{{{ticker}}}}.csv" }}
+  - name: all_companies
+    sql: all_companies.sql
+"#,
+            site = site.url
+        )
+    };
+    let dir = folder(&[
+        ("arcform.yaml", &make_manifest("ACME, APEX, ZETA")),
+        (
+            "all_companies.sql",
+            "CREATE OR REPLACE TABLE all_companies AS SELECT ticker, price FROM read_csv('build/companies/*.csv', header=true) ORDER BY ticker;",
+        ),
+    ]);
+
+    // Run 1: all three companies are fetched and loaded.
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(dir.path().join("build/companies/APEX.csv").exists());
+    assert!(dir.path().join("build/companies/APEX.csv.arcmeta").exists());
+    assert_eq!(
+        rows(
+            dir.path(),
+            "SELECT ticker FROM all_companies ORDER BY ticker"
+        ),
+        [["ACME"], ["APEX"], ["ZETA"]]
+    );
+
+    // Run 2: APEX now returns 404 (not_found); its earlier file and .arcmeta must be
+    // deleted, its state row cleared, and all_companies must drop APEX's rows.
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        !dir.path().join("build/companies/APEX.csv").exists(),
+        "not_found item's earlier output file must be removed"
+    );
+    assert!(
+        !dir.path().join("build/companies/APEX.csv.arcmeta").exists(),
+        "not_found item's .arcmeta sidecar must be removed"
+    );
+    assert_eq!(
+        rows(
+            dir.path(),
+            "SELECT count(*) FROM _arcform_state WHERE step_name = 'fetch_company:APEX'"
+        ),
+        [["0"]],
+        "not_found item's state row must be cleared"
+    );
+    assert_eq!(
+        rows(
+            dir.path(),
+            "SELECT ticker FROM all_companies ORDER BY ticker"
+        ),
+        [["ACME"], ["ZETA"]]
+    );
+
+    // Run 3: ZETA is removed from the list; its file and .arcmeta must be deleted and
+    // all_companies must keep only ACME.
+    std::fs::write(dir.path().join("arcform.yaml"), make_manifest("ACME")).unwrap();
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(!dir.path().join("build/companies/ZETA.csv").exists());
+    assert!(!dir.path().join("build/companies/ZETA.csv.arcmeta").exists());
+    assert_eq!(
+        rows(
+            dir.path(),
+            "SELECT ticker FROM all_companies ORDER BY ticker"
+        ),
+        [["ACME"]]
+    );
+}
+
+#[test]
+fn command_list_bare_table_pattern_rebuilds_downstream_sql_across_runs() {
+    let yaml = r#"name: p
+db: build/p.duckdb
+params:
+  ver:
+    type: text
+    default: v1
+steps:
+  - name: parts
+    for_each: { values: [a], key: part }
+    steps:
+      - name: make_table
+        command: 'printf "%s" "$ARC_PARAM_VER" > build/ver.txt'
+        produces: ["clean_{{part}}"]
+  - name: summary
+    sql: summary.sql
+"#;
+    let dir = folder(&[
+        ("arcform.yaml", yaml),
+        (
+            "summary.sql",
+            "CREATE OR REPLACE TABLE summary AS SELECT txt FROM clean_a;",
+        ),
+    ]);
+    std::fs::create_dir_all(dir.path().join("build")).unwrap();
+    {
+        let conn = duckdb::Connection::open(dir.path().join("build/p.duckdb")).unwrap();
+        conn.execute_batch("CREATE OR REPLACE TABLE clean_a AS SELECT 'v1' AS txt;")
+            .unwrap();
+    }
+    let run_with_ver = |ver: &str| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_arc"))
+            .args(["run", "--param", &format!("ver={ver}")])
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    let (code, stdout, stderr) = run_with_ver("v1");
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(rows(dir.path(), "SELECT txt FROM summary"), [["v1"]]);
+
+    // Update clean_a and re-run with ver=v2 so make_table re-runs; summary MUST rebuild
+    // (not skip as hash_clean on an empty file glob).
+    std::thread::sleep(std::time::Duration::from_millis(10));
+    {
+        let conn = duckdb::Connection::open(dir.path().join("build/p.duckdb")).unwrap();
+        conn.execute_batch("CREATE OR REPLACE TABLE clean_a AS SELECT 'v2' AS txt;")
+            .unwrap();
+    }
+    let (code, stdout, stderr) = run_with_ver("v2");
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(
+        entry(&log(dir.path()), "summary")["status"]["state"],
+        "success",
+        "downstream SQL reading clean_a must rebuild when command produces:[clean_{{part}}] updates"
+    );
+    assert_eq!(rows(dir.path(), "SELECT txt FROM summary"), [["v2"]]);
+}
+
+#[test]
+fn precondition_gated_list_step_with_remote_produces_does_not_skip() {
+    let yaml = r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each: { values: [ACME], key: ticker }
+    steps:
+      - name: upload
+        command: 'echo ran >> "build/$ARC_ITEM_TICKER_FILE.log"'
+        produces: ["s3://bucket/{{ticker}}.parquet"]
+        preconditions:
+          - command: 'test -f "build/$ARC_ITEM_TICKER_FILE.log"'
+"#;
+    let dir = folder(&[("arcform.yaml", yaml)]);
+
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(
+        entry(&log(dir.path()), "upload")["status"]["state"],
+        "success",
+        "precondition-gated list step with remote produces must not skip without probing validators"
+    );
+}

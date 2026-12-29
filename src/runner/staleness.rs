@@ -2497,6 +2497,9 @@ fn upstream_inputs_inner(
             // re-running whenever bytes change.
         } else if !self_produces
             && exact_producers.len() == 1
+            && !(read_kind == AssetKind::Table
+                && declared_kind_of(exact_producers[0].1, exact_producers[0].2)
+                    == AssetKind::Pattern)
             && is_hashable_kind(exact_producers[0].1, exact_producers[0].2)
         {
             let (producer_name, producer, prod_asset) = exact_producers[0];

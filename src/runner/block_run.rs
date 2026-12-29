@@ -1382,7 +1382,27 @@ fn run_list_block(
     let mut first_failure: Option<String> = None;
     let mut pipeline_timed_out: Option<Error> = None;
 
+    // Load prior recorded outputs per item so items that become `not_found` or leave
+    // the list have their earlier files (and `.arcmeta` sidecars) and per-item state
+    // rows removed cleanly, inside the Protocol folder only.
+    let outputs_state_key = format!("list_outputs:{}", block.name);
+    let mut prior_outputs: std::collections::BTreeMap<String, RecordedItemOutputs> = run
+        .state
+        .get_step_state(&outputs_state_key)
+        .ok()
+        .flatten()
+        .and_then(|s| serde_json::from_str(&s.artifact_hash).ok())
+        .unwrap_or_default();
+    let mut next_outputs: std::collections::BTreeMap<String, RecordedItemOutputs> =
+        std::collections::BTreeMap::new();
+    let mut removed_any_output = false;
+
     for (idx, (item, filled_steps)) in items.iter().zip(filled_all.iter()).enumerate() {
+        let rec_key = super::step_run::item_state_key(&block.name, &item.key, run.scrubber);
+        let item_step_keys: Vec<String> = filled_steps
+            .iter()
+            .map(|f| super::step_run::item_state_key(&f.name, &item.key, run.scrubber))
+            .collect();
         let mut scrubbed_values: IndexMap<String, serde_json::Value> = item
             .values
             .iter()
@@ -1410,6 +1430,9 @@ fn run_list_block(
             }
         }
         if pipeline_timed_out.is_some() {
+            if let Some(prev) = prior_outputs.remove(&rec_key) {
+                next_outputs.insert(rec_key, prev);
+            }
             counts.not_run += 1;
             item_entries.push(ItemEntry {
                 key: scrubbed_key.clone(),
@@ -1564,15 +1587,50 @@ fn run_list_block(
             .unwrap_or(0);
         let (outcome, attempts) =
             if pipeline_timed_out.is_some() && item_failed_step.is_none() && !item_not_found {
+                if let Some(prev) = prior_outputs.remove(&rec_key) {
+                    next_outputs.insert(rec_key, prev);
+                }
                 counts.not_run += 1;
                 ("not_run", max_step_attempts)
             } else if item_not_found {
+                // Remove any files (and `.arcmeta` sidecars) arc recorded for this item's
+                // earlier success (or earlier steps in this run), and clear its per-item
+                // state rows so it fetches fresh if it returns on a later run.
+                let prev = prior_outputs.remove(&rec_key);
+                if let Some(prev) = &prev {
+                    for rel in &prev.files {
+                        remove_recorded_output(run.dir, rel);
+                        removed_any_output = true;
+                    }
+                    for sk in &prev.step_keys {
+                        let _ = run.state.clear_step_state(sk);
+                    }
+                }
+                for (rel, _) in &item_files {
+                    remove_recorded_output(run.dir, rel);
+                    removed_any_output = true;
+                }
+                for sk in &item_step_keys {
+                    let _ = run.state.clear_step_state(sk);
+                }
                 counts.not_found += 1;
                 ("not_found", max_step_attempts)
             } else if item_failed_step.is_some() {
+                if let Some(prev) = prior_outputs.remove(&rec_key) {
+                    next_outputs.insert(rec_key, prev);
+                }
                 counts.failed += 1;
                 ("failed", max_step_attempts)
             } else {
+                prior_outputs.remove(&rec_key);
+                let files: Vec<String> = item_files.iter().map(|(p, _)| p.clone()).collect();
+                next_outputs.insert(
+                    rec_key,
+                    RecordedItemOutputs {
+                        files,
+                        step_keys: item_step_keys,
+                    },
+                );
                 counts.done += 1;
                 ("done", max_step_attempts)
             };
@@ -1619,6 +1677,36 @@ fn run_list_block(
                 std::thread::sleep(delay);
             }
         }
+    }
+
+    // Remove recorded outputs and per-item state rows for items that left the list since
+    // the previous run, once this run finished without a failure or pipeline timeout.
+    if pipeline_timed_out.is_none() && counts.failed == 0 {
+        for (_, old) in prior_outputs {
+            for rel in &old.files {
+                remove_recorded_output(run.dir, rel);
+                removed_any_output = true;
+            }
+            for sk in &old.step_keys {
+                let _ = run.state.clear_step_state(sk);
+                removed_any_output = true;
+            }
+        }
+    } else {
+        for (old_key, old) in prior_outputs {
+            next_outputs.entry(old_key).or_insert(old);
+        }
+    }
+    if let Ok(json) = serde_json::to_string(&next_outputs) {
+        let _ = run.state.record_step(
+            &outputs_state_key,
+            RanWith {
+                sql_hash: "list:outputs",
+                artifact_hash: &json,
+                ..RanWith::default()
+            },
+            StepStatus::Success,
+        );
     }
 
     // Determine whether every item returned `not_found` before recording inner step
@@ -1683,13 +1771,13 @@ fn run_list_block(
                         prev.status == StepStatus::Success && prev.artifact_hash == summary_hash
                     });
                 if state_str == "skipped" {
-                    if prior_same {
+                    if prior_same && !removed_any_output {
                         return Ok(false);
                     }
                     let summary_ts = prior_state
                         .filter(|s| s.status == StepStatus::Success)
                         .map(|s| s.last_run_at);
-                    let mut behind = false;
+                    let mut behind = removed_any_output;
                     for key in &agg.skipped_state_keys {
                         if let Some(prev) = run.state.get_step_state(key)?
                             && prev.status == StepStatus::Success
@@ -2126,6 +2214,59 @@ fn run_list_block(
         },
     );
     Ok(())
+}
+
+/// Files and per-item state keys arc recorded for one item of a `for_each` block, kept
+/// in `_arcform_state` under `list_outputs:<block>` so a subsequent `not_found` answer or
+/// item removal deletes only outputs arc itself wrote inside the Protocol folder.
+#[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
+struct RecordedItemOutputs {
+    files: Vec<String>,
+    step_keys: Vec<String>,
+}
+
+/// Remove a single recorded item output path (and its `.arcmeta` sidecar, if present)
+/// strictly inside `dir`. Never follows symlinks or deletes outside `dir`.
+fn remove_recorded_output(dir: &Path, rel: &str) {
+    if crate::block::leaves_the_folder(rel) {
+        return;
+    }
+    let norm = crate::manifest::normalize_declared_path(rel);
+    if norm.is_empty() || crate::block::leaves_the_folder(&norm) {
+        return;
+    }
+    let Ok(canon_dir) = std::fs::canonicalize(dir) else {
+        return;
+    };
+    let remove_one = |target: &Path| {
+        let Ok(meta) = std::fs::symlink_metadata(target) else {
+            return;
+        };
+        let Some(parent) = target.parent() else {
+            return;
+        };
+        let Ok(canon_parent) = std::fs::canonicalize(parent) else {
+            return;
+        };
+        if !canon_parent.starts_with(&canon_dir) {
+            return;
+        }
+        if meta.file_type().is_symlink() || meta.is_file() {
+            let _ = std::fs::remove_file(target);
+        } else if meta.is_dir() {
+            let Ok(canon_target) = std::fs::canonicalize(target) else {
+                return;
+            };
+            if canon_target.starts_with(&canon_dir) && canon_target != canon_dir {
+                let _ = std::fs::remove_dir_all(&canon_target);
+            }
+        }
+    };
+    let full = dir.join(&norm);
+    remove_one(&full);
+    let mut sidecar = full.as_os_str().to_os_string();
+    sidecar.push(".arcmeta");
+    remove_one(Path::new(&sidecar));
 }
 
 #[cfg(test)]
