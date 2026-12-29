@@ -1,8 +1,8 @@
 #!/bin/sh
 # Start or stop the services tests/live_services.rs talks to, in Docker: PostgreSQL, MySQL,
-# MongoDB, an S3-compatible store, an Azure Blob emulator, HDFS, FTP and SFTP servers, and
-# an HTTP server that echoes each request. Their addresses, passwords and pinned images are in
-# tests/services/services.env.
+# SQL Server, MongoDB, an S3-compatible store, an Azure Blob emulator, HDFS, FTP and SFTP
+# servers, and an HTTP server that echoes each request. Their addresses, passwords and
+# pinned images are in tests/services/services.env.
 #
 #   scripts/test-services.sh up      start those not already running, and wait for each
 #   scripts/test-services.sh down    remove them and everything they hold
@@ -16,7 +16,7 @@ services="$root/tests/services"
 # shellcheck source=tests/services/services.env
 . "$services/services.env"
 
-names="postgres mysql mongodb mongodb-rs s3 azure hdfs ftp sftp http"
+names="postgres mysql mssql mongodb mongodb-rs s3 azure hdfs ftp sftp http"
 files_image=arc-test-files
 # How long a service has to answer, counted from when its container starts. HDFS is the
 # slowest: a Mac runs its image emulated.
@@ -50,6 +50,19 @@ start() {
         --env MYSQL_USER="$ARC_TEST_USER" --env MYSQL_PASSWORD="$ARC_TEST_PASSWORD" \
         --env MYSQL_DATABASE="$ARC_TEST_DATABASE" --env MYSQL_RANDOM_ROOT_PASSWORD=yes \
         "$ARC_TEST_MYSQL_IMAGE" ;;
+    mssql)
+      case "$(docker info --format '{{.Architecture}}' 2>/dev/null || true)" in
+        aarch64|arm64)
+          run mssql "$ARC_TEST_MSSQL_PORT:1433" \
+            --env ACCEPT_EULA=Y --env MSSQL_PID=Developer \
+            --env MSSQL_SA_PASSWORD="$ARC_TEST_MSSQL_SA_PASSWORD" \
+            "$ARC_TEST_MSSQL_ARM64_IMAGE" ;;
+        *)
+          run mssql "$ARC_TEST_MSSQL_PORT:1433" --platform linux/amd64 \
+            --env ACCEPT_EULA=Y --env MSSQL_PID=Developer \
+            --env MSSQL_SA_PASSWORD="$ARC_TEST_MSSQL_SA_PASSWORD" \
+            "$ARC_TEST_MSSQL_IMAGE" ;;
+      esac ;;
     mongodb)
       run mongodb "$ARC_TEST_MONGODB_PORT:27017" \
         --env MONGO_INITDB_ROOT_USERNAME="$ARC_TEST_USER" \
@@ -111,6 +124,25 @@ ready() {
       docker exec --env MYSQL_PWD="$ARC_TEST_PASSWORD" arc-test-mysql mysql --protocol=tcp \
         --host 127.0.0.1 --user "$ARC_TEST_USER" --execute 'SELECT 1' "$ARC_TEST_DATABASE" &&
         nc -z "$ARC_TEST_HOST" "$ARC_TEST_MYSQL_PORT" ;;
+    mssql)
+      if docker exec arc-test-mssql test -x /opt/mssql-tools18/bin/sqlcmd; then
+        docker exec arc-test-mssql /opt/mssql-tools18/bin/sqlcmd -S 127.0.0.1 -U sa \
+          -P "$ARC_TEST_MSSQL_SA_PASSWORD" -C -b -Q \
+          "IF DB_ID(N'$ARC_TEST_DATABASE') IS NULL CREATE DATABASE [$ARC_TEST_DATABASE];
+           IF SUSER_ID(N'$ARC_TEST_USER') IS NULL
+             CREATE LOGIN [$ARC_TEST_USER] WITH PASSWORD = N'$ARC_TEST_PASSWORD', CHECK_POLICY = OFF, DEFAULT_DATABASE = [$ARC_TEST_DATABASE];
+           ALTER SERVER ROLE sysadmin ADD MEMBER [$ARC_TEST_USER];
+           SELECT 1;"
+      else
+        duckdb -no-init -c "
+          INSTALL mssql FROM community;
+          LOAD mssql;
+          CREATE TEMP SECRET s (TYPE mssql, HOST '$ARC_TEST_HOST', PORT $ARC_TEST_MSSQL_PORT, DATABASE 'master', USER 'sa', PASSWORD '$ARC_TEST_MSSQL_SA_PASSWORD', TRUST_SERVER_CERTIFICATE true);
+          ATTACH '' AS ms (TYPE mssql, SECRET s);
+          SELECT mssql_exec('ms', 'IF DB_ID(N''$ARC_TEST_DATABASE'') IS NULL CREATE DATABASE [$ARC_TEST_DATABASE];');
+          SELECT mssql_exec('ms', 'IF SUSER_ID(N''$ARC_TEST_USER'') IS NULL CREATE LOGIN [$ARC_TEST_USER] WITH PASSWORD = N''$ARC_TEST_PASSWORD'', CHECK_POLICY = OFF, DEFAULT_DATABASE = [$ARC_TEST_DATABASE]; ALTER SERVER ROLE sysadmin ADD MEMBER [$ARC_TEST_USER];');"
+      fi &&
+        nc -z "$ARC_TEST_HOST" "$ARC_TEST_MSSQL_PORT" ;;
     mongodb)
       docker exec arc-test-mongodb sh -c 'mongosh --quiet --host "$(hostname)" \
         --username "$MONGO_INITDB_ROOT_USERNAME" --password "$MONGO_INITDB_ROOT_PASSWORD" \

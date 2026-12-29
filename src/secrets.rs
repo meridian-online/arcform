@@ -1168,6 +1168,7 @@ where
             let group_hint = match conn.r#type {
                 crate::connection::ConnectionType::Postgres => "postgres",
                 crate::connection::ConnectionType::Mysql => "mysql",
+                crate::connection::ConnectionType::Mssql => "mssql",
                 crate::connection::ConnectionType::Mongodb => "mongodb",
                 crate::connection::ConnectionType::Snowflake => "snowflake",
                 crate::connection::ConnectionType::Bigquery => "bigquery",

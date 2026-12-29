@@ -49,7 +49,7 @@ use std::path::{Path, PathBuf};
 
 /// Every type, constant and function `arcform::spec` re-exports, and the module that
 /// owns it. An `impl` on any of these names may only appear in its owning file.
-const EXPORTED: [(&str, &str); 182] = [
+const EXPORTED: [(&str, &str); 183] = [
     ("Answer", "error.rs"),
     ("Manifest", "manifest.rs"),
     ("Step", "manifest.rs"),
@@ -88,6 +88,7 @@ const EXPORTED: [(&str, &str); 182] = [
     // Named connections to databases other than the Protocol's own.
     ("Connection", "connection.rs"),
     ("ConnectionType", "connection.rs"),
+    ("needs_apple_silicon", "connection.rs"),
     // The pure session prelude that attaches those connections in a DuckDB process.
     ("connection_prelude", "connection/prelude.rs"),
     ("PreludeMode", "connection/prelude.rs"),
@@ -280,7 +281,7 @@ const WORDS_EXPORTED: [(&str, &str); 8] = [
 
 /// Every module file in the crate. Frozen so a new one cannot be added without
 /// passing under the checks below.
-const MODULE_FILES: [&str; 237] = [
+const MODULE_FILES: [&str; 238] = [
     "asset.rs",
     "asset_kind.rs",
     // Who made a version, and the configuration file that names the explorer.
@@ -323,6 +324,9 @@ const MODULE_FILES: [&str; 237] = [
     "database/catalog.rs",
     // MongoDB browsing and shared pymongo runner under uv. Private to the crate.
     "database/mongodb.rs",
+    // SQL Server (MSSQL) specifics for `arc database`: catalogue queries, sampling and
+    // T-SQL quoting. Private to the crate.
+    "database/mssql.rs",
     // A sample of one table to Parquet, with the parent rows its keys name. Private to
     // the crate.
     "database/sample.rs",
@@ -2498,6 +2502,8 @@ fn exported_modules_declare_only_contracted_items() {
             "canonical_name",
             "dialect_name",
             "is_local_file",
+            // Whether a connection type requires Apple silicon on macOS.
+            "needs_apple_silicon",
         ]),
         "a `pub` item in `connection.rs` is public API once its types are re-exported; \
          use `pub(crate)` unless you mean to promise it"

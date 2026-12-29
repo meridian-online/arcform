@@ -31,8 +31,8 @@ use sqlparser::ast::{
     UtilityOption, Value, visit_expressions,
 };
 use sqlparser::dialect::{
-    BigQueryDialect, Dialect, DuckDbDialect, GenericDialect, MySqlDialect, PostgreSqlDialect,
-    RedshiftSqlDialect, SQLiteDialect, SnowflakeDialect,
+    BigQueryDialect, Dialect, DuckDbDialect, GenericDialect, MsSqlDialect, MySqlDialect,
+    PostgreSqlDialect, RedshiftSqlDialect, SQLiteDialect, SnowflakeDialect,
 };
 use sqlparser::keywords::Keyword;
 use sqlparser::parser::Parser;
@@ -221,8 +221,8 @@ impl<'a> Naming<'a> {
     /// `snowflake_query('...', '__arc_conn_wh')`. A string anywhere else is not read.
     fn passthrough_call(self, call: &FunctionCall) -> Option<&'a str> {
         let (position, prefix) = match call.function.as_str() {
-            "postgres_query" | "mysql_query" | "bigquery_query" | "redshift_query"
-            | "athena_query" => (0, ""),
+            "postgres_query" | "mysql_query" | "mssql_scan" | "bigquery_query"
+            | "redshift_query" | "athena_query" => (0, ""),
             "snowflake_query" => (1, "__arc_conn_"),
             _ => return None,
         };
@@ -821,6 +821,7 @@ pub(crate) fn dialect_for_engine(engine: &str) -> Box<dyn Dialect> {
         "sqlite" | "sqlite3" => Box::new(SQLiteDialect {}),
         "snowflake" => Box::new(SnowflakeDialect {}),
         "mysql" => Box::new(MySqlDialect {}),
+        "mssql" | "sqlserver" => Box::new(MsSqlDialect {}),
         _ => Box::new(GenericDialect {}),
     }
 }
@@ -1455,9 +1456,18 @@ pub(crate) fn parse_sql_guarded(
             "Explain must be root of the plan".to_string(),
         ));
     }
-    Parser::new(dialect)
-        .with_tokens_with_locations(tokens)
-        .parse_statements()
+    let mut parser = Parser::new(dialect).with_tokens_with_locations(tokens);
+    let statements = parser.parse_statements()?;
+    // sqlparser stops without an error when a statement-level `END` token follows a
+    // statement (e.g. T-SQL `SELECT ... END CONVERSATION ... DELETE ...`), silently
+    // dropping the remaining tokens. Require that the parser consumed all input.
+    if parser.peek_token().token != Token::EOF {
+        return Err(sqlparser::parser::ParserError::ParserError(format!(
+            "unexpected trailing token: {}",
+            parser.peek_token().token
+        )));
+    }
+    Ok(statements)
 }
 
 /// Parses `sql` in `dialect`, retrying once with `SELECT` projection lists replaced by `1`

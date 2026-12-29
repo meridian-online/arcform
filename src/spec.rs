@@ -76,6 +76,8 @@
 //! - [`PackPin`] — an entry in the top-level `packs:` block
 //! - [`Connection`], [`ConnectionType`]: an entry in the top-level `connections:` block and the
 //!   kind of database it reaches
+//! - [`needs_apple_silicon`]: whether a connection type has no Intel Mac extension build and
+//!   requires Apple silicon on macOS
 //! - [`Precondition`], [`ModifiedAfterConfig`], [`FreshConfig`], [`ToolConfig`] — step
 //!   freshness checks
 //!
@@ -407,7 +409,7 @@ pub use crate::chart_check::{
 pub use crate::connection::{
     Connection, ConnectionDescriptor, ConnectionPrelude, ConnectionType, IMPLICIT_ENGINE_ALIAS,
     PreludeMode, PreludeOptions, PreludeTempFile, RequiredExtension, SkippedConnection,
-    connection_prelude,
+    connection_prelude, needs_apple_silicon,
 };
 pub use crate::database::types::{
     ColumnEntry, ColumnStats, DatabaseError, DatabaseErrorCode, ForeignKey, Limit, Limits, QueryIn,
