@@ -797,6 +797,8 @@ impl AssetGraph {
                                 }
                             }
                         }
+                        let conn_read_table =
+                            crate::operator::step_connection(step).and_then(|u| u.reads);
                         for asset in &op_assets.reads {
                             let base_kind = op_assets
                                 .kinds
@@ -804,6 +806,7 @@ impl AssetGraph {
                                 .copied()
                                 .unwrap_or_else(|| default_kind_for_declared_name(asset));
                             if base_kind == AssetKind::Table
+                                && conn_read_table.is_some_and(|r| r.eq_ignore_ascii_case(asset))
                                 && let Some((prefix, _)) = asset.split_once('.')
                                 && let Some(target) = connections.get(&prefix.to_lowercase())
                             {
@@ -933,11 +936,11 @@ impl AssetGraph {
         }
 
         // For `database_write`, a schema-qualified local table (`main.orders` or
-        // `staging.orders`) keeps its schema alongside the bare table name when another
-        // step produces that exact qualified name (such as another operator with
-        // `output: staging.orders`), so both the producing operator and SQL steps or
-        // error checks (which record bare names) meet it; otherwise it resolves to the
-        // bare table name alone.
+        // `staging.orders`) keeps its schema when another step produces that exact
+        // qualified name (such as another operator with `output: staging.orders`),
+        // and otherwise falls back to the bare table name a SQL step or check records.
+        // (`refuse_publish_before_error_check` expands qualified local tables to their
+        // bare names when matching SQL checks, without adding a false ordering dependency.)
         let all_produced: BTreeSet<String> = graph
             .steps
             .values()
@@ -950,7 +953,7 @@ impl AssetGraph {
             let Some(step_assets) = graph.steps.get_mut(&written.name) else {
                 continue;
             };
-            let to_bare: Vec<(String, String, bool)> = step_assets
+            let to_bare: Vec<(String, String)> = step_assets
                 .reads
                 .iter()
                 .filter_map(|key| {
@@ -958,23 +961,23 @@ impl AssetGraph {
                         return None;
                     }
                     let (_, bare_lower) = key.split_once('.')?;
-                    let keep_qualified = all_produced.contains(key);
+                    if all_produced.contains(key) {
+                        return None;
+                    }
                     let bare_case = step_assets
                         .declared_case
                         .get(key)
                         .and_then(|set| set.iter().next())
                         .and_then(|raw| raw.split_once('.').map(|(_, t)| t.to_string()))
                         .unwrap_or_else(|| bare_lower.to_string());
-                    Some((key.clone(), bare_case, keep_qualified))
+                    Some((key.clone(), bare_case))
                 })
                 .collect();
-            for (old_key, bare_case, keep_qualified) in to_bare {
-                if !keep_qualified {
-                    step_assets.reads.remove(&old_key);
-                    if !step_assets.produces.contains(&old_key) {
-                        step_assets.declared_case.remove(&old_key);
-                        step_assets.declared_kind.remove(&old_key);
-                    }
+            for (old_key, bare_case) in to_bare {
+                step_assets.reads.remove(&old_key);
+                if !step_assets.produces.contains(&old_key) {
+                    step_assets.declared_case.remove(&old_key);
+                    step_assets.declared_kind.remove(&old_key);
                 }
                 StepAssets::record(
                     &mut step_assets.reads,
@@ -4369,5 +4372,62 @@ steps:
         assert!(dir_sa.produces_containing_directory("build/raw_dir", AssetKind::File));
         assert!(dir_sa.produces_containing_directory("build/raw_dir/*.csv", AssetKind::Pattern));
         assert!(!dir_sa.produces_containing_directory("build/raw_dir", AssetKind::Table));
+    }
+
+    #[test]
+    fn qualified_operator_table_does_not_collide_with_later_sql_or_same_named_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("models")).unwrap();
+        std::fs::write(
+            root.join("models/summary.sql"),
+            "CREATE OR REPLACE TABLE region_summary AS SELECT 'north' AS region, 10 AS amount;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("models/later.sql"),
+            "CREATE OR REPLACE TABLE final_regions AS SELECT * FROM staging.final_regions;\n",
+        )
+        .unwrap();
+        let yaml = "name: shop\nengine: duckdb\ndb: build/shop.duckdb\n\n\
+            connections:\n  app_db:\n    type: duckdb\n    path: data/app.duckdb\n    \
+            read_only: false\n  staging:\n    type: duckdb\n    path: data/staging.duckdb\n\n\
+            steps:\n  - name: summary\n    sql: models/summary.sql\n  \
+            - name: make_clean\n    op: encrypt_column@1\n    with:\n      \
+            input: region_summary\n      output: staging.clean_regions\n      \
+            column: region\n      key_env: ARC_ENC_KEY\n  \
+            - name: touch_clean\n    op: encrypt_column@1\n    with:\n      \
+            input: staging.clean_regions\n      output: staging.final_regions\n      \
+            column: region\n      key_env: ARC_ENC_KEY\n  \
+            - name: send\n    op: database_write@1\n    with:\n      \
+            table: staging.final_regions\n      connection: app_db\n      \
+            into: region_summary\n      mode: replace\n  \
+            - name: later\n    sql: models/later.sql\n";
+        let manifest = crate::manifest::Manifest::from_yaml_str(yaml).unwrap();
+        let graph = AssetGraph::build(&manifest, root);
+        // `touch_clean` is not a connection operator, so `staging.clean_regions` stays a
+        // local table even though a connection named `staging` exists.
+        assert!(
+            graph.steps["touch_clean"]
+                .reads
+                .contains("staging.clean_regions")
+        );
+        assert_eq!(
+            graph.steps["touch_clean"]
+                .declared_kind
+                .get("staging.clean_regions"),
+            Some(&AssetKind::Table)
+        );
+        // `send` keeps `staging.final_regions` without adding bare `final_regions` to
+        // `reads`, so a later SQL table sharing a bare name causes no order violation or
+        // false staleness link.
+        graph
+            .validate_order(&graph.step_order)
+            .expect("qualified operator table must not collide with a later SQL table");
+        assert!(
+            !graph
+                .downstream_steps(&["later".to_string()])
+                .contains(&"send".to_string())
+        );
     }
 }

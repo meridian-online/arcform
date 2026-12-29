@@ -1146,6 +1146,34 @@ fn an_error_check_guards_database_write_of_an_operator_table_with_a_schema() {
     );
 }
 
+/// Keeping the qualified read `staging.clean_regions` when an operator makes it does not
+/// add a false ordering dependency on an unrelated later SQL step that creates bare
+/// `clean_regions` in another schema.
+#[test]
+fn a_later_sql_table_sharing_the_bare_name_of_a_qualified_operator_table_is_allowed() {
+    let shop = Shop::with_manifest(
+        Kind::Duckdb,
+        "name: shop\nengine: duckdb\ndb: build/shop.duckdb\n\n\
+         connections:\n  app_db:\n    type: duckdb\n    path: data/app.duckdb\n    \
+         read_only: false\n\n\
+         steps:\n  - name: summary\n    sql: models/summary.sql\n  \
+         - name: make_clean\n    op: encrypt_column@1\n    with:\n      \
+         input: region_summary\n      output: staging.clean_regions\n      \
+         column: region\n      key_env: ARC_ENC_KEY\n  \
+         - name: send\n    op: database_write@1\n    with:\n      \
+         table: staging.clean_regions\n      connection: app_db\n      \
+         into: region_summary\n      mode: replace\n  \
+         - name: later\n    sql: models/later.sql\n",
+    );
+    std::fs::write(
+        shop.dir.join("models/later.sql"),
+        "CREATE OR REPLACE TABLE clean_regions AS SELECT * FROM staging.clean_regions;\n",
+    )
+    .unwrap();
+    let (code, stdout, stderr) = shop.arc(&["protocol", "read", "--json"]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+}
+
 /// A Unix DuckDB path carrying a colon is still treated as a local file and refused when
 /// it names one of the Protocol's declared inputs.
 #[cfg(unix)]

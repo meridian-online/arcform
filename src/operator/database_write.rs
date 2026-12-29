@@ -222,13 +222,29 @@ impl Operator for DatabaseWrite {
             ));
         }
         if report.created && !report.recorded_address {
-            stderr.push_str(&format!(
-                "{NAME}: arc cannot tell from connection '{}' alone which database it \
-                 made {into} in (it names no one host and database of its own), and has \
-                 not recorded making it: add existing: true to step '{}' before its \
-                 next run\n",
-                cfg.connection, ctx.step_name
-            ));
+            let mysql_localhost = handed.connection.r#type == ConnectionType::Mysql
+                && handed
+                    .connection
+                    .host
+                    .as_deref()
+                    .is_some_and(|host| host.trim().eq_ignore_ascii_case("localhost"));
+            if mysql_localhost {
+                stderr.push_str(&format!(
+                    "{NAME}: connection '{}' names host 'localhost' on MySQL, which \
+                     connects through a socket rather than a TCP address, so arc has not \
+                     recorded making {into} (use a TCP address such as 127.0.0.1, or add \
+                     existing: true to step '{}' before its next run)\n",
+                    cfg.connection, ctx.step_name
+                ));
+            } else {
+                stderr.push_str(&format!(
+                    "{NAME}: arc cannot tell from connection '{}' alone which database it \
+                     made {into} in (it names no one host and database of its own), and \
+                     has not recorded making it: add existing: true to step '{}' before \
+                     its next run\n",
+                    cfg.connection, ctx.step_name
+                ));
+            }
         } else if report.created && !cfg.existing {
             stderr.push_str(&format!(
                 "{NAME}: To run this on another computer, add existing: true to step '{}'\n",
@@ -1137,9 +1153,42 @@ impl Write<'_> {
         .flatten()
     }
 
+    /// Whether MySQL's `table` already holds `column`, asked of the server itself after
+    /// an `ALTER TABLE ... ADD COLUMN` failure. `None` where the server could not be
+    /// asked.
+    fn mysql_has_column(
+        &self,
+        conn: &duckdb::Connection,
+        table: &TableRef,
+        column: &str,
+    ) -> Option<bool> {
+        let asks = format!(
+            "SELECT CAST(COUNT(*) AS CHAR) AS n FROM information_schema.COLUMNS \
+             WHERE TABLE_SCHEMA = '{}' AND TABLE_NAME = '{}' \
+             AND LOWER(COLUMN_NAME) = LOWER('{}')",
+            mysql_text(table.schema.as_deref().unwrap_or_default()),
+            mysql_text(&table.name),
+            mysql_text(column)
+        );
+        conn.query_row(
+            &format!(
+                "SELECT n::VARCHAR FROM mysql_query('{}', '{}')",
+                self.handed.name.replace('\'', "''"),
+                asks.replace('\'', "''")
+            ),
+            [],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .ok()
+        .flatten()
+        .map(|n| n != "0")
+    }
+
     /// The schema and table name as the database's own catalogue spells a table this
     /// step just created, so the made-table record matches what the next run reads back
-    /// (for example `main.orders` when the step wrote `into: MAIN.orders`).
+    /// (for example `main.orders` when the step wrote `into: MAIN.orders`). PostgreSQL
+    /// preserves the exact quoted spelling given to `CREATE TABLE` and matches it
+    /// case-sensitively, so it keeps `asked` without an extra round trip.
     fn canonical_created_into(&self, conn: &duckdb::Connection, asked: &TableRef) -> TableRef {
         let schema = asked.schema.as_deref().unwrap_or_default();
         let name = asked.name.as_str();
@@ -1192,33 +1241,6 @@ impl Write<'_> {
                 conn.query_row(
                     &format!(
                         "SELECT s::VARCHAR, t::VARCHAR FROM mysql_query({}, {})",
-                        sql_lit(&self.handed.name),
-                        sql_lit(&query),
-                    ),
-                    [],
-                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-                )
-                .ok()
-            }
-            ConnectionType::Postgres => {
-                let pg_lit = |value: &str| {
-                    if value.contains('\\') {
-                        format!("E'{}'", value.replace('\\', "\\\\").replace('\'', "''"))
-                    } else {
-                        sql_lit(value)
-                    }
-                };
-                let query = format!(
-                    "SELECT n.nspname::text AS s, c.relname::text AS t \
-                     FROM pg_catalog.pg_class c \
-                     JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-                     WHERE n.nspname = {} AND c.relname = {} LIMIT 1",
-                    pg_lit(schema),
-                    pg_lit(name),
-                );
-                conn.query_row(
-                    &format!(
-                        "SELECT s::VARCHAR, t::VARCHAR FROM postgres_query({}, {})",
                         sql_lit(&self.handed.name),
                         sql_lit(&query),
                     ),
@@ -1395,18 +1417,54 @@ impl Write<'_> {
             }
         } else if mysql && !plan.add.is_empty() {
             for (column, ty) in &plan.add {
+                if let Err(message) = self.in_time() {
+                    if plan.made_here && !added_committed.is_empty() {
+                        self.remember_added_columns(plan, &actual_into, &added_committed);
+                    }
+                    if !added_committed.is_empty() {
+                        return Err(left_added(&added_committed, &actual_into, &message));
+                    }
+                    return Err(Stop::Failed(message));
+                }
                 if let Err(message) = run(&format!(
                     "ALTER TABLE {write_target} ADD COLUMN {} {ty}",
                     ident(column)
                 )) {
-                    if plan.made_here && !added_committed.is_empty() {
-                        self.remember_added_columns(plan, &actual_into, &added_committed);
-                        return Err(left_added(&added_committed, &actual_into, &message));
+                    // Stop the timeout watcher before asking MySQL whether the column
+                    // landed, since MySQL commits ADD COLUMN implicitly even if the
+                    // client dropped or timed out waiting for the reply.
+                    self.settling.store(true, Ordering::SeqCst);
+                    match self.mysql_has_column(conn, &actual_into, column) {
+                        Some(true) => {
+                            added_committed.push((column.clone(), ty.clone()));
+                            if plan.made_here {
+                                self.remember_added_columns(plan, &actual_into, &added_committed);
+                            }
+                            return Err(left_added(&added_committed, &actual_into, &message));
+                        }
+                        Some(false) => {
+                            if plan.made_here && !added_committed.is_empty() {
+                                self.remember_added_columns(plan, &actual_into, &added_committed);
+                            }
+                            if !added_committed.is_empty() {
+                                return Err(left_added(&added_committed, &actual_into, &message));
+                            }
+                            return Err(Stop::Failed(format!(
+                                "the write to {actual_into} failed and was undone, so it holds \
+                                 what it held before: {message}"
+                            )));
+                        }
+                        None => {
+                            if plan.made_here && !added_committed.is_empty() {
+                                self.remember_added_columns(plan, &actual_into, &added_committed);
+                            }
+                            return Err(Stop::Unsure(format!(
+                                "the write to {actual_into} failed while adding column {column}: \
+                                 {message}. The column may have been added, so look at \
+                                 {actual_into} before running this again"
+                            )));
+                        }
                     }
-                    return Err(Stop::Failed(format!(
-                        "the write to {actual_into} failed and was undone, so it holds what \
-                         it held before: {message}"
-                    )));
                 }
                 added_committed.push((column.clone(), ty.clone()));
             }

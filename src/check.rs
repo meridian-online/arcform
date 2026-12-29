@@ -1307,7 +1307,23 @@ pub(crate) fn refuse_publish_before_error_check(
         let Some(published) = step_assets.filter(|_| publishes_op || publishes_remote_sql) else {
             continue;
         };
-        let guarded: BTreeSet<String> = graph.upstream_assets(&published.reads);
+        let mut guarded: BTreeSet<String> = graph.upstream_assets(&published.reads);
+        // Operators record local tables as `schema.table` when written with a schema,
+        // while SQL error checks record local tables by their bare last part
+        // (`Naming::table` drops the schema). Add the bare name of any schema-qualified
+        // local table in `guarded` so a late SQL error check still guards the publish
+        // without creating a false ordering or staleness dependency on `reads`.
+        let bare_local_tables: Vec<String> = guarded
+            .iter()
+            .filter_map(|asset| {
+                let (_, bare) = asset.split_once('.')?;
+                let is_local_table = graph.steps.values().any(|s| {
+                    s.declared_kind.get(asset) == Some(&crate::asset_kind::AssetKind::Table)
+                });
+                is_local_table.then(|| bare.to_string())
+            })
+            .collect();
+        guarded.extend(bare_local_tables);
         for check in steps[at + 1..]
             .iter()
             .filter(|s| s.is_check() && s.severity_or_default() == crate::manifest::Severity::Error)
