@@ -4495,3 +4495,307 @@ steps:
         "precondition-gated reader of an untracked external table must not skip over edits"
     );
 }
+
+#[test]
+fn database_write_inside_list_is_refused_as_a_publisher() {
+    let manifest = r#"name: p
+db: build/p.duckdb
+connections:
+  warehouse:
+    type: duckdb
+    path: build/warehouse.duckdb
+steps:
+  - name: seed
+    sql: seed.sql
+  - name: export_all
+    for_each: { values: [ACME, APEX], key: ticker }
+    steps:
+      - name: write_item
+        op: database_write@1
+        with:
+          input: raw
+          connection: warehouse
+          into: "{{ticker}}_prices"
+          mode: replace
+"#;
+    let dir = folder(&[
+        ("arcform.yaml", manifest),
+        ("seed.sql", "CREATE OR REPLACE TABLE raw AS SELECT 1 AS v;"),
+    ]);
+    let (code, stdout, stderr) = run(dir.path());
+    assert_ne!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        stderr.contains("publishes"),
+        "database_write inside a list must be refused as a publisher: {stderr}"
+    );
+}
+
+#[test]
+fn folder_output_with_later_step_file_inside_is_removed_cleanly_when_item_leaves() {
+    use std::io::Write;
+
+    let make_zip = |path: &std::path::Path, body: &str| {
+        let f = std::fs::File::create(path).unwrap();
+        let mut zip = zip::ZipWriter::new(f);
+        zip.start_file("raw.csv", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(body.as_bytes()).unwrap();
+        zip.finish().unwrap();
+    };
+    let manifest_for = |values: &str| {
+        format!(
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: unpack_all
+    for_each: {{ values: [{values}], key: ticker }}
+    steps:
+      - name: unpack
+        op: archive_extract@1
+        with:
+          archive: "zips/{{{{ticker}}}}.zip"
+          pattern: '\.csv$'
+          dest: "build/out/{{{{ticker}}}}"
+      - name: add_summary
+        command: 'echo summary > "build/out/$ARC_ITEM_TICKER_FILE/summary.csv"'
+        produces: ["build/out/{{{{ticker}}}}/summary.csv"]
+"#
+        )
+    };
+    let dir = folder(&[("arcform.yaml", &manifest_for("ACME, APEX"))]);
+    std::fs::create_dir_all(dir.path().join("zips")).unwrap();
+    make_zip(&dir.path().join("zips/ACME.zip"), "a\n1\n");
+    make_zip(&dir.path().join("zips/APEX.zip"), "a\n2\n");
+
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "run 1: stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(dir.path().join("build/out/ACME/summary.csv").exists());
+
+    // Run 2: remove ACME; its folder (including summary.csv written by step 2) must be
+    // removed cleanly rather than failing as externally modified.
+    std::fs::write(dir.path().join("arcform.yaml"), manifest_for("APEX")).unwrap();
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "run 2: stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(!dir.path().join("build/out/ACME").exists());
+    assert!(dir.path().join("build/out/APEX/summary.csv").exists());
+}
+
+#[test]
+fn all_not_found_restores_earlier_folder_output() {
+    let site = companies_site();
+    site.pages(
+        "/ACME.csv",
+        &[(200, "ticker,price\nACME,10\n"), (404, "gone")],
+    );
+    site.pages(
+        "/APEX.csv",
+        &[(200, "ticker,price\nAPEX,20\n"), (404, "gone")],
+    );
+    let manifest_for = |ver: &str| {
+        format!(
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each: {{ values: [ACME, APEX], key: ticker, not_found: [404] }}
+    steps:
+      - name: prep_dir
+        command: 'mkdir -p "build/dir_$ARC_ITEM_TICKER_FILE" && echo "{ver}" > "build/dir_$ARC_ITEM_TICKER_FILE/data.txt"'
+        produces: ["build/dir_{{{{ticker}}}}/"]
+      - name: fetch
+        op: http_fetch@1
+        with: {{ url: "{site}/{{{{ticker}}}}.csv", out: "build/{{{{ticker}}}}.csv" }}
+"#,
+            site = site.url
+        )
+    };
+    let dir = folder(&[("arcform.yaml", &manifest_for("v1"))]);
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "run 1: stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("build/dir_ACME/data.txt"))
+            .unwrap()
+            .trim(),
+        "v1"
+    );
+
+    std::fs::write(dir.path().join("arcform.yaml"), manifest_for("v2")).unwrap();
+    let (code, stdout, stderr) = run(dir.path());
+    assert_ne!(code, Some(0), "run 2: stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("build/dir_ACME/data.txt"))
+            .unwrap()
+            .trim(),
+        "v1",
+        "all_not_found must restore prior directory contents from Run 1"
+    );
+}
+
+#[test]
+fn opposite_conditional_blocks_allow_list_and_fallback_in_both_orders() {
+    // Order 1: conditional list block first (`only_if: true`), fallback second (`only_if: false`).
+    let order1 = r#"name: p
+db: build/p.duckdb
+steps:
+  - name: live
+    only_if: "SELECT true"
+    for_each: { values: [ACME], key: ticker }
+    steps:
+      - name: write_live
+        command: 'mkdir -p build && echo live > "build/$ARC_ITEM_TICKER_FILE.csv"'
+        produces: ["build/{{ticker}}.csv"]
+  - name: fallback
+    only_if: "SELECT false"
+    steps:
+      - name: write_fallback
+        command: 'mkdir -p build && echo fallback > build/ACME.csv'
+        produces: ["build/ACME.csv"]
+"#;
+    let dir1 = folder(&[("arcform.yaml", order1)]);
+    let (code, stdout, stderr) = run(dir1.path());
+    assert_eq!(
+        code,
+        Some(0),
+        "order 1: stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir1.path().join("build/ACME.csv"))
+            .unwrap()
+            .trim(),
+        "live"
+    );
+
+    // Order 2: fallback first (`only_if: false`), conditional list block second (`only_if: true`).
+    let order2 = r#"name: p
+db: build/p.duckdb
+steps:
+  - name: fallback
+    only_if: "SELECT false"
+    steps:
+      - name: write_fallback
+        command: 'mkdir -p build && echo fallback > build/ACME.csv'
+        produces: ["build/ACME.csv"]
+  - name: live
+    only_if: "SELECT true"
+    for_each: { values: [ACME], key: ticker }
+    steps:
+      - name: write_live
+        command: 'mkdir -p build && echo live > "build/$ARC_ITEM_TICKER_FILE.csv"'
+        produces: ["build/{{ticker}}.csv"]
+"#;
+    let dir2 = folder(&[("arcform.yaml", order2)]);
+    let (code, stdout, stderr) = run(dir2.path());
+    assert_eq!(
+        code,
+        Some(0),
+        "order 2: stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir2.path().join("build/ACME.csv"))
+            .unwrap()
+            .trim(),
+        "live"
+    );
+}
+
+#[test]
+fn freshness_skipped_outside_step_still_blocks_colliding_list_write() {
+    let manifest_for = |values: &str| {
+        format!(
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: make_index
+    command: 'mkdir -p build/companies && echo original > build/companies/index.csv'
+    produces: ["build/companies/index.csv"]
+    preconditions:
+      - command: 'test -f build/companies/index.csv'
+  - name: company_files
+    for_each: {{ values: [{values}], key: ticker }}
+    steps:
+      - name: write_company
+        command: 'mkdir -p build/companies && echo "$ARC_ITEM_TICKER" > "build/companies/$ARC_ITEM_TICKER_FILE.csv"'
+        produces: ["build/companies/{{{{ticker}}}}.csv"]
+"#
+        )
+    };
+    let dir = folder(&[("arcform.yaml", &manifest_for("ACME"))]);
+
+    // Run 1: make_index runs and writes index.csv; list writes ACME.csv.
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "run 1: stdout:\n{stdout}\nstderr:\n{stderr}");
+
+    // Run 2: make_index skips as fresh (precondition_command); adding `index` to the list
+    // MUST still be refused rather than overwriting make_index's output.
+    std::fs::write(dir.path().join("arcform.yaml"), manifest_for("ACME, index")).unwrap();
+    let (code, stdout, stderr) = run(dir.path());
+    assert_ne!(code, Some(0), "run 2: stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("build/companies/index.csv"))
+            .unwrap()
+            .trim(),
+        "original"
+    );
+}
+
+#[test]
+fn asked_at_reader_rebuilds_on_refresh_while_non_asked_at_reader_skips() {
+    let site = companies_site();
+    site.pages(
+        "/ACME.csv",
+        &[
+            (200, "ticker,price\nACME,10\n"),
+            (200, "ticker,price\nACME,10\n"),
+        ],
+    );
+    let manifest = format!(
+        r#"name: p
+db: build/p.duckdb
+steps:
+  - name: company_files
+    for_each: {{ values: [ACME], key: ticker }}
+    steps:
+      - name: fetch_company
+        op: http_fetch@1
+        with: {{ url: "{site}/{{{{ticker}}}}.csv", out: "build/{{{{ticker}}}}.csv" }}
+  - name: with_asked_at
+    sql: with_asked_at.sql
+  - name: without_asked_at
+    sql: without_asked_at.sql
+"#,
+        site = site.url
+    );
+    let dir = folder(&[
+        ("arcform.yaml", &manifest),
+        (
+            "with_asked_at.sql",
+            "CREATE OR REPLACE TABLE with_asked_at AS SELECT ticker, asked_at FROM company_files_items;",
+        ),
+        (
+            "without_asked_at.sql",
+            "CREATE OR REPLACE TABLE without_asked_at AS SELECT ticker, outcome FROM company_files_items;",
+        ),
+    ]);
+
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "run 1: stdout:\n{stdout}\nstderr:\n{stderr}");
+    let first_ts = rows(dir.path(), "SELECT asked_at FROM with_asked_at");
+
+    // Sleep 1.1s so `now_iso()` advances to a distinct second on Run 2.
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "run 2: stdout:\n{stdout}\nstderr:\n{stderr}");
+    let run2 = log(dir.path());
+    assert_eq!(
+        entry(&run2, "with_asked_at")["status"]["state"],
+        "success",
+        "reader selecting asked_at must rebuild when asked_at refreshes"
+    );
+    assert_eq!(
+        entry(&run2, "without_asked_at")["status"]["state"],
+        "skipped",
+        "reader selecting only stable columns must stay skipped"
+    );
+    let second_ts = rows(dir.path(), "SELECT asked_at FROM with_asked_at");
+    assert_ne!(first_ts, second_ts);
+}

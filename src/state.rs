@@ -554,13 +554,45 @@ impl StateBackend for DuckDbStateBackend {
 
     fn clear_step_state(&self, step_name: &str) -> Result<bool> {
         let conn = self.open()?;
-        let deleted = conn
-            .execute(
-                "DELETE FROM _arcform_state WHERE step_name = ?1",
-                duckdb::params![step_name],
-            )
-            .map_err(|e| Error::StateBackend(e.to_string()))?;
-        Ok(deleted > 0)
+        // Preserve `made_table` when present: clearing an item's run state on `not_found`
+        // or item removal does not drop the remote table, so `database_write` must still
+        // know arc created it if the item later returns.
+        let has_made: Option<(bool, bool)> = match conn.query_row(
+            "SELECT coalesce(made_table, '') != '', \
+                    status != 'failed' OR coalesce(sql_hash, '') != '' OR coalesce(artifact_hash, '') != '' \
+             FROM _arcform_state WHERE step_name = ?1",
+            [step_name],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ) {
+            Ok(pair) => Some(pair),
+            Err(duckdb::Error::QueryReturnedNoRows) => None,
+            Err(e) => return Err(Error::StateBackend(e.to_string())),
+        };
+        match has_made {
+            None => Ok(false),
+            Some((false, _)) => {
+                let deleted = conn
+                    .execute(
+                        "DELETE FROM _arcform_state WHERE step_name = ?1",
+                        duckdb::params![step_name],
+                    )
+                    .map_err(|e| Error::StateBackend(e.to_string()))?;
+                Ok(deleted > 0)
+            }
+            Some((true, false)) => Ok(false),
+            Some((true, true)) => {
+                conn.execute(
+                    "UPDATE _arcform_state \
+                     SET sql_hash = '', status = 'failed', artifact_hash = '', pack_hash = '', \
+                         param_hash = '', remote_state = '', input_hash = '', \
+                         last_success_sql_hash = '' \
+                     WHERE step_name = ?1",
+                    duckdb::params![step_name],
+                )
+                .map_err(|e| Error::StateBackend(e.to_string()))?;
+                Ok(true)
+            }
+        }
     }
 }
 
@@ -1541,6 +1573,36 @@ mod tests {
         assert!(backend.clear_step_state("fetch:ACME").unwrap());
         assert!(!backend.clear_step_state("fetch:ACME").unwrap());
         assert!(backend.get_step_state("fetch:ACME").unwrap().is_none());
+
+        // Rows with a recorded `made_table` clear their run state while preserving
+        // `made_table` so returning list items can still update the table arc created.
+        let made = MadeTable {
+            address: "duckdb:///tmp/warehouse.duckdb".to_string(),
+            table: "acme_prices".to_string(),
+            columns: vec![("v".to_string(), "INTEGER".to_string())],
+        };
+        backend.record_made_table("write:ACME", &made).unwrap();
+        backend
+            .record_step(
+                "write:ACME",
+                RanWith {
+                    sql_hash: "h2",
+                    ..RanWith::default()
+                },
+                StepStatus::Success,
+            )
+            .unwrap();
+        assert!(backend.clear_step_state("write:ACME").unwrap());
+        assert!(!backend.clear_step_state("write:ACME").unwrap());
+        assert_eq!(backend.made_table("write:ACME").unwrap(), Some(made));
+        assert_eq!(
+            backend
+                .get_step_state("write:ACME")
+                .unwrap()
+                .unwrap()
+                .status,
+            StepStatus::Failed
+        );
 
         // Default trait implementation on read-only snapshot returns Ok(false).
         let snap = backend.snapshot().unwrap();

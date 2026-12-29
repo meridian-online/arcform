@@ -822,17 +822,17 @@ fn is_non_asset_local_path_setting(op: &str, key: &str, template: &str) -> bool 
 
 /// Return any filled non-asset local paths from `filled.with` whose unfilled template in
 /// `template.with` contained a `{{column}}` placeholder, paired with whether the setting
-/// resolves against `source_dir` (`true` for `run_protocol.protocol` and carried scripts)
-/// rather than the Protocol's working folder (`dir`). Static settings with no
-/// placeholders (such as `run_protocol` `protocol: ../child`) are left untouched so
-/// legitimate relative paths continue to work.
+/// resolves against `source_dir` (`true` for `run_protocol.protocol`) rather than the
+/// Protocol's working folder (`dir`, used by carried scripts, extensions, and local lake
+/// catalogues). Static settings with no placeholders (such as `run_protocol`
+/// `protocol: ../child`) are left untouched so legitimate relative paths continue to work.
 pub(crate) fn filled_non_asset_local_paths(template: &Step, filled: &Step) -> Vec<(String, bool)> {
     let Some(op) = op_name(filled) else {
         return Vec::new();
     };
     let (key, from_source_dir) = match op {
         "run_protocol" => ("protocol", true),
-        "uv" | "bun" | "uvr" => ("script", true),
+        "uv" | "bun" | "uvr" => ("script", false),
         "finetype_validate" => ("extension", false),
         "lake_descriptor" => ("catalog", false),
         _ => return Vec::new(),
@@ -3321,7 +3321,7 @@ with:
             );
             assert_eq!(
                 filled_non_asset_local_paths(&step, &filled),
-                vec![("scripts/%2E.%2F..%2Foutside.py".to_string(), true)],
+                vec![("scripts/%2E.%2F..%2Foutside.py".to_string(), false)],
                 "{op}"
             );
         }

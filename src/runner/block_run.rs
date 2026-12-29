@@ -1149,13 +1149,27 @@ fn run_list_block(
     let mut outside_file_producers: Vec<(String, String)> = Vec::new();
     let mut outside_table_producers: Vec<(String, String)> = Vec::new();
     for (step_name, sa) in &run.asset_graph.steps {
-        if run.manifest.block_of(step_name).map(|b| b.name.as_str()) == Some(block.name.as_str()) {
+        let owner_block = run.manifest.block_of(step_name);
+        if owner_block.map(|b| b.name.as_str()) == Some(block.name.as_str()) {
             continue;
         }
-        if progress
-            .step_outcomes
-            .get(step_name)
-            .is_some_and(|o| o.state == "skipped")
+        // Only steps skipped by a condition (never freshness-skipped steps that still own
+        // their outputs on disk/in DuckDB) are excluded from outside collision checks.
+        if contract::is_condition_skipped(&progress.step_outcomes, step_name) {
+            continue;
+        }
+        // When this list block is conditional (`only_if:`), leave out makers sitting in a
+        // different conditional block that has not run yet; if both conditions later answer
+        // yes in the same run, `progress.yes_blocks` catches the collision before the
+        // second block's steps start.
+        if block.only_if.is_some()
+            && let Some(other_block) = owner_block
+            && other_block.only_if.is_some()
+            && !progress.step_outcomes.contains_key(step_name)
+            && !progress
+                .yes_blocks
+                .iter()
+                .any(|yb| yb.name == other_block.name)
         {
             continue;
         }
@@ -1535,6 +1549,39 @@ fn run_list_block(
         filled_writes.push(item_declared_writes);
     }
 
+    // Record concrete filled writes on `progress.yes_blocks` when this list block is
+    // conditional so a later conditional block that also answers yes is checked against
+    // the exact paths and tables this block fills.
+    if block.only_if.is_some()
+        && let Some(yb) = progress
+            .yes_blocks
+            .iter_mut()
+            .find(|yb| yb.name == block.name)
+    {
+        for writes in &filled_writes {
+            for rel in writes {
+                let kind = crate::asset_kind::default_kind_for_declared_name(rel);
+                let kind = if kind == AssetKind::Directory {
+                    AssetKind::Directory
+                } else {
+                    AssetKind::File
+                };
+                if !yb.assets.iter().any(|(a, k)| a == rel && *k == kind) {
+                    yb.assets.push((rel.clone(), kind));
+                }
+            }
+        }
+        for tbl in written_tables.keys() {
+            if !yb
+                .assets
+                .iter()
+                .any(|(a, k)| a == tbl && *k == AssetKind::Table)
+            {
+                yb.assets.push((tbl.clone(), AssetKind::Table));
+            }
+        }
+    }
+
     // Run items one at a time, in order.
     #[derive(Default)]
     struct InnerAgg {
@@ -1594,8 +1641,10 @@ fn run_list_block(
     let mut pending_moved_hashes: Vec<RecordedHashedOutput> = Vec::new();
     let mut removed_any_output = false;
     // Snapshots taken before each item starts so an all-`not_found` fault can restore
-    // earlier inner steps' overwritten files and per-item state rows untouched.
+    // earlier inner steps' overwritten files/folders and per-item state rows untouched.
     let mut all_nf_saved_files: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut all_nf_saved_dirs: Vec<(String, std::path::PathBuf)> = Vec::new();
+    let mut all_nf_backup_root: Option<BackupTempDir> = None;
     let mut all_nf_absent_files: std::collections::BTreeSet<String> =
         std::collections::BTreeSet::new();
     let mut all_nf_created_outputs: Vec<RecordedOutput> = Vec::new();
@@ -1666,12 +1715,21 @@ fn run_list_block(
             continue;
         }
 
-        // Snapshot pre-existing files and per-item state rows before this item starts
-        // while all items so far could still end in `all_not_found`.
+        // Snapshot pre-existing files/folders and per-item state rows before this item
+        // starts while all items so far could still end in `all_not_found`.
         if counts.done == 0 && counts.failed == 0 {
             for sk in &item_step_keys {
-                if let Ok(prev) = run.state.get_step_state(sk) {
-                    all_nf_saved_states.push((sk.clone(), prev));
+                match run.state.get_step_state(sk) {
+                    Ok(prev) => all_nf_saved_states.push((sk.clone(), prev)),
+                    Err(err) => {
+                        return Err(fail_early(
+                            run,
+                            progress,
+                            err,
+                            Some(list_info),
+                            condition_info,
+                        ));
+                    }
                 }
             }
             for rel in declared_writes {
@@ -1681,15 +1739,91 @@ fn run_list_block(
                     }
                     let full = run.dir.join(&cand);
                     match std::fs::symlink_metadata(&full) {
-                        Ok(m) if m.is_file() => {
-                            if let Ok(bytes) = std::fs::read(&full) {
-                                all_nf_saved_files.push((cand, bytes));
+                        Ok(m) if m.is_file() => match std::fs::read(&full) {
+                            Ok(bytes) => all_nf_saved_files.push((cand, bytes)),
+                            Err(e) => {
+                                let err = Error::BlockFailed {
+                                    step: block.name.clone(),
+                                    reason: format!(
+                                        "block '{}': could not back up '{}' before running: {e}",
+                                        block.name, cand
+                                    ),
+                                };
+                                return Err(fail_early(
+                                    run,
+                                    progress,
+                                    err,
+                                    Some(list_info),
+                                    condition_info,
+                                ));
                             }
+                        },
+                        Ok(m) if m.is_dir() => {
+                            let backup_dir = match all_nf_backup_root.as_ref() {
+                                Some(d) => d.path().to_path_buf(),
+                                None => match BackupTempDir::create() {
+                                    Ok(d) => {
+                                        let p = d.path().to_path_buf();
+                                        all_nf_backup_root = Some(d);
+                                        p
+                                    }
+                                    Err(e) => {
+                                        let err = Error::BlockFailed {
+                                            step: block.name.clone(),
+                                            reason: format!(
+                                                "block '{}': could not create backup folder: {e}",
+                                                block.name
+                                            ),
+                                        };
+                                        return Err(fail_early(
+                                            run,
+                                            progress,
+                                            err,
+                                            Some(list_info),
+                                            condition_info,
+                                        ));
+                                    }
+                                },
+                            };
+                            let dst = backup_dir.join(format!("dir_{}", all_nf_saved_dirs.len()));
+                            if let Err(e) = copy_dir_tree(&full, &dst) {
+                                let err = Error::BlockFailed {
+                                    step: block.name.clone(),
+                                    reason: format!(
+                                        "block '{}': could not back up folder '{}' before running: {e}",
+                                        block.name, cand
+                                    ),
+                                };
+                                return Err(fail_early(
+                                    run,
+                                    progress,
+                                    err,
+                                    Some(list_info),
+                                    condition_info,
+                                ));
+                            }
+                            all_nf_saved_dirs.push((cand, dst));
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                             all_nf_absent_files.insert(cand);
                         }
-                        _ => {}
+                        Ok(_) => {}
+                        Err(e) => {
+                            let err = Error::BlockFailed {
+                                step: block.name.clone(),
+                                reason: format!(
+                                    "block '{}': could not inspect '{}' before running: {e}",
+                                    block.name, cand
+                                ),
+                            };
+                            return Err(fail_early(
+                                run,
+                                progress,
+                                err,
+                                Some(list_info),
+                                condition_info,
+                            ));
+                        }
                     }
                 }
             }
@@ -1832,6 +1966,17 @@ fn run_list_block(
 
         progress.env_map = saved_env;
         progress.captured_hashes = saved_captured;
+
+        // Re-hash any owned directory outputs now that all inner steps of this item have
+        // finished, so files written into that folder by a later step of the same item are
+        // covered by the recorded folder hash.
+        for f in &mut owned_item_files {
+            if f.is_dir
+                && let Some(fresh) = crate::state::hash_directory_contents(&run.dir.join(&f.path))
+            {
+                f.hash = fresh;
+            }
+        }
 
         // Re-scrub values in case child runs forwarded new secrets mid-item.
         for val in scrubbed_values.values_mut() {
@@ -2094,38 +2239,76 @@ fn run_list_block(
 
     let mut inner_state_err: Option<Error> = None;
     if all_not_found {
-        // Restore prior files overwritten by earlier steps, remove newly created files
-        // from this faulted run, and restore prior per-item state rows.
-        for (rel, bytes) in all_nf_saved_files {
-            let full = run.dir.join(&rel);
-            if let Some(parent) = full.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            let _ = std::fs::write(&full, bytes);
-        }
-        for rec in all_nf_created_outputs {
-            let _ = remove_recorded_output(run.dir, &block.name, &rec.path, rec.kind, &rec.hash);
-        }
-        for (sk, prev) in all_nf_saved_states {
-            match prev {
-                Some(row) => {
-                    let _ = run.state.record_step(
-                        &sk,
-                        RanWith {
-                            sql_hash: &row.sql_hash,
-                            artifact_hash: &row.artifact_hash,
-                            pack_hash: &row.pack_hash,
-                            param_hash: &row.param_hash,
-                            remote_state: &row.remote_state,
-                            input_hash: &row.input_hash,
-                        },
-                        row.status,
-                    );
+        // Restore prior files and folders overwritten by earlier steps, remove newly
+        // created outputs from this faulted run, and restore prior per-item state rows.
+        let restore_res = (|| -> Result<()> {
+            for (rel, bytes) in all_nf_saved_files {
+                let full = run.dir.join(&rel);
+                if let Some(parent) = full.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| Error::BlockFailed {
+                        step: block.name.clone(),
+                        reason: format!(
+                            "block '{}': could not restore parent of '{rel}': {e}",
+                            block.name
+                        ),
+                    })?;
                 }
-                None => {
-                    let _ = run.state.clear_step_state(&sk);
+                std::fs::write(&full, bytes).map_err(|e| Error::BlockFailed {
+                    step: block.name.clone(),
+                    reason: format!("block '{}': could not restore '{rel}': {e}", block.name),
+                })?;
+            }
+            for (rel, backup_src) in all_nf_saved_dirs {
+                let full = run.dir.join(&rel);
+                if std::fs::symlink_metadata(&full).is_ok() {
+                    std::fs::remove_dir_all(&full).map_err(|e| Error::BlockFailed {
+                        step: block.name.clone(),
+                        reason: format!(
+                            "block '{}': could not replace faulted folder '{rel}': {e}",
+                            block.name
+                        ),
+                    })?;
+                }
+                copy_dir_tree(&backup_src, &full).map_err(|e| Error::BlockFailed {
+                    step: block.name.clone(),
+                    reason: format!(
+                        "block '{}': could not restore folder '{rel}': {e}",
+                        block.name
+                    ),
+                })?;
+            }
+            // Remove Dir entries before File entries so a file created inside a newly
+            // created folder does not alter the folder's hash before folder removal.
+            let mut created_sorted = all_nf_created_outputs;
+            created_sorted.sort_by_key(|r| matches!(r.kind, RecordedKind::File));
+            for rec in created_sorted {
+                remove_recorded_output(run.dir, &block.name, &rec.path, rec.kind, &rec.hash)?;
+            }
+            for (sk, prev) in all_nf_saved_states {
+                match prev {
+                    Some(row) => {
+                        run.state.record_step(
+                            &sk,
+                            RanWith {
+                                sql_hash: &row.sql_hash,
+                                artifact_hash: &row.artifact_hash,
+                                pack_hash: &row.pack_hash,
+                                param_hash: &row.param_hash,
+                                remote_state: &row.remote_state,
+                                input_hash: &row.input_hash,
+                            },
+                            row.status,
+                        )?;
+                    }
+                    None => {
+                        run.state.clear_step_state(&sk)?;
+                    }
                 }
             }
+            Ok(())
+        })();
+        if let Err(err) = restore_res {
+            inner_state_err = Some(run.scrubber.scrub_error(err));
         }
     } else {
         // Protect every path owned by a surviving item in this run, a declared `inputs:`
@@ -2190,52 +2373,16 @@ fn run_list_block(
                     .any(|owned| paths_refer_to_same_or_overlap(run.dir, &norm, owned))
                     || protected_hashes.contains(&crate::state::content_hash(norm.as_bytes()))
             };
-            for (files, step_keys) in &pending_not_found_cleanups {
-                for rec in files {
-                    if !is_protected(&rec.path)
-                        && remove_recorded_output(
-                            run.dir,
-                            &block.name,
-                            &rec.path,
-                            rec.kind,
-                            &rec.hash,
-                        )?
-                    {
-                        removed_any_output = true;
-                    }
-                }
-                for sk in step_keys {
-                    if !active_step_keys.contains(sk.as_str()) && run.state.clear_step_state(sk)? {
-                        removed_any_output = true;
-                    }
-                }
-            }
-            for rec in &pending_moved_files {
-                if !is_protected(&rec.path)
-                    && remove_recorded_output(run.dir, &block.name, &rec.path, rec.kind, &rec.hash)?
-                {
-                    removed_any_output = true;
-                }
-            }
-            if !pending_moved_hashes.is_empty() {
-                for rec in resolve_hashed_outputs(run.dir, &static_roots, &pending_moved_hashes) {
-                    if !is_protected(&rec.path)
-                        && remove_recorded_output(
-                            run.dir,
-                            &block.name,
-                            &rec.path,
-                            rec.kind,
-                            &rec.hash,
-                        )?
-                    {
-                        removed_any_output = true;
-                    }
-                }
-            }
-            if pipeline_timed_out.is_none() && counts.failed == 0 {
-                let mut removed_hashes: Vec<RecordedHashedOutput> = Vec::new();
-                for (_, old) in prior_outputs {
-                    for rec in &old.files {
+            let remove_batch = |recs: &[RecordedOutput]| -> Result<bool> {
+                let mut removed_any = false;
+                // Remove recorded directories before files so files written by a later step
+                // of the same item inside a recorded folder do not alter the folder's hash
+                // before the folder is verified and removed.
+                for want_dir in [true, false] {
+                    for rec in recs {
+                        if matches!(rec.kind, RecordedKind::Dir) != want_dir {
+                            continue;
+                        }
                         if !is_protected(&rec.path)
                             && remove_recorded_output(
                                 run.dir,
@@ -2245,8 +2392,37 @@ fn run_list_block(
                                 &rec.hash,
                             )?
                         {
-                            removed_any_output = true;
+                            removed_any = true;
                         }
+                    }
+                }
+                Ok(removed_any)
+            };
+            for (files, step_keys) in &pending_not_found_cleanups {
+                if remove_batch(files)? {
+                    removed_any_output = true;
+                }
+                for sk in step_keys {
+                    if !active_step_keys.contains(sk.as_str()) && run.state.clear_step_state(sk)? {
+                        removed_any_output = true;
+                    }
+                }
+            }
+            if remove_batch(&pending_moved_files)? {
+                removed_any_output = true;
+            }
+            if !pending_moved_hashes.is_empty() {
+                let resolved =
+                    resolve_hashed_outputs(run.dir, &static_roots, &pending_moved_hashes);
+                if remove_batch(&resolved)? {
+                    removed_any_output = true;
+                }
+            }
+            if pipeline_timed_out.is_none() && counts.failed == 0 {
+                let mut removed_hashes: Vec<RecordedHashedOutput> = Vec::new();
+                for (_, old) in prior_outputs {
+                    if remove_batch(&old.files)? {
+                        removed_any_output = true;
                     }
                     removed_hashes.extend(old.file_hashes);
                     for sk in &old.step_keys {
@@ -2258,18 +2434,9 @@ fn run_list_block(
                     }
                 }
                 if !removed_hashes.is_empty() {
-                    for rec in resolve_hashed_outputs(run.dir, &static_roots, &removed_hashes) {
-                        if !is_protected(&rec.path)
-                            && remove_recorded_output(
-                                run.dir,
-                                &block.name,
-                                &rec.path,
-                                rec.kind,
-                                &rec.hash,
-                            )?
-                        {
-                            removed_any_output = true;
-                        }
+                    let resolved = resolve_hashed_outputs(run.dir, &static_roots, &removed_hashes);
+                    if remove_batch(&resolved)? {
+                        removed_any_output = true;
                     }
                 }
             } else {
@@ -2785,8 +2952,10 @@ fn run_list_block(
             let reads_asked_at = match leaf.sql_file() {
                 Some(sql_path) => std::fs::read_to_string(run.effective_source_dir.join(sql_path))
                     .map(|text| {
-                        let lower = text.to_lowercase();
-                        lower.contains("asked_at") || lower.contains('*')
+                        text.to_lowercase()
+                            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                            .any(|tok| tok == "asked_at")
+                            || text.contains('*')
                     })
                     .unwrap_or(true),
                 None => true,
@@ -2796,8 +2965,8 @@ fn run_list_block(
             }
         }
         for reader in stale_readers {
-            progress.live_stale.insert(reader.clone());
-            progress.live_stale.extend(downstream_for_step(
+            progress.forced_stale.insert(reader.clone());
+            progress.forced_stale.extend(downstream_for_step(
                 &reader,
                 &leaves,
                 run.dir,
@@ -2878,6 +3047,56 @@ struct RecordedItemOutputs {
     /// ownership before deleting).
     file_hashes: Vec<RecordedHashedOutput>,
     step_keys: Vec<String>,
+}
+
+/// Scoped scratch folder under `std::env::temp_dir()` for `all_not_found` folder backups,
+/// cleaned up automatically when the block returns.
+struct BackupTempDir(std::path::PathBuf);
+
+impl BackupTempDir {
+    fn create() -> std::io::Result<Self> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let pid = std::process::id();
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let path = std::env::temp_dir().join(format!("arcform-list-backup-{pid}-{stamp}-{seq}"));
+        std::fs::create_dir_all(&path)?;
+        Ok(Self(path))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for BackupTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Recursively copy a directory tree (files and subdirectories, skipping symlinks) for
+/// `all_not_found` backup and restoration.
+fn copy_dir_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let path = entry.path();
+        let meta = std::fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let target = dst.join(entry.file_name());
+        if meta.is_dir() {
+            copy_dir_tree(&path, &target)?;
+        } else if meta.is_file() {
+            std::fs::copy(&path, &target)?;
+        }
+    }
+    Ok(())
 }
 
 /// Check whether `rel` under `root` resolves outside `root` through an existing symlinked

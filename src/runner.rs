@@ -2551,6 +2551,7 @@ pub(crate) fn run_with_request(
         run_history,
         run_written: Vec::new(),
         live_stale: std::collections::HashSet::new(),
+        forced_stale: std::collections::HashSet::new(),
         yes_blocks: Vec::new(),
         list_active_files: Vec::new(),
         executed: 0,

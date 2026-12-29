@@ -59,6 +59,9 @@ pub(super) struct Progress {
     pub(super) run_written: Vec<WrittenOutput>,
     /// Downstream steps made stale at runtime after an upstream step executed.
     pub(super) live_stale: std::collections::HashSet<String>,
+    /// Downstream steps forced stale at runtime even when `upstream_unchanged` would see
+    /// an unchanged block timestamp (for example, readers of `asked_at` after a refresh).
+    pub(super) forced_stale: std::collections::HashSet<String>,
     /// Conditional blocks that already answered yes in this run, with the assets and
     /// connection-table targets their inner steps create, so a second block saying yes
     /// and sharing one is stopped before its steps start.
@@ -139,7 +142,9 @@ impl StepRun<'_> {
         let (is_stale, skip_reason) = if self.overrides.no_publish && step_publishes(step) {
             (false, Some(SkipReason::ChildPublishDisabled))
         } else {
-            let mut is_stale = self.staleness.stale.contains(&step.name)
+            let forced = progress.forced_stale.contains(&step.name);
+            let mut is_stale = forced
+                || self.staleness.stale.contains(&step.name)
                 || progress.live_stale.contains(&step.name);
             let mut skip_reason = self.staleness.skip_reasons.get(&step.name).copied();
             // Stale only because a step upstream of it is: if the steps that ran left
@@ -150,7 +155,10 @@ impl StepRun<'_> {
                 .get(&step.name)
                 .copied()
                 .or(skip_reason);
-            if is_stale && let Some(reason) = propagated_reason {
+            if !forced
+                && is_stale
+                && let Some(reason) = propagated_reason
+            {
                 match upstream_unchanged(
                     step,
                     &self.manifest.leaves(),
@@ -1343,7 +1351,7 @@ impl StepRun<'_> {
                             connection: declared.clone(),
                             prelude: attaches.prelude,
                             sources: attaches.sources,
-                            made: self.state.made_table(&step.name)?,
+                            made: self.state.made_table(workspace_key.unwrap_or(&step.name))?,
                             made_now: std::sync::Mutex::new(None),
                             env: self.session.lookup.clone(),
                             scrub: attaches.scrub,
@@ -1387,7 +1395,9 @@ impl StepRun<'_> {
                 });
                 match made {
                     Some(made) => {
-                        let recorded = self.state.record_made_table(&step.name, &made);
+                        let recorded = self
+                            .state
+                            .record_made_table(workspace_key.unwrap_or(&step.name), &made);
                         match (ran, recorded) {
                             (Ok(output), Ok(())) => Ok(output),
                             (Err(e), _) => Err(e),
@@ -2599,6 +2609,7 @@ mod tests {
             run_history: Vec::new(),
             run_written: Vec::new(),
             live_stale: std::collections::HashSet::new(),
+            forced_stale: std::collections::HashSet::new(),
             yes_blocks: Vec::new(),
             list_active_files: Vec::new(),
             executed: 0,

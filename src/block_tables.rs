@@ -122,9 +122,13 @@ pub(crate) fn write_items_table(db: &Path, block: &Step, items: &[ItemState]) ->
                     all_u64 = false;
                 }
                 let exact_f64 = if let Some(u) = val.as_u64() {
-                    (u as f64) as u64 == u
+                    let f = u as f64;
+                    // Reject values that round up to 2^64 (such as `u64::MAX`), because
+                    // Rust's saturating `as u64` cast clamps 2^64 back to `u64::MAX`.
+                    f < 18_446_744_073_709_551_616.0 && (f as u64) == u
                 } else if let Some(i) = val.as_i64() {
-                    (i as f64) as i64 == i
+                    let f = i as f64;
+                    f < 9_223_372_036_854_775_808.0 && (f as i64) == i
                 } else {
                     val.as_f64().is_some_and(f64::is_finite)
                 };
@@ -622,9 +626,11 @@ steps:
         let mut v1 = IndexMap::new();
         v1.insert("id".into(), Value::from(a));
         v1.insert("mixed".into(), Value::from(-1i64));
+        v1.insert("max_mixed".into(), Value::from(-1i64));
         let mut v2 = IndexMap::new();
         v2.insert("id".into(), Value::from(b));
         v2.insert("mixed".into(), Value::from(b));
+        v2.insert("max_mixed".into(), Value::from(u64::MAX));
 
         let states = vec![
             ItemState {
@@ -653,18 +659,18 @@ steps:
 
         let conn = duckdb::Connection::open(&db).unwrap();
         let mut stmt = conn
-            .prepare("SELECT CAST(id AS VARCHAR), mixed FROM big_items ORDER BY id")
+            .prepare("SELECT CAST(id AS VARCHAR), mixed, max_mixed FROM big_items ORDER BY id")
             .unwrap();
-        let got: Vec<(String, String)> = stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        let got: Vec<(String, String, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
             .unwrap()
             .map(|r| r.unwrap())
             .collect();
         assert_eq!(
             got,
             vec![
-                (a.to_string(), "-1".to_string()),
-                (b.to_string(), b.to_string()),
+                (a.to_string(), "-1".to_string(), "-1".to_string()),
+                (b.to_string(), b.to_string(), u64::MAX.to_string()),
             ]
         );
     }
