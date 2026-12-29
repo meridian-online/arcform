@@ -794,6 +794,60 @@ pub(crate) fn read_sql_on_connection(
     step
 }
 
+/// Parse a stored `CREATE VIEW ... AS <query>` definition from a local DuckDB or SQLite
+/// database file and return every lowercased `(schema, relation)` it reads inside that
+/// database, resolving unqualified names against `default_schema`.
+///
+/// Fails closed (`None`) if any statement could not be parsed, calls an unread table
+/// function or dynamic SQL function, reads the whole database, reads a non-table asset
+/// (file, directory, glob, or remote URL), or names a catalogue outside `allowed_catalogs`.
+pub(crate) fn read_view_relations(
+    sql: &str,
+    dialect: &str,
+    default_schema: &str,
+    allowed_catalogs: &BTreeSet<String>,
+) -> Option<BTreeSet<(String, String)>> {
+    let naming = Naming {
+        connections: &NO_CONNECTIONS,
+        whole_names: true,
+    };
+    let step =
+        sqlparser_step_with_dialect(sql, dialect_for_engine(dialect).as_ref(), false, naming);
+    if !step.unread.is_empty() || step.statements.is_empty() {
+        return None;
+    }
+    let default_schema = default_schema.to_lowercase();
+    let mut out = BTreeSet::new();
+    for stmt in &step.statements {
+        if !stmt.unread_table_functions.is_empty()
+            || stmt.dynamic_table_calls
+            || stmt.reads_whole_database
+        {
+            return None;
+        }
+        for name in &stmt.inputs {
+            if stmt.kinds.get(name).copied().unwrap_or(AssetKind::Table) != AssetKind::Table {
+                return None;
+            }
+            let lowered = name.to_lowercase();
+            let parts: Vec<&str> = lowered.split('.').collect();
+            match parts.as_slice() {
+                [table] => {
+                    out.insert((default_schema.clone(), (*table).to_string()));
+                }
+                [schema, table] => {
+                    out.insert(((*schema).to_string(), (*table).to_string()));
+                }
+                [catalog, schema, table] if allowed_catalogs.contains(*catalog) => {
+                    out.insert(((*schema).to_string(), (*table).to_string()));
+                }
+                _ => return None,
+            }
+        }
+    }
+    Some(out)
+}
+
 /// [`read_sql_for_engine`] for a DuckDB step, for the tests that read SQL with no manifest.
 #[cfg(test)]
 pub fn read_sql(sql: &str) -> StepSql {

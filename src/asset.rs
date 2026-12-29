@@ -250,6 +250,11 @@ pub struct AssetGraph {
     /// Declared order of steps in the manifest, used to propagate staleness
     /// from producers to later steps that change or destroy the same table.
     pub(crate) step_order: Vec<String>,
+    /// Normalised lowercased paths of declared local SQLite and DuckDB database file
+    /// connections (excluding DuckLake catalogues), for which in-place mutations
+    /// (`changes` without `creates`) allow earlier readers and support post-write
+    /// catalogue verification and re-baselining.
+    pub(crate) in_place_db_files: BTreeSet<String>,
     /// Warnings generated during graph construction (e.g. parse failures).
     pub warnings: Vec<String>,
     /// Each SQL step a DuckDB 2 answered for with an answer arc could not read, which
@@ -259,6 +264,19 @@ pub struct AssetGraph {
     /// (naming the step), in manifest order. Such a step is graphed as reading and
     /// producing nothing from its SQL, so every command that runs it refuses it first.
     pub passthrough_refusals: Vec<String>,
+}
+
+/// Per-file static eligibility details returned by [`AssetGraph::rebaseline_check`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FileRebaselinePlan {
+    /// Raw lowercased spellings in `earlier.reads` matching this file (used to look up
+    /// `read\x1f<spelling>` in `recorded.before`).
+    pub(crate) reader_spellings: BTreeSet<String>,
+    /// Canonical `(schema, relation)` names read by `earlier` in this file (empty for a
+    /// write-only earlier mutator).
+    pub(crate) read_tables: BTreeSet<(String, String)>,
+    /// Canonical `(schema, table)` names written by `writer` in this file.
+    pub(crate) writer_tables: BTreeSet<(String, String)>,
 }
 
 /// A SQL step DuckDB's answer could not be read for.
@@ -368,6 +386,7 @@ impl AssetGraph {
         let mut graph = AssetGraph {
             steps: self.steps.clone(),
             step_order: self.step_order.clone(),
+            in_place_db_files: self.in_place_db_files.clone(),
             warnings: self.warnings.clone(),
             unreadable: self.unreadable.clone(),
             passthrough_refusals: self.passthrough_refusals.clone(),
@@ -490,6 +509,23 @@ impl AssetGraph {
         manifest_dir: &Path,
         duckdb: Option<&Path>,
     ) -> BuiltAssetGraph {
+        let in_place_db_files: BTreeSet<String> = manifest
+            .connections
+            .values()
+            .filter(|conn| {
+                matches!(
+                    conn.r#type,
+                    crate::connection::ConnectionType::Duckdb
+                        | crate::connection::ConnectionType::Sqlite
+                )
+            })
+            .filter_map(|conn| {
+                let path = conn.path.as_deref()?;
+                conn.r#type
+                    .is_local_file(Some(path))
+                    .then(|| normalize_fs_key(path))
+            })
+            .collect();
         let mut graph = AssetGraph {
             steps: BTreeMap::new(),
             step_order: manifest
@@ -497,6 +533,7 @@ impl AssetGraph {
                 .iter()
                 .map(|s| s.name.clone())
                 .collect(),
+            in_place_db_files,
             warnings: Vec::new(),
             unreadable: Vec::new(),
             passthrough_refusals: Vec::new(),
@@ -1255,20 +1292,27 @@ impl AssetGraph {
         Ok(())
     }
 
+    /// Whether `sa` mutates an existing local SQLite or DuckDB database file in place
+    /// (`changes` without `creates`, `AssetKind::File`, and belonging to a declared local
+    /// SQLite or DuckDB connection rather than a DuckLake catalogue).
+    pub(crate) fn mutates_existing_file(&self, sa: &StepAssets, asset: &str) -> bool {
+        sa.mutates_existing_file(asset) && self.in_place_db_files.contains(&normalize_fs_key(asset))
+    }
+
     /// Validate that the declared step order is consistent with the
     /// dependency graph.
     ///
     /// For each step, check that every asset it reads has been produced
     /// by a step that runs before it in the declared order. A step that
-    /// only mutates (`changes`, not `creates`) an existing `File` asset
-    /// does not create the file, so earlier steps may read the pre-write
-    /// file while later steps depend on the writer.
+    /// only mutates (`changes`, not `creates`) an existing local SQLite or
+    /// DuckDB database file does not create the file, so earlier steps may
+    /// read the pre-write file while later steps depend on the writer.
     ///
     /// Returns `Ok(())` if ordering is valid, or the first dependency
     /// violation found.
     pub fn validate_order(&self, step_order: &[String]) -> Result<()> {
         let requires_before_read = |sa: &StepAssets, asset: &str| -> bool {
-            sa.produces.contains(asset) && !sa.mutates_existing_file(asset)
+            sa.produces.contains(asset) && !self.mutates_existing_file(sa, asset)
         };
 
         // Build a set of assets produced so far by steps that must precede
@@ -1362,7 +1406,7 @@ impl AssetGraph {
                             let earlier = ordered.is_some_and(|(&step_pos, &p)| p < step_pos);
                             let not_later = ordered.is_none_or(|(&step_pos, &p)| p < step_pos);
                             (sa.produces.contains(read_asset)
-                                && (not_later || !sa.mutates_existing_file(read_asset)))
+                                && (not_later || !self.mutates_existing_file(sa, read_asset)))
                                 || (earlier && sa.feeds_read(read_asset, read_kind))
                         })
                     })
@@ -1509,27 +1553,30 @@ impl AssetGraph {
 
     /// Check whether `earlier` (running strictly before `writer` in `self.step_order`) is
     /// statically eligible to have its recorded file hashes (`artifact_hash` and/or
-    /// `input_hash`) advanced after `writer` mutates one or more existing local database
-    /// files in place.
+    /// `input_hash`) advanced after `writer` mutates one or more existing local SQLite or
+    /// DuckDB database files in place.
     ///
-    /// Returns `Some(required_base_tables)` mapping each affected lowercased local database
-    /// file path to the canonical `(schema, table)` relations `earlier` reads from it (empty
-    /// for a write-only earlier mutator). Callers must verify at runtime that every relation
-    /// in a non-empty set is a base table (not a view) in that database file before advancing
-    /// `earlier`'s baseline.
+    /// Matches `earlier`'s reads, changes, and `through_reads` against each mutated file by
+    /// normalised path (`normalize_fs_key`) so two connection aliases pointing to the same
+    /// file under different spellings (such as `./data/app.duckdb` and `data/app.duckdb`)
+    /// share one disjointness check while keeping `earlier`'s own spellings in
+    /// `FileRebaselinePlan::reader_spellings`.
+    ///
+    /// Returns `Some(plans)` keyed by normalised file path. Callers must verify at runtime
+    /// against the local database catalogue that `read_tables` (expanding stored views) are
+    /// disjoint from `writer_tables` and that no written table carries a SQLite trigger.
     ///
     /// Returns `None` if either step has opaque SQL, `earlier` reaches any alias for an
     /// affected file indirectly through a stored Protocol view or macro (`indirect_needs`),
     /// `earlier` declares an explicit whole-file `depends_on:`, `writer`'s target tables are
-    /// unknown, or any table `earlier` reads overlaps a table `writer` writes (matched by
-    /// canonical `(schema, table)` across all aliases pointing to the same file).
+    /// unknown, or any directly read relation overlaps a written table.
     pub(crate) fn rebaseline_check(
         &self,
         writer: &Step,
         earlier: &Step,
         manifest: &Manifest,
         indirect_needs: &crate::connection::Needs,
-    ) -> Option<BTreeMap<String, BTreeSet<(String, String)>>> {
+    ) -> Option<BTreeMap<String, FileRebaselinePlan>> {
         let (Some(writer_pos), Some(earlier_pos)) = (
             self.step_order.iter().position(|s| s == &writer.name),
             self.step_order.iter().position(|s| s == &earlier.name),
@@ -1546,16 +1593,18 @@ impl AssetGraph {
         if wa.has_opaque_sql || ea.has_opaque_sql {
             return None;
         }
-        let mutated_files: Vec<&String> = wa
+        let mutated_files_norm: BTreeSet<String> = wa
             .changes
             .iter()
-            .filter(|asset| wa.mutates_existing_file(asset))
+            .filter(|asset| self.mutates_existing_file(wa, asset))
+            .map(|asset| normalize_fs_key(asset))
             .collect();
-        if mutated_files.is_empty() {
+        if mutated_files_norm.is_empty() {
             return None;
         }
 
-        // Map each normalised local connection file path to every alias pointing at it.
+        // Map each normalised local SQLite/DuckDB connection file path to every alias
+        // pointing at it.
         let mut file_aliases: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for (alias, target) in connection_catalog(manifest) {
             if let ConnectionAssetTarget::LocalFile(path) = target {
@@ -1572,59 +1621,90 @@ impl AssetGraph {
             .map(|d| normalize_fs_key(d))
             .collect();
 
-        let mut required_base_tables: BTreeMap<String, BTreeSet<(String, String)>> =
-            BTreeMap::new();
-        for file in mutated_files {
-            // `earlier` tracks `file` in `artifact_hash` (when no step before it produces
-            // `file`, or when it mutates `file` itself) or in `input_hash` (when an earlier
-            // step mutated `file` before `earlier` read it).
-            let earlier_reads = ea.reads.contains(file);
-            let earlier_mutates_only = !earlier_reads && ea.mutates_existing_file(file);
+        let mut plans: BTreeMap<String, FileRebaselinePlan> = BTreeMap::new();
+        for file_norm in mutated_files_norm {
+            let reader_spellings: BTreeSet<String> = ea
+                .reads
+                .iter()
+                .filter(|r| normalize_fs_key(r) == file_norm)
+                .cloned()
+                .collect();
+            let earlier_reads = !reader_spellings.is_empty();
+            let earlier_mutates_only = !earlier_reads
+                && ea
+                    .changes
+                    .iter()
+                    .any(|c| normalize_fs_key(c) == file_norm && self.mutates_existing_file(ea, c));
             if !earlier_reads && !earlier_mutates_only {
                 continue;
             }
 
-            let file_norm = normalize_fs_key(file);
             let aliases = file_aliases.get(&file_norm)?;
             if aliases.iter().any(|alias| indirect_needs.includes(alias)) {
                 return None;
             }
-            let writer_tables: BTreeSet<(&str, &str)> = wa
+            let writer_tables: BTreeSet<(String, String)> = wa
                 .through_creates
                 .iter()
                 .chain(&wa.through_changes)
                 .chain(&wa.through_destroys)
                 .filter_map(|t| local_file_table_key(t, aliases))
+                .map(|(s, t)| (s.to_string(), t.to_string()))
                 .collect();
             if writer_tables.is_empty() {
                 return None;
             }
             if earlier_mutates_only {
-                required_base_tables.entry(file.clone()).or_default();
+                let earlier_written: BTreeSet<(String, String)> = ea
+                    .through_creates
+                    .iter()
+                    .chain(&ea.through_changes)
+                    .chain(&ea.through_destroys)
+                    .filter_map(|t| local_file_table_key(t, aliases))
+                    .map(|(s, t)| (s.to_string(), t.to_string()))
+                    .collect();
+                if earlier_written.is_empty() || !earlier_written.is_disjoint(&writer_tables) {
+                    return None;
+                }
+                plans.insert(
+                    file_norm,
+                    FileRebaselinePlan {
+                        reader_spellings,
+                        read_tables: BTreeSet::new(),
+                        writer_tables,
+                    },
+                );
                 continue;
             }
 
-            // `earlier` reads `file`: only safe to re-baseline when it is a fully parsed SQL
-            // step with no whole-file `depends_on:` and provably disjoint table reads.
+            // `earlier` reads `file_norm`: only safe to re-baseline when it is a fully
+            // parsed SQL step with no whole-file `depends_on:` and provably disjoint table
+            // reads across every spelling/alias of that file.
             if earlier.sql_file().is_none() || explicit_depends.contains(&file_norm) {
                 return None;
             }
-            let read_raw = ea.through_reads.get(file)?;
-            let read_tables: BTreeSet<(&str, &str)> = read_raw
+            let read_tables: BTreeSet<(String, String)> = ea
+                .through_reads
                 .iter()
+                .filter(|(k, _)| normalize_fs_key(k) == file_norm)
+                .flat_map(|(_, tables)| tables.iter())
                 .filter_map(|t| local_file_table_key(t, aliases))
+                .map(|(s, t)| (s.to_string(), t.to_string()))
                 .collect();
             if read_tables.is_empty() || !read_tables.is_disjoint(&writer_tables) {
                 return None;
             }
-            let owned_reads: BTreeSet<(String, String)> = read_tables
-                .into_iter()
-                .map(|(s, t)| (s.to_string(), t.to_string()))
-                .collect();
-            required_base_tables.insert(file.clone(), owned_reads);
+            plans.insert(
+                file_norm,
+                FileRebaselinePlan {
+                    reader_spellings,
+                    read_tables,
+                    writer_tables,
+                },
+            );
         }
 
-        (!required_base_tables.is_empty()).then_some(required_base_tables)
+        (!plans.is_empty()).then_some(plans)
     }
 }
 
@@ -2960,6 +3040,7 @@ mod tests {
         let empty = || AssetGraph {
             steps: BTreeMap::new(),
             step_order: vec![],
+            in_place_db_files: BTreeSet::new(),
             warnings: vec![],
             unreadable: vec![],
             passthrough_refusals: vec![],
@@ -4108,6 +4189,7 @@ steps:
                 "export_db".to_string(),
                 "consume_csv".to_string(),
             ],
+            in_place_db_files: BTreeSet::new(),
             warnings: Vec::new(),
             unreadable: Vec::new(),
             passthrough_refusals: Vec::new(),
@@ -4752,14 +4834,14 @@ steps:
         assert!(!guarded_one.contains("t2"), "{guarded_one:?}");
         crate::check::refuse_publish_before_error_check(&manifest_pub, &built_pub.graph).unwrap();
 
-        // Table-disjointness for post-write re-baselining:
-        // - disjoint tables (`orders` vs `summary`) -> eligible, returning `{("main", "orders")}`
+        // Table-disjointness for post-write re-baselining (including different path
+        // spellings `./data/app.duckdb` vs `data/app.duckdb` for the same file):
+        // - disjoint tables (`orders` vs `summary`) -> eligible, preserving reader spelling
         // - same table with and without `main.` (`app_rw.main.summary` vs `app_rw.summary`) -> None
-        // - same table across two aliases pointing to the same file -> None
+        // - same table across two aliases with different path spellings -> None
         // - explicit whole-file `depends_on:` -> None
         // - earlier write-only step with dynamic `query(...)` (`has_opaque_sql`) -> None
-        // - indirect view/macro needs touching the file's connection -> None (for both reader
-        //   and write-only mutator)
+        // - indirect view/macro needs touching the file's connection -> None
         let (_dir_rb, manifest_rb, built_rb) = built_graph(
             "\
 name: rebaseline_check
@@ -4767,7 +4849,7 @@ engine: duckdb
 connections:
   app_ro:
     type: duckdb
-    path: data/app.duckdb
+    path: ./data/app.duckdb
   app_rw:
     type: duckdb
     path: data/app.duckdb
@@ -4836,13 +4918,21 @@ steps:
                 &manifest_rb,
                 &no_indirect,
             )
-            .expect("disjoint reader should be eligible");
+            .expect(
+                "disjoint reader across ./data/app.duckdb and data/app.duckdb should be eligible",
+            );
+        let file_plan = plan.get("data/app.duckdb").expect("normalised file key");
         assert_eq!(
-            plan.get("data/app.duckdb"),
-            Some(&BTreeSet::from([(
-                "main".to_string(),
-                "orders".to_string()
-            )]))
+            file_plan.reader_spellings,
+            BTreeSet::from(["./data/app.duckdb".to_string()])
+        );
+        assert_eq!(
+            file_plan.read_tables,
+            BTreeSet::from([("main".to_string(), "orders".to_string())])
+        );
+        assert_eq!(
+            file_plan.writer_tables,
+            BTreeSet::from([("main".to_string(), "summary".to_string())])
         );
         assert!(
             built_rb
@@ -4889,18 +4979,16 @@ steps:
                 )
                 .is_none()
         );
-        assert_eq!(
-            built_rb.graph.rebaseline_check(
+        let write_plan = built_rb
+            .graph
+            .rebaseline_check(
                 send_rb,
                 step_by_name("write_plain"),
                 &manifest_rb,
                 &no_indirect,
-            ),
-            Some(BTreeMap::from([(
-                "data/app.duckdb".to_string(),
-                BTreeSet::new(),
-            )]))
-        );
+            )
+            .expect("plain write-only mutator should be eligible");
+        assert!(write_plan["data/app.duckdb"].read_tables.is_empty());
         assert!(
             built_rb
                 .graph
@@ -4924,6 +5012,49 @@ steps:
                 )
                 .is_none(),
             "write-only mutator with query(...) must not be re-baselined"
+        );
+
+        // Local DuckLake catalogues are not eligible for in-place read-then-write order
+        // exemption: reading before writing is still refused by `validate_order`.
+        let (_dir_dl, manifest_dl, built_dl) = built_graph(
+            "\
+name: ducklake_order
+engine: duckdb
+connections:
+  lake:
+    type: ducklake
+    path: data/meta.ducklake
+    read_only: false
+steps:
+  - name: read_orders
+    sql: read_orders.sql
+  - name: send
+    sql: send.sql
+",
+            &[
+                (
+                    "read_orders.sql",
+                    "CREATE TABLE region_summary AS SELECT * FROM lake.main.orders;\n",
+                ),
+                (
+                    "send.sql",
+                    "INSERT INTO lake.main.history SELECT * FROM region_summary;\n",
+                ),
+            ],
+        );
+        let dl_order: Vec<String> = manifest_dl
+            .in_run_order()
+            .into_iter()
+            .map(|s| s.name.clone())
+            .collect();
+        let dl_refused = built_dl
+            .graph
+            .validate_order(&dl_order)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            dl_refused.contains("data/meta.ducklake") && dl_refused.contains("send"),
+            "{dl_refused}"
         );
     }
 }

@@ -1615,11 +1615,17 @@ pub(super) struct RebaselineCandidate<'a> {
     pub(super) input_hash: Option<InputHashRebaseline>,
 }
 
-/// Snapshot earlier steps whose recorded `artifact_hash` (and `before` map in `input_hash`
-/// when a mutated file is tracked there) currently match disk, whose reads of any local
-/// database file `writer` mutates in place touch only verified base tables disjoint from
-/// the tables `writer` writes (or that only mutated the file without reading it), and that
-/// do not reach the file indirectly through stored Protocol views or macros.
+/// Snapshot earlier steps whose recorded `artifact_hash` currently matches disk, and when
+/// `recorded.before` in `input_hash` holds `read\x1f<file>` content-digest entries for
+/// mutated files the step reads, whose tracked entries also match disk (differences in
+/// unrelated `before` entries do not block eligibility and are kept as recorded by
+/// [`rebaselined_input_hash`]).
+///
+/// Only steps whose reads of each mutated local SQLite or DuckDB database file resolve
+/// (after expanding stored views) to base tables disjoint from the written tables, with no
+/// SQLite trigger on any written table, and that do not reach the connection indirectly
+/// through stored Protocol views or macros (or that only mutated the file without reading
+/// it) are included.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn earlier_steps_to_rebaseline<'a>(
     writer: &crate::manifest::Step,
@@ -1631,10 +1637,7 @@ pub(super) fn earlier_steps_to_rebaseline<'a>(
     all_produced: &std::collections::HashSet<String>,
     indirect_needs: impl Fn(&crate::manifest::Step) -> crate::connection::Needs,
 ) -> Result<Vec<RebaselineCandidate<'a>>> {
-    let mut base_tables_cache: HashMap<
-        String,
-        Option<std::collections::BTreeSet<(String, String)>>,
-    > = HashMap::new();
+    let mut catalogue_cache: HashMap<String, Option<LocalDbCatalogue>> = HashMap::new();
     let mut eligible = Vec::new();
 
     for &earlier in leaves {
@@ -1645,8 +1648,7 @@ pub(super) fn earlier_steps_to_rebaseline<'a>(
             continue;
         }
         let indirect = indirect_needs(earlier);
-        let Some(required_base_tables) =
-            asset_graph.rebaseline_check(writer, earlier, manifest, &indirect)
+        let Some(file_plans) = asset_graph.rebaseline_check(writer, earlier, manifest, &indirect)
         else {
             continue;
         };
@@ -1671,17 +1673,18 @@ pub(super) fn earlier_steps_to_rebaseline<'a>(
         }
 
         // Inspect and update `input_hash` only when a mutated file read by `earlier` has
-        // an actual `read\x1f<file>` content-digest entry in `recorded.before`. Write-only
-        // mutators and steps without such an entry advance `artifact_hash` alone and leave
-        // `input_hash` untouched.
+        // an actual `read\x1f<spelling>` content-digest entry in `recorded.before` (using
+        // `earlier`'s own spelling). Write-only mutators and steps without such an entry
+        // advance `artifact_hash` alone and leave `input_hash` untouched.
         let input_hash = if let Some(recorded) = UpstreamInputs::recorded(&prior.input_hash) {
-            let tracked_keys: std::collections::BTreeSet<String> = required_base_tables
-                .iter()
-                .filter(|(file, tables)| {
-                    !tables.is_empty()
-                        && is_produced_before_step(asset_graph, all_produced, &earlier.name, file)
+            let tracked_keys: std::collections::BTreeSet<String> = file_plans
+                .values()
+                .filter(|plan| !plan.read_tables.is_empty())
+                .flat_map(|plan| plan.reader_spellings.iter())
+                .filter(|spelling| {
+                    is_produced_before_step(asset_graph, all_produced, &earlier.name, spelling)
                 })
-                .map(|(file, _)| format!("read\u{1f}{file}"))
+                .map(|spelling| format!("read\u{1f}{spelling}"))
                 .filter(|key| recorded.before.contains_key(key))
                 .collect();
             if tracked_keys.is_empty() {
@@ -1709,26 +1712,28 @@ pub(super) fn earlier_steps_to_rebaseline<'a>(
             None
         };
 
-        // Verify every relation `earlier` reads in each mutated database file is a base
-        // table (not a view) in that file; fail closed if the file cannot be inspected.
-        let mut all_base_tables = true;
-        for (file, tables) in &required_base_tables {
-            if tables.is_empty() {
+        // Verify against each mutated database file's read-only catalogue that `earlier`'s
+        // read relations (expanding stored views recursively) resolve to base tables
+        // disjoint from `writer_tables`, and that no written table carries a SQLite
+        // trigger. Fail closed on any read error, cycle, or dynamic view.
+        let mut all_disjoint = true;
+        for (file_norm, plan) in &file_plans {
+            if plan.read_tables.is_empty() {
                 continue;
             }
-            let base_tables = base_tables_cache
-                .entry(file.clone())
-                .or_insert_with(|| load_local_base_tables(manifest, dir, file));
-            let Some(known) = base_tables.as_ref() else {
-                all_base_tables = false;
+            let catalogue = catalogue_cache
+                .entry(file_norm.clone())
+                .or_insert_with(|| load_local_db_catalogue(manifest, dir, file_norm));
+            let Some(cat) = catalogue.as_ref() else {
+                all_disjoint = false;
                 break;
             };
-            if !tables.iter().all(|pair| known.contains(pair)) {
-                all_base_tables = false;
+            if !cat.verify_disjoint(&plan.read_tables, &plan.writer_tables) {
+                all_disjoint = false;
                 break;
             }
         }
-        if !all_base_tables {
+        if !all_disjoint {
             continue;
         }
 
@@ -1764,7 +1769,7 @@ pub(super) fn rebaselined_input_hash(
         .is_none_or(|(wa, ea)| {
             wa.produces
                 .iter()
-                .any(|p| ea.reads.contains(p) && !wa.mutates_existing_file(p))
+                .any(|p| ea.reads.contains(p) && !record_graph.mutates_existing_file(wa, p))
         });
     let all = if snap.all_matched_before_write
         && !writer_touched_other_read
@@ -1784,92 +1789,251 @@ pub(super) fn rebaselined_input_hash(
     )
 }
 
-/// Resolve the raw declared path and [`ConnectionType`](crate::connection::ConnectionType)
-/// for a lowercased local database file asset in `manifest.connections`, failing closed on
-/// conflicting connection types.
+/// Resolve the raw declared path, [`ConnectionType`](crate::connection::ConnectionType),
+/// and all connection aliases for a normalised local database file asset in
+/// `manifest.connections`, failing closed on conflicting connection types.
 fn local_connection_for_file<'a>(
     manifest: &'a Manifest,
-    file_lower: &str,
-) -> Option<(&'a str, crate::connection::ConnectionType)> {
-    let target_norm = crate::manifest::normalize_declared_path(file_lower).to_lowercase();
+    file_norm: &str,
+) -> Option<(
+    &'a str,
+    crate::connection::ConnectionType,
+    std::collections::BTreeSet<String>,
+)> {
     let mut found: Option<(&'a str, crate::connection::ConnectionType)> = None;
-    for conn in manifest.connections.values() {
+    let mut aliases = std::collections::BTreeSet::new();
+    for (alias, conn) in &manifest.connections {
         let Some(raw_path) = conn.path.as_deref() else {
             continue;
         };
         if !conn.r#type.is_local_file(Some(raw_path)) {
             continue;
         }
-        if crate::manifest::normalize_declared_path(raw_path).to_lowercase() != target_norm {
+        if crate::manifest::normalize_declared_path(raw_path).to_lowercase() != file_norm {
             continue;
         }
+        aliases.insert(alias.to_lowercase());
         match found {
             None => found = Some((raw_path, conn.r#type)),
             Some((_, prev_type)) if prev_type == conn.r#type => {}
             Some(_) => return None,
         }
     }
-    found
+    found.map(|(path, kind)| (path, kind, aliases))
 }
 
-/// Read the lowercased `(schema, table)` base tables of a local DuckDB or SQLite database
-/// file using an in-memory read-only DuckDB attach, dropping the handle before returning.
-/// Returns `None` (fail closed) on any unsupported connection type or read failure.
-fn load_local_base_tables(
+/// Read-only catalogue snapshot of a local DuckDB or SQLite database file used to expand
+/// stored views to their underlying base tables and detect SQLite triggers on written
+/// tables.
+struct LocalDbCatalogue {
+    dialect: &'static str,
+    base_tables: std::collections::BTreeSet<(String, String)>,
+    views: std::collections::BTreeMap<(String, String), String>,
+    triggered_tables: std::collections::BTreeSet<(String, String)>,
+    allowed_catalogs: std::collections::BTreeSet<String>,
+}
+
+impl LocalDbCatalogue {
+    /// Whether every relation in `read_tables` resolves (recursively through stored views)
+    /// to base tables disjoint from `writer_tables`, and no table in `writer_tables` has a
+    /// trigger. Fails closed on unknown relations, cycles, or unparseable/dynamic views.
+    fn verify_disjoint(
+        &self,
+        read_tables: &std::collections::BTreeSet<(String, String)>,
+        writer_tables: &std::collections::BTreeSet<(String, String)>,
+    ) -> bool {
+        if writer_tables
+            .iter()
+            .any(|t| self.triggered_tables.contains(t))
+        {
+            return false;
+        }
+        let mut resolved_base = std::collections::BTreeSet::new();
+        let mut visiting = std::collections::BTreeSet::new();
+        let mut visited = std::collections::BTreeSet::new();
+        for rel in read_tables {
+            if !self.expand_relation(rel, &mut visiting, &mut visited, &mut resolved_base) {
+                return false;
+            }
+        }
+        resolved_base.is_disjoint(writer_tables)
+    }
+
+    fn expand_relation(
+        &self,
+        rel: &(String, String),
+        visiting: &mut std::collections::BTreeSet<(String, String)>,
+        visited: &mut std::collections::BTreeSet<(String, String)>,
+        resolved_base: &mut std::collections::BTreeSet<(String, String)>,
+    ) -> bool {
+        if self.base_tables.contains(rel) {
+            resolved_base.insert(rel.clone());
+            return true;
+        }
+        if visited.contains(rel) {
+            return true;
+        }
+        let Some(view_sql) = self.views.get(rel) else {
+            return false;
+        };
+        if !visiting.insert(rel.clone()) {
+            return false;
+        }
+        let Some(children) = crate::introspect::read_view_relations(
+            view_sql,
+            self.dialect,
+            &rel.0,
+            &self.allowed_catalogs,
+        ) else {
+            return false;
+        };
+        for child in children {
+            if !self.expand_relation(&child, visiting, visited, resolved_base) {
+                return false;
+            }
+        }
+        visiting.remove(rel);
+        visited.insert(rel.clone());
+        true
+    }
+}
+
+/// Read base tables, stored view definitions, and (for SQLite) trigger target tables from
+/// a local DuckDB or SQLite database file using an in-memory read-only DuckDB attach,
+/// dropping the handle before returning. Fails closed (`None`) on unsupported types or
+/// read errors.
+fn load_local_db_catalogue(
     manifest: &Manifest,
     dir: &Path,
-    file_lower: &str,
-) -> Option<std::collections::BTreeSet<(String, String)>> {
+    file_norm: &str,
+) -> Option<LocalDbCatalogue> {
     use crate::connection::ConnectionType;
 
-    let (raw_path, kind) = local_connection_for_file(manifest, file_lower)?;
+    let (raw_path, kind, mut allowed_catalogs) = local_connection_for_file(manifest, file_norm)?;
     let full_path = dir.join(raw_path);
     if !full_path.is_file() {
         return None;
     }
+    allowed_catalogs.insert("__arc_chk".to_string());
+    if let Some(stem) = full_path.file_stem().and_then(|s| s.to_str()) {
+        allowed_catalogs.insert(stem.to_lowercase());
+    }
     let escaped = full_path.to_string_lossy().replace('\'', "''");
     let conn = crate::scratch_duckdb::open_in_memory().ok()?;
-    let mut tables = std::collections::BTreeSet::new();
-    match kind {
+    let mut base_tables = std::collections::BTreeSet::new();
+    let mut views = std::collections::BTreeMap::new();
+    let mut triggered_tables = std::collections::BTreeSet::new();
+    let dialect = match kind {
         ConnectionType::Duckdb => {
             conn.execute_batch(&format!("ATTACH '{escaped}' AS __arc_chk (READ_ONLY);"))
                 .ok()?;
-            let mut stmt = conn
+            let mut tbl_stmt = conn
                 .prepare(
                     "SELECT lower(schema_name), lower(table_name) \
                      FROM duckdb_tables() \
                      WHERE database_name = '__arc_chk' AND NOT internal AND NOT temporary",
                 )
                 .ok()?;
-            let rows = stmt
+            let tbl_rows = tbl_stmt
                 .query_map([], |row| {
                     Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
                 })
                 .ok()?;
-            for row in rows {
-                tables.insert(row.ok()?);
+            for row in tbl_rows {
+                base_tables.insert(row.ok()?);
             }
+            let mut view_stmt = conn
+                .prepare(
+                    "SELECT lower(schema_name), lower(view_name), sql \
+                     FROM duckdb_views() \
+                     WHERE database_name = '__arc_chk' AND NOT internal AND NOT temporary",
+                )
+                .ok()?;
+            let view_rows = view_stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                })
+                .ok()?;
+            for row in view_rows {
+                let (schema, name, sql) = row.ok()?;
+                views.insert((schema, name), sql);
+            }
+            let mut trig_stmt = conn
+                .prepare(
+                    "SELECT lower(schema_name), lower(table_name) \
+                     FROM duckdb_triggers() \
+                     WHERE database_name = '__arc_chk'",
+                )
+                .ok()?;
+            let trig_rows = trig_stmt
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .ok()?;
+            for row in trig_rows {
+                triggered_tables.insert(row.ok()?);
+            }
+            "duckdb"
         }
         ConnectionType::Sqlite => {
             conn.execute_batch(&format!(
                 "LOAD sqlite; ATTACH '{escaped}' AS __arc_chk (TYPE sqlite, READ_ONLY);"
             ))
             .ok()?;
-            let mut stmt = conn
+            let mut tbl_stmt = conn
                 .prepare(
                     "SELECT lower(name) FROM sqlite_query('__arc_chk', \
                      'SELECT name FROM sqlite_master \
                       WHERE type = ''table'' AND name NOT LIKE ''sqlite\\_%'' ESCAPE ''\\''')",
                 )
                 .ok()?;
-            let rows = stmt.query_map([], |row| row.get::<_, String>(0)).ok()?;
-            for row in rows {
-                tables.insert(("main".to_string(), row.ok()?));
+            let tbl_rows = tbl_stmt.query_map([], |row| row.get::<_, String>(0)).ok()?;
+            for row in tbl_rows {
+                base_tables.insert(("main".to_string(), row.ok()?));
             }
+            let mut view_stmt = conn
+                .prepare(
+                    "SELECT lower(name), sql FROM sqlite_query('__arc_chk', \
+                     'SELECT name, sql FROM sqlite_master \
+                      WHERE type = ''view'' AND name NOT LIKE ''sqlite\\_%'' ESCAPE ''\\''')",
+                )
+                .ok()?;
+            let view_rows = view_stmt
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .ok()?;
+            for row in view_rows {
+                let (name, sql) = row.ok()?;
+                views.insert(("main".to_string(), name), sql);
+            }
+            let mut trig_stmt = conn
+                .prepare(
+                    "SELECT lower(tbl_name) FROM sqlite_query('__arc_chk', \
+                     'SELECT tbl_name FROM sqlite_master WHERE type = ''trigger''')",
+                )
+                .ok()?;
+            let trig_rows = trig_stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .ok()?;
+            for row in trig_rows {
+                triggered_tables.insert(("main".to_string(), row.ok()?));
+            }
+            "sqlite"
         }
         _ => return None,
-    }
-    Some(tables)
+    };
+    Some(LocalDbCatalogue {
+        dialect,
+        base_tables,
+        views,
+        triggered_tables,
+        allowed_catalogs,
+    })
 }
 
 /// Whether `step` has a read hashed by `produced_artifact_hash` (not produced by an
@@ -2704,10 +2868,10 @@ fn upstream_inputs_inner(
                 let earlier =
                     step_pos.is_some_and(|pos| steps[..pos].iter().any(|s| &s.name == *name));
                 if sa.produces.contains(read) {
-                    // A later step that only mutates an existing file does not feed an
-                    // earlier reader (the earlier reader reads the pre-write file and
-                    // hashes it as an external input in `produced_artifact_hash`).
-                    return earlier || !sa.mutates_existing_file(read);
+                    // A later step that only mutates an existing local database file does
+                    // not feed an earlier reader (the earlier reader reads the pre-write
+                    // file and hashes it as an external input in `produced_artifact_hash`).
+                    return earlier || !asset_graph.mutates_existing_file(sa, read);
                 }
                 earlier && sa.feeds_read(read, read_kind)
             })
@@ -3365,6 +3529,7 @@ mod tests {
         let mut graph = AssetGraph {
             steps: BTreeMap::new(),
             step_order: vec!["after".to_string(), "send2".to_string()],
+            in_place_db_files: BTreeSet::from(["data/app.duckdb".to_string()]),
             warnings: Vec::new(),
             unreadable: Vec::new(),
             passthrough_refusals: Vec::new(),

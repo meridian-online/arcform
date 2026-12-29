@@ -1379,6 +1379,162 @@ fn reader_of_database_view_over_mutated_table_reruns_after_write() {
     assert_eq!(step_state(&log3, "send"), "skipped", "{log3}");
 }
 
+/// A step reading a stored database view over an untouched base table (`orders_view` over
+/// `orders`) expands to its base table, proves disjoint from `history`, and skips on an
+/// unchanged re-run without repeating the `INSERT`, while an external edit to `orders`
+/// still re-runs the chain.
+#[test]
+fn reader_of_view_over_untouched_table_skips_unchanged_and_reruns_on_external_change() {
+    let shop = Shop::with_manifest(
+        Kind::Duckdb,
+        "name: shop\nengine: duckdb\ndb: build/shop.duckdb\n\n\
+         connections:\n  app_db:\n    type: duckdb\n    path: data/app.duckdb\n    \
+         read_only: false\n\n\
+         steps:\n  - name: summary\n    sql: models/summary.sql\n  \
+         - name: send\n    sql: models/send.sql\n  \
+         - name: after\n    sql: models/after.sql\n",
+    );
+    shop.app(
+        "CREATE TABLE app_db.main.orders AS \
+         SELECT * FROM (VALUES ('north', 4), ('north', 6), ('south', 20)) AS t(region, amount); \
+         CREATE VIEW app_db.main.orders_view AS SELECT region, amount FROM app_db.main.orders; \
+         CREATE TABLE app_db.main.history (region VARCHAR, amount INTEGER);",
+    );
+    shop.model(
+        "SELECT region, sum(amount)::INTEGER AS amount FROM app_db.main.orders_view GROUP BY 1",
+    );
+    std::fs::write(
+        shop.dir.join("models/send.sql"),
+        "INSERT INTO app_db.main.history SELECT region, amount FROM region_summary;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        shop.dir.join("models/after.sql"),
+        "CREATE OR REPLACE TABLE after_history AS \
+         SELECT count(*)::INTEGER AS n FROM app_db.main.history;\n",
+    )
+    .unwrap();
+
+    let step_state = |log: &Value, name: &str| {
+        log["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == name)
+            .unwrap_or_else(|| panic!("no step {name} in {log}"))["status"]["state"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+
+    let (log1, _) = shop.run_log();
+    for s in ["summary", "send", "after"] {
+        assert_eq!(step_state(&log1, s), "success", "{s}: {log1}");
+    }
+    assert_eq!(
+        shop.read("SELECT count(*)::INTEGER AS n FROM app_db.main.history"),
+        ["{'n': 2}"]
+    );
+
+    // Run 2 unchanged: `orders_view` expanded to `orders` (disjoint from `history`), so
+    // every step skips and `history` does not gain duplicate rows.
+    let (log2, _) = shop.run_log();
+    for s in ["summary", "send", "after"] {
+        assert_eq!(step_state(&log2, s), "skipped", "{s}: {log2}");
+    }
+    assert_eq!(
+        shop.read("SELECT count(*)::INTEGER AS n FROM app_db.main.history"),
+        ["{'n': 2}"]
+    );
+
+    // External edit to `orders`: the chain re-runs.
+    shop.app("INSERT INTO app_db.main.orders VALUES ('west', 31);");
+    let (log3, _) = shop.run_log();
+    for s in ["summary", "send", "after"] {
+        assert_eq!(step_state(&log3, s), "success", "{s}: {log3}");
+    }
+    assert_eq!(
+        shop.read("SELECT count(*)::INTEGER AS n FROM app_db.main.history"),
+        ["{'n': 5}"]
+    );
+}
+
+/// A DuckDB trigger on a written table (`orders`) can mutate another table (`stock`) read
+/// by an earlier step, so the earlier reader is not re-baselined and re-runs on the next
+/// run to observe the trigger's change.
+#[test]
+fn reader_reruns_when_duckdb_trigger_modifies_read_table() {
+    let shop = Shop::with_manifest(
+        Kind::Duckdb,
+        "name: shop\nengine: duckdb\ndb: build/shop.duckdb\n\n\
+         connections:\n  app_db:\n    type: duckdb\n    path: data/app.duckdb\n    \
+         read_only: false\n\n\
+         steps:\n  - name: read_stock\n    sql: models/read_stock.sql\n  \
+         - name: write_order\n    sql: models/write_order.sql\n",
+    );
+    // Recreate `data/app.duckdb` in DuckDB 2.0 storage format so it can hold triggers.
+    std::fs::remove_file(shop.file()).unwrap();
+    let conn = duckdb::Connection::open_in_memory().unwrap();
+    conn.execute_batch(&format!(
+        "ATTACH '{}' AS app_db (STORAGE_VERSION 'v2.0.0'); \
+         USE app_db; \
+         CREATE TABLE stock (qty INTEGER); \
+         INSERT INTO stock VALUES (0); \
+         CREATE TABLE orders (id INTEGER); \
+         CREATE TRIGGER bump_stock AFTER INSERT ON orders \
+             FOR EACH STATEMENT UPDATE app_db.main.stock SET qty = qty + 1;",
+        shop.file().display()
+    ))
+    .unwrap();
+    drop(conn);
+
+    std::fs::write(
+        shop.dir.join("models/read_stock.sql"),
+        "CREATE OR REPLACE TABLE seen_stock AS SELECT qty FROM app_db.main.stock;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        shop.dir.join("models/write_order.sql"),
+        "INSERT INTO app_db.main.orders VALUES (1);\n",
+    )
+    .unwrap();
+
+    let step_state = |log: &Value, name: &str| {
+        log["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == name)
+            .unwrap_or_else(|| panic!("no step {name} in {log}"))["status"]["state"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+
+    let (log1, _) = shop.run_log();
+    assert_eq!(step_state(&log1, "read_stock"), "success", "{log1}");
+    assert_eq!(step_state(&log1, "write_order"), "success", "{log1}");
+    assert_eq!(
+        shop.protocol_rows("SELECT qty FROM seen_stock"),
+        ["{'qty': 0}"]
+    );
+
+    // Run 2: `orders` has a trigger, so `read_stock` was not re-baselined and re-runs to
+    // observe `qty = 1`; `write_order` stays skipped.
+    let (log2, _) = shop.run_log();
+    assert_eq!(step_state(&log2, "read_stock"), "success", "{log2}");
+    assert_eq!(step_state(&log2, "write_order"), "skipped", "{log2}");
+    assert_eq!(
+        shop.protocol_rows("SELECT qty FROM seen_stock"),
+        ["{'qty': 1}"]
+    );
+
+    // Run 3: both settle cleanly.
+    let (log3, _) = shop.run_log();
+    assert_eq!(step_state(&log3, "read_stock"), "skipped", "{log3}");
+    assert_eq!(step_state(&log3, "write_order"), "skipped", "{log3}");
+}
+
 /// A step that reads a disjoint base table directly AND also reads a stored Protocol view
 /// (defined in `on_init`) over the mutated table is not re-baselined, so it re-runs on
 /// the next run.
@@ -1737,6 +1893,87 @@ mod sqlite {
     #[ignore = "needs DuckDB's sqlite extension"]
     fn read_write_then_read_again_reruns_later_step_when_write_changes() {
         read_write_then_read_again_reruns_later_step(Kind::Sqlite);
+    }
+
+    /// A SQLite trigger on a written table (`orders`) can mutate another table (`stock`)
+    /// read by an earlier step, so the earlier reader must not be re-baselined and must
+    /// re-run on the next run to observe the trigger's change.
+    #[test]
+    #[ignore = "needs DuckDB's sqlite extension"]
+    fn reader_reruns_when_sqlite_trigger_modifies_read_table() {
+        let shop = Shop::with_manifest(
+            Kind::Sqlite,
+            "name: shop\nengine: duckdb\ndb: build/shop.duckdb\n\n\
+             connections:\n  app_db:\n    type: sqlite\n    path: data/app.sqlite\n    \
+             read_only: false\n\n\
+             steps:\n  - name: read_stock\n    sql: models/read_stock.sql\n  \
+             - name: write_order\n    sql: models/write_order.sql\n",
+        );
+        let setup = Command::new("python3")
+            .args([
+                "-c",
+                "import sqlite3, sys; con = sqlite3.connect(sys.argv[1]); \
+                 con.executescript(\
+                     'CREATE TABLE stock (qty INTEGER); \
+                      INSERT INTO stock VALUES (0); \
+                      CREATE TABLE orders (id INTEGER); \
+                      CREATE TRIGGER bump_stock AFTER INSERT ON orders \
+                      BEGIN UPDATE stock SET qty = qty + 1; END;'\
+                 ); con.commit(); con.close()",
+            ])
+            .arg(shop.file())
+            .output()
+            .expect("spawn python3 to seed sqlite trigger");
+        assert!(
+            setup.status.success(),
+            "python3 sqlite setup failed: {}",
+            String::from_utf8_lossy(&setup.stderr)
+        );
+        std::fs::write(
+            shop.dir.join("models/read_stock.sql"),
+            "CREATE OR REPLACE TABLE seen_stock AS SELECT qty FROM app_db.main.stock;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            shop.dir.join("models/write_order.sql"),
+            "INSERT INTO app_db.main.orders VALUES (1);\n",
+        )
+        .unwrap();
+
+        let step_state = |log: &Value, name: &str| {
+            log["steps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|s| s["name"] == name)
+                .unwrap_or_else(|| panic!("no step {name} in {log}"))["status"]["state"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+
+        let (log1, _) = shop.run_log();
+        assert_eq!(step_state(&log1, "read_stock"), "success", "{log1}");
+        assert_eq!(step_state(&log1, "write_order"), "success", "{log1}");
+        assert_eq!(
+            shop.protocol_rows("SELECT qty FROM seen_stock"),
+            ["{'qty': 0}"]
+        );
+
+        // Run 2: `orders` has a trigger, so `read_stock` was not re-baselined and re-runs
+        // to see the updated `stock` row (`qty = 1`); `write_order` stays skipped.
+        let (log2, _) = shop.run_log();
+        assert_eq!(step_state(&log2, "read_stock"), "success", "{log2}");
+        assert_eq!(step_state(&log2, "write_order"), "skipped", "{log2}");
+        assert_eq!(
+            shop.protocol_rows("SELECT qty FROM seen_stock"),
+            ["{'qty': 1}"]
+        );
+
+        // Run 3: both settle cleanly.
+        let (log3, _) = shop.run_log();
+        assert_eq!(step_state(&log3, "read_stock"), "skipped", "{log3}");
+        assert_eq!(step_state(&log3, "write_order"), "skipped", "{log3}");
     }
 
     /// A column SQLite fills by itself may be left out of the step; one it does not
