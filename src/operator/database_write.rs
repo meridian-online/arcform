@@ -2647,6 +2647,7 @@ impl Write<'_> {
                 0
             },
             added_columns: plan.add.iter().map(|(column, _)| column.clone()).collect(),
+            recorded_address: plan.address.is_some(),
         })
     }
 }
