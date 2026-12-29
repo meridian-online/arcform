@@ -1,0 +1,461 @@
+//! DuckDB table operations for `for_each` blocks: reading a list from a table or file,
+//! and writing the `<block>_items` table after a list runs.
+
+use std::path::Path;
+
+use indexmap::IndexMap;
+use serde_json::Value;
+
+use crate::block::{Item, RESERVED_ITEMS_COLUMNS, items_table, list_table_query};
+use crate::error::{Error, Result};
+use crate::manifest::Step;
+
+/// What a run remembers for one item of a `for_each` block, written into `<block>_items`
+/// and kept for re-runs.
+#[derive(Debug, Clone)]
+pub(crate) struct ItemState {
+    pub(crate) key: String,
+    pub(crate) values: serde_json::Map<String, Value>,
+    pub(crate) outcome: String,
+    pub(crate) failed_step: Option<String>,
+    pub(crate) message: Option<String>,
+    pub(crate) attempts: u32,
+    pub(crate) asked_at: Option<String>,
+    /// `(relative_path, content_hash)` for files/directories this item wrote.
+    #[allow(dead_code)]
+    pub(crate) files: Vec<(String, String)>,
+}
+
+/// Quote a single SQL identifier with double quotes, doubling any internal `"`.
+fn quote_ident(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+/// Write (or replace) `main."<block>_items"` with one row per item in `items`:
+/// the list's own columns, followed by `outcome`, `failed_step`, `message`, `attempts`,
+/// and `asked_at`. Written atomically inside one transaction, whether the block succeeded
+/// or failed.
+pub(crate) fn write_items_table(db: &Path, block: &Step, items: &[ItemState]) -> Result<()> {
+    if let Some(parent) = db.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| Error::BlockFailed {
+            step: block.name.clone(),
+            reason: format!(
+                "block '{}': could not create database directory {}: {e}",
+                block.name,
+                parent.display()
+            ),
+        })?;
+    }
+    let conn = duckdb::Connection::open(db).map_err(|e| Error::BlockFailed {
+        step: block.name.clone(),
+        reason: format!(
+            "block '{}': could not open database {} to write items table: {e}",
+            block.name,
+            db.display()
+        ),
+    })?;
+
+    let list_key = block
+        .for_each
+        .as_ref()
+        .map(|f| f.key.as_str())
+        .unwrap_or("item");
+
+    // Collect list column names in order of first appearance, ensuring `list_key` is
+    // always present even if `items` is empty.
+    let mut columns: Vec<String> = Vec::new();
+    let mut seen_lower: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for item in items {
+        for col in item.values.keys() {
+            if seen_lower.insert(col.to_lowercase()) {
+                columns.push(col.clone());
+            }
+        }
+    }
+    if seen_lower.insert(list_key.to_lowercase()) {
+        columns.insert(0, list_key.to_string());
+    }
+
+    // Choose a DuckDB column type for each list column from the values present.
+    #[derive(Clone, Copy)]
+    enum ColType {
+        Boolean,
+        BigInt,
+        Double,
+        Varchar,
+    }
+    impl ColType {
+        fn sql(self) -> &'static str {
+            match self {
+                ColType::Boolean => "BOOLEAN",
+                ColType::BigInt => "BIGINT",
+                ColType::Double => "DOUBLE",
+                ColType::Varchar => "VARCHAR",
+            }
+        }
+    }
+    let col_types: Vec<ColType> = columns
+        .iter()
+        .map(|col| {
+            let mut saw_any = false;
+            let mut all_bool = true;
+            let mut all_i64 = true;
+            let mut all_num = true;
+            for item in items {
+                let Some(val) = item.values.get(col) else {
+                    continue;
+                };
+                if val.is_null() {
+                    continue;
+                }
+                saw_any = true;
+                if !val.is_boolean() {
+                    all_bool = false;
+                }
+                if val.as_i64().is_none() {
+                    all_i64 = false;
+                }
+                if val.as_f64().is_none_or(|n| !n.is_finite()) {
+                    all_num = false;
+                }
+            }
+            if !saw_any {
+                ColType::Varchar
+            } else if all_bool {
+                ColType::Boolean
+            } else if all_i64 {
+                ColType::BigInt
+            } else if all_num {
+                ColType::Double
+            } else {
+                ColType::Varchar
+            }
+        })
+        .collect();
+
+    let table_name = items_table(&block.name);
+    let table_sql = format!("main.{}", quote_ident(&table_name));
+    let mut col_defs: Vec<String> = columns
+        .iter()
+        .zip(&col_types)
+        .map(|(col, ty)| format!("{} {}", quote_ident(col), ty.sql()))
+        .collect();
+    col_defs.push("\"outcome\" VARCHAR NOT NULL".to_string());
+    col_defs.push("\"failed_step\" VARCHAR".to_string());
+    col_defs.push("\"message\" VARCHAR".to_string());
+    col_defs.push("\"attempts\" BIGINT NOT NULL".to_string());
+    col_defs.push("\"asked_at\" VARCHAR".to_string());
+
+    let create_sql = format!(
+        "CREATE OR REPLACE TABLE {table_sql} ({})",
+        col_defs.join(", ")
+    );
+    let placeholders: Vec<String> = (1..=col_defs.len()).map(|i| format!("?{i}")).collect();
+    let insert_sql = format!(
+        "INSERT INTO {table_sql} VALUES ({})",
+        placeholders.join(", ")
+    );
+
+    let map_err = |action: &str, e: duckdb::Error| Error::BlockFailed {
+        step: block.name.clone(),
+        reason: format!(
+            "block '{}': failed to {action} '{table_name}': {e}",
+            block.name
+        ),
+    };
+
+    conn.execute_batch("BEGIN TRANSACTION;")
+        .map_err(|e| map_err("start transaction for", e))?;
+
+    let write_res = (|| -> Result<()> {
+        conn.execute(&create_sql, [])
+            .map_err(|e| map_err("create items table", e))?;
+        let mut stmt = conn
+            .prepare(&insert_sql)
+            .map_err(|e| map_err("prepare insert into", e))?;
+        for item in items {
+            let mut params: Vec<duckdb::types::Value> = Vec::with_capacity(col_defs.len());
+            for (col, ty) in columns.iter().zip(&col_types) {
+                let val = item.values.get(col);
+                let cell = match (val, ty) {
+                    (None, _) if col.eq_ignore_ascii_case(list_key) => {
+                        duckdb::types::Value::Text(item.key.clone())
+                    }
+                    (None, _) | (Some(Value::Null), _) => duckdb::types::Value::Null,
+                    (Some(Value::Bool(b)), ColType::Boolean) => duckdb::types::Value::Boolean(*b),
+                    (Some(v), ColType::BigInt) => v
+                        .as_i64()
+                        .map(duckdb::types::Value::BigInt)
+                        .unwrap_or(duckdb::types::Value::Null),
+                    (Some(v), ColType::Double) => v
+                        .as_f64()
+                        .filter(|n| n.is_finite())
+                        .map(duckdb::types::Value::Double)
+                        .unwrap_or(duckdb::types::Value::Null),
+                    (Some(v), _) => duckdb::types::Value::Text(json_value_as_string(v)),
+                };
+                params.push(cell);
+            }
+            params.push(duckdb::types::Value::Text(item.outcome.clone()));
+            params.push(
+                item.failed_step
+                    .clone()
+                    .map_or(duckdb::types::Value::Null, duckdb::types::Value::Text),
+            );
+            params.push(
+                item.message
+                    .clone()
+                    .map_or(duckdb::types::Value::Null, duckdb::types::Value::Text),
+            );
+            params.push(duckdb::types::Value::BigInt(i64::from(item.attempts)));
+            params.push(
+                item.asked_at
+                    .clone()
+                    .map_or(duckdb::types::Value::Null, duckdb::types::Value::Text),
+            );
+            stmt.execute(duckdb::params_from_iter(params))
+                .map_err(|e| map_err("insert row into", e))?;
+        }
+        Ok(())
+    })();
+
+    match write_res {
+        Ok(()) => conn
+            .execute_batch("COMMIT;")
+            .map_err(|e| map_err("commit items table", e)),
+        Err(err) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            Err(err)
+        }
+    }
+}
+
+/// Read rows from a local DuckDB table `table` in `db`, ordered by `key`, into [`Item`]s.
+pub(crate) fn read_table_items(
+    block: &Step,
+    db: &Path,
+    table: &str,
+    key: &str,
+) -> Result<Vec<Item>> {
+    let query = list_table_query(table).ok_or_else(|| Error::BlockFailed {
+        step: block.name.clone(),
+        reason: format!("block '{}': invalid list table name '{table}'", block.name),
+    })?;
+    let conn = duckdb::Connection::open(db).map_err(|e| Error::BlockFailed {
+        step: block.name.clone(),
+        reason: format!(
+            "block '{}': could not open database {} to read list table '{table}': {e}",
+            block.name,
+            db.display()
+        ),
+    })?;
+    read_query_items(&conn, block, &query, table, key, true)
+}
+
+/// Read rows from a `.csv` file in the order written into [`Item`]s.
+pub(crate) fn read_csv_items(
+    block: &Step,
+    path: &Path,
+    display_name: &str,
+    key: &str,
+) -> Result<Vec<Item>> {
+    let conn = duckdb::Connection::open_in_memory().map_err(|e| Error::BlockFailed {
+        step: block.name.clone(),
+        reason: format!(
+            "block '{}': could not open DuckDB to read '{display_name}': {e}",
+            block.name
+        ),
+    })?;
+    let escaped = path.display().to_string().replace('\'', "''");
+    let query = format!("SELECT * FROM read_csv('{escaped}', header = true)");
+    read_query_items(&conn, block, &query, display_name, key, false)
+}
+
+/// Read rows from a `.parquet` file in the order written into [`Item`]s.
+pub(crate) fn read_parquet_items(
+    block: &Step,
+    path: &Path,
+    display_name: &str,
+    key: &str,
+) -> Result<Vec<Item>> {
+    let conn = duckdb::Connection::open_in_memory().map_err(|e| Error::BlockFailed {
+        step: block.name.clone(),
+        reason: format!(
+            "block '{}': could not open DuckDB to read '{display_name}': {e}",
+            block.name
+        ),
+    })?;
+    let escaped = path.display().to_string().replace('\'', "''");
+    let query = format!("SELECT * FROM read_parquet('{escaped}')");
+    read_query_items(&conn, block, &query, display_name, key, false)
+}
+
+/// Read rows from a DuckDB query into validated [`Item`]s, optionally sorted by `key`.
+fn read_query_items(
+    conn: &duckdb::Connection,
+    block: &Step,
+    base_query: &str,
+    source_name: &str,
+    key: &str,
+    order_by_key: bool,
+) -> Result<Vec<Item>> {
+    let fail = |msg: String| Error::BlockFailed {
+        step: block.name.clone(),
+        reason: format!("block '{}': {msg}", block.name),
+    };
+
+    // Inspect schema via DESCRIBE so we validate column names and select exotic types as
+    // VARCHAR without relying on any DuckDB extension.
+    let mut desc_stmt = conn
+        .prepare(&format!("DESCRIBE {base_query}"))
+        .map_err(|e| fail(format!("could not read list '{source_name}': {e}")))?;
+    let mut desc_rows = desc_stmt
+        .query([])
+        .map_err(|e| fail(format!("could not read list '{source_name}': {e}")))?;
+    let mut columns: Vec<(String, String)> = Vec::new();
+    while let Some(row) = desc_rows
+        .next()
+        .map_err(|e| fail(format!("could not read list '{source_name}': {e}")))?
+    {
+        let name: String = row.get(0).map_err(|e| {
+            fail(format!(
+                "could not read column name of '{source_name}': {e}"
+            ))
+        })?;
+        let ty: String = row.get(1).map_err(|e| {
+            fail(format!(
+                "could not read column type of '{source_name}': {e}"
+            ))
+        })?;
+        columns.push((name, ty));
+    }
+
+    for (col_name, _) in &columns {
+        if RESERVED_ITEMS_COLUMNS
+            .iter()
+            .any(|reserved| col_name.eq_ignore_ascii_case(reserved))
+        {
+            return Err(fail(format!(
+                "list '{source_name}' has a column named '{col_name}', which is reserved for \
+                 the items table (outcome, failed_step, message, attempts, asked_at)"
+            )));
+        }
+    }
+
+    let key_col = columns
+        .iter()
+        .find(|(name, _)| name == key)
+        .or_else(|| {
+            columns
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case(key))
+        })
+        .map(|(name, _)| name.clone())
+        .ok_or_else(|| {
+            let names: Vec<&str> = columns.iter().map(|(n, _)| n.as_str()).collect();
+            fail(format!(
+                "list '{source_name}' has no key column '{key}'; it has {}",
+                names.join(", ")
+            ))
+        })?;
+
+    let select_exprs: Vec<String> = columns
+        .iter()
+        .map(|(name, ty)| {
+            let quoted = quote_ident(name);
+            if is_native_json_duckdb_type(ty) {
+                quoted
+            } else {
+                format!("CAST({quoted} AS VARCHAR) AS {quoted}")
+            }
+        })
+        .collect();
+    let order_clause = if order_by_key {
+        format!(" ORDER BY {} ASC NULLS FIRST", quote_ident(&key_col))
+    } else {
+        String::new()
+    };
+    let select_sql = format!(
+        "SELECT {} FROM ({base_query}) AS _arc_list{order_clause}",
+        select_exprs.join(", ")
+    );
+
+    let mut stmt = conn
+        .prepare(&select_sql)
+        .map_err(|e| fail(format!("could not read list '{source_name}': {e}")))?;
+    let mut rows = stmt
+        .query([])
+        .map_err(|e| fail(format!("could not read list '{source_name}': {e}")))?;
+
+    let mut raw_rows: Vec<IndexMap<String, Value>> = Vec::new();
+    while let Some(row) = rows
+        .next()
+        .map_err(|e| fail(format!("could not read list '{source_name}': {e}")))?
+    {
+        let mut map = IndexMap::with_capacity(columns.len());
+        for (i, (col_name, _)) in columns.iter().enumerate() {
+            let cell: duckdb::types::Value = row.get(i).map_err(|e| {
+                fail(format!(
+                    "could not read column '{col_name}' of '{source_name}': {e}"
+                ))
+            })?;
+            map.insert(col_name.clone(), duckdb_value_to_json(cell));
+        }
+        raw_rows.push(map);
+    }
+
+    crate::block::items_from_rows(&block.name, key, raw_rows)
+}
+
+fn is_native_json_duckdb_type(ty: &str) -> bool {
+    matches!(
+        ty.trim().to_ascii_uppercase().as_str(),
+        "BOOLEAN"
+            | "TINYINT"
+            | "SMALLINT"
+            | "INTEGER"
+            | "BIGINT"
+            | "UTINYINT"
+            | "USMALLINT"
+            | "UINTEGER"
+            | "UBIGINT"
+            | "FLOAT"
+            | "DOUBLE"
+            | "VARCHAR"
+    )
+}
+
+fn duckdb_value_to_json(value: duckdb::types::Value) -> Value {
+    match value {
+        duckdb::types::Value::Null => Value::Null,
+        duckdb::types::Value::Boolean(b) => Value::Bool(b),
+        duckdb::types::Value::TinyInt(v) => Value::from(v),
+        duckdb::types::Value::SmallInt(v) => Value::from(v),
+        duckdb::types::Value::Int(v) => Value::from(v),
+        duckdb::types::Value::BigInt(v) => Value::from(v),
+        duckdb::types::Value::UTinyInt(v) => Value::from(v),
+        duckdb::types::Value::USmallInt(v) => Value::from(v),
+        duckdb::types::Value::UInt(v) => Value::from(v),
+        duckdb::types::Value::UBigInt(v) => Value::from(v),
+        duckdb::types::Value::Float(v) => serde_json::Number::from_f64(f64::from(v))
+            .map(Value::Number)
+            .unwrap_or(Value::Null),
+        duckdb::types::Value::Double(v) => serde_json::Number::from_f64(v)
+            .map(Value::Number)
+            .unwrap_or(Value::Null),
+        duckdb::types::Value::Text(s) => Value::String(s),
+        duckdb::types::Value::HugeInt(v) => Value::String(v.to_string()),
+        duckdb::types::Value::Decimal(d) => Value::String(d.to_string()),
+        other => Value::String(format!("{other:?}")),
+    }
+}
+
+pub(crate) fn json_value_as_string(value: &Value) -> String {
+    match value {
+        Value::Null => String::new(),
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) => n.to_string(),
+        Value::String(s) => s.clone(),
+        other => serde_json::to_string(other).unwrap_or_default(),
+    }
+}

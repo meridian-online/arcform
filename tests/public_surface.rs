@@ -280,13 +280,15 @@ const WORDS_EXPORTED: [(&str, &str); 8] = [
 
 /// Every module file in the crate. Frozen so a new one cannot be added without
 /// passing under the checks below.
-const MODULE_FILES: [&str; 234] = [
+const MODULE_FILES: [&str; 235] = [
     "asset.rs",
     "asset_kind.rs",
     // Who made a version, and the configuration file that names the explorer.
     "author.rs",
     // Blocks of steps and waits: their types and the rules on what a block may hold.
     "block.rs",
+    // DuckDB table readers for lists and writing a list block's items table.
+    "block_tables.rs",
     // A folder held open while a file in it is replaced. Private to the crate.
     "bound_dir.rs",
     "bridge.rs",

@@ -84,6 +84,7 @@ pub(super) fn run_status(err: &Error) -> &'static str {
         // Failures `retry:` may try again, once the attempts are used up.
         Error::StepFailed { .. }
         | Error::SourceAnswered { .. }
+        | Error::ItemsFailed { .. }
         | Error::ChildRunFailed { .. }
         | Error::StepTimeout { .. } => "failed",
         _ => "error",
@@ -651,157 +652,10 @@ impl StepRun<'_> {
                     }
                     result
                 })
-            } else if let Some(ref op_ref) = step.op {
-                operator::resolve(op_ref)
-                    .and_then(|op| Ok((op, self.pack_plan.resolved_for_step(&step.name)?)))
-                    .and_then(|(op, packs)| {
-                        let with = step.with.clone().unwrap_or(serde_yaml::Value::Null);
-                        let (step_env_owned, step_secrets) =
-                            if operator::pinned_script::runs_a_carried_script(op.name()) {
-                                (
-                                    Some(env_with_step_secrets(
-                                        &progress.env_map,
-                                        &step.secrets,
-                                        self.secret_resolver,
-                                    )),
-                                    self.secret_resolver.resolve_step_secrets(
-                                        step.secrets.iter().map(String::as_str),
-                                    ),
-                                )
-                            } else {
-                                let reqs = op.required_secrets(&with)?;
-                                (
-                                    None,
-                                    self.secret_resolver.resolve_step_secrets(
-                                        reqs.iter().map(|r| r.env_var.as_str()),
-                                    ),
-                                )
-                            };
-                        let op_env = step_env_owned.as_ref().unwrap_or(&progress.env_map);
-                        // The connection the operator named, attached for this step
-                        // alone, with what arc remembers the step to have made there.
-                        let connection = match op.connection(&with) {
-                            Some(uses) => {
-                                let Some(declared) = self.manifest.connections.get(uses.name)
-                                else {
-                                    return Err(Error::ManifestValidation(format!(
-                                        "step '{}': connection '{}' is not declared under \
-                                         connections:",
-                                        step.name, uses.name
-                                    )));
-                                };
-                                // A file the step writes is not one of the Protocol's
-                                // inputs, by whatever links its path reaches it.
-                                if uses.writes
-                                    && let Some(path) = declared.path.as_deref()
-                                    && declared.r#type.is_local_file(Some(path))
-                                {
-                                    let file = operator::canonical_path(&self.dir.join(path));
-                                    for (input, spec) in &self.manifest.inputs {
-                                        let theirs =
-                                            operator::canonical_path(&self.dir.join(&spec.path));
-                                        if file.starts_with(&theirs)
-                                            || operator::same_file_within(&file, &theirs)
-                                        {
-                                            return Err(Error::ManifestValidation(format!(
-                                                "step '{}': connection '{}' writes to \
-                                                 '{path}', which is the declared input \
-                                                 inputs.{input} ('{}') (an input comes from \
-                                                 outside the Protocol)",
-                                                step.name, uses.name, spec.path
-                                            )));
-                                        }
-                                    }
-                                }
-                                let attaches = self.session.for_operator(
-                                    self.manifest,
-                                    &uses,
-                                    self.engine,
-                                    self.extensions,
-                                )?;
-                                Some(operator::OpConnection {
-                                    name: uses.name.to_string(),
-                                    connection: declared.clone(),
-                                    prelude: attaches.prelude,
-                                    sources: attaches.sources,
-                                    made: self.state.made_table(&step.name)?,
-                                    made_now: std::sync::Mutex::new(None),
-                                    env: self.session.lookup.clone(),
-                                    scrub: attaches.scrub,
-                                })
-                            }
-                            None => None,
-                        };
-                        // The dotenv variables ride separately, for an operator
-                        // that asks for a credential by name; `env` is the run's
-                        // own (plus declared `step.secrets` for a carried script), and
-                        // `strip_env` clears every other declared secret from child
-                        // processes.
-                        let ctx = operator::OpContext {
-                            dir: self.dir,
-                            db_path: self.db_path,
-                            env: op_env,
-                            dotenv: self.dotenv_vars,
-                            timeout: step_timeout,
-                            cache: self.fetch_cache,
-                            packs,
-                            step_name: &step.name,
-                            source_dir: self.effective_source_dir,
-                            force: self.force,
-                            publish: self.publish,
-                            no_publish: self.overrides.no_publish,
-                            offline: self.assets.offline
-                                || crate::local_assets::run_plan::offline_from_env(),
-                            assets: self.assets,
-                            forwarded_secrets: self.forwarded_secrets,
-                            secrets: &step_secrets,
-                            strip_env: self.all_declared_secret_vars,
-                            scrubber: self.scrubber,
-                            parent_inputs: &self.manifest.inputs,
-                            connection,
-                        };
-                        let ran = op.run(&with, &ctx);
-                        // A table the step made is remembered once its write has
-                        // committed, whether or not the step then went on to fail: the
-                        // table is there either way.
-                        let made = ctx.connection.as_ref().and_then(|handed| {
-                            handed
-                                .made_now
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .take()
-                        });
-                        match made {
-                            Some(made) => {
-                                let recorded = self.state.record_made_table(&step.name, &made);
-                                match (ran, recorded) {
-                                    (Ok(output), Ok(())) => Ok(output),
-                                    (Err(e), _) => Err(e),
-                                    (Ok(_), Err(e)) => Err(Error::StateBackend(format!(
-                                        "step '{}' wrote {}, but arc could not record that \
-                                         it made that table, so its next run will refuse \
-                                         it unless the step says existing: true: {e}",
-                                        step.name, made.table
-                                    ))),
-                                }
-                            }
-                            None => ran,
-                        }
-                    })
-            } else if let Some(ref command) = step.command {
-                let step_env =
-                    env_with_step_secrets(&progress.env_map, &step.secrets, self.secret_resolver);
-                let step_readonly_vars =
-                    crate::precondition::ToolConfig::env_vars_for(&step.preconditions);
-                self.engine.execute_command(
-                    command,
-                    &step_env,
-                    self.all_declared_secret_vars,
-                    &step_readonly_vars,
-                    capture_stdout,
-                    Some(&*self.scrubber),
-                    step_timeout,
-                )
+            } else if step.op.is_some() {
+                self.execute_op_once(step, step_timeout, progress)
+            } else if step.command.is_some() {
+                self.execute_command_once(step, capture_stdout, step_timeout, progress)
             } else {
                 unreachable!("validation ensures sql, command, or op is present")
             };
@@ -1410,6 +1264,519 @@ impl StepRun<'_> {
         );
         err
     }
+
+    /// Run an operator step once, resolving packs, secrets, and any operator connection.
+    fn execute_op_once(
+        &mut self,
+        step: &crate::manifest::Step,
+        step_timeout: Option<Duration>,
+        progress: &Progress,
+    ) -> Result<StepOutput> {
+        let op_ref = step.op.as_deref().expect("execute_op_once requires op");
+        operator::resolve(op_ref)
+            .and_then(|op| Ok((op, self.pack_plan.resolved_for_step(&step.name)?)))
+            .and_then(|(op, packs)| {
+                let with = step.with.clone().unwrap_or(serde_yaml::Value::Null);
+                let (step_env_owned, step_secrets) =
+                    if operator::pinned_script::runs_a_carried_script(op.name()) {
+                        (
+                            Some(env_with_step_secrets(
+                                &progress.env_map,
+                                &step.secrets,
+                                self.secret_resolver,
+                            )),
+                            self.secret_resolver
+                                .resolve_step_secrets(step.secrets.iter().map(String::as_str)),
+                        )
+                    } else {
+                        let reqs = op.required_secrets(&with)?;
+                        (
+                            None,
+                            self.secret_resolver
+                                .resolve_step_secrets(reqs.iter().map(|r| r.env_var.as_str())),
+                        )
+                    };
+                let op_env = step_env_owned.as_ref().unwrap_or(&progress.env_map);
+                let connection = match op.connection(&with) {
+                    Some(uses) => {
+                        let Some(declared) = self.manifest.connections.get(uses.name) else {
+                            return Err(Error::ManifestValidation(format!(
+                                "step '{}': connection '{}' is not declared under connections:",
+                                step.name, uses.name
+                            )));
+                        };
+                        if uses.writes
+                            && let Some(path) = declared.path.as_deref()
+                            && declared.r#type.is_local_file(Some(path))
+                        {
+                            let file = operator::canonical_path(&self.dir.join(path));
+                            for (input, spec) in &self.manifest.inputs {
+                                let theirs = operator::canonical_path(&self.dir.join(&spec.path));
+                                if file.starts_with(&theirs)
+                                    || operator::same_file_within(&file, &theirs)
+                                {
+                                    return Err(Error::ManifestValidation(format!(
+                                        "step '{}': connection '{}' writes to '{path}', which is \
+                                         the declared input inputs.{input} ('{}') (an input comes \
+                                         from outside the Protocol)",
+                                        step.name, uses.name, spec.path
+                                    )));
+                                }
+                            }
+                        }
+                        let attaches = self.session.for_operator(
+                            self.manifest,
+                            &uses,
+                            self.engine,
+                            self.extensions,
+                        )?;
+                        Some(operator::OpConnection {
+                            name: uses.name.to_string(),
+                            connection: declared.clone(),
+                            prelude: attaches.prelude,
+                            sources: attaches.sources,
+                            made: self.state.made_table(&step.name)?,
+                            made_now: std::sync::Mutex::new(None),
+                            env: self.session.lookup.clone(),
+                            scrub: attaches.scrub,
+                        })
+                    }
+                    None => None,
+                };
+                let ctx = operator::OpContext {
+                    dir: self.dir,
+                    db_path: self.db_path,
+                    env: op_env,
+                    dotenv: self.dotenv_vars,
+                    timeout: step_timeout,
+                    cache: self.fetch_cache,
+                    packs,
+                    step_name: &step.name,
+                    source_dir: self.effective_source_dir,
+                    force: self.force,
+                    publish: self.publish,
+                    no_publish: self.overrides.no_publish,
+                    offline: self.assets.offline
+                        || crate::local_assets::run_plan::offline_from_env(),
+                    assets: self.assets,
+                    forwarded_secrets: self.forwarded_secrets,
+                    secrets: &step_secrets,
+                    strip_env: self.all_declared_secret_vars,
+                    scrubber: self.scrubber,
+                    parent_inputs: &self.manifest.inputs,
+                    connection,
+                };
+                let ran = op.run(&with, &ctx);
+                let made = ctx.connection.as_ref().and_then(|handed| {
+                    handed
+                        .made_now
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take()
+                });
+                match made {
+                    Some(made) => {
+                        let recorded = self.state.record_made_table(&step.name, &made);
+                        match (ran, recorded) {
+                            (Ok(output), Ok(())) => Ok(output),
+                            (Err(e), _) => Err(e),
+                            (Ok(_), Err(e)) => Err(Error::StateBackend(format!(
+                                "step '{}' wrote {}, but arc could not record that it made that \
+                                 table, so its next run will refuse it unless the step says \
+                                 existing: true: {e}",
+                                step.name, made.table
+                            ))),
+                        }
+                    }
+                    None => ran,
+                }
+            })
+    }
+
+    /// Run a `command:` step once with its resolved environment and secret stripping.
+    fn execute_command_once(
+        &mut self,
+        step: &crate::manifest::Step,
+        capture_stdout: bool,
+        step_timeout: Option<Duration>,
+        progress: &Progress,
+    ) -> Result<StepOutput> {
+        let command = step
+            .command
+            .as_deref()
+            .expect("execute_command_once requires command");
+        let step_env =
+            env_with_step_secrets(&progress.env_map, &step.secrets, self.secret_resolver);
+        let step_readonly_vars = crate::precondition::ToolConfig::env_vars_for(&step.preconditions);
+        self.engine.execute_command(
+            command,
+            &step_env,
+            self.all_declared_secret_vars,
+            &step_readonly_vars,
+            capture_stdout,
+            Some(&*self.scrubber),
+            step_timeout,
+        )
+    }
+
+    /// Run one filled step for a single item of a `for_each` block. Uses the step's own
+    /// retry policy and timeout, records per-item state under `<step>:<item_key>`, captures
+    /// `output:` into `progress.env_map` (which the caller resets after the item), and
+    /// returns the item-step record without emitting top-level stream lines or stdout verbs.
+    pub(super) fn run_item_step(
+        &mut self,
+        step: &crate::manifest::Step,
+        item_key: &str,
+        progress: &mut Progress,
+    ) -> ItemStepRun {
+        let state_key = format!("{}:{item_key}", step.name);
+        let asked = step
+            .op
+            .as_deref()
+            .and_then(|op| operator::resolve(op).ok())
+            .is_some_and(|op| op.reports_answer());
+
+        if let Some(pt) = self.pipeline_timeout {
+            let elapsed = self.pipeline_start.elapsed();
+            if elapsed >= pt {
+                let err = Error::PipelineTimeout {
+                    step: step.name.clone(),
+                    elapsed_sec: elapsed.as_secs_f64(),
+                };
+                return ItemStepRun {
+                    entry: contract::ItemStep {
+                        step: step.name.clone(),
+                        state: "failed".to_string(),
+                        attempts: 0,
+                        start_sec: None,
+                        duration_sec: None,
+                        check: None,
+                    },
+                    files: Vec::new(),
+                    asked: false,
+                    error: Some(err),
+                };
+            }
+        }
+
+        let sql_hash = if step.op.is_some() {
+            op_config_hash(step, self.effective_source_dir).unwrap_or_default()
+        } else if step.command.is_some() {
+            command_config_hash(step)
+        } else {
+            String::new()
+        };
+
+        let capture_stdout = step.output.is_some();
+        let effective_retry = step.retry.as_ref().or_else(|| {
+            self.manifest
+                .defaults
+                .as_ref()
+                .and_then(|d| d.retry.as_ref())
+        });
+        let max_attempts = effective_retry.map_or(1, |r| r.max_attempts);
+
+        let step_start = Instant::now();
+        let start_sec = step_start.duration_since(self.pipeline_start).as_secs_f64();
+        let mut last_error: Option<Error> = None;
+        let mut attempts_made = 0;
+
+        for attempt in 1..=max_attempts {
+            attempts_made = attempt;
+            if attempt > 1 {
+                if let Some(policy) = effective_retry {
+                    let retry_after = match &last_error {
+                        Some(Error::SourceAnswered { answer, .. }) => answer.retry_after(),
+                        _ => None,
+                    };
+                    let delay = wait_before(policy, attempt, retry_after);
+                    if self
+                        .pipeline_timeout
+                        .is_some_and(|limit| outlasts(self.pipeline_start.elapsed(), delay, limit))
+                    {
+                        attempts_made = attempt - 1;
+                        break;
+                    }
+                    std::thread::sleep(delay);
+                }
+                progress.total_retries += 1;
+            }
+
+            let step_timeout = {
+                let step_t = step.timeout_sec.map(Duration::from_secs_f64);
+                if let Some(pt) = self.pipeline_timeout {
+                    let remaining = pt.saturating_sub(self.pipeline_start.elapsed());
+                    match step_t {
+                        Some(st) => Some(st.min(remaining)),
+                        None => Some(remaining),
+                    }
+                } else {
+                    step_t
+                }
+            };
+
+            let result = if step.op.is_some() {
+                self.execute_op_once(step, step_timeout, progress)
+            } else if step.command.is_some() {
+                self.execute_command_once(step, capture_stdout, step_timeout, progress)
+            } else {
+                Err(Error::ManifestValidation(format!(
+                    "step '{}': SQL steps inside a list are not supported yet",
+                    step.name
+                )))
+            };
+
+            {
+                let forwarded = self
+                    .forwarded_secrets
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if forwarded.len() > *self.synced_forwarded_len {
+                    *self.scrubber = self
+                        .scrubber
+                        .merged_with(&forwarded[*self.synced_forwarded_len..]);
+                    *self.synced_forwarded_len = forwarded.len();
+                    self.stream.set_scrubber(self.scrubber.clone());
+                }
+            }
+
+            match result {
+                Ok(output) => {
+                    write_held_stderr(&self.scrubber.scrub(&output.stderr));
+                    let files = collect_item_produced_files(step, self.dir);
+                    let artifact_hash = hash_item_files(&files);
+                    let (_pack_usages, pack_hash) = self.pack_plan.usage_for_step(&step.name);
+                    if step.output.is_some() {
+                        let value = output.stdout.as_deref().unwrap_or_default();
+                        progress
+                            .captured_hashes
+                            .insert(step.name.clone(), captured_hash(value, self.scrubber));
+                    }
+                    if let Err(err) = self.state.record_step(
+                        &state_key,
+                        RanWith {
+                            sql_hash: &sql_hash,
+                            artifact_hash: &artifact_hash,
+                            pack_hash: &pack_hash,
+                            ..RanWith::default()
+                        },
+                        StepStatus::Success,
+                    ) {
+                        let err = self.scrubber.scrub_error(err);
+                        let elapsed = step_start.elapsed().as_secs_f64();
+                        return ItemStepRun {
+                            entry: contract::ItemStep {
+                                step: step.name.clone(),
+                                state: "failed".to_string(),
+                                attempts: attempt,
+                                start_sec: Some(start_sec),
+                                duration_sec: Some(elapsed),
+                                check: None,
+                            },
+                            files,
+                            asked,
+                            error: Some(err),
+                        };
+                    }
+                    let record_env_owned = step_uses_env_secrets(step).then(|| {
+                        env_with_step_secrets(
+                            &progress.env_map,
+                            &step.secrets,
+                            self.secret_resolver,
+                        )
+                    });
+                    let record_env = record_env_owned.as_ref().unwrap_or(&progress.env_map);
+                    precondition::record_all(
+                        &step.preconditions,
+                        self.dir,
+                        &state_key,
+                        record_env,
+                        self.all_declared_secret_vars,
+                        Some(&*self.scrubber),
+                    );
+                    if let Some(ref output_name) = step.output {
+                        let captured = output.stdout.unwrap_or_default();
+                        let env_key = format!("ARC_PARAM_{}", output_name.to_uppercase());
+                        progress.env_map.insert(env_key, captured);
+                    }
+                    let elapsed = step_start.elapsed().as_secs_f64();
+                    return ItemStepRun {
+                        entry: contract::ItemStep {
+                            step: step.name.clone(),
+                            state: "success".to_string(),
+                            attempts: attempt,
+                            start_sec: Some(start_sec),
+                            duration_sec: Some(elapsed),
+                            check: None,
+                        },
+                        files,
+                        asked,
+                        error: None,
+                    };
+                }
+                Err(Error::StepFailed { code, stderr, .. }) => {
+                    let stderr = self.scrubber.scrub(&stderr);
+                    let retry = effective_retry.is_some_and(|p| p.retries(Some(code), &stderr));
+                    last_error = Some(Error::StepFailed {
+                        step: step.name.clone(),
+                        code,
+                        stderr,
+                    });
+                    if !retry {
+                        break;
+                    }
+                }
+                Err(Error::SourceAnswered {
+                    answer, message, ..
+                }) => {
+                    last_error = Some(Error::SourceAnswered {
+                        step: step.name.clone(),
+                        answer,
+                        message: self.scrubber.scrub(&message),
+                    });
+                    if !effective_retry.is_some_and(RetryPolicy::retries_answer) {
+                        break;
+                    }
+                }
+                Err(Error::ChildRunFailed {
+                    code,
+                    message,
+                    mut child_run,
+                    retryable,
+                    ..
+                }) => {
+                    let message = self.scrubber.scrub(&message);
+                    if let Some(ref mut cr) = child_run {
+                        for check in &mut cr.flagged_checks {
+                            self.scrubber.scrub_check_section(check);
+                        }
+                    }
+                    let retry = retryable
+                        && effective_retry.is_some_and(|p| p.retries(Some(code), &message));
+                    last_error = Some(Error::ChildRunFailed {
+                        step: step.name.clone(),
+                        code,
+                        message,
+                        child_run,
+                        retryable,
+                    });
+                    if !retry {
+                        break;
+                    }
+                }
+                Err(Error::StepTimeout { .. }) => {
+                    let retry = effective_retry.is_some_and(|p| p.retries(None, ""));
+                    last_error = Some(Error::StepTimeout {
+                        step: step.name.clone(),
+                    });
+                    if !retry {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    let e = self.scrubber.scrub_error(e);
+                    record_failed_step_state(self.state, &state_key, &sql_hash, self.scrubber);
+                    let elapsed = step_start.elapsed().as_secs_f64();
+                    return ItemStepRun {
+                        entry: contract::ItemStep {
+                            step: step.name.clone(),
+                            state: "failed".to_string(),
+                            attempts: attempt,
+                            start_sec: Some(start_sec),
+                            duration_sec: Some(elapsed),
+                            check: None,
+                        },
+                        files: Vec::new(),
+                        asked,
+                        error: Some(e),
+                    };
+                }
+            }
+        }
+
+        let err = last_error.expect("retry loop ended without Ok or error");
+        record_failed_step_state(self.state, &state_key, &sql_hash, self.scrubber);
+        let elapsed = step_start.elapsed().as_secs_f64();
+        ItemStepRun {
+            entry: contract::ItemStep {
+                step: step.name.clone(),
+                state: "failed".to_string(),
+                attempts: attempts_made,
+                start_sec: Some(start_sec),
+                duration_sec: Some(elapsed),
+                check: None,
+            },
+            files: Vec::new(),
+            asked,
+            error: Some(err),
+        }
+    }
+}
+
+/// Result of running one filled step for a single item of a `for_each` block.
+pub(super) struct ItemStepRun {
+    pub(super) entry: contract::ItemStep,
+    pub(super) files: Vec<(String, String)>,
+    pub(super) asked: bool,
+    pub(super) error: Option<Error>,
+}
+
+/// Collect `(relative_path, hash)` for each file or directory a filled item step produces.
+fn collect_item_produced_files(step: &crate::manifest::Step, dir: &Path) -> Vec<(String, String)> {
+    use crate::asset_kind::{AssetKind, default_kind_for_declared_name};
+
+    let mut paths: Vec<(String, AssetKind)> = Vec::new();
+    if let Some(op_ref) = &step.op
+        && let Ok(assets) = operator::assets_for(op_ref, step.with.as_ref())
+    {
+        for path in assets.produces {
+            let kind = assets
+                .kinds
+                .get(&path)
+                .copied()
+                .unwrap_or_else(|| default_kind_for_declared_name(&path));
+            if matches!(kind, AssetKind::File | AssetKind::Directory) {
+                paths.push((path, kind));
+            }
+        }
+    }
+    for path in &step.produces {
+        let kind = default_kind_for_declared_name(path);
+        if matches!(kind, AssetKind::File | AssetKind::Directory)
+            && !paths.iter().any(|(existing, _)| existing == path)
+        {
+            paths.push((path.clone(), kind));
+        }
+    }
+    let mut recorded = Vec::new();
+    for (path, kind) in paths {
+        let full = dir.join(&path);
+        let hash = match kind {
+            AssetKind::Directory => crate::state::hash_directory_contents(&full),
+            AssetKind::File => std::fs::read(&full)
+                .ok()
+                .map(|b| crate::state::content_hash(&b)),
+            _ => None,
+        };
+        if let Some(hash) = hash {
+            recorded.push((crate::manifest::normalize_declared_path(&path), hash));
+        }
+    }
+    recorded
+}
+
+fn hash_item_files(files: &[(String, String)]) -> String {
+    if files.is_empty() {
+        return String::new();
+    }
+    let mut joined = String::new();
+    for (path, hash) in files {
+        joined.push_str(path);
+        joined.push('=');
+        joined.push_str(hash);
+        joined.push('\n');
+    }
+    crate::state::content_hash(joined.as_bytes())
 }
 
 /// What a step had already produced before a post-execution state read or write failed.

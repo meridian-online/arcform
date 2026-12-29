@@ -2166,6 +2166,7 @@ pub(crate) fn run_with_request(
     crate::check::refuse_conditional_check_reads_outer(&manifest, dir, &base_asset_graph)?;
     crate::block::refuse_conditional_outer_asset_writes(&manifest, &base_asset_graph)?;
     crate::block::refuse_publishing_sql(&manifest, &base_asset_graph)?;
+    crate::block::refuse_list_table_clashes(&manifest, &base_asset_graph)?;
     base_asset_graph.validate_no_input_writes(&manifest, dir, None)?;
 
     // Resolve parameters: dotenv files → manifest defaults → CLI overrides.
@@ -3066,6 +3067,10 @@ fn inject_failure_env(env: &mut HashMap<String, String>, err: &Error) {
         }
         Error::SourceAnswered { step, .. } | Error::BlockFailed { step, .. } => {
             env.insert("ARC_FAILED_STEP".to_string(), step.clone());
+            env.insert("ARC_EXIT_CODE".to_string(), "1".to_string());
+        }
+        Error::ItemsFailed { block, .. } => {
+            env.insert("ARC_FAILED_STEP".to_string(), block.clone());
             env.insert("ARC_EXIT_CODE".to_string(), "1".to_string());
         }
         Error::ChildRunFailed {

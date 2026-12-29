@@ -210,8 +210,10 @@ fn a_block_setting_that_isnt_built_is_refused_at_run() {
         );
     };
     unbuilt(
-        &COMPANIES.replace("SITE", "http://127.0.0.1:9"),
-        "block 'company_files': this version of arc reads for_each but can't run it yet",
+        &protocol(
+            "  - name: company_files\n    for_each: { values: [ACME], key: ticker }\n    steps:\n      - name: s\n        sql: s.sql\n",
+        ),
+        "block 'company_files': this version of arc can't run SQL inside a list yet",
     );
     let inner = "    steps:\n      - name: s\n        sql: s.sql\n";
     unbuilt(
@@ -718,10 +720,13 @@ fn reading_a_protocol_lists_inner_steps_with_their_block() {
 #[test]
 fn a_file_that_was_there_before_a_list_isnt_one_of_its_files() {
     // The list is read from a file beside the files it writes, which is not one of them
-    // whoever reads it. A step before the list reads the copy an earlier run left; a step
-    // after it reads the one the list has just written.
+    // whoever reads it. A step before the list reading one of the files the list writes
+    // is refused by dependency order; a step after it reads the pattern the list writes.
+    let out_of_order = protocol(
+        "  - name: seed\n    sql: seed.sql\n  - name: b\n    for_each: { file: build/companies/list.csv, key: ticker }\n    steps:\n      - name: write\n        sql: write.sql\n",
+    );
     let manifest = protocol(
-        "  - name: seed\n    sql: seed.sql\n  - name: b\n    for_each: { file: build/companies/list.csv, key: ticker }\n    steps:\n      - name: write\n        sql: write.sql\n  - name: after\n    sql: after.sql\n  - name: again\n    sql: again.sql\n",
+        "  - name: other\n    sql: other.sql\n  - name: b\n    for_each: { file: build/companies/list.csv, key: ticker }\n    steps:\n      - name: write\n        sql: write.sql\n  - name: after\n    sql: after.sql\n  - name: again\n    sql: again.sql\n",
     );
     let files = [
         (
@@ -733,6 +738,10 @@ fn a_file_that_was_there_before_a_list_isnt_one_of_its_files() {
             "CREATE OR REPLACE TABLE seed AS SELECT * FROM read_csv('build/companies/ACME.csv')",
         ),
         (
+            "other.sql",
+            "CREATE OR REPLACE TABLE other AS SELECT * FROM read_json('build/companies/*.json')",
+        ),
+        (
             "write.sql",
             "COPY (SELECT 1 AS n) TO 'build/companies/{{ticker}}.csv' (FORMAT csv);",
         ),
@@ -741,6 +750,10 @@ fn a_file_that_was_there_before_a_list_isnt_one_of_its_files() {
             "CREATE OR REPLACE TABLE one AS SELECT * FROM read_csv('build/companies/ACME.csv')",
         ),
     ];
+    let err = reading(&out_of_order, &files)
+        .expect_err("reading list output before block is out of order");
+    assert!(err.contains("seed") && err.contains("write"), "{err}");
+
     let read = reading(&manifest, &files).expect("the Protocol reads");
     let reads = |step: &str| -> Vec<String> {
         read.steps
@@ -750,13 +763,7 @@ fn a_file_that_was_there_before_a_list_isnt_one_of_its_files() {
             .reads
             .clone()
     };
-    assert_eq!(
-        reads("seed")
-            .iter()
-            .map(|name| name.to_lowercase())
-            .collect::<Vec<_>>(),
-        ["build/companies/acme.csv"]
-    );
+    assert_eq!(reads("other"), ["build/companies/*.json"]);
     assert_eq!(reads("b"), ["build/companies/list.csv"]);
     assert_eq!(reads("after"), ["build/companies/*.csv"]);
     // A later step that reads the list's own file reads that file, not one the list made.

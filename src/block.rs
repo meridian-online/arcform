@@ -10,9 +10,13 @@
 //! an item's value goes, and [`stand_in`] puts a value the step's operator accepts in its
 //! place so the step can be checked and its files named.
 //!
-//! This version of arc runs `only_if:` blocks and reads and checks `for_each:`, block
-//! `retry:` and `wait:`: [`refuse_unbuilt`] stops a run that holds an unbuilt setting,
-//! naming the setting it can't run yet.
+//! This version of arc runs `only_if:` and `for_each:` blocks (for files, commands and
+//! operators; SQL inside a list is still refused), and reads and checks block `retry:` and
+//! `wait:`: [`refuse_unbuilt`] stops a run that holds an unbuilt setting, naming the
+//! setting it can't run yet.
+
+use std::collections::{BTreeSet, HashSet};
+use std::path::Path;
 
 use indexmap::IndexMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -21,6 +25,19 @@ use crate::asset_kind::AssetKind;
 use crate::error::{Error, Result};
 use crate::manifest::{Manifest, Step};
 use crate::precondition::Precondition;
+
+/// Column names reserved for a list block's `<block>_items` table. A list whose key or
+/// columns use any of these names (in any case) is refused.
+pub(crate) const RESERVED_ITEMS_COLUMNS: &[&str] =
+    &["outcome", "failed_step", "message", "attempts", "asked_at"];
+
+/// One item read from a `for_each` list: its identifying key and every column's value, in
+/// the order the source gave them.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Item {
+    pub(crate) key: String,
+    pub(crate) values: IndexMap<String, serde_json::Value>,
+}
 
 /// The list a block works through: `for_each:` on a block.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -287,50 +304,439 @@ pub(crate) fn as_pattern(path: &str, kind: AssetKind) -> String {
 /// Whether a file could be both one a list writes, by `made` (a path [`as_pattern`] gave),
 /// and one `read` names: a file's path, a folder's (`folder` set) or a pattern. Each is
 /// compared part by part between `/`, lower-cased as the asset graph holds names. A `*`
-/// stands for any run of characters in one part and a `**` for any parts that follow; a
-/// part with `?` or `[` is taken to meet anything, since saying two patterns can't meet
-/// would leave a reader unlinked from the list that writes its file.
+/// stands for any run of characters in one part and a `**` for any parts that follow; two
+/// patterns in one part meet only when [`crate::asset_kind::component_patterns_meet`]
+/// allows it.
 pub(crate) fn may_meet(made: &str, read: &str, folder: bool) -> bool {
-    fn parts(path: &str) -> Vec<Vec<char>> {
+    fn parts(path: &str) -> Vec<String> {
         crate::manifest::normalize_declared_path(path)
             .to_lowercase()
             .split('/')
             .filter(|part| !part.is_empty())
-            .map(|part| part.chars().collect())
+            .map(str::to_string)
             .collect()
     }
-    fn meet(a: &[char], b: &[char]) -> bool {
-        match (a.first(), b.first()) {
-            (None, None) => true,
-            (Some('*'), _) => meet(&a[1..], b) || (!b.is_empty() && meet(a, &b[1..])),
-            (_, Some('*')) => meet(a, &b[1..]) || (!a.is_empty() && meet(&a[1..], b)),
-            (Some(x), Some(y)) => x == y && meet(&a[1..], &b[1..]),
-            _ => false,
-        }
-    }
-    let any = |part: &[char]| *part == ['*', '*'];
-    let loose = |part: &[char]| part.iter().any(|c| matches!(c, '?' | '['));
     let made = parts(made);
     let mut read = parts(read);
     if folder {
-        read.push(vec!['*', '*']);
+        read.push("**".to_string());
     }
     let mut at = 0;
     loop {
         match (made.get(at), read.get(at)) {
             (None, None) => return true,
-            (Some(part), _) | (_, Some(part)) if any(part) => {
+            (Some(part), _) | (_, Some(part)) if part == "**" => {
                 // Everything from here on, as long as the other side has a part left.
                 return made.len() > at && read.len() > at;
             }
             (Some(a), Some(b)) => {
-                if !(loose(a) || loose(b) || meet(a, b)) {
+                if !crate::asset_kind::component_patterns_meet(a, b) {
                     return false;
                 }
             }
             _ => return false,
         }
         at += 1;
+    }
+}
+
+// ------------------------------------------------------------------ item values & filling
+
+/// Percent-encode characters of `value` that are unsafe in a file name or DuckDB path:
+/// `/`, `\`, `%`, a leading `.`, control characters, and glob metacharacters (`*`, `?`,
+/// `[`, `]`, `{`, `}`). Encoding `%` as `%25` keeps the mapping injective (no two inputs
+/// give one output) while leaving ordinary text (including non-ASCII letters) unchanged.
+pub(crate) fn path_safe(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for (idx, c) in value.char_indices() {
+        let encode = (idx == 0 && c == '.')
+            || matches!(c, '/' | '\\' | '%' | '*' | '?' | '[' | ']' | '{' | '}')
+            || c.is_control();
+        if encode {
+            let mut buf = [0u8; 4];
+            for byte in c.encode_utf8(&mut buf).as_bytes() {
+                out.push_str(&format!("%{byte:02X}"));
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Environment variables injected for a list item: `ARC_ITEM_<COLUMN>` holds the value as
+/// written, and `ARC_ITEM_<COLUMN>_FILE` holds the [`path_safe`] form.
+pub(crate) fn item_env(item: &Item) -> Vec<(String, String)> {
+    let mut env = Vec::with_capacity(item.values.len() * 2);
+    for (col, val) in &item.values {
+        let upper = col.to_ascii_uppercase();
+        let raw = crate::block_tables::json_value_as_string(val);
+        let safe = path_safe(&raw);
+        env.push((format!("ARC_ITEM_{upper}"), raw));
+        env.push((format!("ARC_ITEM_{upper}_FILE"), safe));
+    }
+    env
+}
+
+/// Validate raw list rows (from `values:`, `table:`, or `file:`) into [`Item`]s: refuse
+/// reserved column names, empty keys, and repeated keys, naming the row's values.
+pub(crate) fn items_from_rows(
+    block_name: &str,
+    key: &str,
+    rows: Vec<IndexMap<String, serde_json::Value>>,
+) -> Result<Vec<Item>> {
+    let fail = |msg: String| Error::BlockFailed {
+        step: block_name.to_string(),
+        reason: format!("block '{block_name}': {msg}"),
+    };
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut items = Vec::with_capacity(rows.len());
+    for (at, row) in rows.into_iter().enumerate() {
+        let row_num = at + 1;
+        for col in row.keys() {
+            if RESERVED_ITEMS_COLUMNS
+                .iter()
+                .any(|reserved| col.eq_ignore_ascii_case(reserved))
+            {
+                return Err(fail(format!(
+                    "list has a column named '{col}', which is reserved for the items table \
+                     (outcome, failed_step, message, attempts, asked_at)"
+                )));
+            }
+        }
+        let key_val = row
+            .get(key)
+            .or_else(|| {
+                row.iter()
+                    .find(|(col, _)| col.eq_ignore_ascii_case(key))
+                    .map(|(_, v)| v)
+            })
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+        let key_str = crate::block_tables::json_value_as_string(&key_val);
+        let summary = format_row_summary(&row);
+        if key_str.trim().is_empty() {
+            return Err(fail(format!(
+                "item {row_num} of the list has an empty key ({summary})"
+            )));
+        }
+        if !seen.insert(key_str.clone()) {
+            return Err(fail(format!(
+                "item {row_num} of the list repeats the key '{key_str}' ({summary})"
+            )));
+        }
+        items.push(Item {
+            key: key_str,
+            values: row,
+        });
+    }
+    Ok(items)
+}
+
+fn format_row_summary(row: &IndexMap<String, serde_json::Value>) -> String {
+    row.iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Convert a YAML value from `for_each.values` or a JSON value from a `.json` list file
+/// into one row mapping. Plain scalars become `{ key => scalar }`.
+fn json_item_to_row(
+    block_name: &str,
+    row_num: usize,
+    key: &str,
+    value: serde_json::Value,
+) -> Result<IndexMap<String, serde_json::Value>> {
+    match value {
+        serde_json::Value::Object(map) => Ok(map.into_iter().collect()),
+        serde_json::Value::Null
+        | serde_json::Value::Bool(_)
+        | serde_json::Value::Number(_)
+        | serde_json::Value::String(_) => {
+            let mut row = IndexMap::new();
+            row.insert(key.to_string(), value);
+            Ok(row)
+        }
+        _ => Err(Error::BlockFailed {
+            step: block_name.to_string(),
+            reason: format!(
+                "block '{block_name}': item {row_num} of the list is neither a plain value nor a set of fields"
+            ),
+        }),
+    }
+}
+
+/// Read the items of a `for_each` block from its `values:`, `table:`, or `file:` source.
+/// Typed values and files preserve the order written; table rows run in key order.
+/// Refuses an empty list, a missing key column, a reserved column name, an empty key, or
+/// a repeated key before any item starts.
+pub(crate) fn read_list(block: &Step, dir: &Path, db: &Path) -> Result<Vec<Item>> {
+    let Some(list) = &block.for_each else {
+        return Err(Error::BlockFailed {
+            step: block.name.clone(),
+            reason: format!("block '{}': has no for_each list", block.name),
+        });
+    };
+    let fail = |msg: String| Error::BlockFailed {
+        step: block.name.clone(),
+        reason: format!("block '{}': {msg}", block.name),
+    };
+
+    let (items, empty_label) = if let Some(values) = &list.values {
+        let mut rows = Vec::with_capacity(values.len());
+        for (at, yaml_val) in values.iter().enumerate() {
+            let json_val: serde_json::Value = serde_json::to_value(yaml_val).map_err(|e| {
+                fail(format!(
+                    "item {} of the list could not be read: {e}",
+                    at + 1
+                ))
+            })?;
+            rows.push(json_item_to_row(&block.name, at + 1, &list.key, json_val)?);
+        }
+        (items_from_rows(&block.name, &list.key, rows)?, None)
+    } else if let Some(table) = &list.table {
+        let items = crate::block_tables::read_table_items(block, db, table, &list.key)?;
+        (items, Some(table.as_str()))
+    } else if let Some(file) = &list.file {
+        let full = dir.join(file);
+        if !full.exists() {
+            return Err(fail(format!("list file '{file}' was not found")));
+        }
+        let ext = full
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        let items = match ext.as_str() {
+            "txt" => {
+                let text = std::fs::read_to_string(&full)
+                    .map_err(|e| fail(format!("could not read list file '{file}': {e}")))?;
+                let rows: Vec<IndexMap<String, serde_json::Value>> = text
+                    .lines()
+                    .map(|line| {
+                        let mut row = IndexMap::new();
+                        row.insert(
+                            list.key.clone(),
+                            serde_json::Value::String(line.to_string()),
+                        );
+                        row
+                    })
+                    .collect();
+                items_from_rows(&block.name, &list.key, rows)?
+            }
+            "json" | "jsonl" | "ndjson" => {
+                let text = std::fs::read_to_string(&full)
+                    .map_err(|e| fail(format!("could not read list file '{file}': {e}")))?;
+                let trimmed = text.trim();
+                let mut rows = Vec::new();
+                if trimmed.is_empty() {
+                    // Handled by the empty-list check below.
+                } else if ext == "json" && trimmed.starts_with('[') {
+                    let arr: Vec<serde_json::Value> = serde_json::from_str(trimmed)
+                        .map_err(|e| fail(format!("could not parse list file '{file}': {e}")))?;
+                    for (at, val) in arr.into_iter().enumerate() {
+                        rows.push(json_item_to_row(&block.name, at + 1, &list.key, val)?);
+                    }
+                } else {
+                    for (at, line) in text.lines().enumerate() {
+                        let line = line.trim();
+                        if line.is_empty() {
+                            continue;
+                        }
+                        let val: serde_json::Value = serde_json::from_str(line).map_err(|e| {
+                            fail(format!(
+                                "could not parse line {} of list file '{file}': {e}",
+                                at + 1
+                            ))
+                        })?;
+                        rows.push(json_item_to_row(&block.name, at + 1, &list.key, val)?);
+                    }
+                }
+                items_from_rows(&block.name, &list.key, rows)?
+            }
+            "csv" => crate::block_tables::read_csv_items(block, &full, file, &list.key)?,
+            "parquet" => crate::block_tables::read_parquet_items(block, &full, file, &list.key)?,
+            _ => {
+                return Err(fail(format!(
+                    "list file '{file}' has an unsupported extension (expected .csv, .json, \
+                     .parquet or .txt)"
+                )));
+            }
+        };
+        (items, Some(file.as_str()))
+    } else {
+        return Err(fail(
+            "for_each takes exactly one of values, table or file".to_string(),
+        ));
+    };
+
+    if items.is_empty() {
+        let msg = match empty_label {
+            Some(name) => format!("the list '{name}' is empty"),
+            None => "the list is empty".to_string(),
+        };
+        return Err(fail(msg));
+    }
+    Ok(items)
+}
+
+/// Look up `column` in `item.values` (exact match first, then case-insensitive), or return
+/// a refusal naming `step_name`, the unknown placeholder, and the columns the list holds.
+fn lookup_item_column<'a>(
+    step_name: &str,
+    column: &str,
+    item: &'a Item,
+) -> Result<&'a serde_json::Value> {
+    if let Some(val) = item.values.get(column) {
+        return Ok(val);
+    }
+    if let Some((_, val)) = item
+        .values
+        .iter()
+        .find(|(col, _)| col.eq_ignore_ascii_case(column))
+    {
+        return Ok(val);
+    }
+    let available: Vec<&str> = item.values.keys().map(String::as_str).collect();
+    Err(Error::BlockFailed {
+        step: step_name.to_string(),
+        reason: format!(
+            "step '{step_name}': {{{{{column}}}}} isn't a column of the list; it has {}",
+            available.join(", ")
+        ),
+    })
+}
+
+/// Substitute every `{{column}}` in `text` using `item`'s values. When `safe_path` is true,
+/// each substituted value is encoded with [`path_safe`].
+fn fill_string(step_name: &str, text: &str, item: &Item, safe_path: bool) -> Result<String> {
+    let found = placeholders(text);
+    if found.is_empty() {
+        return Ok(text.to_string());
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    for (range, column) in found {
+        out.push_str(&text[at..range.start]);
+        let val = lookup_item_column(step_name, column, item)?;
+        let raw = crate::block_tables::json_value_as_string(val);
+        if safe_path {
+            out.push_str(&path_safe(&raw));
+        } else {
+            out.push_str(&raw);
+        }
+        at = range.end;
+    }
+    out.push_str(&text[at..]);
+    Ok(out)
+}
+
+/// Fill `step`'s `with:`, `produces:`, `depends_on:`, and precondition paths with `item`'s
+/// values. Reads `step`'s operator assets through [`stand_in`] first: any string that names
+/// a file, folder, or pattern gets [`path_safe`] values; any other string gets the value as
+/// written; a `with:` value that is only `{{column}}` and does not name a path keeps its
+/// JSON type.
+pub(crate) fn fill(step: &Step, item: &Item) -> Result<Step> {
+    let mut path_assets: BTreeSet<String> = BTreeSet::new();
+    if let Some(op_ref) = &step.op
+        && let Ok(stood) = stand_in(step)
+        && let Ok(assets) = crate::operator::assets_for(op_ref, stood.with.as_ref())
+    {
+        for name in assets.reads.iter().chain(&assets.produces) {
+            let kind = assets
+                .kinds
+                .get(name)
+                .copied()
+                .unwrap_or_else(|| crate::asset_kind::default_kind_for_declared_name(name));
+            if matches!(
+                kind,
+                AssetKind::File | AssetKind::Directory | AssetKind::Pattern
+            ) {
+                let norm = crate::manifest::normalize_declared_path(name).to_lowercase();
+                path_assets.insert(norm);
+            }
+        }
+    }
+
+    let mut filled = step.clone();
+    for name in filled
+        .produces
+        .iter_mut()
+        .chain(filled.depends_on.iter_mut())
+    {
+        let safe_path = !crate::asset_kind::is_remote(name);
+        *name = fill_string(&step.name, name, item, safe_path)?;
+    }
+    for precondition in &mut filled.preconditions {
+        match precondition {
+            Precondition::ModifiedAfter { modified_after } => {
+                let safe_path = !crate::asset_kind::is_remote(&modified_after.path);
+                modified_after.path =
+                    fill_string(&step.name, &modified_after.path, item, safe_path)?;
+            }
+            Precondition::Fresh { fresh } => {
+                let safe_path = !crate::asset_kind::is_remote(&fresh.path);
+                fresh.path = fill_string(&step.name, &fresh.path, item, safe_path)?;
+            }
+            Precondition::Tool { tool } => {
+                if let Some(path) = &mut tool.path {
+                    let safe_path = !crate::asset_kind::is_remote(path);
+                    *path = fill_string(&step.name, path, item, safe_path)?;
+                }
+            }
+            Precondition::Command { .. } => {}
+        }
+    }
+
+    if let Some(with) = &step.with {
+        filled.with = Some(fill_yaml_value(&step.name, with, item, &path_assets)?);
+    }
+
+    Ok(filled)
+}
+
+fn fill_yaml_value(
+    step_name: &str,
+    value: &serde_yaml::Value,
+    item: &Item,
+    path_assets: &BTreeSet<String>,
+) -> Result<serde_yaml::Value> {
+    match value {
+        serde_yaml::Value::String(text) => {
+            let found = placeholders(text);
+            if found.is_empty() {
+                return Ok(value.clone());
+            }
+            let tokened_norm =
+                crate::manifest::normalize_declared_path(&with_tokens(text)).to_lowercase();
+            let is_path = path_assets.contains(&tokened_norm);
+            // A whole `{{column}}` that does not name a local path keeps its value's type.
+            if !is_path && found.len() == 1 && found[0].0.start == 0 && found[0].0.end == text.len()
+            {
+                let col_val = lookup_item_column(step_name, found[0].1, item)?;
+                return serde_yaml::to_value(col_val).map_err(|e| Error::BlockFailed {
+                    step: step_name.to_string(),
+                    reason: format!("step '{step_name}': could not convert column value: {e}"),
+                });
+            }
+            Ok(serde_yaml::Value::String(fill_string(
+                step_name, text, item, is_path,
+            )?))
+        }
+        serde_yaml::Value::Sequence(seq) => seq
+            .iter()
+            .map(|v| fill_yaml_value(step_name, v, item, path_assets))
+            .collect::<Result<Vec<_>>>()
+            .map(serde_yaml::Value::Sequence),
+        serde_yaml::Value::Mapping(map) => {
+            let mut out = serde_yaml::Mapping::new();
+            for (k, v) in map {
+                out.insert(k.clone(), fill_yaml_value(step_name, v, item, path_assets)?);
+            }
+            Ok(serde_yaml::Value::Mapping(out))
+        }
+        other => Ok(other.clone()),
     }
 }
 
@@ -826,6 +1232,16 @@ pub(crate) fn validate_block(block: &Step) -> Result<()> {
         if list.key.trim().is_empty() {
             return refuse("for_each needs key, the column that names each item".to_string());
         }
+        if RESERVED_ITEMS_COLUMNS
+            .iter()
+            .any(|reserved| list.key.eq_ignore_ascii_case(reserved))
+        {
+            return refuse(format!(
+                "for_each key '{}' is reserved for the items table (outcome, failed_step, \
+                 message, attempts, asked_at)",
+                list.key
+            ));
+        }
         if list.table.as_deref().is_some_and(|t| t.trim().is_empty()) {
             return refuse("for_each's table is empty".to_string());
         }
@@ -844,6 +1260,20 @@ pub(crate) fn validate_block(block: &Step) -> Result<()> {
             let mut seen = std::collections::HashSet::new();
             for (at, value) in values.iter().enumerate() {
                 let item = at + 1;
+                if let serde_yaml::Value::Mapping(fields) = value {
+                    for field_key in fields.keys() {
+                        if let Some(col) = field_key.as_str()
+                            && RESERVED_ITEMS_COLUMNS
+                                .iter()
+                                .any(|reserved| col.eq_ignore_ascii_case(reserved))
+                        {
+                            return refuse(format!(
+                                "list column '{col}' is reserved for the items table (outcome, \
+                                 failed_step, message, attempts, asked_at)"
+                            ));
+                        }
+                    }
+                }
                 let Some(key) = item_key(value, &list.key) else {
                     return refuse(format!(
                         "item {item} of the list is neither a plain value nor a set of fields"
@@ -1191,6 +1621,76 @@ pub(crate) fn refuse_conditional_outer_asset_writes(
     Ok(())
 }
 
+/// Refuse list-table and list-output clashes once the asset graph has been built:
+/// - any leaf step that creates/produces a `for_each` block's `<block>_items` table;
+/// - any inner step of a `for_each` block that reads its own block's `<block>_items` table
+///   (the table is written only after the list finishes); and
+/// - any inner step of a `for_each` block that writes a literal file or directory without
+///   an item column (catching SQL `COPY ... TO 'file'` and `assets:` overrides in addition
+///   to `validate_block`'s load-time check).
+pub(crate) fn refuse_list_table_clashes(
+    manifest: &Manifest,
+    graph: &crate::asset::AssetGraph,
+) -> Result<()> {
+    let list_blocks: Vec<(&Step, String)> = manifest
+        .blocks()
+        .filter(|b| b.for_each.is_some())
+        .map(|b| (b, items_table(&b.name).to_lowercase()))
+        .collect();
+    if list_blocks.is_empty() {
+        return Ok(());
+    }
+    for leaf in manifest.leaves() {
+        let Some(sa) = graph.steps.get(&leaf.name) else {
+            continue;
+        };
+        for (block, reserved_table) in &list_blocks {
+            if sa.produces.iter().any(|p| {
+                p == reserved_table
+                    && sa.declared_kind.get(p).copied().unwrap_or(AssetKind::Table)
+                        == AssetKind::Table
+            }) {
+                let display = items_table(&block.name);
+                return Err(Error::ManifestValidation(format!(
+                    "step '{}' makes '{display}', which is reserved for block '{}'s items table",
+                    leaf.name, block.name
+                )));
+            }
+        }
+        if let Some(block) = manifest
+            .block_of(&leaf.name)
+            .filter(|b| b.for_each.is_some())
+        {
+            let own_table = items_table(&block.name).to_lowercase();
+            if sa.reads.contains(&own_table) {
+                let display = items_table(&block.name);
+                return Err(Error::ManifestValidation(format!(
+                    "step '{}' reads '{display}', which block '{}' writes only after its items \
+                     finish: move it after the block",
+                    leaf.name, block.name
+                )));
+            }
+            let key = &block.for_each.as_ref().unwrap().key;
+            for created in &sa.creates {
+                let kind = sa
+                    .declared_kind
+                    .get(created)
+                    .copied()
+                    .unwrap_or(AssetKind::Table);
+                if matches!(kind, AssetKind::File | AssetKind::Directory) {
+                    let written = sa.as_written(created);
+                    return Err(Error::ManifestValidation(format!(
+                        "step '{}' writes {written} for each item: use a column in its path, \
+                         such as {{{{{key}}}}}",
+                        leaf.name
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Refuse to run a Protocol that holds a block setting or wait this version of arc reads
 /// and can't run yet. It is the last check before a run is started, so a Protocol another
 /// check refuses still gets that check's words.
@@ -1202,8 +1702,18 @@ pub(crate) fn refuse_unbuilt(manifest: &Manifest) -> Result<()> {
     };
     for step in manifest.in_run_order() {
         if step.is_block() {
-            if step.for_each.is_some() {
-                return unbuilt(format!("block '{}'", step.name), "for_each");
+            if step.for_each.is_some()
+                && step
+                    .steps
+                    .as_deref()
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|inner| inner.sql_file().is_some())
+            {
+                return Err(Error::ManifestValidation(format!(
+                    "block '{}': this version of arc can't run SQL inside a list yet",
+                    step.name
+                )));
             }
             if step.retry.is_some() {
                 return unbuilt(format!("block '{}'", step.name), "retry");
@@ -2158,5 +2668,88 @@ mod tests {
         .unwrap();
         let same_block_graph = crate::asset::AssetGraph::build(&same_block_change, p);
         refuse_conditional_outer_asset_writes(&same_block_change, &same_block_graph).unwrap();
+    }
+
+    #[test]
+    fn path_safe_encodes_unsafe_characters_and_is_injective() {
+        let cases = [
+            ("ACME", "ACME"),
+            ("BRK/B", "BRK%2FB"),
+            ("../x", "%2E.%2Fx"),
+            ("A*B", "A%2AB"),
+            ("a?[1]{b}", "a%3F%5B1%5D%7Bb%7D"),
+            ("100%", "100%25"),
+            (".env", "%2Eenv"),
+            ("\t", "%09"),
+            ("Zürich", "Zürich"),
+            ("a\\b", "a%5Cb"),
+            ("a.b", "a.b"),
+            ("%2Eenv", "%252Eenv"),
+            ("BRK%2FB", "BRK%252FB"),
+        ];
+        let mut outputs = std::collections::HashSet::new();
+        for (input, expected) in cases {
+            let encoded = path_safe(input);
+            assert_eq!(encoded, expected, "input={input:?}");
+            assert!(
+                outputs.insert(encoded.clone()),
+                "collision: {input:?} -> {encoded:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn item_env_gives_raw_and_file_safe_values() {
+        let mut values = IndexMap::new();
+        values.insert("ticker".to_string(), serde_json::json!("BRK/B"));
+        values.insert("year".to_string(), serde_json::json!(2026));
+        let item = Item {
+            key: "BRK/B".to_string(),
+            values,
+        };
+        assert_eq!(
+            item_env(&item),
+            vec![
+                ("ARC_ITEM_TICKER".to_string(), "BRK/B".to_string()),
+                ("ARC_ITEM_TICKER_FILE".to_string(), "BRK%2FB".to_string()),
+                ("ARC_ITEM_YEAR".to_string(), "2026".to_string()),
+                ("ARC_ITEM_YEAR_FILE".to_string(), "2026".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn fill_encodes_paths_and_keeps_urls_and_types() {
+        let step = list_step(
+            r#"name: fetch
+op: http_fetch@1
+with:
+  url: "https://example.com/{{ticker}}.csv"
+  out: "build/companies/{{ticker}}.csv"
+  sha256: "{{sha}}"
+"#,
+        );
+        let sha = "a".repeat(64);
+        let mut values = IndexMap::new();
+        values.insert("ticker".to_string(), serde_json::json!("BRK/B"));
+        values.insert("sha".to_string(), serde_json::json!(sha));
+        let item = Item {
+            key: "BRK/B".to_string(),
+            values,
+        };
+        let filled = fill(&step, &item).unwrap();
+        let with = filled.with.as_ref().unwrap().as_mapping().unwrap();
+        assert_eq!(
+            with.get("url").and_then(|v| v.as_str()),
+            Some("https://example.com/BRK/B.csv")
+        );
+        assert_eq!(
+            with.get("out").and_then(|v| v.as_str()),
+            Some("build/companies/BRK%2FB.csv")
+        );
+        assert_eq!(
+            with.get("sha256").and_then(|v| v.as_str()),
+            Some(sha.as_str())
+        );
     }
 }

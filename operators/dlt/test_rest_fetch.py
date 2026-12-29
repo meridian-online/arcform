@@ -349,10 +349,25 @@ class MainRefusesBeforeAnyRequestTest(unittest.TestCase):
         page.response = types.SimpleNamespace(status_code=200)
         token = OSError("404 Client Error")
         token.response = types.SimpleNamespace(status_code=404, from_token_endpoint=True)
-        for exc in (unanswered, page, token):
+        later_404 = OSError("404 Client Error")
+        later_404.response = types.SimpleNamespace(status_code=404)
+        later_404._arc_after_first_page = True
+        later_410 = OSError("410 Gone")
+        later_410.response = types.SimpleNamespace(status_code=410)
+        later_410._arc_after_first_page = True
+        for exc in (unanswered, page, token, later_404, later_410):
             code, lines = self.failing_with(exc)
             self.assertEqual(code, 1)
             self.assertEqual(len(lines), 1, lines)
+
+    def test_later_page_transient_status_still_prints_status(self) -> None:
+        for status in (429, 500, 503):
+            err = OSError(f"{status} Error")
+            err.response = types.SimpleNamespace(status_code=status)
+            err._arc_after_first_page = True
+            code, lines = self.failing_with(err)
+            self.assertEqual(code, 1)
+            self.assertEqual(lines[1], f"arc-source-status: {status}")
 
     def test_load_auth_file_validates_all_four_variants(self) -> None:
         cases = [

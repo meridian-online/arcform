@@ -807,6 +807,21 @@ impl RunStream {
         }));
     }
 
+    /// Record that one item of a `for_each` block finished. Carries no `step`, `state` or
+    /// `outcome` key, so an older reader ignores the line rather than mistaking it for a
+    /// step or the run finishing.
+    pub fn item(&mut self, block: &str, item: &str, result: &str, done: usize, of: usize) {
+        self.write_line(serde_json::json!({
+            "event": "item",
+            "block": block,
+            "item": item,
+            "result": result,
+            "done": done,
+            "of": of,
+            "ts": now_iso(),
+        }));
+    }
+
     /// Record the terminal run outcome.
     pub fn complete(&mut self, outcome: &str) {
         let mut line = serde_json::json!({

@@ -40,6 +40,7 @@ mod asset;
 mod asset_kind;
 mod author;
 mod block;
+mod block_tables;
 mod bound_dir;
 mod bridge;
 mod chart_check;

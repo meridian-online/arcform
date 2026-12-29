@@ -34,7 +34,8 @@ reproducible file needs and dlt does not give:
 
   SOURCE STATUS. When the API's own answer stopped the fetch, the last line on stderr is
     `arc-source-status: <code>`, which arc reads. A failure with no answer, such as a
-    refused connection, and a refusal by an OAuth2 token endpoint print no such line.
+    refused connection, a refusal by an OAuth2 token endpoint, and a 4xx client error
+    (other than 429) after at least one 2xx page has already loaded print no such line.
 
   PAGING LOOPS. A GET page whose final URL, query included, was already read in this
     run is a next link that leads back to an earlier page; the fetch fails (exit
@@ -442,7 +443,12 @@ def fetch(
     source["client"]["session"] = session
 
     (only,) = rest_api_resources(source)
-    records = list(only)
+    try:
+        records = list(only)
+    except Exception as exc:
+        if not state["first"]:
+            setattr(exc, "_arc_after_first_page", True)
+        raise
     return records, state["total"]
 
 
@@ -459,15 +465,25 @@ def _innermost(exc: BaseException) -> BaseException:
 
 def source_status(exc: BaseException) -> int | None:
     """The status, 400 or over, with which the API stopped the fetch; None for any other
-    failure. A token endpoint's refusal says nothing of the resource, so it is left out."""
+    failure. A token endpoint's refusal says nothing of the resource, so it is left out.
+    A 4xx client error (other than 429) after at least one 2xx page has loaded means a
+    broken pagination link on a resource that exists rather than a missing item, so it
+    also prints no status."""
+    after_first_page = bool(getattr(exc, "_arc_after_first_page", False))
     seen = set()
     node: BaseException | None = exc
     while node is not None and id(node) not in seen:
         seen.add(id(node))
+        if getattr(node, "_arc_after_first_page", False):
+            after_first_page = True
         response = getattr(node, "response", None)
         status = getattr(response, "status_code", None)
         if isinstance(status, int) and status >= 400:
-            return None if getattr(response, "from_token_endpoint", False) else status
+            if getattr(response, "from_token_endpoint", False):
+                return None
+            if after_first_page and 400 <= status < 500 and status != 429:
+                return None
+            return status
         node = node.__cause__ or node.__context__
     return None
 

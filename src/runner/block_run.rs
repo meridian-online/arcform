@@ -7,7 +7,10 @@ use std::time::Instant;
 use super::step_run::{Progress, StepRun};
 use super::*;
 use crate::asset_kind::AssetKind;
-use crate::contract::{BlockInfo, ConditionInfo, StepOutcome};
+use crate::block_tables::ItemState;
+use crate::contract::{
+    BlockInfo, ConditionInfo, ItemCounts, ItemEntry, ItemStep, ListInfo, StepOutcome,
+};
 use crate::state::{RanWith, SkipReason, StepStatus};
 
 /// State-row marker recorded on a block when its condition answered yes and its last step
@@ -369,8 +372,8 @@ pub(super) fn skip_leaf(
     );
 }
 
-fn condition_block_info(sql_text: &str, answer: Option<bool>) -> Option<BlockInfo> {
-    Some(BlockInfo {
+fn condition_block_info(sql_text: Option<&str>, answer: Option<bool>) -> Option<BlockInfo> {
+    sql_text.map(|sql_text| BlockInfo {
         condition: Some(ConditionInfo {
             sql_text: sql_text.to_string(),
             answer,
@@ -379,20 +382,17 @@ fn condition_block_info(sql_text: &str, answer: Option<bool>) -> Option<BlockInf
     })
 }
 
-/// Run a block: evaluate its `only_if` condition, and either skip its steps with
-/// `condition_no` or run each inner step in order through [`StepRun::run`].
+/// Run a block: evaluate any `only_if` condition, and either skip its steps with
+/// `condition_no` or run its `for_each` list or inner steps in order.
 pub(super) fn run_block(
     run: &mut StepRun,
     block: &crate::manifest::Step,
     progress: &mut Progress,
 ) -> Result<()> {
-    let sql_text = block
-        .only_if
-        .as_deref()
-        .expect("refuse_unbuilt ensures only conditional blocks reach run_block");
+    let sql_text = block.only_if.as_deref();
 
-    // If an asset the block's condition reads was skipped by an earlier condition, skip
-    // the block and every step inside it without running the condition query.
+    // If an asset the block's condition or list reads was skipped by an earlier condition,
+    // skip the block and every step inside it without running the condition or list.
     if is_upstream_skipped(
         block,
         run.manifest,
@@ -400,14 +400,16 @@ pub(super) fn run_block(
         run.asset_graph,
         &progress.step_outcomes,
     )? {
-        if let Err(err) = run.state.record_step(
-            &block.name,
-            RanWith {
-                sql_hash: CONDITION_UPSTREAM_SKIPPED,
-                ..RanWith::default()
-            },
-            StepStatus::Success,
-        ) {
+        if sql_text.is_some()
+            && let Err(err) = run.state.record_step(
+                &block.name,
+                RanWith {
+                    sql_hash: CONDITION_UPSTREAM_SKIPPED,
+                    ..RanWith::default()
+                },
+                StepStatus::Success,
+            )
+        {
             let err = run.scrubber.scrub_error(err);
             println!(
                 "{}",
@@ -521,254 +523,161 @@ pub(super) fn run_block(
 
     let block_start = Instant::now();
     let start_sec = block_start.duration_since(run.pipeline_start).as_secs_f64();
-    let step_timeout = run
-        .pipeline_timeout
-        .map(|pt| pt.saturating_sub(run.pipeline_start.elapsed()));
-    let source = ProtocolSql::condition(block).expect("only_if present");
 
-    let answer = {
-        let context = StepContext {
-            manifest: run.manifest,
-            engine: run.engine,
-            resolver: run.secret_resolver,
-            strip_env: run.all_declared_secret_vars,
-            scrubber: run.scrubber,
-        };
-        check_again(run.extensions, run.engine, &source)
-            .and_then(|()| {
-                StepSqlSession::for_inline_sql(
-                    block,
-                    sql_text,
-                    &context,
-                    run.session,
-                    run.extensions,
-                )
-            })
-            .and_then(|step_session| {
-                let query = check::condition_query(run.manifest, block)?;
-                let extra = step_session.extra();
-                let mut ctx = check::QueryContext {
-                    engine: run.engine,
-                    db_path: run.db_path,
-                    env: &progress.env_map,
-                    timeout: step_timeout,
-                    source: &source,
-                    loaded: run.extensions.loaded_mut(),
-                    measures: &progress.run_measures,
-                    history: &progress.run_history,
-                    extra,
-                };
-                let include_reserved = run
-                    .manifest
-                    .leaves()
-                    .into_iter()
-                    .any(|s| s.is_check() || s.is_measure());
-                check::run_condition(block, &query, &mut ctx, include_reserved).map_err(|e| {
-                    let e = crate::engine::scrub_error(e, extra.secrets_to_scrub);
-                    run.scrubber.scrub_error(e)
-                })
-            })
-    };
+    let mut condition_info: Option<ConditionInfo> = None;
+    if let Some(sql_text) = sql_text {
+        let step_timeout = run
+            .pipeline_timeout
+            .map(|pt| pt.saturating_sub(run.pipeline_start.elapsed()));
+        let source = ProtocolSql::condition(block).expect("only_if present");
 
-    let said_yes = match answer {
-        Ok(yes) => yes,
-        Err(err) => {
-            let err = run.scrubber.scrub_error(err);
-            let elapsed = block_start.elapsed();
-            println!(
-                "{}",
-                terminal::format_verb_line(
-                    run.stdout_style,
-                    VerbTone::Fail,
-                    "Failed",
-                    &block.name,
-                    None,
-                    Some(elapsed),
-                )
-            );
-            run.stream.step(&block.name, "failed");
-            progress.step_outcomes.insert(
-                block.name.clone(),
-                StepOutcome {
-                    state: "failed".to_string(),
-                    attempts: 1,
-                    skip_reason: None,
-                    error: Some(step_error_text(&err, run.scrubber)),
-                    start_sec: Some(start_sec),
-                    duration_sec: Some(elapsed.as_secs_f64()),
-                    report: None,
-                    check: None,
-                    measure: None,
-                    packs: Vec::new(),
-                    child_run: None,
-                    block_info: condition_block_info(sql_text, None),
-                },
-            );
-            return Err(err);
-        }
-    };
-
-    if !said_yes {
-        if let Err(err) = run.state.record_step(
-            &block.name,
-            RanWith {
-                sql_hash: CONDITION_NO,
-                ..RanWith::default()
-            },
-            StepStatus::Success,
-        ) {
-            let err = run.scrubber.scrub_error(err);
-            let elapsed = block_start.elapsed();
-            println!(
-                "{}",
-                terminal::format_verb_line(
-                    run.stdout_style,
-                    VerbTone::Fail,
-                    "Failed",
-                    &block.name,
-                    None,
-                    Some(elapsed),
-                )
-            );
-            run.stream.step(&block.name, "failed");
-            progress.step_outcomes.insert(
-                block.name.clone(),
-                StepOutcome {
-                    state: "failed".to_string(),
-                    attempts: 1,
-                    skip_reason: None,
-                    error: Some(step_error_text(&err, run.scrubber)),
-                    start_sec: Some(start_sec),
-                    duration_sec: Some(elapsed.as_secs_f64()),
-                    report: None,
-                    check: None,
-                    measure: None,
-                    packs: Vec::new(),
-                    child_run: None,
-                    block_info: condition_block_info(sql_text, Some(false)),
-                },
-            );
-            return Err(err);
-        }
-        let elapsed = block_start.elapsed();
-        let detail = run
-            .stdout_style
-            .dimmed(format!("({})", SkipReason::ConditionNo.as_str()));
-        println!(
-            "{}",
-            terminal::format_verb_line(
-                run.stdout_style,
-                VerbTone::Skipped,
-                "Skipped",
-                &block.name,
-                Some(&detail),
-                Some(elapsed),
-            )
-        );
-        run.stream.step(&block.name, "skipped");
-        progress.step_outcomes.insert(
-            block.name.clone(),
-            StepOutcome {
-                state: "skipped".to_string(),
-                attempts: 1,
-                skip_reason: Some(SkipReason::ConditionNo),
-                error: None,
-                start_sec: Some(start_sec),
-                duration_sec: Some(elapsed.as_secs_f64()),
-                report: None,
-                check: None,
-                measure: None,
-                packs: Vec::new(),
-                child_run: None,
-                block_info: condition_block_info(sql_text, Some(false)),
-            },
-        );
-        for inner in block.steps.as_deref().unwrap_or_default() {
-            skip_leaf(run, inner, SkipReason::ConditionNo, progress);
-        }
-        return Ok(());
-    }
-
-    // Two blocks with conditions may make the same table or file, and if both say yes in
-    // one run, the second fails before its steps start, naming both blocks and what they
-    // share. Only created assets (`creates`, which includes tables created, `COPY ... TO`
-    // files, and declared/operator outputs) count as makers; in-place mutations (`changes`)
-    // are not makers.
-    let mut block_assets: Vec<(String, AssetKind, String)> = Vec::new();
-    let mut block_through: BTreeSet<String> = BTreeSet::new();
-    let record_step_assets = |sa: &crate::asset::StepAssets,
-                              assets: &mut Vec<(String, AssetKind, String)>,
-                              through: &mut BTreeSet<String>| {
-        for created in &sa.creates {
-            let kind = sa
-                .declared_kind
-                .get(created)
-                .copied()
-                .unwrap_or(AssetKind::Table);
-            assets.push((created.clone(), kind, sa.as_written(created).to_string()));
-        }
-        for table in &sa.through_creates {
-            through.insert(table.clone());
-        }
-    };
-    for inner in block.steps.as_deref().unwrap_or_default() {
-        if let Some(sa) = run.asset_graph.steps.get(&inner.name) {
-            record_step_assets(sa, &mut block_assets, &mut block_through);
-        }
-    }
-    let placed = check::placed_block_assets_from_env()?;
-    if placed.drive_skips
-        && let Some(placed_sa) = placed.blocks.get(&block.name)
-    {
-        record_step_assets(placed_sa, &mut block_assets, &mut block_through);
-    }
-    for earlier in &progress.yes_blocks {
-        let shared = block_assets
-            .iter()
-            .find_map(|(created, kind, written)| {
-                earlier
-                    .assets
-                    .iter()
-                    .any(|(other, other_kind)| {
-                        crate::asset::assets_match(created, *kind, other, *other_kind)
-                    })
-                    .then_some(written.as_str())
-            })
-            .or_else(|| {
-                block_through
-                    .iter()
-                    .find(|table| earlier.through_creates.contains(*table))
-                    .map(String::as_str)
-            });
-        if let Some(shared) = shared {
-            let err = Error::BlockFailed {
-                step: block.name.clone(),
-                reason: format!(
-                    "blocks '{}' and '{}' both said yes, and both make '{shared}': \
-                     make their conditions opposites",
-                    earlier.name, block.name
-                ),
+        let answer = {
+            let context = StepContext {
+                manifest: run.manifest,
+                engine: run.engine,
+                resolver: run.secret_resolver,
+                strip_env: run.all_declared_secret_vars,
+                scrubber: run.scrubber,
             };
+            check_again(run.extensions, run.engine, &source)
+                .and_then(|()| {
+                    StepSqlSession::for_inline_sql(
+                        block,
+                        sql_text,
+                        &context,
+                        run.session,
+                        run.extensions,
+                    )
+                })
+                .and_then(|step_session| {
+                    let query = check::condition_query(run.manifest, block)?;
+                    let extra = step_session.extra();
+                    let mut ctx = check::QueryContext {
+                        engine: run.engine,
+                        db_path: run.db_path,
+                        env: &progress.env_map,
+                        timeout: step_timeout,
+                        source: &source,
+                        loaded: run.extensions.loaded_mut(),
+                        measures: &progress.run_measures,
+                        history: &progress.run_history,
+                        extra,
+                    };
+                    let include_reserved = run
+                        .manifest
+                        .leaves()
+                        .into_iter()
+                        .any(|s| s.is_check() || s.is_measure());
+                    check::run_condition(block, &query, &mut ctx, include_reserved).map_err(|e| {
+                        let e = crate::engine::scrub_error(e, extra.secrets_to_scrub);
+                        run.scrubber.scrub_error(e)
+                    })
+                })
+        };
+
+        let said_yes = match answer {
+            Ok(yes) => yes,
+            Err(err) => {
+                let err = run.scrubber.scrub_error(err);
+                let elapsed = block_start.elapsed();
+                println!(
+                    "{}",
+                    terminal::format_verb_line(
+                        run.stdout_style,
+                        VerbTone::Fail,
+                        "Failed",
+                        &block.name,
+                        None,
+                        Some(elapsed),
+                    )
+                );
+                run.stream.step(&block.name, "failed");
+                progress.step_outcomes.insert(
+                    block.name.clone(),
+                    StepOutcome {
+                        state: "failed".to_string(),
+                        attempts: 1,
+                        skip_reason: None,
+                        error: Some(step_error_text(&err, run.scrubber)),
+                        start_sec: Some(start_sec),
+                        duration_sec: Some(elapsed.as_secs_f64()),
+                        report: None,
+                        check: None,
+                        measure: None,
+                        packs: Vec::new(),
+                        child_run: None,
+                        block_info: condition_block_info(Some(sql_text), None),
+                    },
+                );
+                return Err(err);
+            }
+        };
+
+        if !said_yes {
+            if let Err(err) = run.state.record_step(
+                &block.name,
+                RanWith {
+                    sql_hash: CONDITION_NO,
+                    ..RanWith::default()
+                },
+                StepStatus::Success,
+            ) {
+                let err = run.scrubber.scrub_error(err);
+                let elapsed = block_start.elapsed();
+                println!(
+                    "{}",
+                    terminal::format_verb_line(
+                        run.stdout_style,
+                        VerbTone::Fail,
+                        "Failed",
+                        &block.name,
+                        None,
+                        Some(elapsed),
+                    )
+                );
+                run.stream.step(&block.name, "failed");
+                progress.step_outcomes.insert(
+                    block.name.clone(),
+                    StepOutcome {
+                        state: "failed".to_string(),
+                        attempts: 1,
+                        skip_reason: None,
+                        error: Some(step_error_text(&err, run.scrubber)),
+                        start_sec: Some(start_sec),
+                        duration_sec: Some(elapsed.as_secs_f64()),
+                        report: None,
+                        check: None,
+                        measure: None,
+                        packs: Vec::new(),
+                        child_run: None,
+                        block_info: condition_block_info(Some(sql_text), Some(false)),
+                    },
+                );
+                return Err(err);
+            }
             let elapsed = block_start.elapsed();
+            let detail = run
+                .stdout_style
+                .dimmed(format!("({})", SkipReason::ConditionNo.as_str()));
             println!(
                 "{}",
                 terminal::format_verb_line(
                     run.stdout_style,
-                    VerbTone::Fail,
-                    "Failed",
+                    VerbTone::Skipped,
+                    "Skipped",
                     &block.name,
-                    None,
+                    Some(&detail),
                     Some(elapsed),
                 )
             );
-            run.stream.step(&block.name, "failed");
+            run.stream.step(&block.name, "skipped");
             progress.step_outcomes.insert(
                 block.name.clone(),
                 StepOutcome {
-                    state: "failed".to_string(),
+                    state: "skipped".to_string(),
                     attempts: 1,
-                    skip_reason: None,
-                    error: Some(step_error_text(&err, run.scrubber)),
+                    skip_reason: Some(SkipReason::ConditionNo),
+                    error: None,
                     start_sec: Some(start_sec),
                     duration_sec: Some(elapsed.as_secs_f64()),
                     report: None,
@@ -776,21 +685,126 @@ pub(super) fn run_block(
                     measure: None,
                     packs: Vec::new(),
                     child_run: None,
-                    block_info: condition_block_info(sql_text, Some(true)),
+                    block_info: condition_block_info(Some(sql_text), Some(false)),
                 },
             );
-            return Err(err);
+            for inner in block.steps.as_deref().unwrap_or_default() {
+                skip_leaf(run, inner, SkipReason::ConditionNo, progress);
+            }
+            return Ok(());
         }
+
+        // Two blocks with conditions may make the same table or file, and if both say yes in
+        // one run, the second fails before its steps start, naming both blocks and what they
+        // share. Only created assets (`creates`, which includes tables created, `COPY ... TO`
+        // files, and declared/operator outputs) count as makers; in-place mutations (`changes`)
+        // are not makers.
+        let mut block_assets: Vec<(String, AssetKind, String)> = Vec::new();
+        let mut block_through: BTreeSet<String> = BTreeSet::new();
+        let record_step_assets = |sa: &crate::asset::StepAssets,
+                                  assets: &mut Vec<(String, AssetKind, String)>,
+                                  through: &mut BTreeSet<String>| {
+            for created in &sa.creates {
+                let kind = sa
+                    .declared_kind
+                    .get(created)
+                    .copied()
+                    .unwrap_or(AssetKind::Table);
+                assets.push((created.clone(), kind, sa.as_written(created).to_string()));
+            }
+            for table in &sa.through_creates {
+                through.insert(table.clone());
+            }
+        };
+        for inner in block.steps.as_deref().unwrap_or_default() {
+            if let Some(sa) = run.asset_graph.steps.get(&inner.name) {
+                record_step_assets(sa, &mut block_assets, &mut block_through);
+            }
+        }
+        let placed = check::placed_block_assets_from_env()?;
+        if placed.drive_skips
+            && let Some(placed_sa) = placed.blocks.get(&block.name)
+        {
+            record_step_assets(placed_sa, &mut block_assets, &mut block_through);
+        }
+        for earlier in &progress.yes_blocks {
+            let shared = block_assets
+                .iter()
+                .find_map(|(created, kind, written)| {
+                    earlier
+                        .assets
+                        .iter()
+                        .any(|(other, other_kind)| {
+                            crate::asset::assets_match(created, *kind, other, *other_kind)
+                        })
+                        .then_some(written.as_str())
+                })
+                .or_else(|| {
+                    block_through
+                        .iter()
+                        .find(|table| earlier.through_creates.contains(*table))
+                        .map(String::as_str)
+                });
+            if let Some(shared) = shared {
+                let err = Error::BlockFailed {
+                    step: block.name.clone(),
+                    reason: format!(
+                        "blocks '{}' and '{}' both said yes, and both make '{shared}': \
+                         make their conditions opposites",
+                        earlier.name, block.name
+                    ),
+                };
+                let elapsed = block_start.elapsed();
+                println!(
+                    "{}",
+                    terminal::format_verb_line(
+                        run.stdout_style,
+                        VerbTone::Fail,
+                        "Failed",
+                        &block.name,
+                        None,
+                        Some(elapsed),
+                    )
+                );
+                run.stream.step(&block.name, "failed");
+                progress.step_outcomes.insert(
+                    block.name.clone(),
+                    StepOutcome {
+                        state: "failed".to_string(),
+                        attempts: 1,
+                        skip_reason: None,
+                        error: Some(step_error_text(&err, run.scrubber)),
+                        start_sec: Some(start_sec),
+                        duration_sec: Some(elapsed.as_secs_f64()),
+                        report: None,
+                        check: None,
+                        measure: None,
+                        packs: Vec::new(),
+                        child_run: None,
+                        block_info: condition_block_info(Some(sql_text), Some(true)),
+                    },
+                );
+                return Err(err);
+            }
+        }
+        let recorded_assets: Vec<(String, AssetKind)> = block_assets
+            .into_iter()
+            .map(|(created, kind, _)| (created, kind))
+            .collect();
+        progress.yes_blocks.push(super::step_run::YesBlock {
+            name: block.name.clone(),
+            assets: recorded_assets,
+            through_creates: block_through,
+        });
+        condition_info = Some(ConditionInfo {
+            sql_text: sql_text.to_string(),
+            answer: Some(true),
+        });
     }
-    let recorded_assets: Vec<(String, AssetKind)> = block_assets
-        .into_iter()
-        .map(|(created, kind, _)| (created, kind))
-        .collect();
-    progress.yes_blocks.push(super::step_run::YesBlock {
-        name: block.name.clone(),
-        assets: recorded_assets,
-        through_creates: block_through,
-    });
+
+    if block.for_each.is_some() {
+        return run_list_block(run, block, progress, condition_info, block_start, start_sec);
+    }
 
     for inner in block.steps.as_deref().unwrap_or_default() {
         if let Err(err) = run.run(inner, progress) {
@@ -810,7 +824,10 @@ pub(super) fn run_block(
                     measure: None,
                     packs: Vec::new(),
                     child_run: None,
-                    block_info: condition_block_info(sql_text, Some(true)),
+                    block_info: condition_info.clone().map(|c| BlockInfo {
+                        condition: Some(c),
+                        ..BlockInfo::default()
+                    }),
                 },
             );
             return Err(err);
@@ -842,7 +859,10 @@ pub(super) fn run_block(
                 measure: None,
                 packs: Vec::new(),
                 child_run: None,
-                block_info: condition_block_info(sql_text, Some(true)),
+                block_info: condition_info.clone().map(|c| BlockInfo {
+                    condition: Some(c),
+                    ..BlockInfo::default()
+                }),
             },
         );
         return Err(err);
@@ -864,7 +884,686 @@ pub(super) fn run_block(
             measure: None,
             packs: Vec::new(),
             child_run: None,
-            block_info: condition_block_info(sql_text, Some(true)),
+            block_info: condition_info.map(|c| BlockInfo {
+                condition: Some(c),
+                ..BlockInfo::default()
+            }),
+        },
+    );
+    Ok(())
+}
+
+fn list_source_label(list: &crate::block::ForEach) -> String {
+    if let Some(table) = &list.table {
+        format!("table:{table}")
+    } else if let Some(file) = &list.file {
+        format!("file:{file}")
+    } else {
+        "values".to_string()
+    }
+}
+
+fn concise_item_error(err: &Error, scrubber: &crate::secrets::SecretScrubber) -> String {
+    let raw = match err {
+        Error::SourceAnswered { message, .. } if !message.trim().is_empty() => message.clone(),
+        Error::StepFailed { stderr, code, .. } => {
+            let trimmed = stderr.trim();
+            if trimmed.is_empty() {
+                format!("exit code {code}")
+            } else {
+                trimmed.to_string()
+            }
+        }
+        Error::StepTimeout { .. } => "step timed out".to_string(),
+        _ => step_error_text(err, scrubber),
+    };
+    let scrubbed = strip_ansi(&scrubber.scrub(&raw));
+    scrubbed
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or(scrubbed.trim())
+        .to_string()
+}
+
+/// Run a `for_each` block: read the list, fill and validate every item's steps before the
+/// first item starts, run items one at a time in order, write `<block>_items`, and record
+/// the block's and inner steps' outcomes.
+fn run_list_block(
+    run: &mut StepRun,
+    block: &crate::manifest::Step,
+    progress: &mut Progress,
+    condition_info: Option<ConditionInfo>,
+    block_start: Instant,
+    start_sec: f64,
+) -> Result<()> {
+    let list = block.for_each.as_ref().expect("for_each present");
+    let source_label = list_source_label(list);
+
+    let fail_early = |run: &mut StepRun,
+                      progress: &mut Progress,
+                      err: Error,
+                      list_info: Option<ListInfo>,
+                      condition: Option<ConditionInfo>|
+     -> Error {
+        let err = run.scrubber.scrub_error(err);
+        let elapsed = block_start.elapsed();
+        println!(
+            "{}",
+            terminal::format_verb_line(
+                run.stdout_style,
+                VerbTone::Fail,
+                "Failed",
+                &block.name,
+                None,
+                Some(elapsed),
+            )
+        );
+        run.stream.step(&block.name, "failed");
+        progress.step_outcomes.insert(
+            block.name.clone(),
+            StepOutcome {
+                state: "failed".to_string(),
+                attempts: 1,
+                skip_reason: None,
+                error: Some(step_error_text(&err, run.scrubber)),
+                start_sec: Some(start_sec),
+                duration_sec: Some(elapsed.as_secs_f64()),
+                report: None,
+                check: None,
+                measure: None,
+                packs: Vec::new(),
+                child_run: None,
+                block_info: Some(BlockInfo {
+                    condition,
+                    list: list_info,
+                    ..BlockInfo::default()
+                }),
+            },
+        );
+        err
+    };
+
+    let items = match crate::block::read_list(block, run.dir, run.db_path) {
+        Ok(items) => items,
+        Err(err) => {
+            return Err(fail_early(
+                run,
+                progress,
+                err,
+                Some(ListInfo {
+                    source: source_label,
+                    key: list.key.clone(),
+                    items: 0,
+                }),
+                condition_info,
+            ));
+        }
+    };
+    let total = items.len();
+    let list_info = ListInfo {
+        source: source_label,
+        key: list.key.clone(),
+        items: total,
+    };
+
+    // Pre-fill and validate every item's steps before item 1 starts, so a bad row or a
+    // file-path collision between two items stops the block before any fetch runs.
+    let inner_steps = block.steps.as_deref().unwrap_or_default();
+    let mut filled_all: Vec<Vec<crate::manifest::Step>> = Vec::with_capacity(total);
+    let mut written_paths: HashMap<String, (String, String)> = HashMap::new();
+    let normalized_inputs: Vec<(&str, String)> = run
+        .manifest
+        .inputs
+        .iter()
+        .map(|(slot, spec)| {
+            (
+                slot.as_str(),
+                crate::manifest::normalize_declared_path(&spec.path),
+            )
+        })
+        .collect();
+
+    for item in &items {
+        let mut item_steps = Vec::with_capacity(inner_steps.len());
+        for inner in inner_steps {
+            let filled = match crate::block::fill(inner, item) {
+                Ok(filled) => filled,
+                Err(err) => {
+                    return Err(fail_early(
+                        run,
+                        progress,
+                        err,
+                        Some(list_info),
+                        condition_info,
+                    ));
+                }
+            };
+            let mut step_writes: Vec<(String, AssetKind)> = Vec::new();
+            if let Some(op_ref) = &filled.op {
+                let assets = match crate::operator::assets_for(op_ref, filled.with.as_ref()) {
+                    Ok(assets) => assets,
+                    Err(e) => {
+                        let err = Error::BlockFailed {
+                            step: block.name.clone(),
+                            reason: format!(
+                                "block '{}': item '{}': step '{}': {e}",
+                                block.name, item.key, filled.name
+                            ),
+                        };
+                        return Err(fail_early(
+                            run,
+                            progress,
+                            err,
+                            Some(list_info),
+                            condition_info,
+                        ));
+                    }
+                };
+                for path in assets.produces {
+                    let kind = assets.kinds.get(&path).copied().unwrap_or_else(|| {
+                        crate::asset_kind::default_kind_for_declared_name(&path)
+                    });
+                    if matches!(kind, AssetKind::File | AssetKind::Directory) {
+                        step_writes.push((path, kind));
+                    }
+                }
+            }
+            for path in &filled.produces {
+                let kind = crate::asset_kind::default_kind_for_declared_name(path);
+                if matches!(kind, AssetKind::File | AssetKind::Directory)
+                    && !step_writes.iter().any(|(existing, _)| existing == path)
+                {
+                    step_writes.push((path.clone(), kind));
+                }
+            }
+            for (path, _kind) in &step_writes {
+                let norm = crate::manifest::normalize_declared_path(path);
+                let norm_lower = norm.to_lowercase();
+                if let Some((prev_key, prev_step)) = written_paths.get(&norm_lower)
+                    && prev_key != &item.key
+                {
+                    let err = Error::BlockFailed {
+                        step: block.name.clone(),
+                        reason: format!(
+                            "block '{}': items '{prev_key}' and '{}' both write '{path}' \
+                             (steps '{prev_step}' and '{}')",
+                            block.name, item.key, filled.name
+                        ),
+                    };
+                    return Err(fail_early(
+                        run,
+                        progress,
+                        err,
+                        Some(list_info),
+                        condition_info,
+                    ));
+                }
+                for (slot, input_norm) in &normalized_inputs {
+                    let input_prefix = format!("{}/", input_norm.trim_end_matches('/'));
+                    let path_prefix = format!("{}/", norm.trim_end_matches('/'));
+                    if norm == *input_norm
+                        || norm.starts_with(&input_prefix)
+                        || input_norm.starts_with(&path_prefix)
+                    {
+                        let err = Error::BlockFailed {
+                            step: block.name.clone(),
+                            reason: format!(
+                                "block '{}': item '{}': step '{}' writes '{path}', which \
+                                 overlaps declared input inputs.{slot} ('{input_norm}')",
+                                block.name, item.key, filled.name
+                            ),
+                        };
+                        return Err(fail_early(
+                            run,
+                            progress,
+                            err,
+                            Some(list_info),
+                            condition_info,
+                        ));
+                    }
+                }
+                written_paths.insert(norm_lower, (item.key.clone(), filled.name.clone()));
+            }
+            item_steps.push(filled);
+        }
+        filled_all.push(item_steps);
+    }
+
+    // Run items one at a time, in order.
+    #[derive(Default)]
+    struct InnerAgg {
+        ran: usize,
+        failed: usize,
+        attempts: u32,
+        first_start: Option<f64>,
+        total_duration: f64,
+        first_error: Option<String>,
+    }
+    let mut inner_aggs: IndexMap<String, InnerAgg> = inner_steps
+        .iter()
+        .map(|s| (s.name.clone(), InnerAgg::default()))
+        .collect();
+
+    let mut counts = ItemCounts::default();
+    let mut item_entries: Vec<ItemEntry> = Vec::with_capacity(total);
+    let mut item_states: Vec<ItemState> = Vec::with_capacity(total);
+    let mut first_failure: Option<String> = None;
+    let mut pipeline_timed_out: Option<Error> = None;
+
+    for (idx, (item, filled_steps)) in items.iter().zip(filled_all.iter()).enumerate() {
+        let mut scrubbed_values: serde_json::Map<String, serde_json::Value> = item
+            .values
+            .iter()
+            .map(|(k, v)| {
+                let mut cloned = v.clone();
+                run.scrubber.scrub_json_values(&mut cloned);
+                (k.clone(), cloned)
+            })
+            .collect();
+        let scrubbed_key = run.scrubber.scrub(&item.key);
+
+        if pipeline_timed_out.is_none()
+            && let Some(pt) = run.pipeline_timeout
+        {
+            let elapsed = run.pipeline_start.elapsed();
+            if elapsed >= pt {
+                pipeline_timed_out = Some(Error::PipelineTimeout {
+                    step: block.name.clone(),
+                    elapsed_sec: elapsed.as_secs_f64(),
+                });
+            }
+        }
+        if pipeline_timed_out.is_some() {
+            counts.not_run += 1;
+            item_entries.push(ItemEntry {
+                key: scrubbed_key.clone(),
+                values: scrubbed_values.clone(),
+                outcome: "not_run".to_string(),
+                message: None,
+                steps: Vec::new(),
+            });
+            item_states.push(ItemState {
+                key: scrubbed_key,
+                values: scrubbed_values,
+                outcome: "not_run".to_string(),
+                failed_step: None,
+                message: None,
+                attempts: 0,
+                asked_at: None,
+                files: Vec::new(),
+            });
+            continue;
+        }
+
+        let saved_env = progress.env_map.clone();
+        let saved_captured = progress.captured_hashes.clone();
+        for (k, v) in crate::block::item_env(item) {
+            progress.env_map.insert(k, v);
+        }
+
+        let mut this_item_steps: Vec<ItemStep> = Vec::with_capacity(filled_steps.len());
+        let mut item_files: Vec<(String, String)> = Vec::new();
+        let mut item_failed_step: Option<String> = None;
+        let mut item_message: Option<String> = None;
+        let mut item_asked_at: Option<String> = None;
+        let mut item_ran_a_step = false;
+
+        for filled in filled_steps {
+            let step_res = run.run_item_step(filled, &item.key, progress);
+            if step_res.entry.attempts > 0 {
+                item_ran_a_step = true;
+            }
+            if step_res.asked {
+                item_asked_at = Some(contract::now_iso());
+            }
+            item_files.extend(step_res.files);
+            if let Some(agg) = inner_aggs.get_mut(&filled.name) {
+                if step_res.entry.attempts > 0 {
+                    agg.ran += 1;
+                    agg.attempts = agg.attempts.saturating_add(step_res.entry.attempts);
+                }
+                if agg.first_start.is_none() {
+                    agg.first_start = step_res.entry.start_sec;
+                }
+                if let Some(dur) = step_res.entry.duration_sec {
+                    agg.total_duration += dur;
+                }
+                if let Some(ref err) = step_res.error {
+                    agg.failed += 1;
+                    if agg.first_error.is_none() {
+                        agg.first_error = Some(step_error_text(err, run.scrubber));
+                    }
+                }
+            }
+            this_item_steps.push(step_res.entry);
+
+            if let Some(err) = step_res.error {
+                if matches!(err, Error::PipelineTimeout { .. }) {
+                    pipeline_timed_out = Some(err);
+                } else {
+                    let msg = concise_item_error(&err, run.scrubber);
+                    item_failed_step = Some(filled.name.clone());
+                    item_message = Some(msg.clone());
+                    if first_failure.is_none() {
+                        first_failure =
+                            Some(format!("{} ({}: {})", scrubbed_key, filled.name, msg));
+                    }
+                }
+                break;
+            }
+        }
+
+        progress.env_map = saved_env;
+        progress.captured_hashes = saved_captured;
+
+        // Re-scrub values in case child runs forwarded new secrets mid-item.
+        for val in scrubbed_values.values_mut() {
+            run.scrubber.scrub_json_values(val);
+        }
+        let scrubbed_key = run.scrubber.scrub(&item.key);
+        let item_message = item_message.map(|m| run.scrubber.scrub(&m));
+
+        let (outcome, attempts) = if pipeline_timed_out.is_some() && item_failed_step.is_none() {
+            counts.not_run += 1;
+            ("not_run", 0)
+        } else if item_failed_step.is_some() {
+            counts.failed += 1;
+            ("failed", 1)
+        } else {
+            counts.done += 1;
+            ("done", 1)
+        };
+
+        item_entries.push(ItemEntry {
+            key: scrubbed_key.clone(),
+            values: scrubbed_values.clone(),
+            outcome: outcome.to_string(),
+            message: item_message.clone(),
+            steps: this_item_steps,
+        });
+        item_states.push(ItemState {
+            key: scrubbed_key.clone(),
+            values: scrubbed_values,
+            outcome: outcome.to_string(),
+            failed_step: item_failed_step,
+            message: item_message,
+            attempts,
+            asked_at: item_asked_at,
+            files: item_files,
+        });
+
+        if outcome != "not_run" {
+            run.stream
+                .item(&block.name, &scrubbed_key, outcome, idx + 1, total);
+        }
+
+        if pipeline_timed_out.is_none()
+            && idx + 1 < total
+            && item_ran_a_step
+            && let Some(pause) = list.pause_sec
+            && pause > 0.0
+        {
+            let delay = Duration::from_secs_f64(pause);
+            if run
+                .pipeline_timeout
+                .is_some_and(|limit| outlasts(run.pipeline_start.elapsed(), delay, limit))
+            {
+                pipeline_timed_out = Some(Error::PipelineTimeout {
+                    step: block.name.clone(),
+                    elapsed_sec: run.pipeline_start.elapsed().as_secs_f64(),
+                });
+            } else {
+                std::thread::sleep(delay);
+            }
+        }
+    }
+
+    // Record summary outcomes for each inner step.
+    let leaves = run.manifest.leaves();
+    for inner in inner_steps {
+        let agg = inner_aggs.get(&inner.name).expect("seeded for each inner");
+        let state_str = if agg.failed > 0 {
+            "failed"
+        } else if agg.ran > 0 {
+            "success"
+        } else {
+            "skipped"
+        };
+        if agg.ran > 0 {
+            progress.executed += 1;
+            if agg.failed == 0 {
+                progress.succeeded += 1;
+                progress.live_stale.extend(downstream_for_step(
+                    &inner.name,
+                    &leaves,
+                    run.dir,
+                    run.asset_graph,
+                ));
+            }
+        } else {
+            progress.skipped += 1;
+        }
+        run.stream.step(&inner.name, state_str);
+        progress.step_outcomes.insert(
+            inner.name.clone(),
+            StepOutcome {
+                state: state_str.to_string(),
+                attempts: agg.attempts,
+                skip_reason: None,
+                error: agg.first_error.clone(),
+                start_sec: agg.first_start,
+                duration_sec: (agg.ran > 0).then_some(agg.total_duration),
+                report: None,
+                check: None,
+                measure: None,
+                packs: Vec::new(),
+                child_run: None,
+                block_info: None,
+            },
+        );
+    }
+
+    // Write `<block>_items` whether the block succeeded or failed.
+    if let Err(err) = crate::block_tables::write_items_table(run.db_path, block, &item_states) {
+        let err = run.scrubber.scrub_error(err);
+        let elapsed = block_start.elapsed();
+        println!(
+            "{}",
+            terminal::format_verb_line(
+                run.stdout_style,
+                VerbTone::Fail,
+                "Failed",
+                &block.name,
+                None,
+                Some(elapsed),
+            )
+        );
+        run.stream.step(&block.name, "failed");
+        progress.step_outcomes.insert(
+            block.name.clone(),
+            StepOutcome {
+                state: "failed".to_string(),
+                attempts: 1,
+                skip_reason: None,
+                error: Some(step_error_text(&err, run.scrubber)),
+                start_sec: Some(start_sec),
+                duration_sec: Some(elapsed.as_secs_f64()),
+                report: None,
+                check: None,
+                measure: None,
+                packs: Vec::new(),
+                child_run: None,
+                block_info: Some(BlockInfo {
+                    condition: condition_info,
+                    list: Some(list_info),
+                    counts: Some(counts),
+                    items: item_entries,
+                    tries: Vec::new(),
+                }),
+            },
+        );
+        return Err(err);
+    }
+
+    progress.live_stale.extend(downstream_for_step(
+        &block.name,
+        &leaves,
+        run.dir,
+        run.asset_graph,
+    ));
+
+    let block_info = Some(BlockInfo {
+        condition: condition_info,
+        list: Some(list_info),
+        counts: Some(counts),
+        items: item_entries,
+        tries: Vec::new(),
+    });
+
+    if let Some(err) = pipeline_timed_out {
+        let err = run.scrubber.scrub_error(err);
+        let elapsed = block_start.elapsed();
+        println!(
+            "{}",
+            terminal::format_verb_line(
+                run.stdout_style,
+                VerbTone::Fail,
+                "Failed",
+                &block.name,
+                None,
+                Some(elapsed),
+            )
+        );
+        run.stream.step(&block.name, "failed");
+        progress.step_outcomes.insert(
+            block.name.clone(),
+            StepOutcome {
+                state: "failed".to_string(),
+                attempts: 1,
+                skip_reason: None,
+                error: Some(step_error_text(&err, run.scrubber)),
+                start_sec: Some(start_sec),
+                duration_sec: Some(elapsed.as_secs_f64()),
+                report: None,
+                check: None,
+                measure: None,
+                packs: Vec::new(),
+                child_run: None,
+                block_info,
+            },
+        );
+        return Err(err);
+    }
+
+    if counts.failed > 0 {
+        let err = run.scrubber.scrub_error(Error::ItemsFailed {
+            block: block.name.clone(),
+            failed: counts.failed,
+            total,
+            first: first_failure.unwrap_or_default(),
+        });
+        let elapsed = block_start.elapsed();
+        let detail = run
+            .stdout_style
+            .dimmed(format!("({} of {total} failed)", counts.failed));
+        println!(
+            "{}",
+            terminal::format_verb_line(
+                run.stdout_style,
+                VerbTone::Fail,
+                "Failed",
+                &block.name,
+                Some(&detail),
+                Some(elapsed),
+            )
+        );
+        run.stream.step(&block.name, "failed");
+        progress.step_outcomes.insert(
+            block.name.clone(),
+            StepOutcome {
+                state: "failed".to_string(),
+                attempts: 1,
+                skip_reason: None,
+                error: Some(step_error_text(&err, run.scrubber)),
+                start_sec: Some(start_sec),
+                duration_sec: Some(elapsed.as_secs_f64()),
+                report: None,
+                check: None,
+                measure: None,
+                packs: Vec::new(),
+                child_run: None,
+                block_info,
+            },
+        );
+        return Err(err);
+    }
+
+    if block.only_if.is_some()
+        && let Err(err) = run.state.record_step(
+            &block.name,
+            RanWith {
+                sql_hash: CONDITION_YES,
+                ..RanWith::default()
+            },
+            StepStatus::Success,
+        )
+    {
+        let err = run.scrubber.scrub_error(err);
+        let elapsed = block_start.elapsed();
+        run.stream.step(&block.name, "failed");
+        progress.step_outcomes.insert(
+            block.name.clone(),
+            StepOutcome {
+                state: "failed".to_string(),
+                attempts: 1,
+                skip_reason: None,
+                error: Some(step_error_text(&err, run.scrubber)),
+                start_sec: Some(start_sec),
+                duration_sec: Some(elapsed.as_secs_f64()),
+                report: None,
+                check: None,
+                measure: None,
+                packs: Vec::new(),
+                child_run: None,
+                block_info,
+            },
+        );
+        return Err(err);
+    }
+
+    let elapsed = block_start.elapsed();
+    let detail = run.stdout_style.dimmed(format!(
+        "({total} {})",
+        if total == 1 { "item" } else { "items" }
+    ));
+    println!(
+        "{}",
+        terminal::format_verb_line(
+            run.stdout_style,
+            VerbTone::Done,
+            "Ran",
+            &block.name,
+            Some(&detail),
+            Some(elapsed),
+        )
+    );
+    run.stream.step(&block.name, "success");
+    progress.step_outcomes.insert(
+        block.name.clone(),
+        StepOutcome {
+            state: "success".to_string(),
+            attempts: 1,
+            skip_reason: None,
+            error: None,
+            start_sec: Some(start_sec),
+            duration_sec: Some(elapsed.as_secs_f64()),
+            report: None,
+            check: None,
+            measure: None,
+            packs: Vec::new(),
+            child_run: None,
+            block_info,
         },
     );
     Ok(())

@@ -1999,6 +1999,17 @@ impl SecretScrubber {
                 step,
                 reason: self.scrub(&reason),
             },
+            Error::ItemsFailed {
+                block,
+                failed,
+                total,
+                first,
+            } => Error::ItemsFailed {
+                block,
+                failed,
+                total,
+                first: self.scrub(&first),
+            },
             Error::SourceAnswered {
                 step,
                 answer,
