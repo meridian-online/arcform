@@ -192,7 +192,7 @@ fn normal_quantile(p: f64) -> f64 {
         -3.969_683_028_665_376e1,
         2.209_460_984_245_205e2,
         -2.759_285_104_469_687e2,
-        1.383_577_518_672_690e2,
+        1.383_577_518_672_69e2,
         -3.066_479_806_614_716e1,
         2.506_628_277_459_239,
     ];
@@ -677,6 +677,7 @@ fn cox_sql(recording: &Recording) -> String {
     };
 
     let p_val = wald_p_value_sql("__arc_u", "__arc_t");
+    let reject = "iter > 0 AND (NOT isfinite(ll) OR ll < prev_ll - 1e-10 * greatest(1.0, abs(prev_ll))) AND step > 1e-8";
 
     format!(
         "CREATE OR REPLACE TABLE {step} AS\n\
@@ -781,12 +782,12 @@ fn cox_sql(recording: &Recording) -> String {
              )\n    \
              SELECT\n      \
                iter,\n      \
-               CASE WHEN iter > 0 AND (NOT isfinite(ll) OR ll < prev_ll - 1e-12) AND step > 1e-8 THEN 'eval' ELSE 'elim' END,\n      \
-               CASE WHEN iter > 0 AND (NOT isfinite(ll) OR ll < prev_ll - 1e-12) AND step > 1e-8 THEN 0 ELSE 1 END,\n      \
-               CASE WHEN iter > 0 AND (NOT isfinite(ll) OR ll < prev_ll - 1e-12) AND step > 1e-8 THEN {beta_half} ELSE beta END,\n      \
+               CASE WHEN {reject} THEN 'eval' ELSE 'elim' END,\n      \
+               CASE WHEN {reject} THEN 0 ELSE 1 END,\n      \
+               CASE WHEN {reject} THEN {beta_half} ELSE beta END,\n      \
                prev_beta, prev_ll, delta,\n      \
-               CASE WHEN iter > 0 AND (NOT isfinite(ll) OR ll < prev_ll - 1e-12) AND step > 1e-8 THEN step * 0.5 ELSE step END,\n      \
-               CASE WHEN iter > 0 AND (NOT isfinite(ll) OR ll < prev_ll - 1e-12) AND step > 1e-8 THEN []::DOUBLE[] ELSE {mat_init} END,\n      \
+               CASE WHEN {reject} THEN step * 0.5 ELSE step END,\n      \
+               CASE WHEN {reject} THEN []::DOUBLE[] ELSE {mat_init} END,\n      \
                {diag_scale},\n      \
                ll,\n      \
                'running',\n      \
@@ -802,7 +803,7 @@ fn cox_sql(recording: &Recording) -> String {
                CASE WHEN k < {p} THEN prev_beta ELSE beta END,\n      \
                CASE WHEN k < {p} THEN prev_ll ELSE ll END,\n      \
                CASE WHEN k < {p} THEN delta ELSE {delta_extract} END,\n      \
-               1.0::DOUBLE,\n      \
+               CASE WHEN k < {p} THEN step ELSE 1.0::DOUBLE END,\n      \
                m, scale, ll,\n      \
                CASE WHEN abs(piv_val) <= 1e-12 * scale OR NOT isfinite(piv_val) THEN 'singular'\n            \
                     WHEN k = {p} AND ({max_raw_delta} < 1e-9 OR (step <= 1e-8 AND {max_step_delta} < 1e-7)) THEN 'converged'\n            \
@@ -1329,7 +1330,7 @@ fn evaluate_distribution_checks(
                 }
             }
             ParamKind::PosInt => {
-                if v.fract() != 0.0 || v < 1.0 || v > MAX_WHOLE {
+                if v.fract() != 0.0 || !(1.0..=MAX_WHOLE).contains(&v) {
                     return Err(refused(format!(
                         "`parameters.{}` of `{EVALUATE_DISTRIBUTION}` for `{dist_name}` must be a positive whole number, not {raw}",
                         param.name
@@ -1337,7 +1338,7 @@ fn evaluate_distribution_checks(
                 }
             }
             ParamKind::NonNegInt => {
-                if v.fract() != 0.0 || v < 0.0 || v > MAX_WHOLE {
+                if v.fract() != 0.0 || !(0.0..=MAX_WHOLE).contains(&v) {
                     return Err(refused(format!(
                         "`parameters.{}` of `{EVALUATE_DISTRIBUTION}` for `{dist_name}` must be a non-negative whole number, not {raw}",
                         param.name
@@ -1434,15 +1435,29 @@ fn evaluate_distribution_sql(recording: &Recording) -> String {
         })
         .collect();
 
-    if function != "sample" {
+    let value_expr = if function != "sample" {
         let col = recording.column("column");
-        let cast_ty = if spec.int_input && function != "quantile" {
-            "BIGINT"
+        if spec.int_input && function == "cdf" {
+            // Discrete CDF P(X <= x) evaluates at floor(x) so fractional inputs
+            // are not rounded up by CAST(... AS BIGINT).
+            args.push(format!("CAST(floor(CAST({col} AS DOUBLE)) AS BIGINT)"));
+            format!("dist_{dist_name}_{suffix}({})", args.join(", "))
+        } else if spec.int_input && function == "density" {
+            // Discrete PMF is 0 at non-integer finite points, preserving NULLs.
+            args.push(format!("CAST(floor(CAST({col} AS DOUBLE)) AS BIGINT)"));
+            format!(
+                "CASE WHEN {col} IS NULL THEN NULL \
+                 WHEN isfinite(CAST({col} AS DOUBLE)) AND CAST({col} AS DOUBLE) = floor(CAST({col} AS DOUBLE)) \
+                 THEN dist_{dist_name}_{suffix}({}) ELSE 0.0 END",
+                args.join(", ")
+            )
         } else {
-            "DOUBLE"
-        };
-        args.push(format!("CAST({col} AS {cast_ty})"));
-    }
+            args.push(format!("CAST({col} AS DOUBLE)"));
+            format!("dist_{dist_name}_{suffix}({})", args.join(", "))
+        }
+    } else {
+        format!("dist_{dist_name}_{suffix}({})", args.join(", "))
+    };
 
     let prelude = load_extensions_sql(&["stochastic"]);
     if let Some(seed) = recording
@@ -1489,11 +1504,10 @@ fn evaluate_distribution_sql(recording: &Recording) -> String {
     format!(
         "{prelude}BEGIN TRANSACTION;\n\
          {guard}CREATE OR REPLACE TABLE {step} AS\n\
-         SELECT *, dist_{dist_name}_{suffix}({}) AS __arc_val\n\
+         SELECT *, {value_expr} AS __arc_val\n\
          FROM {from};\n\
          ALTER TABLE {step} RENAME COLUMN __arc_val TO {};\n\
          COMMIT;\n",
-        args.join(", "),
         column_ident(into),
     )
 }

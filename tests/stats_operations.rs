@@ -171,7 +171,16 @@ fn gehan_seed_sql(ref_doc: &Value) -> String {
     format!(
         "CREATE OR REPLACE TABLE gehan AS\n\
          SELECT * FROM (VALUES {}) AS t(time, event, event_bool, arm, treated);\n\
-         CREATE OR REPLACE TABLE rossi AS FROM 'rossi.csv';\n",
+         CREATE OR REPLACE TABLE rossi AS FROM 'rossi.csv';\n\
+         CREATE OR REPLACE TABLE large_surv AS\n\
+         SELECT\n  \
+           -ln(CAST(((i * 7919) % 997 + 1) AS DOUBLE) / 998.0)\n    \
+             * exp(-(0.4 * sin(i * 0.13) - 0.3 * cos(i * 0.29) + 0.2 * sin(i * 0.47 + 0.5))) AS t,\n  \
+           CASE WHEN (i % 10) < 7 THEN 1 ELSE 0 END AS ev,\n  \
+           sin(i * 0.13) AS x1,\n  \
+           cos(i * 0.29) AS x2,\n  \
+           sin(i * 0.47 + 0.5) AS x3\n\
+         FROM range(1, 3001) r(i);\n",
         values.join(", ")
     )
 }
@@ -399,6 +408,17 @@ fn fit_survival_cox_matches_lifelines_on_rossi_and_gehan() {
             "features=treated",
         ],
     );
+    p.record(
+        "fit-survival",
+        "large_surv",
+        "cox_large",
+        &[
+            "time_column=t",
+            "event_column=ev",
+            "method=cox",
+            "features=x1,x2,x3",
+        ],
+    );
     p.ok(&["run"]);
 
     let db = p.db();
@@ -507,6 +527,10 @@ fn fit_survival_cox_matches_lifelines_on_rossi_and_gehan() {
     check_cox(
         "cox_gehan",
         ref_doc["survival"]["gehan_cox_efron"].as_array().unwrap(),
+    );
+    check_cox(
+        "cox_large",
+        ref_doc["survival"]["large_cox_efron"].as_array().unwrap(),
     );
 
     // Confirm Breslow and Efron actually produce distinct estimates on Rossi's tied times.
@@ -845,19 +869,12 @@ fn estimate_density_kde_and_tree_match_reference_libraries() {
         .map(Result::unwrap)
         .collect();
     assert_eq!(grid_rows.len(), 9);
-    for i in 0..9 {
-        assert_close(
-            grid_rows[i].0,
-            exp_grid_x[i].as_f64().unwrap(),
-            1e-11,
-            "grid x",
-        );
-        assert_close(
-            grid_rows[i].1,
-            exp_grid_f[i].as_f64().unwrap(),
-            1e-11,
-            "grid f_hat",
-        );
+    for (got, (want_x, want_f)) in grid_rows
+        .iter()
+        .zip(exp_grid_x.iter().zip(exp_grid_f.iter()))
+    {
+        assert_close(got.0, want_x.as_f64().unwrap(), 1e-11, "grid x");
+        assert_close(got.1, want_f.as_f64().unwrap(), 1e-11, "grid f_hat");
     }
 
     // Self-evaluation preserves original rows and gives NULL for NULL row
