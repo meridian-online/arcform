@@ -11,6 +11,10 @@ Rationale for each change is recorded in the project's design notes and commit h
 
 ### Added
 
+- **SQL Server (`mssql`) connections join `connections:`, `arc database`, passthrough queries and `database_write@1`, and DuckDB's `mssql` extension joins the vetted list for DuckDB v2.0.1.**
+  - **`connections:` (`type: mssql`)** supports `user` and `password` credentials, `encrypt` and `trust_server_certificate` options, `schema:` filtering (`DEFAULT_SCHEMA` and `SCHEMA_FILTER`), and T-SQL passthrough via `mssql_scan` parsed with `MsSqlDialect`. On macOS, `mssql` requires Apple silicon (exported via `arcform::spec::needs_apple_silicon`) and refuses Intel Macs before step 1.
+  - **`arc database`** lists tables and estimates from `sys.objects`, `sys.partitions` and `sys.allocation_units`, describes keys and triggers from `sys.indexes`, `sys.foreign_keys` and `sys.triggers`, samples tables with `TABLESAMPLE`, and enforces per-request time limits with `mssql_query_timeout`.
+  - **`database_write@1`** creates, replaces and adds rows to SQL Server tables in one transaction, omitting `IDENTITY` and default columns and refusing foreign-key-referenced replaces.
 - **MongoDB support for browsing, reading and writing (`type: mongodb`, `mongodb_read@1`, and `database_write@1`).**
   - **Connections:** `connections:` accepts `type: mongodb` with credential slots `user` and `password`, and options `auth_source`, `replica_set`, `tls` and `srv`. Because MongoDB has no SQL interface, the DuckDB session prelude attaches nothing for it and any SQL naming a MongoDB connection is refused pointing at `mongodb_read`.
   - **Browsing:** `arc database tables`, `describe`, `sample`, `query`, `serve` and `arc mcp`'s `database_browse` reach MongoDB through one pinned Python script (`pymongo==4.20.3` under `uv`), listing collections with estimated document counts and sampling with `$sample`.
@@ -27,7 +31,7 @@ Rationale for each change is recorded in the project's design notes and commit h
 - **Two new operators keep and reuse models: `ydf_apply@1` and `model_store@1`.** `ydf_apply@1` scores a Parquet file with a decision forest `ydf@1` saved, without training. `model_store@1` saves a model table to a folder and loads it back, refusing one that another library or version trained, or whose files have changed.
 - **A new operator, `sklearn_linear@1`, trains a softmax regression or a linear SVM.** It trains with scikit-learn under `uv`, on a table of any size that fits in memory, and writes the model as the table `train-linear-model` writes, so `apply-model` scores it and `model_store@1` keeps it. A linear SVM gives no probability, so `apply-model` refuses `probability_column` for one.
 - **`stats_duck` joins the vetted extensions**, for DuckDB v2.0.1.
-- **A new operator, `database_write@1`, writes a table of a Protocol to a table in a PostgreSQL, MySQL, SQLite or DuckDB-file connection.**
+- **A new operator, `database_write@1`, writes a table of a Protocol to a table in a PostgreSQL, MySQL, SQL Server, SQLite or DuckDB-file connection.**
   - **`mode: replace`** makes the table hold exactly the step's rows, and **`mode: add_new`** adds the rows whose `key` is not there yet and leaves every other row as it was. A table that is not there is created. The write is one transaction, so a failure leaves the rows that were there, and the table is never dropped.
   - **It refuses before writing,** naming the cause: a connection that does not say `read_only: false`; a table that exists unless the step says `existing: true` or arc's record on this computer shows the step made it; columns that differ; a `replace` of a table other tables reference; a MySQL table whose storage engine has no transactions; an `add_new` key that is empty or repeated.
   - **A table the step made** gains a new column of the step with `ALTER TABLE ... ADD COLUMN`. The run that creates a table prints the line to add, `existing: true`, for a run on another computer.

@@ -5,6 +5,7 @@
 //! |---|---|
 //! | PostgreSQL | `TABLESAMPLE SYSTEM`, at a percentage worked out from the table's estimated rows, and of the rows on those pages a random draw; the first rows for a view, a foreign table or a table never analysed |
 //! | MySQL | rows at even intervals along a whole-number primary key; the first rows without one, or where more than 10,000 rows are asked for |
+//! | SQL Server | `TABLESAMPLE (... PERCENT)` aimed at three times the rows wanted with `ORDER BY NEWID()`; the first rows for a view or when block sampling returns nothing |
 //! | SQLite, DuckDB file | DuckDB's reservoir sample |
 //!
 //! A thousand random rows of each of two tables rarely hold a matching pair, so a join
@@ -25,7 +26,8 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use super::catalog::{Facts, my_ident, my_literal, pg_literal};
+use super::catalog::{Facts, my_ident, my_literal, only_schema, pg_literal};
+use super::mssql::{format_tsql_temporal, mssql_ident, mssql_literal};
 use super::{
     Attached, Clock, DatabaseError, DatabaseErrorCode, Kind, Limit, Limits, Sample, SampleFile,
     TableKind, TableRef, ident, literal,
@@ -37,6 +39,10 @@ const MOST_KEY_POINTS: u64 = 10_000;
 /// How many times the rows asked for a PostgreSQL block sample aims at, since it picks
 /// whole pages and so returns more or fewer than its percentage says.
 const BLOCK_SAMPLE_MARGIN: f64 = 1.5;
+
+/// Maximum distinct parent keys sent in one SQL Server `WHERE ... IN (...)` or `OR`
+/// predicate, keeping each parent lookup well below SQL Server's expression-tree limits.
+const MSSQL_PARENT_KEY_BATCH: usize = 500;
 
 /// A link from the sampled table to a parent.
 #[derive(Debug, PartialEq, Eq)]
@@ -114,7 +120,13 @@ impl Attached {
         }
 
         for link in links {
-            let parent_schema = link.parent.schema.as_deref().unwrap_or_default();
+            let parent_schema = link.parent.schema.as_deref().unwrap_or(facts.schema());
+            if self.kind == Kind::Mssql
+                && only_schema(self.kind, self.connection.schema.as_deref(), parent_schema)
+                    .is_some()
+            {
+                continue;
+            }
             let file = into.join(names.next(parent_schema, &link.parent.name));
             match self
                 .within(&clock)
@@ -187,6 +199,7 @@ impl Attached {
                 Ok((taken, "limit"))
             }
             Kind::Mysql => self.take_mysql(clock, facts, rows, path),
+            Kind::Mssql => self.take_mssql(clock, facts, rows, path),
         }
     }
 
@@ -305,7 +318,7 @@ impl Attached {
                 )?
             }
             // The server is sent the keys themselves, so that it reads only their rows.
-            Kind::Postgres | Kind::Mysql => {
+            Kind::Postgres | Kind::Mysql | Kind::Mssql => {
                 // Which keys the sample holds as bytes. Those are read as hexadecimal,
                 // since their text form is not what a server reads back; `hex` takes no
                 // UUID, date or decimal, so it is written for those columns alone.
@@ -317,14 +330,16 @@ impl Attached {
                         from(&link.columns).join(", ")
                     ),
                 )?;
-                let bytes: Vec<bool> = (0..link.columns.len())
+                let duck_types: Vec<String> = (0..link.columns.len())
                     .map(|at| {
                         held_as
                             .get(at)
                             .and_then(|row| row.get(1).cloned().flatten())
-                            .is_some_and(|ty| ty == "BLOB")
+                            .unwrap_or_default()
+                            .to_ascii_uppercase()
                     })
                     .collect();
+                let bytes: Vec<bool> = duck_types.iter().map(|ty| ty == "BLOB").collect();
                 let as_text: Vec<String> = link
                     .columns
                     .iter()
@@ -350,56 +365,168 @@ impl Attached {
                 if values.is_empty() {
                     return Ok(None);
                 }
-                let mysql = self.kind == Kind::Mysql;
-                let written: Vec<String> = values
-                    .iter()
-                    .map(|key| {
-                        row(key
-                            .iter()
-                            .zip(&link.columns)
-                            .zip(&bytes)
-                            .map(|((value, column), bytes)| {
-                                let value = value.as_deref().unwrap_or_default();
-                                if *bytes && mysql {
-                                    format!("X'{value}'")
-                                } else if *bytes {
-                                    format!("decode('{value}', 'hex')")
-                                // MySQL finds a whole number through an index only
-                                // when it is written as one.
-                                } else if mysql
-                                    && facts.whole_numbers.contains(column)
-                                    && whole(value)
-                                {
-                                    value.to_string()
-                                } else if mysql {
-                                    my_literal(value)
-                                } else {
-                                    pg_literal(value)
+                let kind = self.kind;
+                let format_val = |value: &str, column: &str, duck_ty: &str| -> String {
+                    let is_bytes = duck_ty == "BLOB";
+                    match kind {
+                        Kind::Mysql => {
+                            if is_bytes {
+                                format!("X'{value}'")
+                            } else if facts.whole_numbers.contains(column) && whole(value) {
+                                value.to_string()
+                            } else {
+                                my_literal(value)
+                            }
+                        }
+                        Kind::Mssql => {
+                            if is_bytes {
+                                format!("0x{value}")
+                            } else if matches!(duck_ty, "TIMESTAMPTZ" | "TIMESTAMP WITH TIME ZONE")
+                            {
+                                mssql_literal(&format_tsql_temporal(value, true))
+                            } else if duck_ty.starts_with("TIMESTAMP") {
+                                let base = facts
+                                    .description
+                                    .columns
+                                    .iter()
+                                    .find(|c| c.name == column)
+                                    .map(|c| {
+                                        c.r#type
+                                            .split(['(', ' '])
+                                            .next()
+                                            .unwrap_or_default()
+                                            .to_ascii_lowercase()
+                                    });
+                                let dt2 = format!(
+                                    "CAST({} AS datetime2(7))",
+                                    mssql_literal(&format_tsql_temporal(value, false))
+                                );
+                                match base.as_deref() {
+                                    Some("datetime") => format!("CAST({dt2} AS datetime)"),
+                                    Some("smalldatetime") => {
+                                        format!("CAST({dt2} AS smalldatetime)")
+                                    }
+                                    _ => dt2,
                                 }
-                            })
-                            .collect())
-                    })
-                    .collect();
-                let (table, references) = if mysql {
-                    (
-                        format!("{}.{}", my_ident(schema), my_ident(&link.parent.name)),
-                        link.references.iter().map(|c| my_ident(c)).collect(),
-                    )
-                } else {
-                    (
-                        format!("{}.{}", ident(schema), ident(&link.parent.name)),
-                        from(&link.references),
-                    )
+                            } else if facts.whole_numbers.contains(column) && whole(value) {
+                                value.to_string()
+                            } else {
+                                mssql_literal(value)
+                            }
+                        }
+                        _ => {
+                            if is_bytes {
+                                format!("decode('{value}', 'hex')")
+                            } else {
+                                pg_literal(value)
+                            }
+                        }
+                    }
                 };
-                self.copy_remote(
-                    clock,
-                    &format!(
-                        "SELECT * FROM {table} WHERE {} IN ({})",
-                        row(references),
-                        written.join(", ")
-                    ),
-                    file,
-                )?
+                if kind == Kind::Mssql {
+                    let table =
+                        format!("{}.{}", mssql_ident(schema), mssql_ident(&link.parent.name));
+                    let refs: Vec<String> =
+                        link.references.iter().map(|c| mssql_ident(c)).collect();
+                    let formatted_rows: Vec<Vec<String>> = values
+                        .iter()
+                        .map(|key| {
+                            key.iter()
+                                .zip(&link.columns)
+                                .zip(&duck_types)
+                                .map(|((value, column), duck_ty)| {
+                                    format_val(
+                                        value.as_deref().unwrap_or_default(),
+                                        column,
+                                        duck_ty,
+                                    )
+                                })
+                                .collect()
+                        })
+                        .collect();
+                    let predicates =
+                        mssql_parent_predicates(&refs, &formatted_rows, MSSQL_PARENT_KEY_BATCH);
+                    if predicates.len() == 1 {
+                        self.copy_remote(
+                            clock,
+                            &format!("SELECT * FROM {table} WHERE {}", predicates[0]),
+                            file,
+                        )?
+                    } else {
+                        let mut first = true;
+                        for pred in &predicates {
+                            self.refresh_mssql_timeout(clock)?;
+                            let query = format!("SELECT * FROM {table} WHERE {pred}");
+                            let call = self.remote_call(&query);
+                            let stmt = if first {
+                                first = false;
+                                format!(
+                                    "CREATE OR REPLACE TEMP TABLE __arc_parent_rows AS \
+                                     SELECT * FROM {call}"
+                                )
+                            } else {
+                                format!(
+                                    "INSERT INTO temp.main.__arc_parent_rows SELECT * FROM {call}"
+                                )
+                            };
+                            if let Err(err) = self.guarded(clock, |conn| conn.execute_batch(&stmt))
+                            {
+                                let _ = self.conn.execute_batch(
+                                    "DROP TABLE IF EXISTS temp.main.__arc_parent_rows;",
+                                );
+                                return Err(err);
+                            }
+                        }
+                        let taken = self.copy(
+                            clock,
+                            "SELECT DISTINCT * FROM temp.main.__arc_parent_rows",
+                            file,
+                        );
+                        let _ = self
+                            .conn
+                            .execute_batch("DROP TABLE IF EXISTS temp.main.__arc_parent_rows;");
+                        taken?
+                    }
+                } else {
+                    let mysql = kind == Kind::Mysql;
+                    let written: Vec<String> = values
+                        .iter()
+                        .map(|key| {
+                            row(key
+                                .iter()
+                                .zip(&link.columns)
+                                .zip(&duck_types)
+                                .map(|((value, column), duck_ty)| {
+                                    format_val(
+                                        value.as_deref().unwrap_or_default(),
+                                        column,
+                                        duck_ty,
+                                    )
+                                })
+                                .collect())
+                        })
+                        .collect();
+                    let (table, references) = if mysql {
+                        (
+                            format!("{}.{}", my_ident(schema), my_ident(&link.parent.name)),
+                            link.references.iter().map(|c| my_ident(c)).collect(),
+                        )
+                    } else {
+                        (
+                            format!("{}.{}", ident(schema), ident(&link.parent.name)),
+                            from(&link.references),
+                        )
+                    };
+                    self.copy_remote(
+                        clock,
+                        &format!(
+                            "SELECT * FROM {table} WHERE {} IN ({})",
+                            row(references),
+                            written.join(", ")
+                        ),
+                        file,
+                    )?
+                }
             }
         };
         Ok(Some(taken))
@@ -412,6 +539,7 @@ impl Attached {
         sql: &str,
         path: &Path,
     ) -> Result<u64, DatabaseError> {
+        self.refresh_mssql_timeout(clock)?;
         let sql = self.stoppable(clock, sql);
         self.copy(
             clock,
@@ -447,6 +575,39 @@ impl Attached {
             }
         }
     }
+}
+
+/// Partition formatted SQL Server parent keys into bounded `WHERE` predicates (at most
+/// `batch_size` keys per query) so large samples never hit SQL Server's expression-tree
+/// limits (errors 8623/8632).
+fn mssql_parent_predicates(
+    refs: &[String],
+    formatted_rows: &[Vec<String>],
+    batch_size: usize,
+) -> Vec<String> {
+    let chunk_size = batch_size.max(1);
+    formatted_rows
+        .chunks(chunk_size)
+        .map(|chunk| {
+            if refs.len() == 1 {
+                let vals: Vec<&str> = chunk.iter().map(|row| row[0].as_str()).collect();
+                format!("{} IN ({})", refs[0], vals.join(", "))
+            } else {
+                chunk
+                    .iter()
+                    .map(|row| {
+                        let terms: Vec<String> = refs
+                            .iter()
+                            .zip(row.iter())
+                            .map(|(ref_col, val)| format!("{ref_col} = {val}"))
+                            .collect();
+                        format!("({})", terms.join(" AND "))
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" OR ")
+            }
+        })
+        .collect()
 }
 
 /// Remove a symbolic link at `path` before writing so DuckDB never writes through it.
@@ -568,8 +729,13 @@ pub(super) fn prepare(into: &Path) -> Result<PathBuf, DatabaseError> {
 fn without_parent(error: DatabaseError) -> Result<(), DatabaseError> {
     let lower = error.message.to_lowercase();
     let says = |signs: &[&str]| signs.iter().any(|sign| lower.contains(sign));
-    let forbidden = says(&["permission denied", "command denied"]);
-    let gone = says(&["relation \"", "table"]) && says(&["does not exist", "doesn't exist"]);
+    let forbidden = says(&[
+        "permission denied",
+        "command denied",
+        "permission was denied",
+    ]);
+    let gone = (says(&["relation \"", "table"]) && says(&["does not exist", "doesn't exist"]))
+        || says(&["invalid object name"]);
     if forbidden || gone {
         Ok(())
     } else {
@@ -782,6 +948,38 @@ mod tests {
         assert_eq!(
             declared_links(&orders),
             vec![link("customer_id", "Our Customers", "id")]
+        );
+    }
+
+    #[test]
+    fn mssql_parent_predicates_batches_single_and_composite_keys() {
+        let single_refs = vec!["[id]".to_string()];
+        let single_rows: Vec<Vec<String>> = (1..=5).map(|i| vec![i.to_string()]).collect();
+        assert_eq!(
+            mssql_parent_predicates(&single_refs, &single_rows, 2),
+            vec![
+                "[id] IN (1, 2)".to_string(),
+                "[id] IN (3, 4)".to_string(),
+                "[id] IN (5)".to_string(),
+            ]
+        );
+        assert_eq!(
+            mssql_parent_predicates(&single_refs, &single_rows[..2], 2),
+            vec!["[id] IN (1, 2)".to_string()]
+        );
+
+        let comp_refs = vec!["[a]".to_string(), "[b]".to_string()];
+        let comp_rows = vec![
+            vec!["1".to_string(), "N'x'".to_string()],
+            vec!["2".to_string(), "N'y'".to_string()],
+            vec!["3".to_string(), "N'z'".to_string()],
+        ];
+        assert_eq!(
+            mssql_parent_predicates(&comp_refs, &comp_rows, 2),
+            vec![
+                "([a] = 1 AND [b] = N'x') OR ([a] = 2 AND [b] = N'y')".to_string(),
+                "([a] = 3 AND [b] = N'z')".to_string(),
+            ]
         );
     }
 

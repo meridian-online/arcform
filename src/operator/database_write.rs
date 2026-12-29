@@ -274,8 +274,9 @@ pub(crate) fn address(
 ) -> Option<String> {
     let kind = connection.r#type;
     let (usual, variable) = match kind {
-        ConnectionType::Postgres => (5432, "PGPORT"),
-        ConnectionType::Mysql => (3306, "MYSQL_TCP_PORT"),
+        ConnectionType::Postgres => (5432, Some("PGPORT")),
+        ConnectionType::Mysql => (3306, Some("MYSQL_TCP_PORT")),
+        ConnectionType::Mssql => (1433, None),
         ConnectionType::Mongodb => {
             fn named(value: &Option<String>) -> Option<&str> {
                 value.as_deref().filter(|v| !v.trim().is_empty())
@@ -314,7 +315,7 @@ pub(crate) fn address(
         return None;
     }
     let database = named(&connection.database)?;
-    let port = match (connection.port, ambient(variable)) {
+    let port = match (connection.port, variable.and_then(ambient)) {
         (Some(port), _) => port,
         (None, Some(set)) if !set.trim().is_empty() => set.trim().parse().ok()?,
         (None, _) => usual,
@@ -678,6 +679,53 @@ struct Plan {
     add: Vec<(String, String)>,
     /// arc remembers this step making the destination, or makes it now.
     made_here: bool,
+    /// SQL Server column types and collations (keyed by lowercased column name) read
+    /// from the existing destination before writing. Empty for other databases or new tables.
+    mssql_columns: BTreeMap<String, crate::database::MssqlColumnInfo>,
+}
+
+/// How one key column value read from DuckDB is formatted as a T-SQL literal inside
+/// `INSERT INTO @k VALUES (...)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MssqlKeyFormat {
+    WholeNumber,
+    DecimalOrFloat,
+    Bit,
+    Binary,
+    /// `datetime2`: ISO-8601 `YYYY-MM-DDTHH:MM:SS[.fffffff]`.
+    Timestamp,
+    /// `datetime` or `smalldatetime`: accepts at most 3 fractional digits in a literal, so
+    /// convert through `datetime2(7)` on SQL Server to match stored rounding.
+    LegacyDatetime(&'static str),
+    /// `datetimeoffset` / DuckDB `TIMESTAMPTZ`: ISO-8601 with explicit `[+-]HH:MM` offset.
+    TimestampTz,
+    String,
+}
+
+/// One key column's SQL Server type/collation specification for collation-aware
+/// `add_new` checks on SQL Server.
+struct MssqlKeySpec {
+    their_col: String,
+    tsql_def: String,
+    format: MssqlKeyFormat,
+    /// When the destination column is a legacy `text`/`ntext` column (which SQL Server
+    /// forbids in `=`), cast `t.[col]` to `varchar(max)` / `nvarchar(max)` in `NOT EXISTS`.
+    cast_dest: Option<&'static str>,
+}
+
+/// Staged row-numbered key values read from `__arc_rows_rn` when SQL Server `add_new`
+/// needs server-collation key comparison.
+struct MssqlStagedKeys {
+    specs: Vec<MssqlKeySpec>,
+    rn_col: String,
+    rows: Vec<(i64, Vec<String>)>,
+}
+
+/// Verified key expressions from [`Write::check_key`], plus optional SQL Server staged
+/// key rows when character-column collation comparison runs on the server.
+struct CheckedKeys {
+    exprs: Vec<String>,
+    mssql: Option<MssqlStagedKeys>,
 }
 
 struct Write<'a> {
@@ -735,7 +783,7 @@ impl Write<'_> {
         let Some(resolved) = crate::database::resolved_name(connection, &asked) else {
             return Err(Stop::Failed(format!(
                 "connection '{name}' is a {} database, which {NAME} cannot write to: it \
-                 writes to postgres, mysql, sqlite, duckdb and mongodb connections",
+                 writes to postgres, mysql, mssql, sqlite, duckdb and mongodb connections",
                 connection.r#type.canonical_name()
             )));
         };
@@ -902,6 +950,7 @@ impl Write<'_> {
                 source,
                 add: Vec::new(),
                 made_here: true,
+                mssql_columns: BTreeMap::new(),
             };
             self.remember(&plan);
         }
@@ -1044,6 +1093,7 @@ impl Write<'_> {
             &self.handed.env,
             self.ctx.dir,
             seconds,
+            self.handed.extensions.clone(),
         )
         .map_err(|e| e.message)?;
         attached.destination(table, seconds).map_err(|e| e.message)
@@ -1143,6 +1193,7 @@ impl Write<'_> {
                 source,
                 add: Vec::new(),
                 made_here: true,
+                mssql_columns: BTreeMap::new(),
             });
         };
         let description = &destination.description;
@@ -1184,6 +1235,14 @@ impl Write<'_> {
             return Err(format!(
                 "{theirs} refers to the rows of a partition of {into}, and deleting them \
                  could delete its rows too. Use mode: add_new, or remove the foreign key"
+            ));
+        }
+        if self.cfg.mode == Mode::Replace && destination.unverified_references {
+            return Err(format!(
+                "{into} cannot be replaced: this SQL Server login lacks unrestricted \
+                 database-level VIEW DEFINITION (or has an explicit DENY VIEW DEFINITION), \
+                 so arc cannot verify that no other table points to its rows; use \
+                 mode: add_new or grant unrestricted VIEW DEFINITION on the database"
             ));
         }
         if self.cfg.mode == Mode::Replace {
@@ -1296,7 +1355,120 @@ impl Write<'_> {
             source,
             add: lacking,
             made_here: made.is_some(),
+            mssql_columns: destination.mssql_columns,
         })
+    }
+
+    /// Read the SQL Server database's default collation via `mssql_scan`, used when
+    /// `add_new` creates a table or adds a new `VARCHAR` key column.
+    fn mssql_default_collation(
+        &self,
+        conn: &duckdb::Connection,
+    ) -> std::result::Result<String, String> {
+        let query =
+            "SELECT CAST(DATABASEPROPERTYEX(DB_NAME(), 'Collation') AS NVARCHAR(128)) AS coll";
+        let coll: Option<String> = conn
+            .query_row(
+                &format!(
+                    "SELECT coll::VARCHAR FROM mssql_scan('{}', '{}')",
+                    self.handed.name.replace('\'', "''"),
+                    query.replace('\'', "''")
+                ),
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| format!("read SQL Server database collation: {e}"))?;
+        let coll = coll
+            .map(|c| c.trim().to_string())
+            .filter(|c| !c.is_empty())
+            .ok_or_else(|| "SQL Server returned no database collation".to_string())?;
+        validate_mssql_collation(&coll)?;
+        Ok(coll)
+    }
+
+    /// Resolve SQL Server key column types and collations when `mode: add_new` writes to
+    /// SQL Server and at least one key column uses SQL Server collation or rounding
+    /// semantics (character columns, or temporal columns such as `datetime`,
+    /// `smalldatetime`, `datetime2`, `datetimeoffset`, and `time`). Returns `Ok(None)`
+    /// for other databases or when every key column is exact in DuckDB.
+    fn mssql_key_specs(
+        &self,
+        conn: &duckdb::Connection,
+        plan: &Plan,
+    ) -> std::result::Result<Option<Vec<MssqlKeySpec>>, String> {
+        if self.handed.connection.r#type != ConnectionType::Mssql || self.cfg.mode != Mode::AddNew {
+            return Ok(None);
+        }
+        let needs_server_check = self.cfg.key.iter().any(|column| {
+            let their = plan.their_name(column).to_lowercase();
+            match plan.mssql_columns.get(&their) {
+                Some(info) => {
+                    let base = info
+                        .sql_type
+                        .split(['(', ' '])
+                        .next()
+                        .unwrap_or_default()
+                        .to_ascii_lowercase();
+                    info.collation.is_some()
+                        || matches!(
+                            base.as_str(),
+                            "binary"
+                                | "datetime"
+                                | "smalldatetime"
+                                | "datetime2"
+                                | "datetimeoffset"
+                                | "time"
+                        )
+                }
+                None => plan
+                    .source
+                    .iter()
+                    .find(|(ours, _)| same_name(ours, column))
+                    .is_some_and(|(_, ty)| ty.eq_ignore_ascii_case("VARCHAR")),
+            }
+        });
+        if !needs_server_check {
+            return Ok(None);
+        }
+        let needs_db_collation = self.cfg.key.iter().any(|column| {
+            let their = plan.their_name(column).to_lowercase();
+            !plan.mssql_columns.contains_key(&their)
+                && plan
+                    .source
+                    .iter()
+                    .find(|(ours, _)| same_name(ours, column))
+                    .is_some_and(|(_, ty)| ty.eq_ignore_ascii_case("VARCHAR"))
+        });
+        let db_collation = if needs_db_collation {
+            Some(self.mssql_default_collation(conn)?)
+        } else {
+            None
+        };
+        let mut specs = Vec::with_capacity(self.cfg.key.len());
+        for column in &self.cfg.key {
+            let their = plan.their_name(column).to_string();
+            let (tsql_def, format, cast_dest) = match plan.mssql_columns.get(&their.to_lowercase())
+            {
+                Some(info) => mssql_spec_from_column_info(info)?,
+                None => {
+                    let duck_ty = plan
+                        .source
+                        .iter()
+                        .find(|(ours, _)| same_name(ours, column))
+                        .map(|(_, ty)| ty.as_str())
+                        .unwrap_or("VARCHAR");
+                    let (def, fmt) = mssql_spec_from_duckdb_type(duck_ty, db_collation.as_deref());
+                    (def, fmt, None)
+                }
+            };
+            specs.push(MssqlKeySpec {
+                their_col: their,
+                tsql_def,
+                format,
+                cast_dest,
+            });
+        }
+        Ok(Some(specs))
     }
 
     /// Refuse an `add_new` whose key is empty in some row, or the same in two, and give
@@ -1309,9 +1481,12 @@ impl Write<'_> {
         plan: &Plan,
         target: &str,
         rows: &str,
-    ) -> std::result::Result<Vec<String>, String> {
+    ) -> std::result::Result<CheckedKeys, String> {
         if self.cfg.mode != Mode::AddNew {
-            return Ok(Vec::new());
+            return Ok(CheckedKeys {
+                exprs: Vec::new(),
+                mssql: None,
+            });
         }
         let step = self.step();
         let into = &plan.into;
@@ -1358,6 +1533,92 @@ impl Write<'_> {
         if empty > 0 {
             return Err(format!("{empty} rows of {step} have no {key}"));
         }
+        if let Some(specs) = self.mssql_key_specs(conn, plan)? {
+            let mut rn_col = "__arc_rn".to_string();
+            while plan.source.iter().any(|(c, _)| same_name(c, &rn_col)) {
+                rn_col.push('_');
+            }
+            conn.execute_batch(&format!(
+                "CREATE OR REPLACE TEMP TABLE __arc_rows_rn AS \
+                 SELECT row_number() OVER () AS {}, * FROM {rows};",
+                ident(&rn_col)
+            ))
+            .map_err(|e| format!("stage `{}`: {e}", self.cfg.table))?;
+            let key_select = keys
+                .iter()
+                .zip(&specs)
+                .map(|(expr, spec)| match spec.format {
+                    MssqlKeyFormat::Bit => format!("CASE WHEN ({expr}) THEN '1' ELSE '0' END"),
+                    MssqlKeyFormat::Binary => format!("hex({expr})"),
+                    MssqlKeyFormat::Timestamp
+                    | MssqlKeyFormat::LegacyDatetime(_)
+                    | MssqlKeyFormat::TimestampTz => {
+                        format!("replace(({expr})::VARCHAR, ' ', 'T')")
+                    }
+                    MssqlKeyFormat::WholeNumber
+                    | MssqlKeyFormat::DecimalOrFloat
+                    | MssqlKeyFormat::String => format!("({expr})::VARCHAR"),
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            let width = specs.len();
+            let staged_rows: Vec<(i64, Vec<String>)> = conn
+                .prepare(&format!(
+                    "SELECT s.{}::BIGINT, {key_select} FROM temp.main.__arc_rows_rn s",
+                    ident(&rn_col)
+                ))
+                .and_then(|mut stmt| {
+                    stmt.query_map([], |row| {
+                        let rn = row.get::<_, i64>(0)?;
+                        let mut vals = Vec::with_capacity(width);
+                        for i in 0..width {
+                            vals.push(row.get::<_, String>(i + 1)?);
+                        }
+                        Ok((rn, vals))
+                    })?
+                    .collect::<duckdb::Result<Vec<_>>>()
+                })
+                .map_err(|e| format!("a {key} of {step} cannot be held as {into} holds it: {e}"))?;
+            if !staged_rows.is_empty() {
+                self.in_time()?;
+                let preamble = mssql_key_table_preamble(&specs, &staged_rows);
+                let group_cols = (0..specs.len())
+                    .map(|i| format!("k{i}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let batch = format!(
+                    "{preamble}\
+                     SELECT CAST(COUNT(*) AS BIGINT) AS dup_groups \
+                     FROM (SELECT 1 AS x FROM @k GROUP BY {group_cols} HAVING COUNT(*) > 1) AS d;"
+                );
+                let repeated: usize = conn
+                    .query_row(
+                        &format!(
+                            "SELECT dup_groups::BIGINT FROM mssql_scan('{}', '{}')",
+                            self.handed.name.replace('\'', "''"),
+                            batch.replace('\'', "''")
+                        ),
+                        [],
+                        |row| row.get::<_, usize>(0),
+                    )
+                    .map_err(|e| {
+                        format!("a {key} of {step} cannot be held as {into} holds it: {e}")
+                    })?;
+                if repeated > 0 {
+                    return Err(format!(
+                        "{repeated} values of {key} appear more than once in {step}"
+                    ));
+                }
+            }
+            return Ok(CheckedKeys {
+                exprs: keys,
+                mssql: Some(MssqlStagedKeys {
+                    specs,
+                    rn_col,
+                    rows: staged_rows,
+                }),
+            });
+        }
         let repeated = count(format!(
             "SELECT count(*) FROM (SELECT 1 FROM {rows} s GROUP BY {} HAVING count(*) > 1)",
             keys.join(", ")
@@ -1367,7 +1628,10 @@ impl Write<'_> {
                 "{repeated} values of {key} appear more than once in {step}"
             ));
         }
-        Ok(keys)
+        Ok(CheckedKeys {
+            exprs: keys,
+            mssql: None,
+        })
     }
 
     /// Attach the destination, as the run's own prelude for this connection attaches it.
@@ -1444,7 +1708,7 @@ impl Write<'_> {
         plan: &Plan,
         target: &str,
         rows: &str,
-        keys: &[String],
+        keys: &CheckedKeys,
     ) -> std::result::Result<Report, Stop> {
         let mysql = self.handed.connection.r#type == ConnectionType::Mysql;
         let select = plan
@@ -1482,31 +1746,84 @@ impl Write<'_> {
                 })
                 .map_err(|e| e.to_string())?,
             );
-            let there = self
-                .cfg
-                .key
-                .iter()
-                .zip(keys)
-                .map(|(column, ours)| format!("t.{} = {ours}", ident(plan.their_name(column))))
-                .collect::<Vec<_>>()
-                .join(" AND ");
             // A key column the step is about to add holds nothing yet, so every row is new.
             let adds_key = self
                 .cfg
                 .key
                 .iter()
                 .any(|column| plan.add.iter().any(|(added, _)| same_name(added, column)));
-            let new_rows = if adds_key {
-                insert_from.clone()
+            if !adds_key && let Some(mssql_staged) = &keys.mssql {
+                if mssql_staged.rows.is_empty() {
+                    batch(&format!(
+                        "CREATE OR REPLACE TEMP TABLE __arc_new_rows AS \
+                         SELECT {select} FROM {rows} s LIMIT 0;"
+                    ))?;
+                } else {
+                    self.in_time()?;
+                    let preamble =
+                        mssql_key_table_preamble(&mssql_staged.specs, &mssql_staged.rows);
+                    let dest_table = format!(
+                        "{}.{}",
+                        crate::database::mssql_ident(plan.into.schema.as_deref().unwrap_or("dbo")),
+                        crate::database::mssql_ident(&plan.into.name)
+                    );
+                    let predicates = mssql_staged
+                        .specs
+                        .iter()
+                        .enumerate()
+                        .map(|(i, spec)| {
+                            let dest_col = match spec.cast_dest {
+                                Some(ty) => format!(
+                                    "CAST(t.{} AS {ty})",
+                                    crate::database::mssql_ident(&spec.their_col)
+                                ),
+                                None => {
+                                    format!("t.{}", crate::database::mssql_ident(&spec.their_col))
+                                }
+                            };
+                            format!("{dest_col} = k.k{i}")
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" AND ");
+                    let tsql = format!(
+                        "{preamble}\
+                         SELECT k.__arc_rn AS rn FROM @k AS k \
+                         WHERE NOT EXISTS (SELECT 1 FROM {dest_table} AS t WHERE {predicates});"
+                    );
+                    batch(&format!(
+                        "CREATE OR REPLACE TEMP TABLE __arc_keep_rn AS \
+                         SELECT rn::BIGINT AS rn FROM mssql_scan('{}', '{}');",
+                        self.handed.name.replace('\'', "''"),
+                        tsql.replace('\'', "''")
+                    ))?;
+                    batch(&format!(
+                        "CREATE OR REPLACE TEMP TABLE __arc_new_rows AS \
+                         SELECT {select} FROM temp.main.__arc_rows_rn s \
+                         WHERE s.{} IN (SELECT rn FROM temp.main.__arc_keep_rn);",
+                        ident(&mssql_staged.rn_col)
+                    ))?;
+                }
             } else {
-                format!(
-                    "SELECT {select} FROM {rows} s WHERE NOT EXISTS \
-                     (SELECT 1 FROM {target} t WHERE {there})"
-                )
-            };
-            batch(&format!(
-                "CREATE OR REPLACE TEMP TABLE __arc_new_rows AS {new_rows};"
-            ))?;
+                let there = self
+                    .cfg
+                    .key
+                    .iter()
+                    .zip(&keys.exprs)
+                    .map(|(column, ours)| format!("t.{} = {ours}", ident(plan.their_name(column))))
+                    .collect::<Vec<_>>()
+                    .join(" AND ");
+                let new_rows = if adds_key {
+                    insert_from.clone()
+                } else {
+                    format!(
+                        "SELECT {select} FROM {rows} s WHERE NOT EXISTS \
+                         (SELECT 1 FROM {target} t WHERE {there})"
+                    )
+                };
+                batch(&format!(
+                    "CREATE OR REPLACE TEMP TABLE __arc_new_rows AS {new_rows};"
+                ))?;
+            }
             insert_from = "SELECT * FROM temp.main.__arc_new_rows".to_string();
         }
 
@@ -1637,6 +1954,167 @@ impl Write<'_> {
             added_columns: plan.add.iter().map(|(column, _)| column.clone()).collect(),
         })
     }
+}
+
+/// Verify that a SQL Server collation name contains only safe identifier characters.
+fn validate_mssql_collation(collation: &str) -> std::result::Result<(), String> {
+    if collation.is_empty()
+        || !collation
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return Err(format!("unexpected SQL Server collation name: {collation}"));
+    }
+    Ok(())
+}
+
+/// Derive a T-SQL table-variable column definition and literal formatter from an existing
+/// SQL Server column's metadata.
+fn mssql_spec_from_column_info(
+    info: &crate::database::MssqlColumnInfo,
+) -> std::result::Result<(String, MssqlKeyFormat, Option<&'static str>), String> {
+    let base = info
+        .sql_type
+        .split(['(', ' '])
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let (sql_type, cast_dest) = match base.as_str() {
+        "text" => ("varchar(max)".to_string(), Some("varchar(max)")),
+        "ntext" => ("nvarchar(max)".to_string(), Some("nvarchar(max)")),
+        _ => (info.sql_type.clone(), None),
+    };
+    if let Some(collation) = &info.collation {
+        validate_mssql_collation(collation)?;
+        return Ok((
+            format!("{sql_type} COLLATE {collation}"),
+            MssqlKeyFormat::String,
+            cast_dest,
+        ));
+    }
+    let format = if info.whole_number {
+        MssqlKeyFormat::WholeNumber
+    } else {
+        match base.as_str() {
+            "decimal" | "numeric" | "float" | "real" | "money" | "smallmoney" => {
+                MssqlKeyFormat::DecimalOrFloat
+            }
+            "bit" => MssqlKeyFormat::Bit,
+            "binary" | "varbinary" => MssqlKeyFormat::Binary,
+            "datetime" => MssqlKeyFormat::LegacyDatetime("datetime"),
+            "smalldatetime" => MssqlKeyFormat::LegacyDatetime("smalldatetime"),
+            "datetime2" => MssqlKeyFormat::Timestamp,
+            "datetimeoffset" => MssqlKeyFormat::TimestampTz,
+            _ => MssqlKeyFormat::String,
+        }
+    };
+    Ok((sql_type, format, cast_dest))
+}
+
+/// Derive a T-SQL table-variable column definition and literal formatter from a DuckDB
+/// source column type when creating a new SQL Server table or adding a new key column.
+fn mssql_spec_from_duckdb_type(
+    duck_ty: &str,
+    db_collation: Option<&str>,
+) -> (String, MssqlKeyFormat) {
+    let upper = duck_ty.trim().to_ascii_uppercase();
+    if upper == "VARCHAR" {
+        let def = match db_collation {
+            Some(coll) => format!("nvarchar(max) COLLATE {coll}"),
+            None => "nvarchar(max)".to_string(),
+        };
+        return (def, MssqlKeyFormat::String);
+    }
+    match upper.as_str() {
+        "TINYINT" | "SMALLINT" | "INTEGER" | "BIGINT" | "UTINYINT" | "USMALLINT" | "UINTEGER" => {
+            ("bigint".to_string(), MssqlKeyFormat::WholeNumber)
+        }
+        "UBIGINT" | "HUGEINT" | "UHUGEINT" => {
+            ("decimal(38,0)".to_string(), MssqlKeyFormat::WholeNumber)
+        }
+        "FLOAT" | "DOUBLE" => ("float".to_string(), MssqlKeyFormat::DecimalOrFloat),
+        "BOOLEAN" => ("bit".to_string(), MssqlKeyFormat::Bit),
+        "BLOB" => ("varbinary(max)".to_string(), MssqlKeyFormat::Binary),
+        "DATE" => ("date".to_string(), MssqlKeyFormat::String),
+        "TIMESTAMPTZ" | "TIMESTAMP WITH TIME ZONE" => {
+            ("datetimeoffset(6)".to_string(), MssqlKeyFormat::TimestampTz)
+        }
+        _ if upper.starts_with("DECIMAL") => {
+            (upper.to_ascii_lowercase(), MssqlKeyFormat::DecimalOrFloat)
+        }
+        _ if upper.starts_with("TIMESTAMP") => {
+            ("datetime2(6)".to_string(), MssqlKeyFormat::Timestamp)
+        }
+        _ => ("nvarchar(max)".to_string(), MssqlKeyFormat::String),
+    }
+}
+
+/// Build the `SET NOCOUNT ON; DECLARE @k TABLE (...); INSERT INTO @k VALUES ...;` prefix
+/// for SQL Server collation-aware key deduplication and `NOT EXISTS` checks. Chunks at
+/// 500 rows per `INSERT` to stay well under T-SQL's 1,000-row constructor limit.
+fn mssql_key_table_preamble(specs: &[MssqlKeySpec], rows: &[(i64, Vec<String>)]) -> String {
+    let mut sql = String::from("SET NOCOUNT ON; DECLARE @k TABLE (__arc_rn BIGINT NOT NULL");
+    for (i, spec) in specs.iter().enumerate() {
+        sql.push_str(&format!(", k{i} {}", spec.tsql_def));
+    }
+    sql.push_str("); ");
+    for chunk in rows.chunks(500) {
+        sql.push_str("INSERT INTO @k VALUES ");
+        for (idx, (rn, vals)) in chunk.iter().enumerate() {
+            if idx > 0 {
+                sql.push_str(", ");
+            }
+            sql.push_str(&format!("({rn}"));
+            for (val, spec) in vals.iter().zip(specs) {
+                sql.push_str(", ");
+                match spec.format {
+                    MssqlKeyFormat::WholeNumber
+                    | MssqlKeyFormat::DecimalOrFloat
+                    | MssqlKeyFormat::Bit => {
+                        if !val.is_empty()
+                            && val.bytes().all(|b| {
+                                b.is_ascii_digit() || matches!(b, b'-' | b'+' | b'.' | b'e' | b'E')
+                            })
+                        {
+                            sql.push_str(val);
+                        } else {
+                            sql.push_str(&crate::database::mssql_literal(val));
+                        }
+                    }
+                    MssqlKeyFormat::Binary => {
+                        sql.push_str(&format!(
+                            "CONVERT(VARBINARY(MAX), {}, 2)",
+                            crate::database::mssql_literal(val)
+                        ));
+                    }
+                    MssqlKeyFormat::Timestamp => {
+                        sql.push_str(&crate::database::mssql_literal(
+                            &crate::database::format_tsql_temporal(val, false),
+                        ));
+                    }
+                    MssqlKeyFormat::LegacyDatetime(target_ty) => {
+                        sql.push_str(&format!(
+                            "CAST(CAST({} AS datetime2(7)) AS {target_ty})",
+                            crate::database::mssql_literal(&crate::database::format_tsql_temporal(
+                                val, false
+                            ))
+                        ));
+                    }
+                    MssqlKeyFormat::TimestampTz => {
+                        sql.push_str(&crate::database::mssql_literal(
+                            &crate::database::format_tsql_temporal(val, true),
+                        ));
+                    }
+                    MssqlKeyFormat::String => {
+                        sql.push_str(&crate::database::mssql_literal(val));
+                    }
+                }
+            }
+            sql.push(')');
+        }
+        sql.push_str("; ");
+    }
+    sql
 }
 
 /// A value inside a single-quoted SQL string, as MySQL reads one.
@@ -1848,6 +2326,7 @@ mod tests {
             made_now: std::sync::Mutex::new(None),
             env: std::collections::HashMap::new(),
             scrub: Vec::new(),
+            extensions: crate::engine::ExtensionPins::new(),
         };
         let empty = std::collections::HashMap::new();
         let db_path = dir.join("shop.duckdb");
@@ -2147,6 +2626,54 @@ mod tests {
         assert_eq!(
             named("data/new.sqlite"),
             dir.join("data/new.sqlite").display().to_string()
+        );
+    }
+
+    #[test]
+    fn mssql_key_table_preamble_formats_text_temporal_and_legacy_datetime_keys() {
+        let specs = vec![
+            MssqlKeySpec {
+                their_col: "region".to_string(),
+                tsql_def: "nvarchar(50) COLLATE SQL_Latin1_General_CP1_CI_AS".to_string(),
+                format: MssqlKeyFormat::String,
+                cast_dest: None,
+            },
+            MssqlKeySpec {
+                their_col: "seen_tz".to_string(),
+                tsql_def: "datetimeoffset(6)".to_string(),
+                format: MssqlKeyFormat::TimestampTz,
+                cast_dest: None,
+            },
+            MssqlKeySpec {
+                their_col: "seen_dt".to_string(),
+                tsql_def: "datetime".to_string(),
+                format: MssqlKeyFormat::LegacyDatetime("datetime"),
+                cast_dest: None,
+            },
+        ];
+        let rows = vec![(
+            1,
+            vec![
+                "O'North".to_string(),
+                "2026-03-01T12:30:00.123456+00".to_string(),
+                "2026-03-01T12:30:00.123456".to_string(),
+            ],
+        )];
+        let sql = mssql_key_table_preamble(&specs, &rows);
+        assert!(
+            sql.contains(
+                "DECLARE @k TABLE (__arc_rn BIGINT NOT NULL, \
+                 k0 nvarchar(50) COLLATE SQL_Latin1_General_CP1_CI_AS, \
+                 k1 datetimeoffset(6), k2 datetime);"
+            ),
+            "{sql}"
+        );
+        assert!(
+            sql.contains(
+                "(1, N'O''North', N'2026-03-01T12:30:00.123456+00:00', \
+                 CAST(CAST(N'2026-03-01T12:30:00.123456' AS datetime2(7)) AS datetime))"
+            ),
+            "{sql}"
         );
     }
 
