@@ -739,6 +739,33 @@ impl ConnectionSession {
         }
     }
 
+    /// Which declared connections `step` reaches indirectly through stored Protocol views or
+    /// macros (or `Needs::All` when definitions are unknown, `step`'s SQL cannot be read, or
+    /// any referenced view or macro is dynamic).
+    fn indirect_needs_for_step(
+        &self,
+        manifest: &Manifest,
+        step: &crate::manifest::Step,
+    ) -> crate::connection::Needs {
+        if !self.has_connections() {
+            return crate::connection::Needs::none();
+        }
+        if let Some(sql_file) = step.sql_file() {
+            let Ok(sql_text) = std::fs::read_to_string(self.dir.join(sql_file)) else {
+                return crate::connection::Needs::All;
+            };
+            return crate::connection::step_reaches_via_definitions(
+                manifest,
+                step,
+                &sql_text,
+                None,
+                &self.names,
+                &self.definitions,
+            );
+        }
+        crate::connection::Needs::none()
+    }
+
     /// Compute each SQL step's and hook's [`crate::connection::Needs`] in execution order,
     /// propagating view/macro definitions on a working copy of `self.definitions`.
     ///

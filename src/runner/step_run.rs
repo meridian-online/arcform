@@ -1,7 +1,7 @@
 //! Running one step of a Protocol: whether it is due, its attempts, and what the run records
 //! of it.
 
-use super::staleness::{Staleness, earlier_steps_to_rebaseline, is_produced_before_step};
+use super::staleness::{Staleness, earlier_steps_to_rebaseline};
 use super::*;
 
 /// What a run holds for each step.
@@ -384,9 +384,10 @@ impl StepRun<'_> {
         let step_start = Instant::now();
         let start_sec = step_start.duration_since(self.pipeline_start).as_secs_f64();
 
-        // Snapshot earlier steps that read disjoint tables of any local database file this
-        // step mutates in place (and currently match their recorded `artifact_hash`), so
-        // their baseline advances once this step succeeds without hiding external edits.
+        // Snapshot earlier steps that read verified disjoint base tables of any local
+        // database file this step mutates in place (and currently match their recorded
+        // `artifact_hash` and `input_hash`), so their baseline advances once this step
+        // succeeds without hiding external edits or view dependencies.
         let leaves = self.manifest.leaves();
         let rebaseline_candidates = match earlier_steps_to_rebaseline(
             step,
@@ -396,6 +397,7 @@ impl StepRun<'_> {
             self.state,
             self.asset_graph,
             self.all_produced,
+            |earlier| self.session.indirect_needs_for_step(self.manifest, earlier),
         ) {
             Ok(candidates) => candidates,
             Err(err) => return Err(self.fail_step_state(step, progress, None, err)),
@@ -1057,31 +1059,59 @@ impl StepRun<'_> {
                             err,
                         ));
                     }
-                    for &earlier in &rebaseline_candidates {
-                        if !record_graph.can_rebaseline_earlier_step(
-                            step,
-                            earlier,
-                            self.manifest,
-                            |asset| {
-                                is_produced_before_step(
-                                    record_graph,
-                                    self.all_produced,
-                                    &earlier.name,
-                                    asset,
-                                )
-                            },
-                        ) {
+                    for cand in &rebaseline_candidates {
+                        let indirect = self
+                            .session
+                            .indirect_needs_for_step(self.manifest, cand.step);
+                        if record_graph
+                            .rebaseline_check(step, cand.step, self.manifest, &indirect)
+                            .is_none()
+                        {
                             continue;
                         }
-                        if let Some(post_hash) = produced_artifact_hash(
-                            earlier,
+                        let Some(post_artifact) = produced_artifact_hash(
+                            cand.step,
                             self.dir,
                             record_graph,
                             self.all_produced,
-                            Unreadable::for_step(earlier),
-                        ) && let Err(err) =
-                            self.state.update_artifact_hash(&earlier.name, &post_hash)
-                        {
+                            Unreadable::for_step(cand.step),
+                        ) else {
+                            continue;
+                        };
+                        let post_input = if cand.update_input_hash {
+                            match upstream_inputs(
+                                cand.step,
+                                &leaves,
+                                self.dir,
+                                self.state,
+                                record_graph,
+                                self.all_produced,
+                            ) {
+                                Ok(Some(inputs)) => Some(inputs.to_row()),
+                                Ok(None) => continue,
+                                Err(err) => {
+                                    return Err(self.fail_step_state(
+                                        step,
+                                        progress,
+                                        Some(ExecutedState {
+                                            attempts: attempt,
+                                            start_sec,
+                                            elapsed: step_start.elapsed(),
+                                            check: check_section.take(),
+                                            child_run: output.child_run,
+                                        }),
+                                        err,
+                                    ));
+                                }
+                            }
+                        } else {
+                            None
+                        };
+                        if let Err(err) = self.state.update_step_hashes(
+                            &cand.step.name,
+                            &post_artifact,
+                            post_input.as_deref(),
+                        ) {
                             return Err(self.fail_step_state(
                                 step,
                                 progress,

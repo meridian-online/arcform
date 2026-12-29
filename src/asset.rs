@@ -1507,40 +1507,44 @@ impl AssetGraph {
         found
     }
 
-    /// Whether `earlier` (running strictly before `writer` in `self.step_order`) should have
-    /// its recorded `artifact_hash` advanced after `writer` mutates one or more existing
-    /// local database files in place.
+    /// Check whether `earlier` (running strictly before `writer` in `self.step_order`) is
+    /// statically eligible to have its recorded file hashes (`artifact_hash` and/or
+    /// `input_hash`) advanced after `writer` mutates one or more existing local database
+    /// files in place.
     ///
-    /// Returns `true` only when `writer` has no opaque SQL, mutates at least one existing
-    /// local connection file that `earlier` hashes in `produced_artifact_hash` (either as an
-    /// external read or as an earlier write-only mutator), and for every such file `earlier`
-    /// either does not read the file at all (write-only earlier mutator) or is a non-opaque
-    /// SQL step without an explicit whole-file `depends_on:` whose `through_reads` tables in
-    /// that file are non-empty and completely disjoint from the tables `writer` writes in
-    /// that file (matched by canonical `(schema, table)` across all connection aliases that
-    /// point to the same file).
-    pub(crate) fn can_rebaseline_earlier_step(
+    /// Returns `Some(required_base_tables)` mapping each affected lowercased local database
+    /// file path to the canonical `(schema, table)` relations `earlier` reads from it (empty
+    /// for a write-only earlier mutator). Callers must verify at runtime that every relation
+    /// in a non-empty set is a base table (not a view) in that database file before advancing
+    /// `earlier`'s baseline.
+    ///
+    /// Returns `None` if either step has opaque SQL, `earlier` reaches any alias for an
+    /// affected file indirectly through a stored Protocol view or macro (`indirect_needs`),
+    /// `earlier` declares an explicit whole-file `depends_on:`, `writer`'s target tables are
+    /// unknown, or any table `earlier` reads overlaps a table `writer` writes (matched by
+    /// canonical `(schema, table)` across all aliases pointing to the same file).
+    pub(crate) fn rebaseline_check(
         &self,
         writer: &Step,
         earlier: &Step,
         manifest: &Manifest,
-        earlier_produces_before: impl Fn(&str) -> bool,
-    ) -> bool {
+        indirect_needs: &crate::connection::Needs,
+    ) -> Option<BTreeMap<String, BTreeSet<(String, String)>>> {
         let (Some(writer_pos), Some(earlier_pos)) = (
             self.step_order.iter().position(|s| s == &writer.name),
             self.step_order.iter().position(|s| s == &earlier.name),
         ) else {
-            return false;
+            return None;
         };
         if earlier_pos >= writer_pos {
-            return false;
+            return None;
         }
         let (Some(wa), Some(ea)) = (self.steps.get(&writer.name), self.steps.get(&earlier.name))
         else {
-            return false;
+            return None;
         };
-        if wa.has_opaque_sql {
-            return false;
+        if wa.has_opaque_sql || ea.has_opaque_sql {
+            return None;
         }
         let mutated_files: Vec<&String> = wa
             .changes
@@ -1548,15 +1552,15 @@ impl AssetGraph {
             .filter(|asset| wa.mutates_existing_file(asset))
             .collect();
         if mutated_files.is_empty() {
-            return false;
+            return None;
         }
 
-        // Map each lowercased local connection file path to every alias pointing at it.
+        // Map each normalised local connection file path to every alias pointing at it.
         let mut file_aliases: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for (alias, target) in connection_catalog(manifest) {
             if let ConnectionAssetTarget::LocalFile(path) = target {
                 file_aliases
-                    .entry(path.to_lowercase())
+                    .entry(normalize_fs_key(&path))
                     .or_default()
                     .insert(alias);
             }
@@ -1568,22 +1572,23 @@ impl AssetGraph {
             .map(|d| normalize_fs_key(d))
             .collect();
 
-        let mut touches_any = false;
+        let mut required_base_tables: BTreeMap<String, BTreeSet<(String, String)>> =
+            BTreeMap::new();
         for file in mutated_files {
-            let earlier_reads_external = ea.reads.contains(file)
-                && !ea.produces.contains(file)
-                && !earlier_produces_before(file);
-            let earlier_reads_and_mutates =
-                ea.reads.contains(file) && ea.mutates_existing_file(file);
-            let earlier_mutates_only = !ea.reads.contains(file) && ea.mutates_existing_file(file);
-            if !earlier_reads_external && !earlier_reads_and_mutates && !earlier_mutates_only {
+            // `earlier` tracks `file` in `artifact_hash` (when no step before it produces
+            // `file`, or when it mutates `file` itself) or in `input_hash` (when an earlier
+            // step mutated `file` before `earlier` read it).
+            let earlier_reads = ea.reads.contains(file);
+            let earlier_mutates_only = !earlier_reads && ea.mutates_existing_file(file);
+            if !earlier_reads && !earlier_mutates_only {
                 continue;
             }
-            touches_any = true;
 
-            let Some(aliases) = file_aliases.get(file) else {
-                return false;
-            };
+            let file_norm = normalize_fs_key(file);
+            let aliases = file_aliases.get(&file_norm)?;
+            if aliases.iter().any(|alias| indirect_needs.includes(alias)) {
+                return None;
+            }
             let writer_tables: BTreeSet<(&str, &str)> = wa
                 .through_creates
                 .iter()
@@ -1592,32 +1597,34 @@ impl AssetGraph {
                 .filter_map(|t| local_file_table_key(t, aliases))
                 .collect();
             if writer_tables.is_empty() {
-                return false;
+                return None;
             }
             if earlier_mutates_only {
+                required_base_tables.entry(file.clone()).or_default();
                 continue;
             }
 
             // `earlier` reads `file`: only safe to re-baseline when it is a fully parsed SQL
             // step with no whole-file `depends_on:` and provably disjoint table reads.
-            if earlier.sql_file().is_none()
-                || ea.has_opaque_sql
-                || explicit_depends.contains(&normalize_fs_key(file))
-            {
-                return false;
+            if earlier.sql_file().is_none() || explicit_depends.contains(&file_norm) {
+                return None;
             }
-            let Some(read_raw) = ea.through_reads.get(file) else {
-                return false;
-            };
+            let read_raw = ea.through_reads.get(file)?;
             let read_tables: BTreeSet<(&str, &str)> = read_raw
                 .iter()
                 .filter_map(|t| local_file_table_key(t, aliases))
                 .collect();
             if read_tables.is_empty() || !read_tables.is_disjoint(&writer_tables) {
-                return false;
+                return None;
             }
+            let owned_reads: BTreeSet<(String, String)> = read_tables
+                .into_iter()
+                .map(|(s, t)| (s.to_string(), t.to_string()))
+                .collect();
+            required_base_tables.insert(file.clone(), owned_reads);
         }
-        touches_any
+
+        (!required_base_tables.is_empty()).then_some(required_base_tables)
     }
 }
 
@@ -4746,10 +4753,13 @@ steps:
         crate::check::refuse_publish_before_error_check(&manifest_pub, &built_pub.graph).unwrap();
 
         // Table-disjointness for post-write re-baselining:
-        // - disjoint tables (`orders` vs `summary`) -> eligible
-        // - same table with and without `main.` (`app_db.main.summary` vs `app_db.summary`) -> NOT eligible
-        // - same table across two aliases pointing to the same file -> NOT eligible
-        // - explicit whole-file `depends_on:` -> NOT eligible
+        // - disjoint tables (`orders` vs `summary`) -> eligible, returning `{("main", "orders")}`
+        // - same table with and without `main.` (`app_rw.main.summary` vs `app_rw.summary`) -> None
+        // - same table across two aliases pointing to the same file -> None
+        // - explicit whole-file `depends_on:` -> None
+        // - earlier write-only step with dynamic `query(...)` (`has_opaque_sql`) -> None
+        // - indirect view/macro needs touching the file's connection -> None (for both reader
+        //   and write-only mutator)
         let (_dir_rb, manifest_rb, built_rb) = built_graph(
             "\
 name: rebaseline_check
@@ -4772,6 +4782,10 @@ steps:
   - name: read_whole_file
     sql: read_whole_file.sql
     depends_on: [data/app.duckdb]
+  - name: write_plain
+    sql: write_plain.sql
+  - name: write_dynamic
+    sql: write_dynamic.sql
   - name: send
     op: database_write@1
     with:
@@ -4797,34 +4811,119 @@ steps:
                     "read_whole_file.sql",
                     "CREATE TABLE s3 AS SELECT * FROM app_ro.main.orders;\n",
                 ),
+                (
+                    "write_plain.sql",
+                    "INSERT INTO app_rw.main.log SELECT * FROM region_summary;\n",
+                ),
+                (
+                    "write_dynamic.sql",
+                    "INSERT INTO app_rw.main.log SELECT * FROM query('SELECT * FROM app_rw.main.summary');\n",
+                ),
             ],
         );
         let leaves_rb = manifest_rb.leaves();
         let step_by_name = |n: &str| leaves_rb.iter().copied().find(|s| s.name == n).unwrap();
         let send_rb = step_by_name("send");
-        assert!(built_rb.graph.can_rebaseline_earlier_step(
-            send_rb,
-            step_by_name("read_orders"),
-            &manifest_rb,
-            |_| false,
-        ));
-        assert!(!built_rb.graph.can_rebaseline_earlier_step(
-            send_rb,
-            step_by_name("read_same_alias_diff_schema"),
-            &manifest_rb,
-            |_| false,
-        ));
-        assert!(!built_rb.graph.can_rebaseline_earlier_step(
-            send_rb,
-            step_by_name("read_same_other_alias"),
-            &manifest_rb,
-            |_| false,
-        ));
-        assert!(!built_rb.graph.can_rebaseline_earlier_step(
-            send_rb,
-            step_by_name("read_whole_file"),
-            &manifest_rb,
-            |_| false,
-        ));
+        let no_indirect = crate::connection::Needs::none();
+        let mut indirect_ro = crate::connection::Needs::none();
+        indirect_ro.insert("app_ro");
+
+        let plan = built_rb
+            .graph
+            .rebaseline_check(
+                send_rb,
+                step_by_name("read_orders"),
+                &manifest_rb,
+                &no_indirect,
+            )
+            .expect("disjoint reader should be eligible");
+        assert_eq!(
+            plan.get("data/app.duckdb"),
+            Some(&BTreeSet::from([(
+                "main".to_string(),
+                "orders".to_string()
+            )]))
+        );
+        assert!(
+            built_rb
+                .graph
+                .rebaseline_check(
+                    send_rb,
+                    step_by_name("read_orders"),
+                    &manifest_rb,
+                    &indirect_ro,
+                )
+                .is_none(),
+            "indirect Protocol view/macro over the file must block re-baselining"
+        );
+        assert!(
+            built_rb
+                .graph
+                .rebaseline_check(
+                    send_rb,
+                    step_by_name("read_same_alias_diff_schema"),
+                    &manifest_rb,
+                    &no_indirect,
+                )
+                .is_none()
+        );
+        assert!(
+            built_rb
+                .graph
+                .rebaseline_check(
+                    send_rb,
+                    step_by_name("read_same_other_alias"),
+                    &manifest_rb,
+                    &no_indirect,
+                )
+                .is_none()
+        );
+        assert!(
+            built_rb
+                .graph
+                .rebaseline_check(
+                    send_rb,
+                    step_by_name("read_whole_file"),
+                    &manifest_rb,
+                    &no_indirect,
+                )
+                .is_none()
+        );
+        assert_eq!(
+            built_rb.graph.rebaseline_check(
+                send_rb,
+                step_by_name("write_plain"),
+                &manifest_rb,
+                &no_indirect,
+            ),
+            Some(BTreeMap::from([(
+                "data/app.duckdb".to_string(),
+                BTreeSet::new(),
+            )]))
+        );
+        assert!(
+            built_rb
+                .graph
+                .rebaseline_check(
+                    send_rb,
+                    step_by_name("write_plain"),
+                    &manifest_rb,
+                    &indirect_ro,
+                )
+                .is_none(),
+            "write-only mutator reaching the file via a Protocol view must not be re-baselined"
+        );
+        assert!(
+            built_rb
+                .graph
+                .rebaseline_check(
+                    send_rb,
+                    step_by_name("write_dynamic"),
+                    &manifest_rb,
+                    &no_indirect,
+                )
+                .is_none(),
+            "write-only mutator with query(...) must not be re-baselined"
+        );
     }
 }

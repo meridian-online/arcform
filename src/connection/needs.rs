@@ -320,7 +320,7 @@ pub(crate) fn needed(
     names: &BTreeSet<String>,
     defs: &Definitions,
 ) -> Needs {
-    needed_in_scope(sql, assets, names, defs, ViewScope::Local)
+    needed_in_scope(sql, assets, names, defs, ViewScope::Local, true)
 }
 
 fn needed_in_scope(
@@ -329,6 +329,7 @@ fn needed_in_scope(
     names: &BTreeSet<String>,
     defs: &Definitions,
     scope: ViewScope,
+    include_direct: bool,
 ) -> Needs {
     if defs.unknown {
         return Needs::All;
@@ -373,7 +374,9 @@ fn needed_in_scope(
         if extracted.dynamic {
             return Needs::All;
         }
-        found.extend(extracted.connections);
+        if include_direct {
+            found.extend(extracted.connections);
+        }
         for r in extracted.refs {
             if scope == ViewScope::ExternalConnection
                 && r.kind == DefKind::View
@@ -393,13 +396,19 @@ fn needed_in_scope(
     }
 
     if let Some(step_sql) = assets {
+        let mut ignored_direct = BTreeSet::new();
+        let target_found = if include_direct {
+            &mut found
+        } else {
+            &mut ignored_direct
+        };
         collect_step_sql_refs(
             step_sql,
             names,
             scope,
             &qualified_views,
             &unqualified_views,
-            &mut found,
+            target_found,
             &mut refs,
         );
     }
@@ -449,9 +458,14 @@ pub(crate) fn step_needs(
             ConnectionType::Sqlite
             | ConnectionType::Duckdb
             | ConnectionType::Ducklake
-            | ConnectionType::Motherduck => {
-                needed_in_scope(sql, assets, names, defs, ViewScope::ExternalConnection)
-            }
+            | ConnectionType::Motherduck => needed_in_scope(
+                sql,
+                assets,
+                names,
+                defs,
+                ViewScope::ExternalConnection,
+                true,
+            ),
             ConnectionType::Postgres
             | ConnectionType::Mysql
             | ConnectionType::Bigquery
@@ -463,6 +477,42 @@ pub(crate) fn step_needs(
         return out;
     }
     needed(sql, assets, names, defs)
+}
+
+/// Which declared connections `step` reaches *indirectly* through stored Protocol views or
+/// macros (leaving out direct connection references in `sql`), or [`Needs::All`] when
+/// `defs` is unknown, `sql` has dynamic SQL or connection-touching dot commands, or any
+/// referenced view or macro is dynamic.
+pub(crate) fn step_reaches_via_definitions(
+    manifest: &Manifest,
+    step: &Step,
+    sql: &str,
+    assets: Option<&StepSql>,
+    names: &BTreeSet<String>,
+    defs: &Definitions,
+) -> Needs {
+    if let Some((_, kind)) = resolved_step_connection(manifest, step) {
+        return match kind {
+            ConnectionType::Sqlite
+            | ConnectionType::Duckdb
+            | ConnectionType::Ducklake
+            | ConnectionType::Motherduck => needed_in_scope(
+                sql,
+                assets,
+                names,
+                defs,
+                ViewScope::ExternalConnection,
+                false,
+            ),
+            ConnectionType::Postgres
+            | ConnectionType::Mysql
+            | ConnectionType::Bigquery
+            | ConnectionType::Snowflake
+            | ConnectionType::Athena
+            | ConnectionType::Redshift => Needs::none(),
+        };
+    }
+    needed_in_scope(sql, assets, names, defs, ViewScope::Local, false)
 }
 
 /// Every connection name a Protocol can attach (declared `connections:` plus

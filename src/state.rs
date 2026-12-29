@@ -278,9 +278,15 @@ pub trait StateBackend {
         Ok(None)
     }
 
-    /// Update only `artifact_hash` on an existing `success` row for `step_name`, leaving
-    /// `last_run_at`, `sql_hash`, `input_hash`, `made_table` and all other fields intact.
-    fn update_artifact_hash(&self, _step_name: &str, _artifact_hash: &str) -> Result<()> {
+    /// Update `artifact_hash` (and, when `Some`, `input_hash`) on an existing `success`
+    /// row for `step_name`, leaving `last_run_at`, `sql_hash`, `made_table` and all other
+    /// fields intact.
+    fn update_step_hashes(
+        &self,
+        _step_name: &str,
+        _artifact_hash: &str,
+        _input_hash: Option<&str>,
+    ) -> Result<()> {
         Ok(())
     }
 }
@@ -550,14 +556,31 @@ impl StateBackend for DuckDbStateBackend {
         Ok(serde_json::from_str(&json).ok())
     }
 
-    fn update_artifact_hash(&self, step_name: &str, artifact_hash: &str) -> Result<()> {
+    fn update_step_hashes(
+        &self,
+        step_name: &str,
+        artifact_hash: &str,
+        input_hash: Option<&str>,
+    ) -> Result<()> {
         let conn = self.open()?;
-        conn.execute(
-            "UPDATE _arcform_state SET artifact_hash = ?1 \
-             WHERE step_name = ?2 AND status = 'success'",
-            duckdb::params![artifact_hash, step_name],
-        )
-        .map_err(|e| Error::StateBackend(e.to_string()))?;
+        match input_hash {
+            Some(input_hash) => {
+                conn.execute(
+                    "UPDATE _arcform_state SET artifact_hash = ?1, input_hash = ?2 \
+                     WHERE step_name = ?3 AND status = 'success'",
+                    duckdb::params![artifact_hash, input_hash, step_name],
+                )
+                .map_err(|e| Error::StateBackend(e.to_string()))?;
+            }
+            None => {
+                conn.execute(
+                    "UPDATE _arcform_state SET artifact_hash = ?1 \
+                     WHERE step_name = ?2 AND status = 'success'",
+                    duckdb::params![artifact_hash, step_name],
+                )
+                .map_err(|e| Error::StateBackend(e.to_string()))?;
+            }
+        }
         Ok(())
     }
 }
@@ -797,11 +820,19 @@ pub mod mock {
             Ok(self.made.borrow().get(step_name).cloned())
         }
 
-        fn update_artifact_hash(&self, step_name: &str, artifact_hash: &str) -> Result<()> {
+        fn update_step_hashes(
+            &self,
+            step_name: &str,
+            artifact_hash: &str,
+            input_hash: Option<&str>,
+        ) -> Result<()> {
             if let Some(state) = self.states.borrow_mut().get_mut(step_name)
                 && state.status == StepStatus::Success
             {
                 state.artifact_hash = artifact_hash.to_string();
+                if let Some(input_hash) = input_hash {
+                    state.input_hash = input_hash.to_string();
+                }
             }
             Ok(())
         }

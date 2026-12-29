@@ -1594,11 +1594,19 @@ pub(super) fn is_produced_before_step(
     }
 }
 
-/// Snapshot earlier steps whose recorded `artifact_hash` currently matches disk and whose
-/// use of any local database file `writer` mutates in place is provably disjoint from the
-/// tables `writer` writes (or is a write-only earlier mutator). Once `writer` succeeds,
-/// their `artifact_hash` is advanced to the post-write file so an unchanged re-run skips
-/// them without masking out-of-band edits to the file or to any other asset they read.
+/// An earlier step whose recorded file hashes (`artifact_hash` and, when `update_input_hash`
+/// is true, `input_hash`) may be advanced once a later disjoint local-database writer commits.
+pub(super) struct RebaselineCandidate<'a> {
+    pub(super) step: &'a crate::manifest::Step,
+    pub(super) update_input_hash: bool,
+}
+
+/// Snapshot earlier steps whose recorded `artifact_hash` (and `input_hash` when tracked
+/// there) currently match disk, whose reads of any local database file `writer` mutates in
+/// place touch only verified base tables disjoint from the tables `writer` writes (or that
+/// only mutated the file without reading it), and that do not reach the file indirectly
+/// through stored Protocol views or macros.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn earlier_steps_to_rebaseline<'a>(
     writer: &crate::manifest::Step,
     leaves: &[&'a crate::manifest::Step],
@@ -1607,17 +1615,27 @@ pub(super) fn earlier_steps_to_rebaseline<'a>(
     state: &dyn StateBackend,
     asset_graph: &AssetGraph,
     all_produced: &std::collections::HashSet<String>,
-) -> Result<Vec<&'a crate::manifest::Step>> {
+    indirect_needs: impl Fn(&crate::manifest::Step) -> crate::connection::Needs,
+) -> Result<Vec<RebaselineCandidate<'a>>> {
+    let mut base_tables_cache: HashMap<
+        String,
+        Option<std::collections::BTreeSet<(String, String)>>,
+    > = HashMap::new();
     let mut eligible = Vec::new();
+
     for &earlier in leaves {
         if earlier.name == writer.name {
             break;
         }
-        if !asset_graph.can_rebaseline_earlier_step(writer, earlier, manifest, |asset| {
-            is_produced_before_step(asset_graph, all_produced, &earlier.name, asset)
-        }) {
+        if !step_can_skip(earlier) {
             continue;
         }
+        let indirect = indirect_needs(earlier);
+        let Some(required_base_tables) =
+            asset_graph.rebaseline_check(writer, earlier, manifest, &indirect)
+        else {
+            continue;
+        };
         let Some(prior) = state.get_step_state(&earlier.name)? else {
             continue;
         };
@@ -1627,18 +1645,153 @@ pub(super) fn earlier_steps_to_rebaseline<'a>(
         {
             continue;
         }
-        let pre_hash = produced_artifact_hash(
+        let pre_artifact = produced_artifact_hash(
             earlier,
             dir,
             asset_graph,
             all_produced,
             Unreadable::for_step(earlier),
         );
-        if pre_hash.as_deref() == Some(prior.artifact_hash.as_str()) {
-            eligible.push(earlier);
+        if pre_artifact.as_deref() != Some(prior.artifact_hash.as_str()) {
+            continue;
         }
+
+        let tracks_in_input_hash = required_base_tables
+            .keys()
+            .any(|file| is_produced_before_step(asset_graph, all_produced, &earlier.name, file));
+        let update_input_hash = match UpstreamInputs::recorded(&prior.input_hash) {
+            Some(recorded) => {
+                let pre_inputs =
+                    upstream_inputs(earlier, leaves, dir, state, asset_graph, all_produced)?;
+                if !pre_inputs
+                    .as_ref()
+                    .is_some_and(|now| now.all == recorded.all && now.before == recorded.before)
+                {
+                    continue;
+                }
+                true
+            }
+            None if tracks_in_input_hash => continue,
+            None => false,
+        };
+
+        // Verify every relation `earlier` reads in each mutated database file is a base
+        // table (not a view) in that file; fail closed if the file cannot be inspected.
+        let mut all_base_tables = true;
+        for (file, tables) in &required_base_tables {
+            if tables.is_empty() {
+                continue;
+            }
+            let base_tables = base_tables_cache
+                .entry(file.clone())
+                .or_insert_with(|| load_local_base_tables(manifest, dir, file));
+            let Some(known) = base_tables.as_ref() else {
+                all_base_tables = false;
+                break;
+            };
+            if !tables.iter().all(|pair| known.contains(pair)) {
+                all_base_tables = false;
+                break;
+            }
+        }
+        if !all_base_tables {
+            continue;
+        }
+
+        eligible.push(RebaselineCandidate {
+            step: earlier,
+            update_input_hash,
+        });
     }
     Ok(eligible)
+}
+
+/// Resolve the raw declared path and [`ConnectionType`](crate::connection::ConnectionType)
+/// for a lowercased local database file asset in `manifest.connections`, failing closed on
+/// conflicting connection types.
+fn local_connection_for_file<'a>(
+    manifest: &'a Manifest,
+    file_lower: &str,
+) -> Option<(&'a str, crate::connection::ConnectionType)> {
+    let target_norm = crate::manifest::normalize_declared_path(file_lower).to_lowercase();
+    let mut found: Option<(&'a str, crate::connection::ConnectionType)> = None;
+    for conn in manifest.connections.values() {
+        let Some(raw_path) = conn.path.as_deref() else {
+            continue;
+        };
+        if !conn.r#type.is_local_file(Some(raw_path)) {
+            continue;
+        }
+        if crate::manifest::normalize_declared_path(raw_path).to_lowercase() != target_norm {
+            continue;
+        }
+        match found {
+            None => found = Some((raw_path, conn.r#type)),
+            Some((_, prev_type)) if prev_type == conn.r#type => {}
+            Some(_) => return None,
+        }
+    }
+    found
+}
+
+/// Read the lowercased `(schema, table)` base tables of a local DuckDB or SQLite database
+/// file using an in-memory read-only DuckDB attach, dropping the handle before returning.
+/// Returns `None` (fail closed) on any unsupported connection type or read failure.
+fn load_local_base_tables(
+    manifest: &Manifest,
+    dir: &Path,
+    file_lower: &str,
+) -> Option<std::collections::BTreeSet<(String, String)>> {
+    use crate::connection::ConnectionType;
+
+    let (raw_path, kind) = local_connection_for_file(manifest, file_lower)?;
+    let full_path = dir.join(raw_path);
+    if !full_path.is_file() {
+        return None;
+    }
+    let escaped = full_path.to_string_lossy().replace('\'', "''");
+    let conn = crate::scratch_duckdb::open_in_memory().ok()?;
+    let mut tables = std::collections::BTreeSet::new();
+    match kind {
+        ConnectionType::Duckdb => {
+            conn.execute_batch(&format!("ATTACH '{escaped}' AS __arc_chk (READ_ONLY);"))
+                .ok()?;
+            let mut stmt = conn
+                .prepare(
+                    "SELECT lower(schema_name), lower(table_name) \
+                     FROM duckdb_tables() \
+                     WHERE database_name = '__arc_chk' AND NOT internal AND NOT temporary",
+                )
+                .ok()?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .ok()?;
+            for row in rows {
+                tables.insert(row.ok()?);
+            }
+        }
+        ConnectionType::Sqlite => {
+            conn.execute_batch(&format!(
+                "LOAD sqlite; ATTACH '{escaped}' AS __arc_chk (TYPE sqlite, READ_ONLY);"
+            ))
+            .ok()?;
+            let mut stmt = conn
+                .prepare(
+                    "SELECT lower(name) FROM sqlite_query('__arc_chk', \
+                     'SELECT name FROM sqlite_master \
+                      WHERE type = ''table'' AND name NOT LIKE ''sqlite\\_%'' ESCAPE ''\\''')",
+                )
+                .ok()?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0)).ok()?;
+            for row in rows {
+                tables.insert(("main".to_string(), row.ok()?));
+            }
+        }
+        _ => return None,
+    }
+    Some(tables)
 }
 
 /// Whether `step` has a read hashed by `produced_artifact_hash` (not produced by an

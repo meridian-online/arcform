@@ -22,7 +22,10 @@ mod needs;
 mod passthrough;
 mod prelude;
 
-pub(crate) use needs::{Definitions, Needs, all_connection_names, needed, prelude_for, step_needs};
+pub(crate) use needs::{
+    Definitions, Needs, all_connection_names, needed, prelude_for, step_needs,
+    step_reaches_via_definitions,
+};
 pub(crate) use passthrough::{
     extract_passthrough_query, extract_passthrough_select, extract_single_select, placed_tokens,
     query_writes, render_check_passthrough_expr, render_passthrough_sql,
