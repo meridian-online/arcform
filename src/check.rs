@@ -1173,7 +1173,9 @@ pub(crate) fn refuse_conditional_check_reads_outer(
             if step.is_measure() {
                 earlier_measures.insert(step.name.as_str());
             }
-            if step.sql.is_some() {
+            let is_local_sql = step.sql.is_some()
+                && crate::connection::resolved_step_connection(manifest, step).is_none();
+            if is_local_sql {
                 earlier_sql_steps.push(step);
             } else if let Some(sa) = graph.steps.get(&step.name) {
                 earlier_non_sql_steps.push(sa);
@@ -3209,6 +3211,71 @@ mod tests {
         assert!(
             sql_sibling_err.contains("check 'check_inner' reads 'region_summary'"),
             "{sql_sibling_err}"
+        );
+
+        // Passthrough SQL steps always land in local `main.<target_table>`, so:
+        // (a) a bare SELECT passthrough step checked as `main.<step>` inside the same
+        // conditional block must pass; and
+        // (b) a passthrough `CREATE TABLE raw.region_summary AS SELECT ...` step (which
+        // lands as `main.region_summary`, not `raw.region_summary`) must NOT satisfy a
+        // check reading another conditional block's `raw.region_summary`.
+        std::fs::write(
+            p.join("models/passthrough_select.sql"),
+            "SELECT region, amount FROM remote_orders;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            p.join("checks/main_passthrough_check.sql"),
+            "SELECT region FROM main.pull_orders WHERE amount < 0;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            p.join("models/passthrough_create_raw.sql"),
+            "CREATE TABLE raw.region_summary AS SELECT region, amount FROM remote_orders;\n",
+        )
+        .unwrap();
+        let passthrough_main_yaml = "name: shop\nengine: duckdb\n\
+            connections:\n  warehouse:\n    type: postgres\n    host: db.example\n    \
+            database: app\n\
+            steps:\n  - name: pull_branch\n    only_if: \"SELECT true\"\n    steps:\n      \
+            - name: pull_orders\n        connection: warehouse\n        \
+            sql: models/passthrough_select.sql\n      \
+            - name: check_pull\n        check: checks/main_passthrough_check.sql\n        \
+            risk: bad rows\n";
+        let passthrough_main_manifest = Manifest::from_yaml_str(passthrough_main_yaml).unwrap();
+        let passthrough_main_graph = AssetGraph::build(&passthrough_main_manifest, p);
+        refuse_conditional_check_reads_outer(
+            &passthrough_main_manifest,
+            p,
+            &passthrough_main_graph,
+        )
+        .expect("check reading main.<step> after bare SELECT passthrough step must pass");
+
+        let passthrough_raw_yaml = "name: shop\nengine: duckdb\n\
+            connections:\n  warehouse:\n    type: postgres\n    host: db.example\n    \
+            database: app\n\
+            steps:\n  - name: seed\n    sql: models/raw_extra.sql\n  \
+            - name: raw_branch\n    only_if: \"SELECT true\"\n    steps:\n      \
+            - name: make_raw\n        op: encrypt_column@1\n        with:\n          \
+            input: raw_extra\n          output: raw.region_summary\n          \
+            column: region\n          key_env: ARC_ENC_KEY\n  \
+            - name: inner_branch\n    only_if: \"SELECT false\"\n    steps:\n      \
+            - name: pull_raw\n        connection: warehouse\n        \
+            sql: models/passthrough_create_raw.sql\n      \
+            - name: check_inner\n        check: checks/raw_outer_check.sql\n        \
+            risk: bad rows\n";
+        let passthrough_raw_manifest = Manifest::from_yaml_str(passthrough_raw_yaml).unwrap();
+        let passthrough_raw_graph = AssetGraph::build(&passthrough_raw_manifest, p);
+        let passthrough_raw_err = refuse_conditional_check_reads_outer(
+            &passthrough_raw_manifest,
+            p,
+            &passthrough_raw_graph,
+        )
+        .expect_err("passthrough CREATE TABLE raw.region_summary lands in main, not raw")
+        .to_string();
+        assert!(
+            passthrough_raw_err.contains("check 'check_inner' reads 'region_summary'"),
+            "{passthrough_raw_err}"
         );
     }
 }

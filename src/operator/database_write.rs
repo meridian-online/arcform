@@ -1900,6 +1900,38 @@ impl Write<'_> {
                 )
                 .ok()
             }
+            ConnectionType::Mssql => {
+                let schema_lit = format!("N'{}'", schema.replace('\'', "''"));
+                let name_lit = format!("N'{}'", name.replace('\'', "''"));
+                let schema_match = if self.handed.connection.schema.is_some() {
+                    format!(
+                        "s.name COLLATE Latin1_General_BIN2 = {schema_lit} \
+                         COLLATE Latin1_General_BIN2"
+                    )
+                } else {
+                    format!("s.name = {schema_lit}")
+                };
+                let query = format!(
+                    "SELECT TOP 1 s.name AS s, o.name AS t \
+                     FROM sys.objects o \
+                     JOIN sys.schemas s ON s.schema_id = o.schema_id \
+                     WHERE {schema_match} AND o.name = {name_lit} \
+                     AND o.type = 'U' AND o.is_ms_shipped = 0 \
+                     ORDER BY CASE WHEN s.name COLLATE Latin1_General_BIN2 = {schema_lit} \
+                     COLLATE Latin1_General_BIN2 AND o.name COLLATE Latin1_General_BIN2 = \
+                     {name_lit} COLLATE Latin1_General_BIN2 THEN 0 ELSE 1 END"
+                );
+                conn.query_row(
+                    &format!(
+                        "SELECT s::VARCHAR, t::VARCHAR FROM mssql_scan({}, {})",
+                        sql_lit(&self.handed.name),
+                        sql_lit(&query),
+                    ),
+                    [],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                )
+                .ok()
+            }
             _ => None,
         };
         match found {
