@@ -7783,3 +7783,311 @@ steps:
         "pin_all must reflect NULL asked_at even after failed middle run overwrote pinned_items"
     );
 }
+
+#[test]
+fn earlier_list_block_unowned_dir_does_not_mask_later_list_block_child_cleanup() {
+    let dir = folder(&[
+        ("build/shared/user_keep.txt", "keep\n"),
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: first
+    for_each:
+      key: id
+      values:
+        - { id: F1, dir: first_only }
+    steps:
+      - name: write_first
+        command: 'mkdir -p "build/$ARC_ITEM_DIR_FILE" && echo f1 > "build/$ARC_ITEM_DIR_FILE/f1.csv"'
+        produces: ["build/{{dir}}/"]
+  - name: second
+    for_each:
+      key: id
+      values:
+        - { id: A, out_dir: shared }
+    steps:
+      - name: write_second
+        command: 'mkdir -p "build/$ARC_ITEM_OUT_DIR_FILE" && echo a1 > "build/$ARC_ITEM_OUT_DIR_FILE/a.csv"'
+        produces: ["build/{{out_dir}}/a.csv"]
+"#,
+        ),
+    ]);
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "run 1: stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(dir.path().join("build/shared/a.csv").is_file());
+
+    // Run 2: `first` newly declares the pre-existing unowned directory `build/shared/`
+    // (writing `f1.csv`), while `second` moves item A out of `build/shared/a.csv` to
+    // `build/other/a.csv`. `first`'s unowned dir must NOT mask `second`'s cleanup of
+    // `build/shared/a.csv`, while `build/shared/`, `user_keep.txt`, and `f1.csv` survive.
+    std::fs::write(
+        dir.path().join("arcform.yaml"),
+        r#"name: p
+db: build/p.duckdb
+steps:
+  - name: first
+    for_each:
+      key: id
+      values:
+        - { id: F1, dir: shared }
+    steps:
+      - name: write_first
+        command: 'mkdir -p "build/$ARC_ITEM_DIR_FILE" && echo f1 > "build/$ARC_ITEM_DIR_FILE/f1.csv"'
+        produces: ["build/{{dir}}/"]
+  - name: second
+    for_each:
+      key: id
+      values:
+        - { id: A, out_dir: other }
+    steps:
+      - name: write_second
+        command: 'mkdir -p "build/$ARC_ITEM_OUT_DIR_FILE" && echo a2 > "build/$ARC_ITEM_OUT_DIR_FILE/a.csv"'
+        produces: ["build/{{out_dir}}/a.csv"]
+"#,
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "run 2: stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        !dir.path().join("build/shared/a.csv").exists(),
+        "earlier list block's pre-existing unowned dir must not mask later block's child cleanup"
+    );
+    assert!(dir.path().join("build/other/a.csv").is_file());
+    assert!(dir.path().join("build/shared/f1.csv").is_file());
+    assert!(dir.path().join("build/shared/user_keep.txt").is_file());
+
+    // Run 3: cross-block collision check must still refuse when `second` tries to write
+    // inside `first`'s pre-existing unowned directory `build/shared/`.
+    std::fs::write(
+        dir.path().join("arcform.yaml"),
+        r#"name: p
+db: build/p.duckdb
+steps:
+  - name: first
+    for_each:
+      key: id
+      values:
+        - { id: F1, dir: shared }
+    steps:
+      - name: write_first
+        command: 'mkdir -p "build/$ARC_ITEM_DIR_FILE" && echo f1 > "build/$ARC_ITEM_DIR_FILE/f1.csv"'
+        produces: ["build/{{dir}}/"]
+  - name: second
+    for_each:
+      key: id
+      values:
+        - { id: A, out_dir: shared }
+    steps:
+      - name: write_second
+        command: 'mkdir -p "build/$ARC_ITEM_OUT_DIR_FILE" && echo a3 > "build/$ARC_ITEM_OUT_DIR_FILE/a.csv"'
+        produces: ["build/{{out_dir}}/a.csv"]
+"#,
+    )
+    .unwrap();
+    let (code, _stdout, stderr) = run(dir.path());
+    assert_ne!(
+        code,
+        Some(0),
+        "later list block overlapping earlier list block's unowned dir must still be refused"
+    );
+    assert!(stderr.contains("collides"), "{stderr}");
+}
+
+#[test]
+fn renamed_item_key_in_preexisting_unowned_dir_preserves_plain_secret_and_dirty_children() {
+    // Case 1 (plain pre-existing unowned dir): `build/meta/user_keep.txt` exists before
+    // Run 1. Key FB writes `data.csv`. Run 2 renames FB -> META with precondition skip;
+    // `data.csv` must survive Run 2, then be deleted on Run 3 when META drops while
+    // `user_keep.txt` remains.
+    let plain_manifest = |key: &str, slug: &str| {
+        format!(
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each:
+      key: id
+      values:
+        - {{ id: "{key}", slug: "{slug}" }}
+    steps:
+      - name: write_data
+        command: 'mkdir -p "build/$ARC_ITEM_SLUG_FILE" && echo v1 > "build/$ARC_ITEM_SLUG_FILE/data.csv"'
+        produces: ["build/{{{{slug}}}}/"]
+        preconditions:
+          - command: 'test -f "build/$ARC_ITEM_SLUG_FILE/data.csv"'
+"#
+        )
+    };
+    let dir = folder(&[
+        ("build/meta/user_keep.txt", "keep\n"),
+        ("arcform.yaml", &plain_manifest("FB", "meta")),
+    ]);
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(
+        code,
+        Some(0),
+        "plain run 1: stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(dir.path().join("build/meta/data.csv").is_file());
+
+    std::fs::write(
+        dir.path().join("arcform.yaml"),
+        plain_manifest("META", "meta"),
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(
+        code,
+        Some(0),
+        "plain run 2: stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        dir.path().join("build/meta/data.csv").is_file(),
+        "renamed key in pre-existing unowned dir must keep its prior child file across skip"
+    );
+    assert!(dir.path().join("build/meta/user_keep.txt").is_file());
+
+    std::fs::write(
+        dir.path().join("arcform.yaml"),
+        plain_manifest("OTHER", "other"),
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(
+        code,
+        Some(0),
+        "plain run 3: stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        !dir.path().join("build/meta/data.csv").exists(),
+        "dropping renamed key must delete its transferred child file"
+    );
+    assert!(
+        dir.path().join("build/meta/user_keep.txt").is_file(),
+        "unrelated pre-existing file must survive"
+    );
+
+    // Case 2 (user-edited child file before rename): user modifies `data.csv` before
+    // FB -> META rename; Run 3 drop must refuse cleanup and preserve the user edit.
+    let dir_dirty = folder(&[
+        ("build/meta/user_keep.txt", "keep\n"),
+        ("arcform.yaml", &plain_manifest("FB", "meta")),
+    ]);
+    let (code, stdout, stderr) = run(dir_dirty.path());
+    assert_eq!(
+        code,
+        Some(0),
+        "dirty run 1: stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    std::fs::write(dir_dirty.path().join("build/meta/data.csv"), "user edit\n").unwrap();
+
+    std::fs::write(
+        dir_dirty.path().join("arcform.yaml"),
+        plain_manifest("META", "meta"),
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run(dir_dirty.path());
+    assert_eq!(
+        code,
+        Some(0),
+        "dirty run 2: stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir_dirty.path().join("build/meta/data.csv")).unwrap(),
+        "user edit\n"
+    );
+
+    std::fs::write(
+        dir_dirty.path().join("arcform.yaml"),
+        plain_manifest("OTHER", "other"),
+    )
+    .unwrap();
+    let (code, _stdout, stderr) = run(dir_dirty.path());
+    assert_ne!(
+        code,
+        Some(0),
+        "dropping renamed key with user-edited child file must refuse cleanup"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir_dirty.path().join("build/meta/data.csv")).unwrap(),
+        "user edit\n",
+        "user-edited child file must be preserved: {stderr}"
+    );
+
+    // Case 3 (secret-bearing pre-existing unowned dir): secret folder name across rename.
+    let secret = "tok-rename-unowned-4422";
+    let secret_manifest = |key: &str, tok: &str| {
+        format!(
+            r#"name: p
+db: build/p.duckdb
+dotenv: [.env]
+steps:
+  - name: items
+    for_each:
+      key: id
+      values:
+        - {{ id: "{key}", tok: "{tok}" }}
+    steps:
+      - name: write_data
+        command: 'mkdir -p "build/dir_$ARC_ITEM_TOK_FILE" && echo sec > "build/dir_$ARC_ITEM_TOK_FILE/data.csv"'
+        produces: ["build/dir_{{{{tok}}}}/"]
+        preconditions:
+          - command: 'test -f "build/dir_$ARC_ITEM_TOK_FILE/data.csv"'
+"#
+        )
+    };
+    let dir_sec = folder(&[
+        (".env", &format!("TEST_RENAME_SECRET={secret}\n")),
+        (&format!("build/dir_{secret}/user_keep.txt"), "keep\n"),
+        ("arcform.yaml", &secret_manifest("FB", secret)),
+    ]);
+    let (code, stdout, stderr) = run(dir_sec.path());
+    assert_eq!(
+        code,
+        Some(0),
+        "secret run 1: stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    let sec_data = dir_sec.path().join(format!("build/dir_{secret}/data.csv"));
+    let sec_keep = dir_sec
+        .path()
+        .join(format!("build/dir_{secret}/user_keep.txt"));
+    assert!(sec_data.is_file());
+
+    std::fs::write(
+        dir_sec.path().join("arcform.yaml"),
+        secret_manifest("META", secret),
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run(dir_sec.path());
+    assert_eq!(
+        code,
+        Some(0),
+        "secret run 2: stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        sec_data.is_file(),
+        "renamed key in secret pre-existing unowned dir must keep its child file across skip"
+    );
+
+    std::fs::write(
+        dir_sec.path().join("arcform.yaml"),
+        secret_manifest("OTHER", "other"),
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run(dir_sec.path());
+    assert_eq!(
+        code,
+        Some(0),
+        "secret run 3: stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        !sec_data.exists(),
+        "dropping renamed key must delete its transferred secret child file"
+    );
+    assert!(
+        sec_keep.is_file(),
+        "unrelated pre-existing file must survive"
+    );
+}

@@ -2631,6 +2631,7 @@ pub(crate) fn run_with_request(
         forced_stale: std::collections::HashSet::new(),
         yes_blocks: Vec::new(),
         list_active_files: Vec::new(),
+        list_active_unowned_dirs: Vec::new(),
         list_active_tables: Vec::new(),
         step_indirect_needs: HashMap::new(),
         sql_changed_from_graph: std::collections::HashSet::new(),

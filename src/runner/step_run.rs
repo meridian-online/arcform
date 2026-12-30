@@ -74,6 +74,11 @@ pub(super) struct Progress {
     /// in this run (including files from precondition-gated skips that were not recorded
     /// in `list_outputs`), so a later list block's stale-output cleanup never deletes them.
     pub(super) list_active_files: Vec<String>,
+    /// Pre-existing unowned directories declared by earlier `for_each` blocks in this run:
+    /// kept out of `list_active_files` so they still block overlapping writes from later
+    /// list blocks and protect the directory itself without masking cleanup of moved,
+    /// dropped, or `not_found` child files recorded by a later list block.
+    pub(super) list_active_unowned_dirs: Vec<String>,
     /// `(block_name, table_lower)` pairs written by earlier `for_each` blocks in this run,
     /// so a later list block filling the same concrete table name is refused before item 1.
     pub(super) list_active_tables: Vec<(String, String)>,
@@ -3448,6 +3453,7 @@ mod tests {
             forced_stale: std::collections::HashSet::new(),
             yes_blocks: Vec::new(),
             list_active_files: Vec::new(),
+            list_active_unowned_dirs: Vec::new(),
             list_active_tables: Vec::new(),
             step_indirect_needs: HashMap::new(),
             sql_changed_from_graph: std::collections::HashSet::new(),

@@ -1737,7 +1737,11 @@ fn run_list_block(
                         ));
                     }
                 }
-                for active_other in &progress.list_active_files {
+                for active_other in progress
+                    .list_active_files
+                    .iter()
+                    .chain(progress.list_active_unowned_dirs.iter())
+                {
                     if paths_refer_to_same_or_overlap(run.dir, &norm, active_other) {
                         let err = Error::BlockFailed {
                             step: block.name.clone(),
@@ -2256,16 +2260,33 @@ fn run_list_block(
             std::collections::BTreeSet::new();
         let mut item_prior_owned: std::collections::HashSet<String> =
             std::collections::HashSet::new();
-        if !prior_outputs.contains_key(&rec_key) {
+        let had_direct_prior_key = prior_outputs.contains_key(&rec_key);
+        if !had_direct_prior_key {
             let declared_norms: Vec<String> = declared_writes
                 .iter()
                 .flat_map(|(rel, _)| [rel.clone(), format!("{rel}.arcmeta")])
                 .map(|p| crate::manifest::normalize_declared_path(&p))
                 .collect();
+            let declared_dirs: Vec<String> = declared_writes
+                .iter()
+                .filter(|(_, kind)| *kind == AssetKind::Directory)
+                .map(|(rel, _)| crate::manifest::normalize_declared_path(rel))
+                .collect();
             let declared_markers: std::collections::HashSet<String> = declared_norms
                 .iter()
                 .map(|p| crate::state::content_hash(p.as_bytes()))
                 .collect();
+            let is_strict_child_of_dir = |path: &str, dir_rel: &str| {
+                let norm = crate::manifest::normalize_declared_path(path);
+                norm.len() > dir_rel.len()
+                    && norm.as_bytes()[dir_rel.len()] == b'/'
+                    && (norm.starts_with(dir_rel)
+                        || (norm[..dir_rel.len()].eq_ignore_ascii_case(dir_rel)
+                            && same_file_on_disk(
+                                &run.dir.join(&norm[..dir_rel.len()]),
+                                &run.dir.join(dir_rel),
+                            )))
+            };
             let mut transferred = RecordedItemOutputs::default();
             for (other_key, other) in &mut prior_outputs {
                 if current_rec_keys.contains(other_key) {
@@ -2273,10 +2294,13 @@ fn run_list_block(
                 }
                 let mut keep_files = Vec::with_capacity(other.files.len());
                 for rec in std::mem::take(&mut other.files) {
-                    if declared_norms
+                    let matches_declared = declared_norms
                         .iter()
                         .any(|norm| same_recorded_path(run.dir, &rec.path, norm))
-                    {
+                        || declared_dirs
+                            .iter()
+                            .any(|dir_rel| is_strict_child_of_dir(&rec.path, dir_rel));
+                    if matches_declared {
                         transferred.files.push(rec);
                     } else {
                         keep_files.push(rec);
@@ -2293,8 +2317,19 @@ fn run_list_block(
                 }
                 other.file_hashes = keep_hashes;
             }
-            if !transferred.files.is_empty() || !transferred.file_hashes.is_empty() {
-                prior_outputs.insert(rec_key.clone(), transferred);
+            for rec in transferred.files {
+                prior_outputs
+                    .entry(rec_key.clone())
+                    .or_default()
+                    .files
+                    .push(rec);
+            }
+            for h in transferred.file_hashes {
+                prior_outputs
+                    .entry(rec_key.clone())
+                    .or_default()
+                    .file_hashes
+                    .push(h);
             }
         }
         if let Some(prev) = prior_outputs.get(&rec_key) {
@@ -2391,21 +2426,50 @@ fn run_list_block(
             }
         }
         // Recover prior ownership and pre-run dirty state for secret-bearing child files
-        // inside pre-existing unowned directories (stored only as path hashes).
-        if let Some(prev) = prior_outputs.get(&rec_key) {
-            for (dir_rel, pre_files) in &item_preexisting_unowned_dirs {
-                for (child_rel, pre_state) in pre_files {
-                    let full_rel =
-                        crate::manifest::normalize_declared_path(&format!("{dir_rel}/{child_rel}"));
-                    let marker = crate::state::content_hash(full_rel.as_bytes());
-                    if let Some(h) = prev.file_hashes.iter().find(|e| e.path_hash == marker) {
-                        item_prior_owned.insert(full_rel.clone());
-                        if !h.hash.is_empty() && pre_state.hash != h.hash {
-                            prior_dirty_files.insert(full_rel);
+        // inside pre-existing unowned directories (stored only as path hashes), including
+        // transferring matching hash markers from dropped keys on an item-key rename.
+        let mut transferred_secret_children: Vec<RecordedHashedOutput> = Vec::new();
+        for (dir_rel, pre_files) in &item_preexisting_unowned_dirs {
+            for (child_rel, pre_state) in pre_files {
+                let full_rel =
+                    crate::manifest::normalize_declared_path(&format!("{dir_rel}/{child_rel}"));
+                let marker = crate::state::content_hash(full_rel.as_bytes());
+                let matched = prior_outputs
+                    .get(&rec_key)
+                    .and_then(|prev| prev.file_hashes.iter().find(|e| e.path_hash == marker))
+                    .cloned()
+                    .or_else(|| {
+                        if had_direct_prior_key {
+                            return None;
                         }
+                        for (other_key, other) in &mut prior_outputs {
+                            if current_rec_keys.contains(other_key) {
+                                continue;
+                            }
+                            if let Some(pos) =
+                                other.file_hashes.iter().position(|e| e.path_hash == marker)
+                            {
+                                let h = other.file_hashes.remove(pos);
+                                transferred_secret_children.push(h.clone());
+                                return Some(h);
+                            }
+                        }
+                        None
+                    });
+                if let Some(h) = matched {
+                    item_prior_owned.insert(full_rel.clone());
+                    if !h.hash.is_empty() && pre_state.hash != h.hash {
+                        prior_dirty_files.insert(full_rel);
                     }
                 }
             }
+        }
+        for h in transferred_secret_children {
+            prior_outputs
+                .entry(rec_key.clone())
+                .or_default()
+                .file_hashes
+                .push(h);
         }
 
         let saved_env = progress.env_map.clone();
@@ -3395,7 +3459,11 @@ fn run_list_block(
         }
         protected_overlap.extend(progress.list_active_files.iter().cloned());
         protected_overlap.extend(active_run_files.iter().cloned());
-        for dir in &active_run_unowned_dirs {
+        for dir in progress
+            .list_active_unowned_dirs
+            .iter()
+            .chain(active_run_unowned_dirs.iter())
+        {
             protected_outside.push((dir.clone(), AssetKind::Directory));
         }
         let mut protected_hashes: std::collections::BTreeSet<String> =
@@ -3668,7 +3736,9 @@ fn run_list_block(
             inner_state_err = Some(run.scrubber.scrub_error(err));
         }
         progress.list_active_files.extend(active_run_files);
-        progress.list_active_files.extend(active_run_unowned_dirs);
+        progress
+            .list_active_unowned_dirs
+            .extend(active_run_unowned_dirs);
         for tbl in written_tables.keys() {
             progress
                 .list_active_tables
@@ -5916,6 +5986,7 @@ steps:
             forced_stale: std::collections::HashSet::new(),
             yes_blocks: Vec::new(),
             list_active_files: Vec::new(),
+            list_active_unowned_dirs: Vec::new(),
             list_active_tables: Vec::new(),
             step_indirect_needs: HashMap::new(),
             sql_changed_from_graph: std::collections::HashSet::new(),
