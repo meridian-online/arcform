@@ -1815,7 +1815,7 @@ impl StepRun<'_> {
                         || op_stale_for_inputs
                         || has_uncacheable_read
                         || step_has_remote_produces(step)
-                        || !missing_item_declared_produces(step, self.dir).is_empty()
+                        || !missing_item_declared_produces(step, self.dir, self.db_path).is_empty()
                     {
                         false
                     } else {
@@ -2744,19 +2744,51 @@ fn collect_item_produced_files(step: &crate::manifest::Step, dir: &Path) -> Vec<
     recorded
 }
 
+/// Whether the local DuckDB database at `db_path` already contains a table or view named
+/// `table_name` (in `main` when unqualified, or the named schema when qualified).
+fn local_duckdb_has_relation(db_path: &Path, table_name: &str) -> bool {
+    if !db_path.is_file() {
+        return false;
+    }
+    let Ok(conn) = crate::scratch_duckdb::open(db_path) else {
+        return false;
+    };
+    let norm = crate::block::normalize_local_table_ident(table_name);
+    let (schema, name) = match norm.split_once('.') {
+        Some((s, n)) => (s, n),
+        None => ("main", norm.as_str()),
+    };
+    conn.query_row(
+        "SELECT 1 FROM information_schema.tables \
+         WHERE lower(table_schema) = ? AND lower(table_name) = ? LIMIT 1",
+        duckdb::params![schema, name],
+        |_| Ok(()),
+    )
+    .is_ok()
+}
+
 /// Declared local file or directory outputs of a filled item step that do not exist with
-/// the expected kind on disk right after the step succeeded. Skips operators that always
-/// run (such as `lake_descriptor`), matching the ordinary step warning path.
+/// the expected kind on disk right after the step succeeded (also accepting an existing
+/// local DuckDB table/view for bare separator- and extension-free `produces:` names on
+/// commands and carried scripts). Skips operators that always run (such as
+/// `lake_descriptor`), matching the ordinary step warning path.
 pub(super) fn missing_item_declared_produces(
     step: &crate::manifest::Step,
     dir: &Path,
+    db_path: &Path,
 ) -> Vec<String> {
     use crate::asset_kind::{AssetKind, default_kind_for_declared_name};
 
     if always_runs(step) {
         return Vec::new();
     }
-    let mut paths: Vec<(String, AssetKind)> = Vec::new();
+    let is_carried_script = step
+        .op
+        .as_deref()
+        .and_then(|op| op.split('@').next())
+        .map(str::trim)
+        .is_some_and(operator::pinned_script::runs_a_carried_script);
+    let mut paths: Vec<(String, AssetKind, bool)> = Vec::new();
     if let Some(op_ref) = &step.op
         && let Ok(assets) = operator::assets_for(op_ref, step.with.as_ref())
     {
@@ -2767,23 +2799,28 @@ pub(super) fn missing_item_declared_produces(
                 .copied()
                 .unwrap_or_else(|| default_kind_for_declared_name(&path));
             if matches!(kind, AssetKind::File | AssetKind::Directory) {
-                paths.push((path, kind));
+                paths.push((path, kind, is_carried_script));
             }
         }
     }
     for path in &step.produces {
         let kind = default_kind_for_declared_name(path);
         if matches!(kind, AssetKind::File | AssetKind::Directory)
-            && !paths.iter().any(|(existing, _)| existing == path)
+            && !paths.iter().any(|(existing, _, _)| existing == path)
         {
-            paths.push((path.clone(), kind));
+            paths.push((path.clone(), kind, true));
         }
     }
     let mut missing = Vec::new();
-    for (path, kind) in paths {
+    for (path, kind, allow_bare_table) in paths {
         let full = dir.join(&path);
         let present = match kind {
-            AssetKind::File => std::fs::symlink_metadata(&full).is_ok_and(|m| m.is_file()),
+            AssetKind::File => {
+                std::fs::symlink_metadata(&full).is_ok_and(|m| m.is_file())
+                    || (allow_bare_table
+                        && !path.contains(['/', '\\', '.'])
+                        && local_duckdb_has_relation(db_path, &path))
+            }
             AssetKind::Directory => std::fs::symlink_metadata(&full).is_ok_and(|m| m.is_dir()),
             _ => true,
         };
@@ -3036,7 +3073,9 @@ fn collect_item_read_fingerprint(
                     Some((prod_item_key, prod_step)) if prod_step == producer => {
                         item_state_key(producer, prod_item_key, scrubber)
                     }
-                    _ => return Ok(None),
+                    Some(_) => continue,
+                    None if !producer_untyped => continue,
+                    None => return Ok(None),
                 }
             } else {
                 producer.clone()

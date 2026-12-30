@@ -1316,6 +1316,16 @@ fn run_list_block(
         })
         .collect();
 
+    let mut preflight_resolver = PathResolver::new(run.dir);
+    let mut active_other_index = ResolvedPathIndex::default();
+    for active_other in progress
+        .list_active_files
+        .iter()
+        .chain(progress.list_active_unowned_dirs.iter())
+    {
+        active_other_index.insert(&mut preflight_resolver, active_other);
+    }
+
     let mut filled_writes: Vec<Vec<(String, AssetKind)>> = Vec::with_capacity(total);
     let mut filled_step_tables: Vec<Vec<Vec<String>>> = Vec::with_capacity(total);
     for item in &items {
@@ -1573,7 +1583,7 @@ fn run_list_block(
             }
             for (path, write_kind, is_implicit_sidecar) in &step_writes {
                 let norm = crate::manifest::normalize_declared_path(path);
-                let resolved_lower = resolve_in_root_path(run.dir, &norm).to_lowercase();
+                let resolved_lower = preflight_resolver.resolve(&norm).to_lowercase();
                 let clash_with = |prev_key: &str, prev_step: &str| {
                     if prev_key == item.key {
                         Error::BlockFailed {
@@ -1737,28 +1747,24 @@ fn run_list_block(
                         ));
                     }
                 }
-                for active_other in progress
-                    .list_active_files
-                    .iter()
-                    .chain(progress.list_active_unowned_dirs.iter())
+                if let Some(active_other) =
+                    active_other_index.overlapping_path(&mut preflight_resolver, &norm)
                 {
-                    if paths_refer_to_same_or_overlap(run.dir, &norm, active_other) {
-                        let err = Error::BlockFailed {
-                            step: block.name.clone(),
-                            reason: format!(
-                                "block '{}': item '{}': step '{}' writes '{path}', which \
-                                 collides with an earlier list block's output ('{active_other}')",
-                                block.name, item.key, filled.name
-                            ),
-                        };
-                        return Err(fail_early(
-                            run,
-                            progress,
-                            err,
-                            Some(list_info),
-                            condition_info,
-                        ));
-                    }
+                    let err = Error::BlockFailed {
+                        step: block.name.clone(),
+                        reason: format!(
+                            "block '{}': item '{}': step '{}' writes '{path}', which \
+                             collides with an earlier list block's output ('{active_other}')",
+                            block.name, item.key, filled.name
+                        ),
+                    };
+                    return Err(fail_early(
+                        run,
+                        progress,
+                        err,
+                        Some(list_info),
+                        condition_info,
+                    ));
                 }
                 let mut anc = resolved_lower.as_str();
                 while let Some(slash) = anc.rfind('/') {
@@ -2017,7 +2023,7 @@ fn run_list_block(
         }
     }
     seed_prior_outputs_from_other_lists(
-        run.dir,
+        &mut preflight_resolver,
         &block.name,
         &items,
         &filled_writes,
@@ -2287,13 +2293,12 @@ fn run_list_block(
                         if let (Ok(canon_dir), Ok(canon_target)) =
                             (std::fs::canonicalize(run.dir), std::fs::canonicalize(&full))
                             && let Ok(rel_target) = canon_target.strip_prefix(&canon_dir)
+                            && !rel_target.as_os_str().is_empty()
                         {
                             let target_rel = crate::manifest::normalize_declared_path(
                                 &rel_target.to_string_lossy().replace('\\', "/"),
                             );
-                            if !target_rel.is_empty() {
-                                backup_queue.push_back(target_rel);
-                            }
+                            backup_queue.push_back(target_rel);
                         }
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -2539,8 +2544,11 @@ fn run_list_block(
                         agg.has_non_file_outputs = true;
                     }
                     if step_res.entry.state == "success" {
-                        let missing =
-                            super::step_run::missing_item_declared_produces(filled, run.dir);
+                        let missing = super::step_run::missing_item_declared_produces(
+                            filled,
+                            run.dir,
+                            run.db_path,
+                        );
                         if !missing.is_empty() {
                             agg.missing_produces.push((scrubbed_key.clone(), missing));
                         }
@@ -3592,29 +3600,39 @@ fn run_list_block(
                     }
                 }
             }
-            let is_protected = |rel: &str, rec_kind: RecordedKind| {
+            let mut cleanup_resolver = PathResolver::new(run.dir);
+            let mut protected_overlap_index = ResolvedPathIndex::default();
+            for owned in &protected_overlap {
+                protected_overlap_index.insert(&mut cleanup_resolver, owned);
+            }
+            let protected_outside_resolved: Vec<(String, AssetKind)> = protected_outside
+                .iter()
+                .map(|(owned, kind)| (cleanup_resolver.resolve(owned), *kind))
+                .collect();
+            let mut is_protected = |rel: &str, rec_kind: RecordedKind| {
                 let norm = crate::manifest::normalize_declared_path(rel);
-                if protected_overlap
-                    .iter()
-                    .any(|owned| paths_refer_to_same_or_overlap(run.dir, &norm, owned))
+                if protected_overlap_index
+                    .overlapping_path(&mut cleanup_resolver, &norm)
+                    .is_some()
                     || protected_hashes.contains(&crate::state::content_hash(norm.as_bytes()))
                 {
                     return true;
                 }
-                protected_outside
+                let resolved_norm = cleanup_resolver.resolve(&norm);
+                protected_outside_resolved
                     .iter()
                     .any(|(owned, owned_kind)| match rec_kind {
-                        RecordedKind::File => filesystem_writes_clash(
+                        RecordedKind::File => resolved_writes_clash(
                             run.dir,
-                            &norm,
+                            &resolved_norm,
                             AssetKind::File,
                             owned,
                             *owned_kind,
                         ),
                         RecordedKind::Dir => {
                             let child_of_outside_dir = *owned_kind == AssetKind::Directory
-                                && is_strict_parent_path(run.dir, owned, &norm);
-                            paths_refer_to_same_or_overlap(run.dir, &norm, owned)
+                                && resolved_is_strict_parent(run.dir, owned, &resolved_norm);
+                            resolved_paths_overlap(run.dir, &resolved_norm, owned)
                                 && !child_of_outside_dir
                         }
                     })
@@ -3835,6 +3853,17 @@ fn run_list_block(
                     ..RanWith::default()
                 },
                 StepStatus::Success,
+            )?;
+            // Maintain a single owning list block per path across `:list_outputs:*` so
+            // when one conditional or re-ordered list block takes over or rewrites a path
+            // previously recorded by another list block, the old record is pruned and
+            // cannot later block cleanup or fail with a stale hash mismatch.
+            prune_claimed_outputs_from_other_lists(
+                run.state,
+                run.manifest,
+                &block.name,
+                &next_outputs,
+                &mut cleanup_resolver,
             )?;
             if let Some(err) = first_cleanup_err {
                 return Err(err);
@@ -4745,9 +4774,10 @@ fn transfer_prior_outputs_between_keys(
 /// Seed `prior_outputs` with matching records from OTHER list blocks' `:list_outputs` when
 /// an item moves from another list block into `block_name`, preserving arc ownership and
 /// original recorded hashes across precondition-gated skips without adopting hand-placed
-/// files that no list block ever wrote.
+/// files that no list block ever wrote. Indexes `other_records` once via `resolver` so
+/// seeding scales linearly with the number of paths rather than quadratically.
 fn seed_prior_outputs_from_other_lists(
-    dir: &Path,
+    resolver: &mut PathResolver<'_>,
     block_name: &str,
     items: &[crate::block::Item],
     filled_writes: &[Vec<(String, AssetKind)>],
@@ -4755,70 +4785,191 @@ fn seed_prior_outputs_from_other_lists(
     prior_outputs: &mut std::collections::BTreeMap<String, RecordedItemOutputs>,
     scrubber: &crate::secrets::SecretScrubber,
 ) {
+    let mut other_files_by_lower: HashMap<String, Vec<(String, &RecordedOutput)>> = HashMap::new();
+    let mut other_from_dir_by_parent: HashMap<String, Vec<(String, &RecordedOutput)>> =
+        HashMap::new();
+    let mut other_hashes_by_marker: HashMap<&str, Vec<&RecordedHashedOutput>> = HashMap::new();
+    for other in other_records {
+        for rec in &other.files {
+            let resolved = resolver.resolve(&rec.path);
+            let rl = resolved.to_lowercase();
+            if rec.from_dir && matches!(rec.kind, RecordedKind::File) {
+                let mut cur = resolved.as_str();
+                while let Some(slash) = cur.rfind('/') {
+                    let parent_r = &cur[..slash];
+                    other_from_dir_by_parent
+                        .entry(parent_r.to_lowercase())
+                        .or_default()
+                        .push((parent_r.to_string(), rec));
+                    cur = parent_r;
+                }
+            }
+            other_files_by_lower
+                .entry(rl)
+                .or_default()
+                .push((resolved, rec));
+        }
+        for h in &other.file_hashes {
+            other_hashes_by_marker
+                .entry(h.path_hash.as_str())
+                .or_default()
+                .push(h);
+        }
+    }
+
+    let dir = resolver.dir;
+    let push_plain = |entry: &mut RecordedItemOutputs,
+                      resolved_seen: &mut HashMap<String, Vec<(RecordedKind, String)>>,
+                      rec: &RecordedOutput,
+                      resolved_rec: &str| {
+        let rl = resolved_rec.to_lowercase();
+        let bucket = resolved_seen.entry(rl).or_default();
+        if !bucket.iter().any(|(k, p)| {
+            *k == rec.kind
+                && (p == resolved_rec || same_file_on_disk(&dir.join(p), &dir.join(resolved_rec)))
+        }) {
+            bucket.push((rec.kind, resolved_rec.to_string()));
+            entry.files.push(rec.clone());
+        }
+    };
+
     for (item, writes) in items.iter().zip(filled_writes.iter()) {
         let rec_key = super::step_run::item_state_key(block_name, &item.key, scrubber);
-        let mut files = Vec::new();
-        let mut dirs = Vec::new();
-        for (rel, kind) in writes {
-            let norm = crate::manifest::normalize_declared_path(rel);
-            match kind {
-                AssetKind::Directory => dirs.push(norm),
-                AssetKind::File => {
-                    files.push(format!("{norm}.arcmeta"));
-                    files.push(norm);
-                }
-                _ => {}
+        let mut resolved_seen: HashMap<String, Vec<(RecordedKind, String)>> = HashMap::new();
+        if let Some(existing) = prior_outputs.get(&rec_key) {
+            for e in &existing.files {
+                let r = resolver.resolve(&e.path);
+                resolved_seen
+                    .entry(r.to_lowercase())
+                    .or_default()
+                    .push((e.kind, r));
             }
         }
-        let file_markers: std::collections::HashSet<String> = files
-            .iter()
-            .map(|p| crate::state::content_hash(p.as_bytes()))
-            .collect();
-        let dir_markers: std::collections::HashSet<String> = dirs
-            .iter()
-            .map(|p| crate::state::content_hash(p.as_bytes()))
-            .collect();
-        for other in other_records {
-            for rec in &other.files {
-                let claimed = match rec.kind {
-                    RecordedKind::Dir => dirs.iter().any(|d| same_recorded_path(dir, &rec.path, d)),
-                    RecordedKind::File => {
-                        files.iter().any(|f| same_recorded_path(dir, &rec.path, f))
-                            || (rec.from_dir
-                                && dirs
-                                    .iter()
-                                    .any(|d| is_strict_parent_path(dir, d, &rec.path)))
-                    }
-                };
-                if claimed {
-                    let entry = prior_outputs.entry(rec_key.clone()).or_default();
-                    if !entry
-                        .files
-                        .iter()
-                        .any(|e| e.kind == rec.kind && same_recorded_path(dir, &e.path, &rec.path))
-                    {
-                        entry.files.push(rec.clone());
+        for (rel, kind) in writes {
+            let norm = crate::manifest::normalize_declared_path(rel);
+            let candidates: Vec<(String, RecordedKind)> = match kind {
+                AssetKind::Directory => vec![(norm, RecordedKind::Dir)],
+                AssetKind::File => vec![
+                    (format!("{norm}.arcmeta"), RecordedKind::File),
+                    (norm, RecordedKind::File),
+                ],
+                _ => continue,
+            };
+            for (cand, want_kind) in candidates {
+                let target_r = resolver.resolve(&cand);
+                let target_l = target_r.to_lowercase();
+                if let Some(bucket) = other_files_by_lower.get(&target_l) {
+                    for (rec_r, rec) in bucket {
+                        if rec.kind == want_kind
+                            && (rec_r == &target_r
+                                || same_file_on_disk(&dir.join(rec_r), &dir.join(&target_r)))
+                        {
+                            let entry = prior_outputs.entry(rec_key.clone()).or_default();
+                            push_plain(entry, &mut resolved_seen, rec, rec_r);
+                        }
                     }
                 }
-            }
-            for h in &other.file_hashes {
-                let claimed = match h.kind {
-                    RecordedKind::Dir => dir_markers.contains(&h.path_hash),
-                    RecordedKind::File => file_markers.contains(&h.path_hash),
-                };
-                if claimed {
-                    let entry = prior_outputs.entry(rec_key.clone()).or_default();
-                    if !entry
-                        .file_hashes
-                        .iter()
-                        .any(|e| e.path_hash == h.path_hash && e.kind == h.kind)
-                    {
-                        entry.file_hashes.push(h.clone());
+                if matches!(want_kind, RecordedKind::Dir)
+                    && let Some(bucket) = other_from_dir_by_parent.get(&target_l)
+                {
+                    for (parent_r, rec) in bucket {
+                        if parent_r == &target_r
+                            || same_file_on_disk(&dir.join(parent_r), &dir.join(&target_r))
+                        {
+                            let rec_r = resolver.resolve(&rec.path);
+                            let entry = prior_outputs.entry(rec_key.clone()).or_default();
+                            push_plain(entry, &mut resolved_seen, rec, &rec_r);
+                        }
+                    }
+                }
+                let marker = crate::state::content_hash(cand.as_bytes());
+                if let Some(bucket) = other_hashes_by_marker.get(marker.as_str()) {
+                    for h in bucket {
+                        if h.kind == want_kind {
+                            let entry = prior_outputs.entry(rec_key.clone()).or_default();
+                            if !entry
+                                .file_hashes
+                                .iter()
+                                .any(|e| e.path_hash == h.path_hash && e.kind == h.kind)
+                            {
+                                entry.file_hashes.push((*h).clone());
+                            }
+                        }
                     }
                 }
             }
         }
     }
+}
+
+/// Remove any path (or secret path-hash marker) now recorded in `claimed_outputs` from
+/// every other list block's `:list_outputs:<other>` record so no two list blocks retain
+/// conflicting hashes for the same output path.
+fn prune_claimed_outputs_from_other_lists(
+    state: &dyn crate::state::StateBackend,
+    manifest: &Manifest,
+    block_name: &str,
+    claimed_outputs: &std::collections::BTreeMap<String, RecordedItemOutputs>,
+    resolver: &mut PathResolver<'_>,
+) -> Result<()> {
+    let mut claimed_paths = ResolvedPathIndex::default();
+    let mut claimed_hashes: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for rec in claimed_outputs.values() {
+        for f in &rec.files {
+            let norm = crate::manifest::normalize_declared_path(&f.path);
+            claimed_paths.insert(resolver, &norm);
+            claimed_hashes.insert(crate::state::content_hash(norm.as_bytes()));
+        }
+        for h in &rec.file_hashes {
+            claimed_hashes.insert(h.path_hash.clone());
+        }
+    }
+    for other_block in manifest.blocks() {
+        if other_block.name == block_name || other_block.for_each.is_none() {
+            continue;
+        }
+        let mut other_outputs = load_recorded_outputs(state, &other_block.name)?;
+        let mut changed = false;
+        for entry in other_outputs.values_mut() {
+            let orig_files = entry.files.len();
+            entry.files.retain(|f| {
+                let norm = crate::manifest::normalize_declared_path(&f.path);
+                !claimed_paths.contains_same(resolver, &norm)
+                    && !claimed_hashes.contains(&crate::state::content_hash(norm.as_bytes()))
+            });
+            if entry.files.len() != orig_files {
+                changed = true;
+            }
+            let orig_hashes = entry.file_hashes.len();
+            entry
+                .file_hashes
+                .retain(|h| !claimed_hashes.contains(&h.path_hash));
+            if entry.file_hashes.len() != orig_hashes {
+                changed = true;
+            }
+        }
+        if changed {
+            other_outputs.retain(|_, e| {
+                !e.files.is_empty() || !e.file_hashes.is_empty() || !e.step_keys.is_empty()
+            });
+            let json = serde_json::to_string(&other_outputs).map_err(|e| {
+                Error::StateBackend(format!(
+                    "block '{}': could not serialize pruned item outputs for '{}': {e}",
+                    block_name, other_block.name
+                ))
+            })?;
+            state.record_step(
+                &list_outputs_state_key(&other_block.name),
+                RanWith {
+                    sql_hash: "list:outputs",
+                    artifact_hash: &json,
+                    ..RanWith::default()
+                },
+                StepStatus::Success,
+            )?;
+        }
+    }
+    Ok(())
 }
 
 /// Longest non-secret parent folder prefix of `rel` (or `"."` if the first component
@@ -5836,21 +5987,119 @@ fn create_restored_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Resolve `rel` relative to `dir` through any existing in-root symlinks (resolving the
-/// deepest existing prefix whose canonical target stays within canonical `dir`), returning
-/// a normalised forward-slash relative path. Leaves dangling symlinks or paths outside
-/// `dir` unresolved past their deepest valid in-root ancestor.
-fn resolve_in_root_path(dir: &Path, rel: &str) -> String {
-    let norm = crate::manifest::normalize_declared_path(rel);
-    let Ok(canon_root) = std::fs::canonicalize(dir) else {
-        return norm;
+/// Per-block cache for resolving relative paths through in-root symlinks, canonicalising
+/// the Protocol root once instead of on every pairwise path comparison.
+struct PathResolver<'a> {
+    dir: &'a Path,
+    canon_root: Option<std::path::PathBuf>,
+    cache: HashMap<String, String>,
+}
+
+impl<'a> PathResolver<'a> {
+    fn new(dir: &'a Path) -> Self {
+        Self {
+            dir,
+            canon_root: std::fs::canonicalize(dir).ok(),
+            cache: HashMap::new(),
+        }
+    }
+
+    fn resolve(&mut self, rel: &str) -> String {
+        let norm = crate::manifest::normalize_declared_path(rel);
+        if let Some(hit) = self.cache.get(&norm) {
+            return hit.clone();
+        }
+        let resolved = resolve_in_root_with_canon(self.dir, self.canon_root.as_deref(), &norm);
+        self.cache.insert(norm, resolved.clone());
+        resolved
+    }
+}
+
+/// O(1) exact and O(depth) ancestor/descendant index over resolved in-root paths,
+/// avoiding O(N*M) pairwise `canonicalize` scans across large list blocks while
+/// preserving exact, symlink-aliased, and case-insensitive on-disk aliasing semantics.
+#[derive(Default)]
+struct ResolvedPathIndex {
+    /// `resolved.to_lowercase()` -> distinct `resolved` spellings inserted.
+    exact: HashMap<String, Vec<String>>,
+    /// Strict ancestor prefix `parent.to_lowercase()` -> `(parent_resolved, full_resolved)`.
+    ancestors: HashMap<String, Vec<(String, String)>>,
+}
+
+impl ResolvedPathIndex {
+    fn insert(&mut self, resolver: &mut PathResolver<'_>, rel: &str) {
+        let resolved = resolver.resolve(rel);
+        let rl = resolved.to_lowercase();
+        let entry = self.exact.entry(rl.clone()).or_default();
+        if !entry.contains(&resolved) {
+            entry.push(resolved.clone());
+        }
+        let mut cur = resolved.as_str();
+        while let Some(slash) = cur.rfind('/') {
+            let parent_r = &cur[..slash];
+            let anc = self.ancestors.entry(parent_r.to_lowercase()).or_default();
+            if !anc.iter().any(|(p, _)| p == parent_r) {
+                anc.push((parent_r.to_string(), resolved.clone()));
+            }
+            cur = parent_r;
+        }
+    }
+
+    fn contains_same(&self, resolver: &mut PathResolver<'_>, rel: &str) -> bool {
+        let resolved = resolver.resolve(rel);
+        let rl = resolved.to_lowercase();
+        let dir = resolver.dir;
+        self.exact.get(&rl).is_some_and(|vals| {
+            vals.iter()
+                .any(|v| v == &resolved || same_file_on_disk(&dir.join(v), &dir.join(&resolved)))
+        })
+    }
+
+    fn overlapping_path(&self, resolver: &mut PathResolver<'_>, rel: &str) -> Option<String> {
+        let resolved = resolver.resolve(rel);
+        let rl = resolved.to_lowercase();
+        let dir = resolver.dir;
+        if let Some(vals) = self.exact.get(&rl)
+            && let Some(hit) = vals
+                .iter()
+                .find(|v| *v == &resolved || same_file_on_disk(&dir.join(v), &dir.join(&resolved)))
+        {
+            return Some(hit.clone());
+        }
+        if let Some(vals) = self.ancestors.get(&rl)
+            && let Some((_, full)) = vals.iter().find(|(p, _)| {
+                p == &resolved || same_file_on_disk(&dir.join(p), &dir.join(&resolved))
+            })
+        {
+            return Some(full.clone());
+        }
+        let mut cur = resolved.as_str();
+        while let Some(slash) = cur.rfind('/') {
+            let parent_r = &cur[..slash];
+            let parent_l = parent_r.to_lowercase();
+            if let Some(vals) = self.exact.get(&parent_l)
+                && let Some(hit) = vals.iter().find(|v| {
+                    v.as_str() == parent_r || same_file_on_disk(&dir.join(v), &dir.join(parent_r))
+                })
+            {
+                return Some(hit.clone());
+            }
+            cur = parent_r;
+        }
+        None
+    }
+}
+
+fn resolve_in_root_with_canon(dir: &Path, canon_root: Option<&Path>, norm: &str) -> String {
+    let Some(canon_root) = canon_root else {
+        return norm.to_string();
     };
     let comps: Vec<&str> = norm.split('/').filter(|c| !c.is_empty()).collect();
     for len in (1..=comps.len()).rev() {
         let prefix_path = dir.join(comps[..len].join("/"));
         if std::fs::symlink_metadata(&prefix_path).is_ok()
             && let Ok(canon) = std::fs::canonicalize(&prefix_path)
-            && let Ok(stripped) = canon.strip_prefix(&canon_root)
+            && let Ok(stripped) = canon.strip_prefix(canon_root)
         {
             let mut out: Vec<String> = stripped
                 .components()
@@ -5863,7 +6112,47 @@ fn resolve_in_root_path(dir: &Path, rel: &str) -> String {
             return crate::manifest::normalize_declared_path(&out.join("/"));
         }
     }
-    norm
+    norm.to_string()
+}
+
+/// Resolve `rel` relative to `dir` through any existing in-root symlinks (resolving the
+/// deepest existing prefix whose canonical target stays within canonical `dir`), returning
+/// a normalised forward-slash relative path. Leaves dangling symlinks or paths outside
+/// `dir` unresolved past their deepest valid in-root ancestor.
+fn resolve_in_root_path(dir: &Path, rel: &str) -> String {
+    let norm = crate::manifest::normalize_declared_path(rel);
+    let canon_root = std::fs::canonicalize(dir).ok();
+    resolve_in_root_with_canon(dir, canon_root.as_deref(), &norm)
+}
+
+fn resolved_is_strict_parent(dir: &Path, rp: &str, rc: &str) -> bool {
+    rc.len() > rp.len()
+        && rc.as_bytes()[rp.len()] == b'/'
+        && (rc.starts_with(rp)
+            || (rc[..rp.len()].eq_ignore_ascii_case(rp)
+                && same_file_on_disk(&dir.join(&rc[..rp.len()]), &dir.join(rp))))
+}
+
+fn resolved_paths_overlap(dir: &Path, ra: &str, rb: &str) -> bool {
+    if crate::manifest::normalized_paths_overlap(ra, rb) {
+        return true;
+    }
+    ra.eq_ignore_ascii_case(rb) && same_file_on_disk(&dir.join(ra), &dir.join(rb))
+}
+
+fn resolved_writes_clash(
+    dir: &Path,
+    ra: &str,
+    a_kind: AssetKind,
+    rb: &str,
+    b_kind: AssetKind,
+) -> bool {
+    if ra == rb || (ra.eq_ignore_ascii_case(rb) && same_file_on_disk(&dir.join(ra), &dir.join(rb)))
+    {
+        return true;
+    }
+    (a_kind == AssetKind::File && resolved_is_strict_parent(dir, ra, rb))
+        || (b_kind == AssetKind::File && resolved_is_strict_parent(dir, rb, ra))
 }
 
 /// Whether `parent` is a strict ancestor folder of `child` under `dir`, resolving in-root
@@ -5871,11 +6160,7 @@ fn resolve_in_root_path(dir: &Path, rel: &str) -> String {
 fn is_strict_parent_path(dir: &Path, parent: &str, child: &str) -> bool {
     let rp = resolve_in_root_path(dir, parent);
     let rc = resolve_in_root_path(dir, child);
-    rc.len() > rp.len()
-        && rc.as_bytes()[rp.len()] == b'/'
-        && (rc.starts_with(rp.as_str())
-            || (rc[..rp.len()].eq_ignore_ascii_case(&rp)
-                && same_file_on_disk(&dir.join(&rc[..rp.len()]), &dir.join(&rp))))
+    resolved_is_strict_parent(dir, &rp, &rc)
 }
 
 /// Whether two normalised relative paths name the same recorded entry: exact match after
@@ -5894,10 +6179,7 @@ pub(super) fn same_recorded_path(dir: &Path, a: &str, b: &str) -> bool {
 fn paths_refer_to_same_or_overlap(dir: &Path, a: &str, b: &str) -> bool {
     let ra = resolve_in_root_path(dir, a);
     let rb = resolve_in_root_path(dir, b);
-    if crate::manifest::normalized_paths_overlap(&ra, &rb) {
-        return true;
-    }
-    ra.eq_ignore_ascii_case(&rb) && same_file_on_disk(&dir.join(&ra), &dir.join(&rb))
+    resolved_paths_overlap(dir, &ra, &rb)
 }
 
 /// Static non-templated parent folders under which `inner_steps` may write files or
@@ -6893,8 +7175,9 @@ steps:
             step_keys: Vec::new(),
         }];
         let mut prior = std::collections::BTreeMap::new();
+        let mut resolver = PathResolver::new(dir.path());
         seed_prior_outputs_from_other_lists(
-            dir.path(),
+            &mut resolver,
             "us",
             &items,
             &filled_writes,
@@ -6904,7 +7187,7 @@ steps:
         );
         // Calling a second time must not duplicate records.
         seed_prior_outputs_from_other_lists(
-            dir.path(),
+            &mut resolver,
             "us",
             &items,
             &filled_writes,

@@ -2456,6 +2456,7 @@ pub(crate) fn run_with_request(
             env: Some(&env_map),
             strip_env: &all_declared_secret_vars,
             secret_resolver: Some(&secret_resolver),
+            scrubber: Some(&scrubber),
             resolved_params: &resolved_params,
             packs: &pack_plan,
             step_needs: Some(&planned_connections.steps),

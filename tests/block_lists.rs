@@ -10064,3 +10064,251 @@ steps:
         "skipped"
     );
 }
+
+#[test]
+fn gated_command_declaring_bare_duckdb_table_skips_when_table_exists() {
+    let dir = folder(&[(
+        "arcform.yaml",
+        r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each: { values: [a], key: part }
+    steps:
+      - name: build_tbl
+        command: 'mkdir -p build && echo ran >> build/runs.log'
+        produces: ["clean_{{part}}"]
+        preconditions:
+          - command: 'true'
+"#,
+    )]);
+
+    // Run 1: neither file `clean_a` nor DuckDB table `clean_a` exists yet -> runs.
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "run 1: stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("build/runs.log"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+
+    // Run 2: `clean_a` still does not exist in DuckDB or on disk -> must rerun, not skip.
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "run 2: stdout:\n{stdout}\nstderr:\n{stderr}");
+    let log2 = log(dir.path());
+    assert_eq!(
+        entry(&log2, "items")["block_info"]["items"][0]["steps"][0]["state"],
+        "success"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("build/runs.log"))
+            .unwrap()
+            .lines()
+            .count(),
+        2
+    );
+
+    // Create DuckDB table `clean_a` -> Run 3 must see it and skip cleanly.
+    {
+        let conn = duckdb::Connection::open(dir.path().join("build/p.duckdb")).unwrap();
+        conn.execute_batch("CREATE TABLE clean_a AS SELECT 1 AS v;")
+            .unwrap();
+    }
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "run 3: stdout:\n{stdout}\nstderr:\n{stderr}");
+    let log3 = log(dir.path());
+    assert_eq!(
+        entry(&log3, "items")["block_info"]["items"][0]["steps"][0]["state"],
+        "skipped",
+        "gated command declaring bare DuckDB table must skip once that table exists"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("build/runs.log"))
+            .unwrap()
+            .lines()
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn opposite_conditional_lists_sharing_output_path_prune_stale_owner_and_clean_up() {
+    let manifest_for = |mode: &str, vals: &[&str]| {
+        let joined = vals
+            .iter()
+            .map(|v| format!("\"{v}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: incr
+    only_if: "SELECT '{mode}' = 'incr'"
+    for_each: {{ values: [{joined}], key: incr_k }}
+    steps:
+      - name: write_incr
+        command: 'mkdir -p build/shared && echo "incr:$ARC_ITEM_INCR_K" > "build/shared/$ARC_ITEM_INCR_K_FILE.csv"'
+        produces: ["build/shared/{{{{incr_k}}}}.csv"]
+  - name: full
+    only_if: "SELECT '{mode}' = 'full'"
+    for_each: {{ values: [{joined}], key: full_k }}
+    steps:
+      - name: write_full
+        command: 'mkdir -p build/shared && echo "full:$ARC_ITEM_FULL_K" > "build/shared/$ARC_ITEM_FULL_K_FILE.csv"'
+        produces: ["build/shared/{{{{full_k}}}}.csv"]
+"#
+        )
+    };
+    let dir = folder(&[("arcform.yaml", &manifest_for("incr", &["X", "Y"]))]);
+    let y_path = dir.path().join("build/shared/Y.csv");
+
+    // Step 1: `incr` writes X and Y (hash h1).
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(
+        code,
+        Some(0),
+        "step 1: stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert_eq!(std::fs::read_to_string(&y_path).unwrap().trim(), "incr:Y");
+
+    // Step 2: `full` runs and rewrites X and Y (hash h2); `incr` is skipped and must have
+    // its stale h1 ownership of X and Y pruned.
+    std::fs::write(
+        dir.path().join("arcform.yaml"),
+        manifest_for("full", &["X", "Y"]),
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(
+        code,
+        Some(0),
+        "step 2: stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert_eq!(std::fs::read_to_string(&y_path).unwrap().trim(), "full:Y");
+
+    // Step 3: Y leaves the list while `full` runs -> `full` must delete Y.csv cleanly
+    // instead of treating stale `:list_outputs:incr` as protecting it.
+    std::fs::write(
+        dir.path().join("arcform.yaml"),
+        manifest_for("full", &["X"]),
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(
+        code,
+        Some(0),
+        "step 3: stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        !y_path.exists(),
+        "Y.csv must be deleted when it leaves the active owning conditional list"
+    );
+
+    // Step 4: `incr` runs without Y -> must exit 0 without stale-hash refusal.
+    std::fs::write(
+        dir.path().join("arcform.yaml"),
+        manifest_for("incr", &["X"]),
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(
+        code,
+        Some(0),
+        "step 4: stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(!y_path.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn all_not_found_with_symlink_to_protocol_root_never_wipes_workspace() {
+    let site = companies_site();
+    site.pages("/a.csv", &[(404, "gone")]);
+    let dir = folder(&[
+        ("keep.txt", "must-survive\n"),
+        (
+            "arcform.yaml",
+            &format!(
+                r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each: {{ values: [a], key: k, not_found: [404] }}
+    steps:
+      - name: prep
+        command: 'true'
+        produces: ["build/out/{{{{k}}}}"]
+      - name: fetch
+        op: http_fetch@1
+        with:
+          url: "{}/{{{{k}}}}.csv"
+          out: "build/fetched/{{{{k}}}}.csv"
+"#,
+                site.url
+            ),
+        ),
+    ]);
+    std::fs::create_dir_all(dir.path().join("build/out")).unwrap();
+    std::os::unix::fs::symlink("../..", dir.path().join("build/out/a")).unwrap();
+
+    let (code, _stdout, _stderr) = run(dir.path());
+    assert_ne!(code, Some(0), "all_not_found must fail the block");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("keep.txt")).unwrap(),
+        "must-survive\n",
+        "symlink pointing to Protocol root must never cause rollback to delete the workspace"
+    );
+    assert!(
+        dir.path().join("arcform.yaml").is_file(),
+        "arcform.yaml must remain intact"
+    );
+}
+
+#[test]
+fn top_level_tool_precondition_with_secret_in_path_skips_on_second_run_without_leaking() {
+    let secret = "sec-top-tool-4491";
+    let dir = folder(&[
+        (".env", &format!("TOP_TOOL_SECRET={secret}\n")),
+        (&format!("bin/{secret}/tool.sh"), "#!/bin/sh\necho 1.0.0\n"),
+        (
+            "arcform.yaml",
+            &format!(
+                r#"name: p
+db: build/p.duckdb
+dotenv: [.env]
+steps:
+  - name: top_tool
+    command: 'mkdir -p build && echo ok > build/top.out'
+    produces: ["build/top.out"]
+    preconditions:
+      - tool:
+          path: "bin/{secret}/tool.sh"
+          contents: true
+"#
+            ),
+        ),
+    ]);
+
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "run 1: stdout:\n{stdout}\nstderr:\n{stderr}");
+    let tools_json = std::fs::read_to_string(dir.path().join("build/.arcform/tools.json")).unwrap();
+    assert!(
+        !tools_json.contains(secret),
+        "tools.json must not leak top-level secret tool path: {tools_json}"
+    );
+    assert!(tools_json.contains("hashed:"));
+
+    // Run 2: compute_staleness must pass the same scrubber so the hashed stamp matches
+    // and the top-level step skips cleanly.
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "run 2: stdout:\n{stdout}\nstderr:\n{stderr}");
+    let log2 = log(dir.path());
+    assert_eq!(
+        entry(&log2, "top_tool")["status"]["state"],
+        "skipped",
+        "top-level tool-gated step with secret path must skip on run 2"
+    );
+}

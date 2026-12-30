@@ -1225,6 +1225,7 @@ steps:
         env: Some(&env),
         strip_env: &no_secrets,
         secret_resolver: None,
+        scrubber: None,
         resolved_params: &env,
         packs: &PackPlan::default(),
         step_needs: None,
