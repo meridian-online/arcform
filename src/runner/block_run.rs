@@ -4764,7 +4764,7 @@ fn resolve_deferred_list_cleanups_on_skip(
     let mut resolver = PathResolver::new(run.dir);
     let leaves = run.manifest.leaves();
     let empty_claimed = std::collections::BTreeMap::new();
-    let mut first_err: Option<Error> = None;
+    let mut first_err: Option<(String, Error)> = None;
     let mut steps_to_bump: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for item in ready {
         match remove_recorded_output(
@@ -4793,7 +4793,7 @@ fn resolve_deferred_list_cleanups_on_skip(
                     &mut resolver,
                 ) && first_err.is_none()
                 {
-                    first_err = Some(run.scrubber.scrub_error(err));
+                    first_err = Some((item.block_name.clone(), run.scrubber.scrub_error(err)));
                 }
                 if removed {
                     steps_to_bump.extend(item.inner_steps);
@@ -4801,7 +4801,7 @@ fn resolve_deferred_list_cleanups_on_skip(
             }
             Err(err) => {
                 if first_err.is_none() {
-                    first_err = Some(run.scrubber.scrub_error(err));
+                    first_err = Some((item.block_name.clone(), run.scrubber.scrub_error(err)));
                 }
             }
         }
@@ -4822,7 +4822,7 @@ fn resolve_deferred_list_cleanups_on_skip(
             )
             && first_err.is_none()
         {
-            first_err = Some(run.scrubber.scrub_error(err));
+            first_err = Some((step_name.clone(), run.scrubber.scrub_error(err)));
         }
         progress.live_stale.extend(downstream_for_step(
             &step_name,
@@ -4831,7 +4831,37 @@ fn resolve_deferred_list_cleanups_on_skip(
             run.asset_graph,
         ));
     }
-    if let Some(err) = first_err {
+    if let Some((failed_block, err)) = first_err {
+        let err_text = step_error_text(&err, run.scrubber);
+        println!(
+            "{}",
+            terminal::format_verb_line(
+                run.stdout_style,
+                VerbTone::Fail,
+                "Failed",
+                &failed_block,
+                None,
+                None,
+            )
+        );
+        run.stream.step(&failed_block, "failed");
+        if let Some(outcome) = progress.step_outcomes.get_mut(&failed_block) {
+            outcome.state = "failed".to_string();
+            outcome.skip_reason = None;
+            outcome.error = Some(err_text);
+        }
+        let prev = run.state.get_step_state(&failed_block).ok().flatten();
+        let _ = run.state.record_step(
+            &failed_block,
+            RanWith {
+                sql_hash: prev.as_ref().map_or("list:failed", |s| s.sql_hash.as_str()),
+                artifact_hash: prev.as_ref().map_or("", |s| s.artifact_hash.as_str()),
+                param_hash: prev.as_ref().map_or("", |s| s.param_hash.as_str()),
+                remote_state: prev.as_ref().map_or("", |s| s.remote_state.as_str()),
+                ..RanWith::default()
+            },
+            StepStatus::Failed,
+        );
         return Err(err);
     }
     Ok(())

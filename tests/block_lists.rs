@@ -10773,3 +10773,92 @@ steps:
         incr_record
     );
 }
+
+#[test]
+fn opposite_conditional_lists_full_before_incr_deferred_refusal_records_consistent_failure() {
+    let site = companies_site();
+    site.pages("/X.csv", &[(200, "k,v\nX,1\n"), (200, "k,v\nX,2\n")]);
+    site.pages("/Y.csv", &[(200, "k,v\nY,1\n"), (404, "gone")]);
+    let manifest_for = |mode: &str| {
+        format!(
+            r#"name: p
+db: build/p.duckdb
+hooks:
+  on_failure:
+    name: record_fail
+    command: 'printf "%s" "$ARC_FAILED_STEP" > build/failed_step.txt'
+steps:
+  - name: full
+    only_if: "SELECT '{mode}' = 'full'"
+    for_each: {{ values: [X, Y], key: full_k, not_found: [404] }}
+    steps:
+      - name: fetch_full
+        op: http_fetch@1
+        with:
+          url: "{site}/{{{{full_k}}}}.csv"
+          out: "build/shared/{{{{full_k}}}}.csv"
+  - name: incr
+    only_if: "SELECT '{mode}' = 'incr'"
+    for_each: {{ values: [X, Y], key: incr_k, not_found: [404] }}
+    steps:
+      - name: fetch_incr
+        op: http_fetch@1
+        with:
+          url: "{site}/{{{{incr_k}}}}.csv"
+          out: "build/shared/{{{{incr_k}}}}.csv"
+"#,
+            site = site.url
+        )
+    };
+    let dir = folder(&[("arcform.yaml", &manifest_for("incr"))]);
+    let y_path = dir.path().join("build/shared/Y.csv");
+
+    // Step 1: `incr` fetches X and Y.
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(
+        code,
+        Some(0),
+        "step 1: stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(y_path.is_file());
+
+    // Step 2: user edits Y.csv, then `full` runs with X=200 and Y=404 (deferred until
+    // `incr` is skipped). When `incr` answers `condition_no`, deferred cleanup refuses to
+    // delete the user-edited file and records `full` as failed across every artefact.
+    std::fs::write(&y_path, "k,v\nY,user_edit\n").unwrap();
+    std::fs::write(dir.path().join("arcform.yaml"), manifest_for("full")).unwrap();
+    let (code, _stdout, _stderr) = run(dir.path());
+    assert_ne!(code, Some(0), "deferred refusal must fail the run");
+    assert_eq!(
+        std::fs::read_to_string(&y_path).unwrap(),
+        "k,v\nY,user_edit\n",
+        "user-edited Y.csv must remain untouched on disk"
+    );
+    let run_log = log(dir.path());
+    assert_eq!(
+        entry(&run_log, "full")["status"]["state"],
+        "failed",
+        "run log must mark full as failed"
+    );
+    assert_eq!(
+        rows(
+            dir.path(),
+            "SELECT status FROM _arcform_state WHERE step_name = 'full'"
+        ),
+        [["failed"]],
+        "DuckDB state row for full must be failed"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("build/failed_step.txt")).unwrap(),
+        "full",
+        "on_failure hook ARC_FAILED_STEP must name full"
+    );
+    let last_full_stream = stream_lines(dir.path())
+        .into_iter()
+        .rfind(|v| v.get("step").and_then(Value::as_str) == Some("full"))
+        .expect("stream must contain full events");
+    assert_eq!(
+        last_full_stream["state"], "failed",
+        "last stream event for full must be failed"
+    );
+}
