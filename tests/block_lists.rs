@@ -9356,6 +9356,11 @@ steps:
         with:
           url: "{}/{{{{k}}}}.csv"
           out: "build/out/{{{{k}}}}.csv"
+      - name: mark
+        command: 'mkdir -p build/mark && echo ok > "build/mark/$ARC_ITEM_K_FILE.txt"'
+        produces: ["build/mark/{{{{k}}}}.txt"]
+        preconditions:
+          - command: 'test -f "build/mark/$ARC_ITEM_K_FILE.txt"'
   - name: summary
     sql: summary.sql
 "#,
@@ -9374,7 +9379,7 @@ steps:
 
     // Run 2: user edits the secret output while the secret item returns 404 -> cleanup
     // clears its `step_keys` and refuses deleting the edited secret file (retaining it in
-    // `file_hashes`), failing the block.
+    // `file_hashes`), failing the block. `mark` skips for ACME and records its Run 2 summary.
     std::fs::write(&sec_file, "k,v\nSEC,999\n").unwrap();
     let (code, _stdout, _stderr) = run(dir.path());
     assert_ne!(
@@ -9383,18 +9388,18 @@ steps:
         "run 2 must fail refusing to delete user-edited secret output"
     );
     assert!(sec_file.is_file());
-    let fetch_us_after_run2: i64 = rows(
+    let mark_us_after_run2: i64 = rows(
         dir.path(),
-        "SELECT epoch_us(last_run_at) FROM _arcform_state WHERE step_name = 'fetch'",
+        "SELECT epoch_us(last_run_at) FROM _arcform_state WHERE step_name = 'mark'",
     )[0][0]
         .parse()
         .unwrap();
 
     // Run 3: user reverts their edit back to the recorded bytes. Now `step_keys` was
-    // already cleared in Run 2, so ONLY deleting the retained secret `file_hashes` entry
-    // (matched via `declared_writes` with `hashed = None`) removes an output. That deletion
-    // MUST set `removed_any_output = true`, advance `fetch`'s summary row `last_run_at`,
-    // and rebuild `summary` so the dropped row disappears!
+    // already cleared in Run 2 and `mark` skips for ACME (`prior_same == true`,
+    // `has_non_file_outputs == false`), so ONLY deleting the retained secret `file_hashes`
+    // entry (matched via `declared_writes` with `hashed = None`) sets
+    // `removed_any_output = true`, advancing `mark`'s summary row `last_run_at`!
     std::thread::sleep(std::time::Duration::from_millis(20));
     std::fs::write(&sec_file, &orig_bytes).unwrap();
     let (code, stdout, stderr) = run(dir.path());
@@ -9403,16 +9408,16 @@ steps:
         !sec_file.exists(),
         "reverted secret output must be deleted on run 3"
     );
-    let fetch_us_after_run3: i64 = rows(
+    let mark_us_after_run3: i64 = rows(
         dir.path(),
-        "SELECT epoch_us(last_run_at) FROM _arcform_state WHERE step_name = 'fetch'",
+        "SELECT epoch_us(last_run_at) FROM _arcform_state WHERE step_name = 'mark'",
     )[0][0]
         .parse()
         .unwrap();
     assert!(
-        fetch_us_after_run3 > fetch_us_after_run2,
-        "fetch summary last_run_at must strictly advance on delayed secret-output deletion \
-         (run2={fetch_us_after_run2}, run3={fetch_us_after_run3})"
+        mark_us_after_run3 > mark_us_after_run2,
+        "skipped mark summary last_run_at must strictly advance on delayed secret-output deletion \
+         (run2={mark_us_after_run2}, run3={mark_us_after_run3})"
     );
     let log3 = log(dir.path());
     assert_eq!(

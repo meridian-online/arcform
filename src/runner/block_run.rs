@@ -2002,13 +2002,14 @@ fn run_list_block(
         .values()
         .flat_map(|o| o.step_keys.iter().cloned())
         .collect();
-    let pre_run_files: std::collections::HashSet<String> = prior_outputs
+    let pre_run_output_hashes: std::collections::HashSet<String> = prior_outputs
         .values()
-        .flat_map(|o| o.files.iter().map(|f| f.path.clone()))
-        .collect();
-    let pre_run_hashes: std::collections::HashSet<String> = prior_outputs
-        .values()
-        .flat_map(|o| o.file_hashes.iter().map(|h| h.path_hash.clone()))
+        .flat_map(|o| {
+            o.files
+                .iter()
+                .map(|f| crate::state::content_hash(f.path.as_bytes()))
+                .chain(o.file_hashes.iter().map(|h| h.path_hash.clone()))
+        })
         .collect();
     let mut pending_not_found_cleanups: Vec<(String, Vec<RecordedOutput>, Vec<String>)> =
         Vec::new();
@@ -3226,19 +3227,10 @@ fn run_list_block(
                 }
             }
             let full = run.dir.join(&rel);
-            if std::fs::symlink_metadata(&full).is_ok_and(|m| m.is_file())
+            if std::fs::symlink_metadata(&full)
+                .is_ok_and(|m| m.is_file() && m.modified().ok() == orig_mtime)
                 && files_equal(&full, &backup_src)
             {
-                if let Some(mtime) = orig_mtime
-                    && std::fs::symlink_metadata(&full)
-                        .ok()
-                        .and_then(|m| m.modified().ok())
-                        != Some(mtime)
-                    && let Err(e) = set_path_mtime(&full, false, mtime)
-                {
-                    all_nf_restore_errors
-                        .push(format!("could not restore timestamp of '{rel}': {e}"));
-                }
                 continue;
             }
             if let Some(parent) = full.parent()
@@ -3265,7 +3257,7 @@ fn run_list_block(
             if let Err(e) = std::fs::copy(&backup_src, &full) {
                 all_nf_restore_errors.push(format!("could not restore '{rel}': {e}"));
             } else if let Some(mtime) = orig_mtime
-                && let Err(e) = set_path_mtime(&full, false, mtime)
+                && let Err(e) = set_path_mtime(&full, mtime)
             {
                 all_nf_restore_errors.push(format!("could not restore timestamp of '{rel}': {e}"));
             }
@@ -3658,15 +3650,11 @@ fn run_list_block(
                 }
                 match remove_recorded_output(run.dir, &block.name, &rec.path, rec.kind, &rec.hash) {
                     Ok(true) => {
-                        let existed_before = hashed.as_ref().map_or_else(
-                            || {
-                                pre_run_files.contains(&rec.path)
-                                    || pre_run_hashes
-                                        .contains(&crate::state::content_hash(rec.path.as_bytes()))
-                            },
-                            |h| pre_run_hashes.contains(&h.path_hash),
+                        let path_hash = hashed.as_ref().map_or_else(
+                            || crate::state::content_hash(rec.path.as_bytes()),
+                            |h| h.path_hash.clone(),
                         );
-                        if existed_before {
+                        if pre_run_output_hashes.contains(&path_hash) {
                             removed_any_output = true;
                         }
                     }
@@ -5324,10 +5312,9 @@ fn retain_recorded_output(
 
 /// Set the modification time of a regular file or directory so rolled-back outputs keep
 /// their pre-run age for `modified_after` preconditions across platforms.
-fn set_path_mtime(path: &Path, is_dir: bool, mtime: std::time::SystemTime) -> std::io::Result<()> {
+fn set_path_mtime(path: &Path, mtime: std::time::SystemTime) -> std::io::Result<()> {
     #[cfg(unix)]
     {
-        let _ = is_dir;
         std::fs::File::open(path)?.set_modified(mtime)
     }
     #[cfg(windows)]
@@ -5335,12 +5322,11 @@ fn set_path_mtime(path: &Path, is_dir: bool, mtime: std::time::SystemTime) -> st
         use std::os::windows::fs::OpenOptionsExt;
         const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
         const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-        let mut opts = std::fs::OpenOptions::new();
-        opts.access_mode(FILE_WRITE_ATTRIBUTES);
-        if is_dir {
-            opts.custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
-        }
-        opts.open(path)?.set_modified(mtime)
+        std::fs::OpenOptions::new()
+            .access_mode(FILE_WRITE_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)?
+            .set_modified(mtime)
     }
 }
 
@@ -5372,12 +5358,12 @@ fn copy_dir_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
         } else if meta.is_file() {
             std::fs::copy(&path, &target)?;
             if let Ok(mtime) = meta.modified() {
-                set_path_mtime(&target, false, mtime)?;
+                set_path_mtime(&target, mtime)?;
             }
         }
     }
     if let Some(mtime) = src_mtime {
-        set_path_mtime(dst, true, mtime)?;
+        set_path_mtime(dst, mtime)?;
     }
     Ok(())
 }
@@ -6563,8 +6549,8 @@ steps:
         let file = src.join("a.txt");
         std::fs::write(&file, b"hello").unwrap();
         let old = std::time::SystemTime::now() - std::time::Duration::from_secs(48 * 3600);
-        set_path_mtime(&file, false, old).unwrap();
-        set_path_mtime(&src, true, old).unwrap();
+        set_path_mtime(&file, old).unwrap();
+        set_path_mtime(&src, old).unwrap();
 
         copy_dir_tree(&src, &dst).unwrap();
         assert!(dir_trees_equal(&src, &dst));
@@ -6589,8 +6575,14 @@ steps:
             "copied directory must preserve old mtime: {dst_dir_age:?}"
         );
 
-        // Touching the copied file updates its mtime so `dir_trees_equal` detects it.
-        set_path_mtime(&dst.join("a.txt"), false, std::time::SystemTime::now()).unwrap();
+        // Touching ONLY the directory mtime must make `dir_trees_equal` return false.
+        set_path_mtime(&dst, std::time::SystemTime::now()).unwrap();
+        assert!(!dir_trees_equal(&src, &dst));
+        set_path_mtime(&dst, old).unwrap();
+        assert!(dir_trees_equal(&src, &dst));
+
+        // Touching ONLY the copied file's mtime must also make `dir_trees_equal` return false.
+        set_path_mtime(&dst.join("a.txt"), std::time::SystemTime::now()).unwrap();
         assert!(!dir_trees_equal(&src, &dst));
     }
 }
