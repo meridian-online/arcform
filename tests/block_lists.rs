@@ -9103,3 +9103,225 @@ steps:
     );
     assert!(after_tools.contains("touch_tool:B"));
 }
+
+#[test]
+fn not_found_rollback_preserves_file_mtime_for_modified_after_on_all_not_found_and_timeout() {
+    let two_days_ago = || {
+        filetime::FileTime::from_system_time(
+            std::time::SystemTime::now() - std::time::Duration::from_secs(48 * 3600),
+        )
+    };
+
+    // Part A: all-`not_found` fault after a `modified_after`-gated `prep` step rewrites
+    // its aged file with new content -> rollback restores old content AND old mtime, so
+    // Run 3 still sees `prep` as stale and writes the new content!
+    let site = companies_site();
+    site.pages(
+        "/A.csv",
+        &[(200, "k,v\nA,1\n"), (404, "gone"), (200, "k,v\nA,2\n")],
+    );
+    let manifest_a = format!(
+        r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each: {{ values: [A], key: k, not_found: [404] }}
+    steps:
+      - name: prep
+        command: 'mkdir -p build && cat src_val.txt > "build/$ARC_ITEM_K_FILE"_prep.csv'
+        produces: ["build/{{{{k}}}}_prep.csv"]
+        preconditions:
+          - modified_after: {{ path: "build/{{{{k}}}}_prep.csv", period: 24h }}
+      - name: fetch
+        op: http_fetch@1
+        with:
+          url: "{}/{{{{k}}}}.csv"
+          out: "build/{{{{k}}}}.csv"
+"#,
+        site.url
+    );
+    let dir = folder(&[("src_val.txt", "v1\n"), ("arcform.yaml", &manifest_a)]);
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(
+        code,
+        Some(0),
+        "part A run 1: stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    let prep_a = dir.path().join("build/A_prep.csv");
+    assert_eq!(std::fs::read_to_string(&prep_a).unwrap().trim(), "v1");
+
+    // Age `build/A_prep.csv` to 48h ago and change `src_val.txt` to v2; Run 2 hits 404.
+    filetime::set_file_mtime(&prep_a, two_days_ago()).unwrap();
+    std::fs::write(dir.path().join("src_val.txt"), "v2\n").unwrap();
+    let (code, _stdout, _stderr) = run(dir.path());
+    assert_ne!(code, Some(0), "part A run 2 must fail all_not_found");
+    assert_eq!(std::fs::read_to_string(&prep_a).unwrap().trim(), "v1");
+    let restored_age = std::fs::symlink_metadata(&prep_a)
+        .unwrap()
+        .modified()
+        .unwrap()
+        .elapsed()
+        .unwrap();
+    assert!(
+        restored_age.as_secs() >= 47 * 3600,
+        "rolled-back file must retain its pre-run 48h mtime: {restored_age:?}"
+    );
+
+    // Run 3: source recovers -> `prep` MUST run (due via `modified_after`) and write v2!
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(
+        code,
+        Some(0),
+        "part A run 3: stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&prep_a).unwrap().trim(),
+        "v2",
+        "prep must re-run after all_not_found rollback preserved old mtime"
+    );
+
+    // Part B: undecided pipeline timeout after item A hits `not_found`.
+    let site2 = companies_site();
+    site2.pages(
+        "/A.csv",
+        &[(200, "k,v\nA,1\n"), (404, "gone"), (200, "k,v\nA,2\n")],
+    );
+    site2.pages("/B.csv", &[(200, "k,v\nB,1\n"), (200, "k,v\nB,2\n")]);
+    let manifest_b = |timeout_line: &str, pause_line: &str| {
+        format!(
+            r#"name: p
+db: build/p.duckdb
+{timeout_line}
+steps:
+  - name: items
+    for_each:
+      values: [A, B]
+      key: k
+      not_found: [404]
+      {pause_line}
+    steps:
+      - name: prep
+        command: 'mkdir -p build && cat src_val.txt > "build/$ARC_ITEM_K_FILE"_prep.csv'
+        produces: ["build/{{{{k}}}}_prep.csv"]
+        preconditions:
+          - modified_after: {{ path: "build/{{{{k}}}}_prep.csv", period: 24h }}
+      - name: fetch
+        op: http_fetch@1
+        with:
+          url: "{}/{{{{k}}}}.csv"
+          out: "build/{{{{k}}}}.csv"
+"#,
+            site2.url
+        )
+    };
+    let dir2 = folder(&[
+        ("src_val.txt", "v1\n"),
+        ("arcform.yaml", &manifest_b("", "")),
+    ]);
+    let (code, stdout, stderr) = run(dir2.path());
+    assert_eq!(
+        code,
+        Some(0),
+        "part B run 1: stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    let prep2_a = dir2.path().join("build/A_prep.csv");
+    filetime::set_file_mtime(&prep2_a, two_days_ago()).unwrap();
+    std::fs::write(dir2.path().join("src_val.txt"), "v2\n").unwrap();
+
+    std::fs::write(
+        dir2.path().join("arcform.yaml"),
+        manifest_b("timeout_sec: 1.5", "pause_sec: 5.0"),
+    )
+    .unwrap();
+    let (code, _stdout, _stderr) = run(dir2.path());
+    assert_ne!(
+        code,
+        Some(0),
+        "part B run 2 must fail with pipeline timeout"
+    );
+    assert_eq!(
+        rows(dir2.path(), "SELECT k, outcome FROM items_items ORDER BY k"),
+        vec![vec!["A", "not_found"], vec!["B", "not_run"]]
+    );
+    assert_eq!(std::fs::read_to_string(&prep2_a).unwrap().trim(), "v1");
+
+    std::fs::write(dir2.path().join("arcform.yaml"), manifest_b("", "")).unwrap();
+    let (code, stdout, stderr) = run(dir2.path());
+    assert_eq!(
+        code,
+        Some(0),
+        "part B run 3: stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&prep2_a).unwrap().trim(),
+        "v2",
+        "prep must re-run after undecided timeout rollback preserved old mtime"
+    );
+}
+
+#[test]
+fn persistent_not_found_item_with_earlier_prep_step_does_not_rebuild_downstream_sql() {
+    let site = companies_site();
+    site.pages("/ACME.csv", &[(200, "ticker,v\nACME,1\n"), (304, "")]);
+    site.pages("/APEX.csv", &[(404, "gone"), (404, "gone")]);
+    let dir = folder(&[
+        (
+            "summary.sql",
+            "CREATE OR REPLACE TABLE summary AS SELECT * FROM clean_acme;",
+        ),
+        (
+            "arcform.yaml",
+            &format!(
+                r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each: {{ values: [ACME, APEX], key: ticker, not_found: [404] }}
+    steps:
+      - name: prep
+        command: 'mkdir -p build && echo prep > "build/prep_$ARC_ITEM_TICKER_FILE.txt"'
+        produces: ["build/prep_{{{{ticker}}}}.txt"]
+        preconditions:
+          - command: 'test -f "build/prep_$ARC_ITEM_TICKER_FILE.txt"'
+      - name: fetch
+        op: http_fetch@1
+        with:
+          url: "{}/{{{{ticker}}}}.csv"
+          out: "build/{{{{ticker}}}}.csv"
+      - name: clean
+        command: 'mkdir -p build && echo done > "build/clean_$ARC_ITEM_TICKER_FILE.done"'
+        produces: ["clean_{{{{ticker}}}}", "build/clean_{{{{ticker}}}}.done"]
+        preconditions:
+          - command: 'test -f "build/clean_$ARC_ITEM_TICKER_FILE.done"'
+  - name: summary
+    sql: summary.sql
+"#,
+                site.url
+            ),
+        ),
+    ]);
+    std::fs::create_dir_all(dir.path().join("build")).unwrap();
+    {
+        let conn = duckdb::Connection::open(dir.path().join("build/p.duckdb")).unwrap();
+        conn.execute_batch("CREATE TABLE clean_acme AS SELECT 1 AS v;")
+            .unwrap();
+    }
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "run 1: stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(!dir.path().join("build/prep_APEX.txt").exists());
+    let log1 = log(dir.path());
+    assert_eq!(entry(&log1, "summary")["status"]["state"], "success");
+
+    // Run 2: APEX still returns 404 (prep creates + cleans up temp prep_APEX.txt and
+    // prep:APEX row in the same run). Because neither existed before Run 2, `clean`'s
+    // summary row must NOT advance and `summary` SQL step must skip!
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "run 2: stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(!dir.path().join("build/prep_APEX.txt").exists());
+    let log2 = log(dir.path());
+    assert_eq!(
+        entry(&log2, "summary")["status"]["state"],
+        "skipped",
+        "persistent not_found item with prep step must not trigger downstream SQL rebuild"
+    );
+}

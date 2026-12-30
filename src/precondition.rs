@@ -715,10 +715,11 @@ pub(crate) fn clear_tool_stamps(manifest_dir: &Path, step_names: &[String]) -> s
         return Ok(());
     }
     let path = stamp_store_path(manifest_dir);
-    if !path.is_file() {
-        return Ok(());
-    }
-    let raw = std::fs::read_to_string(&path)?;
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
     let mut stamps: ToolStamps = serde_json::from_str(&raw).map_err(std::io::Error::other)?;
     let mut removed = false;
     for name in step_names {
@@ -2138,5 +2139,10 @@ mod tests {
                 .map(String::as_str),
             Some("v1")
         );
+
+        // Non-NotFound read error (e.g. tools.json is a directory) must fail closed.
+        let dir2 = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(stamp_store_path(dir2.path())).unwrap();
+        assert!(clear_tool_stamps(dir2.path(), &["prep:A".to_string()]).is_err());
     }
 }

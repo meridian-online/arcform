@@ -1994,6 +1994,22 @@ fn run_list_block(
         &mut prior_outputs,
         run.scrubber,
     );
+    // Snapshot what was recorded BEFORE this run so cleanup only marks `removed_any_output`
+    // (advancing inner step summary rows) when removing an output or state row that existed
+    // before this run, not temporary outputs/rows created and deleted in this same run for a
+    // persistently `not_found` item.
+    let pre_run_keys: std::collections::HashSet<String> = prior_outputs
+        .values()
+        .flat_map(|o| o.step_keys.iter().cloned())
+        .collect();
+    let pre_run_files: std::collections::HashSet<String> = prior_outputs
+        .values()
+        .flat_map(|o| o.files.iter().map(|f| f.path.clone()))
+        .collect();
+    let pre_run_hashes: std::collections::HashSet<String> = prior_outputs
+        .values()
+        .flat_map(|o| o.file_hashes.iter().map(|h| h.path_hash.clone()))
+        .collect();
     let mut pending_not_found_cleanups: Vec<(String, Vec<RecordedOutput>, Vec<String>)> =
         Vec::new();
     let mut pending_not_found_hashes: Vec<(String, RecordedHashedOutput)> = Vec::new();
@@ -2004,7 +2020,8 @@ fn run_list_block(
     // rollback is still possible (`counts.done == 0 && counts.failed == 0`). Uses bounded-
     // memory on-disk copies inside a private temporary folder and releases everything as
     // soon as an item succeeds or fails normally.
-    let mut all_nf_saved_files: Vec<(String, std::path::PathBuf)> = Vec::new();
+    let mut all_nf_saved_files: Vec<(String, std::path::PathBuf, Option<std::time::SystemTime>)> =
+        Vec::new();
     let mut all_nf_saved_dirs: Vec<(String, std::path::PathBuf)> = Vec::new();
     let mut all_nf_saved_tables: Vec<SavedTableRollback> = Vec::new();
     let mut all_nf_absent_tables: Vec<(String, String)> = Vec::new();
@@ -2156,6 +2173,7 @@ fn run_list_block(
                                 }
                             };
                             let dst = backup_dir.join(format!("file_{}", all_nf_saved_files.len()));
+                            let orig_mtime = m.modified().ok();
                             if let Err(e) = std::fs::copy(&full, &dst) {
                                 let err = Error::BlockFailed {
                                     step: block.name.clone(),
@@ -2172,7 +2190,7 @@ fn run_list_block(
                                     condition_info,
                                 ));
                             }
-                            all_nf_saved_files.push((cand, dst));
+                            all_nf_saved_files.push((cand, dst, orig_mtime));
                         }
                         Ok(m) if m.is_dir() => {
                             let backup_dir = match ensure_backup_dir(&mut all_nf_backup_root) {
@@ -3187,7 +3205,7 @@ fn run_list_block(
         // tables, newly created output removals, and modified per-item state rows) so one
         // failure never leaves remaining outputs or state rows unrestored, and surface all
         // accumulated errors on the `all_not_found` block error.
-        for (rel, backup_src) in all_nf_saved_files {
+        for (rel, backup_src, orig_mtime) in all_nf_saved_files {
             if let Some(parent_rel) = Path::new(&rel)
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
@@ -3211,6 +3229,16 @@ fn run_list_block(
             if std::fs::symlink_metadata(&full).is_ok_and(|m| m.is_file())
                 && files_equal(&full, &backup_src)
             {
+                if let Some(mtime) = orig_mtime
+                    && std::fs::symlink_metadata(&full)
+                        .ok()
+                        .and_then(|m| m.modified().ok())
+                        != Some(mtime)
+                    && let Err(e) = set_path_mtime(&full, false, mtime)
+                {
+                    all_nf_restore_errors
+                        .push(format!("could not restore timestamp of '{rel}': {e}"));
+                }
                 continue;
             }
             if let Some(parent) = full.parent()
@@ -3236,6 +3264,10 @@ fn run_list_block(
             }
             if let Err(e) = std::fs::copy(&backup_src, &full) {
                 all_nf_restore_errors.push(format!("could not restore '{rel}': {e}"));
+            } else if let Some(mtime) = orig_mtime
+                && let Err(e) = set_path_mtime(&full, false, mtime)
+            {
+                all_nf_restore_errors.push(format!("could not restore timestamp of '{rel}': {e}"));
             }
         }
         for (rel, backup_src) in all_nf_saved_dirs {
@@ -3625,7 +3657,15 @@ fn run_list_block(
                     continue;
                 }
                 match remove_recorded_output(run.dir, &block.name, &rec.path, rec.kind, &rec.hash) {
-                    Ok(true) => removed_any_output = true,
+                    Ok(true) => {
+                        let existed_before = hashed.as_ref().map_or_else(
+                            || pre_run_files.contains(&rec.path),
+                            |h| pre_run_hashes.contains(&h.path_hash),
+                        );
+                        if existed_before {
+                            removed_any_output = true;
+                        }
+                    }
                     Ok(false) => {}
                     Err(err) => {
                         if first_cleanup_err.is_none() {
@@ -3643,7 +3683,9 @@ fn run_list_block(
                 if !active_step_keys.contains(sk.as_str()) {
                     match run.state.clear_step_state(&sk) {
                         Ok(true) => {
-                            removed_any_output = true;
+                            if pre_run_keys.contains(&sk) {
+                                removed_any_output = true;
+                            }
                             cleared_tool_keys.push((owner_key, sk));
                         }
                         Ok(false) => {
@@ -5276,9 +5318,32 @@ fn retain_recorded_output(
     }
 }
 
-/// Recursively copy a directory tree (files, subdirectories, and symlinks recreated as
-/// symlinks without following them) for lossless `all_not_found` backup and restoration.
+/// Set the modification time of a regular file or directory so rolled-back outputs keep
+/// their pre-run age for `modified_after` preconditions across platforms.
+fn set_path_mtime(path: &Path, is_dir: bool, mtime: std::time::SystemTime) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        let _ = is_dir;
+        std::fs::File::open(path)?.set_modified(mtime)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true);
+        if is_dir {
+            opts.custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+        }
+        opts.open(path)?.set_modified(mtime)
+    }
+}
+
+/// Recursively copy a directory tree (files, subdirectories, modification times, and
+/// symlinks recreated as symlinks without following them) for lossless `all_not_found`
+/// backup and restoration.
 fn copy_dir_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let src_mtime = std::fs::symlink_metadata(src)?.modified().ok();
     std::fs::create_dir_all(dst)?;
     for entry in std::fs::read_dir(src)? {
         let entry = entry?;
@@ -5301,19 +5366,25 @@ fn copy_dir_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
             copy_dir_tree(&path, &target)?;
         } else if meta.is_file() {
             std::fs::copy(&path, &target)?;
+            if let Ok(mtime) = meta.modified() {
+                set_path_mtime(&target, false, mtime)?;
+            }
         }
+    }
+    if let Some(mtime) = src_mtime {
+        set_path_mtime(dst, true, mtime)?;
     }
     Ok(())
 }
 
 /// Whether two directory trees on disk have identical entries (names, kinds, file bytes,
-/// and symlink targets) so unchanged folders are left untouched during `all_not_found`
-/// rollback.
+/// modification times, and symlink targets) so unchanged folders are left untouched during
+/// `all_not_found` rollback.
 fn dir_trees_equal(a: &Path, b: &Path) -> bool {
     let (Ok(ma), Ok(mb)) = (std::fs::symlink_metadata(a), std::fs::symlink_metadata(b)) else {
         return false;
     };
-    if !ma.is_dir() || !mb.is_dir() {
+    if !ma.is_dir() || !mb.is_dir() || ma.modified().ok() != mb.modified().ok() {
         return false;
     }
     let read_map = |dir: &Path| -> Option<
@@ -5354,7 +5425,9 @@ fn dir_trees_equal(a: &Path, b: &Path) -> bool {
                 return false;
             }
         } else if m_a.is_file() && m_b.is_file() {
-            if std::fs::read(&pa).ok() != std::fs::read(pb).ok() {
+            if m_a.modified().ok() != m_b.modified().ok()
+                || std::fs::read(&pa).ok() != std::fs::read(pb).ok()
+            {
                 return false;
             }
         } else {
@@ -6474,5 +6547,45 @@ steps:
         assert_eq!(&now[10..11], " ");
         assert_eq!(&now[19..20], ".");
         assert!(!now.contains('T') && !now.contains('Z'));
+    }
+
+    #[test]
+    fn copy_dir_tree_and_set_path_mtime_preserve_file_and_directory_timestamps() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        let dst = dir.path().join("dst");
+        std::fs::create_dir_all(&src).unwrap();
+        let file = src.join("a.txt");
+        std::fs::write(&file, b"hello").unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(48 * 3600);
+        set_path_mtime(&file, false, old).unwrap();
+        set_path_mtime(&src, true, old).unwrap();
+
+        copy_dir_tree(&src, &dst).unwrap();
+        assert!(dir_trees_equal(&src, &dst));
+        let dst_file_age = std::fs::symlink_metadata(dst.join("a.txt"))
+            .unwrap()
+            .modified()
+            .unwrap()
+            .elapsed()
+            .unwrap();
+        let dst_dir_age = std::fs::symlink_metadata(&dst)
+            .unwrap()
+            .modified()
+            .unwrap()
+            .elapsed()
+            .unwrap();
+        assert!(
+            dst_file_age.as_secs() >= 47 * 3600,
+            "copied file must preserve old mtime: {dst_file_age:?}"
+        );
+        assert!(
+            dst_dir_age.as_secs() >= 47 * 3600,
+            "copied directory must preserve old mtime: {dst_dir_age:?}"
+        );
+
+        // Touching the copied file updates its mtime so `dir_trees_equal` detects it.
+        set_path_mtime(&dst.join("a.txt"), false, std::time::SystemTime::now()).unwrap();
+        assert!(!dir_trees_equal(&src, &dst));
     }
 }
