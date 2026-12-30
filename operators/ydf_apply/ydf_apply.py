@@ -47,7 +47,40 @@ def _fits(kind: str, type_name: str) -> bool:
         return t == "bool"
     if kind == "CATEGORICAL":
         return not t.startswith(("float", "double", "halffloat", "decimal", "list", "struct"))
+    if kind == "LIST":
+        return t.startswith(("fixed_size_list", "list", "large_list"))
     return True
+
+
+def _source_features(model, score_schema: dict[str, str]) -> dict[str, str]:
+    """Map each Parquet source column the model reads to its expected kind, collapsing
+    unstacked fixed-length list features back to their source list column."""
+    from ydf.dataset.io import dataset_io
+
+    ds = model.data_spec()
+    unstacked_cols: dict[int, str] = {}
+    for u in ds.unstackeds:
+        for idx in range(u.begin_column_idx, u.begin_column_idx + u.size):
+            unstacked_cols[idx] = u.original_name
+    col_idx_by_name = {col.name: i for i, col in enumerate(ds.columns)}
+
+    source_map: dict[str, str] = {}
+    for feat in model.input_features():
+        idx = col_idx_by_name.get(feat.name)
+        if idx is not None and idx in unstacked_cols:
+            source_map[unstacked_cols[idx]] = "LIST"
+            continue
+        if feat.name not in score_schema:
+            parsed = dataset_io.parse_unrolled_feature_name(feat.name)
+            if (
+                parsed is not None
+                and parsed[0] in score_schema
+                and _fits("LIST", score_schema[parsed[0]])
+            ):
+                source_map[parsed[0]] = "LIST"
+                continue
+        source_map[feat.name] = feat.semantic.name
+    return source_map
 
 
 def plan_problems(
@@ -153,18 +186,33 @@ def run(*, model_path, score_path, out, prediction_column) -> int:
     if task not in (ydf.Task.CLASSIFICATION, ydf.Task.REGRESSION):
         return _refuse([f"the model's task is {task.name}, and only classification and regression are scored"])
     classification = task == ydf.Task.CLASSIFICATION
-    features = {f.name: f.semantic.name for f in model.input_features()}
+    score_schema = {f.name: str(f.type) for f in table.schema}
+    features = _source_features(model, score_schema)
     problems = plan_problems(
         features,
-        {f.name: str(f.type) for f in table.schema},
+        score_schema,
         classification,
         prediction_column,
     )
     if problems:
         return _refuse(problems)
 
+    bool_nulls = [
+        f"feature {feat.name!r} was trained without NULLs (BOOLEAN), but the table to score "
+        f"has {table.column(feat.name).null_count} NULL(s); fill or filter them in a SQL step first"
+        for feat in model.input_features()
+        if feat.semantic.name == "BOOLEAN"
+        and feat.name in table.column_names
+        and table.column(feat.name).null_count > 0
+    ]
+    if bool_nulls:
+        return _refuse(bool_nulls)
+
     # YDF cannot make a dataset of no rows.
-    raw = model.predict(table.select(list(features))).tolist() if table.num_rows else []
+    try:
+        raw = model.predict(table.select(list(features))).tolist() if table.num_rows else []
+    except Exception as e:
+        return _refuse([f"scoring failed: {e}"])
     values, probabilities = predicted(raw, model.label_classes() if classification else None)
     table = table.append_column(
         prediction_column, pa.array(values, pa.string() if classification else pa.float64())

@@ -99,6 +99,7 @@ const PARSE_XML: &str = "parse-xml";
 const TOKENISE_TEXT: &str = "tokenise-text";
 const TRAIN_LINEAR_MODEL: &str = "train-linear-model";
 const APPLY_MODEL: &str = "apply-model";
+const CALIBRATE_CONFIDENCE: &str = "calibrate-confidence";
 const CLUSTER_ROWS: &str = "cluster-rows";
 const TEST_MEANS: &str = "test-means";
 const TEST_GROUPS: &str = "test-groups";
@@ -146,7 +147,7 @@ const QUERY_IN_DATABASE: &str = "query-in-database";
 /// `evtx_read` and the `opendal_*` operators,
 /// `libpostal` only running `parse_international_address`, and `reduce-columns` only
 /// running `reduce_columns`.
-const OPERATORS: [&str; 48] = [
+const OPERATORS: [&str; 49] = [
     "parquet_export",
     "archive_extract",
     "datapackage_describe",
@@ -154,6 +155,7 @@ const OPERATORS: [&str; 48] = [
     "frictionless_validate",
     "splink",
     "ydf",
+    "ydf_analyze",
     "ydf_apply",
     "sklearn_linear",
     "model_store",
@@ -203,7 +205,7 @@ const OPERATORS: [&str; 48] = [
 const INTERNAL_OPERATORS: [&str; 3] = ["html_link_discover", "ducklake_write", "lake_descriptor"];
 
 /// Explorer-facing operators listed in `arc operation list`, in catalogue order.
-const EXPLORER_OPERATORS: [&str; 45] = [
+const EXPLORER_OPERATORS: [&str; 46] = [
     "parquet_export",
     "http_fetch",
     "opendal_fetch",
@@ -215,6 +217,7 @@ const EXPLORER_OPERATORS: [&str; 45] = [
     "frictionless_validate",
     "splink",
     "ydf",
+    "ydf_analyze",
     "ydf_apply",
     "sklearn_linear",
     "model_store",
@@ -538,6 +541,7 @@ fn list_prints_each_operation_with_a_sentence() {
         TOKENISE_TEXT,
         TRAIN_LINEAR_MODEL,
         APPLY_MODEL,
+        CALIBRATE_CONFIDENCE,
         CLUSTER_ROWS,
         TEST_MEANS,
         TEST_GROUPS,
@@ -650,6 +654,7 @@ fn list_prints_each_operation_with_a_sentence() {
         TOKENISE_TEXT,
         TRAIN_LINEAR_MODEL,
         APPLY_MODEL,
+        CALIBRATE_CONFIDENCE,
         CLUSTER_ROWS,
         TEST_MEANS,
         TEST_GROUPS,
@@ -941,6 +946,7 @@ fn describe_prints_each_operator_and_each_operation_in_its_own_keys() {
         TOKENISE_TEXT,
         TRAIN_LINEAR_MODEL,
         APPLY_MODEL,
+        CALIBRATE_CONFIDENCE,
         CLUSTER_ROWS,
         TEST_MEANS,
         TEST_GROUPS,
@@ -1010,6 +1016,7 @@ fn describe_prints_each_operator_and_each_operation_in_its_own_keys() {
                 | PARSE_XML
                 | TOKENISE_TEXT
                 | TRAIN_LINEAR_MODEL
+                | CALIBRATE_CONFIDENCE
                 | TEST_MEANS
                 | TEST_GROUPS
                 | TEST_COUNTS
@@ -1447,6 +1454,7 @@ fn list_prints_operations_and_explorer_facing_operators_only() {
         TOKENISE_TEXT,
         TRAIN_LINEAR_MODEL,
         APPLY_MODEL,
+        CALIBRATE_CONFIDENCE,
         CLUSTER_ROWS,
         TEST_MEANS,
         TEST_GROUPS,

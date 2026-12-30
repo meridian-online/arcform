@@ -260,7 +260,7 @@ fn every_column_argument_says_whether_it_names_a_column_of_a_read_or_a_new_one()
         }
     }
     assert_eq!(
-        seen, 207,
+        seen, 213,
         "the column arguments the catalogue holds changed"
     );
     let new_ones = |op: &str| -> Vec<String> {
@@ -322,6 +322,10 @@ fn every_column_argument_says_whether_it_names_a_column_of_a_read_or_a_new_one()
     assert!(new_ones(ml_ops::TRAIN_LINEAR_MODEL).is_empty());
     assert_eq!(
         new_ones(ml_ops::APPLY_MODEL),
+        ["prediction_column", "probability_column"]
+    );
+    assert_eq!(
+        new_ones(ml_ops::CALIBRATE_CONFIDENCE),
         ["prediction_column", "probability_column"]
     );
     assert_eq!(new_ones(ml_ops::CLUSTER_ROWS), ["cluster_column"]);

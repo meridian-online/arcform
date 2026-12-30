@@ -1,10 +1,11 @@
 //! Modelling and statistical-test catalogue operations: `train-linear-model`,
-//! `apply-model`, `cluster-rows`, `test-means`, `test-groups` and `test-counts`.
+//! `apply-model`, `calibrate-confidence`, `cluster-rows`, `test-means`,
+//! `test-groups` and `test-counts`.
 //!
 //! A trained model is a table of one row per parameter, so it can be read,
 //! exported and scored with SQL alone: [`APPLY_MODEL`] loads no extension.
-//! Clustering is DuckDB SQL too. `stats_duck` fits the regressions and runs the
-//! tests.
+//! Clustering is DuckDB SQL too. `stats_duck` fits the regressions, runs the
+//! statistical tests, and fits `calibrate-confidence`'s Platt scalers.
 
 use super::extension_ops::{arg_bool, arg_str, forbid_args, require_arg};
 use super::join_ops::{format_sql_number, sql_literal};
@@ -13,6 +14,7 @@ use super::*;
 
 pub(super) const TRAIN_LINEAR_MODEL: &str = "train-linear-model";
 pub(super) const APPLY_MODEL: &str = "apply-model";
+pub(super) const CALIBRATE_CONFIDENCE: &str = "calibrate-confidence";
 pub(super) const CLUSTER_ROWS: &str = "cluster-rows";
 pub(super) const TEST_MEANS: &str = "test-means";
 pub(super) const TEST_GROUPS: &str = "test-groups";
@@ -114,6 +116,36 @@ pub(super) const APPLY_MODEL_OP: Operation = Operation {
     notes: None,
     extensions: None,
     extension_hint: None,
+    preview_sql: None,
+    outputs: None,
+};
+
+pub(super) const CALIBRATE_CONFIDENCE_OP: Operation = Operation {
+    long_name: CALIBRATE_CONFIDENCE,
+    stage: Stage::Model,
+    summary: "Turns a model's scores into calibrated probabilities by Platt scaling, fitting one logistic regression per class.",
+    reads: &[
+        table_role("The table of scored rows to calibrate."),
+        column_role("A label or score column of the table."),
+        Role {
+            name: "calibration",
+            kind: "table",
+            list: false,
+            required: false,
+            of: None,
+            min_items: None,
+            description: "Optional labelled calibration table to fit the Platt scalers on; when omitted, fits on `table` itself.",
+        },
+    ],
+    writes: &[STEP_TABLE],
+    parameters: calibrate_confidence_parameters,
+    sql: calibrate_confidence_sql,
+    recognised: None,
+    checks: Some(calibrate_confidence_checks),
+    reads_checks: Some(calibrate_confidence_reads_checks),
+    notes: None,
+    extensions: Some(stats_duck),
+    extension_hint: Some(ExtensionHint::Fixed(&["stats_duck"])),
     preview_sql: None,
     outputs: None,
 };
@@ -1209,5 +1241,486 @@ fn test_counts_sql(recording: &Recording) -> String {
             arg_bool(recording.arguments, "continuity_correction", false),
         ),
         "test-counts: the test needs at least two categories in each column",
+    )
+}
+
+// ------------------------------------------------------ calibrate-confidence
+
+fn calibrate_confidence_parameters() -> serde_json::Value {
+    closed_object(
+        serde_json::json!({
+            "label_column": {
+                "type": "string",
+                "x-kind": "column",
+                "x-of": ["table", "calibration"],
+                "description": "The column holding the true class label on `calibration` (or `table` when `calibration` is omitted). Rows with a NULL label or score are skipped when fitting.",
+            },
+            "score_column": column_schema(
+                "The numeric column holding the model's score for the positive class in binary Platt scaling. Set either `score_column` or `class_scores`, not both."
+            ),
+            "positive_class": {
+                "type": "string",
+                "description": "The class that `score_column` scores, compared as text. When omitted with `score_column`, requires two classes and calibrates the second class in sorted order. Refused with `class_scores`.",
+            },
+            "probability_column": {
+                "type": "string",
+                "x-kind": "column",
+                "x-new": true,
+                "default": "calibrated_probability",
+                "description": "Name of the calibrated probability column added in binary mode. Refused with `class_scores`.",
+            },
+            "class_scores": {
+                "type": "array",
+                "minItems": 2,
+                "description": "Multi-class Platt scaling (one logistic regression fit per class, normalised across classes to sum to 1). Set either `score_column` or `class_scores`, not both.",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["class", "score_column"],
+                    "properties": {
+                        "class": {
+                            "type": "string",
+                            "description": "The class label, compared as text. Must be non-empty and distinct across entries.",
+                        },
+                        "score_column": column_schema(
+                            "The numeric column holding the model's raw score for this class."
+                        ),
+                        "output_column": {
+                            "type": "string",
+                            "x-kind": "column",
+                            "x-new": true,
+                            "description": "Name of the calibrated probability column written for this class; defaults to `calibrated_<score_column>`.",
+                        },
+                    },
+                },
+            },
+            "prediction_column": {
+                "type": "string",
+                "x-kind": "column",
+                "x-new": true,
+                "description": "Optional column added in multi-class mode holding the class with highest calibrated probability (ties broken by the order listed in `class_scores`). Refused with `score_column`.",
+            },
+        }),
+        &["label_column"],
+    )
+}
+
+struct ClassScoreEntry<'a> {
+    class: &'a str,
+    score_column: &'a str,
+    output_column: String,
+}
+
+fn parse_class_scores<'a>(
+    arguments: &'a serde_json::Map<String, serde_json::Value>,
+) -> Vec<ClassScoreEntry<'a>> {
+    arguments
+        .get("class_scores")
+        .and_then(serde_json::Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    let obj = item.as_object()?;
+                    let class = obj.get("class")?.as_str()?;
+                    let score_column = obj.get("score_column")?.as_str()?;
+                    let output_column = obj
+                        .get("output_column")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_string)
+                        .unwrap_or_else(|| format!("calibrated_{score_column}"));
+                    Some(ClassScoreEntry {
+                        class,
+                        score_column,
+                        output_column,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn calibrate_confidence_checks(
+    arguments: &serde_json::Map<String, serde_json::Value>,
+) -> Result<()> {
+    let has_score = arguments.contains_key("score_column");
+    let has_classes = arguments.contains_key("class_scores");
+    if has_score == has_classes {
+        return Err(refused(format!(
+            "`{CALIBRATE_CONFIDENCE}` needs either `score_column` (binary) or `class_scores` (multi-class), not both or neither"
+        )));
+    }
+    let label = arg_str(arguments, "label_column").unwrap_or_default();
+    if has_score {
+        forbid_args(
+            CALIBRATE_CONFIDENCE,
+            "with `score_column`",
+            arguments,
+            &["prediction_column"],
+        )?;
+        let score = arg_str(arguments, "score_column").unwrap_or_default();
+        check_disjoint_columns(
+            CALIBRATE_CONFIDENCE,
+            "label_column",
+            &[label],
+            "score_column",
+            &[score],
+        )?;
+        if let Some(pos) = arg_str(arguments, "positive_class")
+            && pos.is_empty()
+        {
+            return Err(refused(format!(
+                "`positive_class` of `{CALIBRATE_CONFIDENCE}` is empty"
+            )));
+        }
+        return Ok(());
+    }
+
+    forbid_args(
+        CALIBRATE_CONFIDENCE,
+        "with `class_scores`",
+        arguments,
+        &["positive_class", "probability_column"],
+    )?;
+    let entries = parse_class_scores(arguments);
+    let mut seen_classes = std::collections::HashSet::new();
+    let mut score_cols = Vec::with_capacity(entries.len());
+    let mut out_cols = Vec::with_capacity(entries.len());
+    for entry in &entries {
+        if entry.class.is_empty() {
+            return Err(refused(format!(
+                "an entry of `class_scores` in `{CALIBRATE_CONFIDENCE}` has an empty `class`"
+            )));
+        }
+        if !seen_classes.insert(entry.class) {
+            return Err(refused(format!(
+                "`class_scores` of `{CALIBRATE_CONFIDENCE}` names class `{}` more than once",
+                entry.class
+            )));
+        }
+        score_cols.push(entry.score_column);
+        out_cols.push(entry.output_column.as_str());
+    }
+    check_no_duplicate_columns(
+        CALIBRATE_CONFIDENCE,
+        "class_scores.score_column",
+        &score_cols,
+    )?;
+    check_disjoint_columns(
+        CALIBRATE_CONFIDENCE,
+        "label_column",
+        &[label],
+        "class_scores.score_column",
+        &score_cols,
+    )?;
+    check_no_duplicate_columns(
+        CALIBRATE_CONFIDENCE,
+        "class_scores.output_column",
+        &out_cols,
+    )?;
+    if let Some(pred) = arg_str(arguments, "prediction_column") {
+        check_disjoint_columns(
+            CALIBRATE_CONFIDENCE,
+            "prediction_column",
+            &[pred],
+            "class_scores.output_column",
+            &out_cols,
+        )?;
+    }
+    Ok(())
+}
+
+fn calibrate_confidence_reads_checks(
+    reads: &Reads,
+    _: &serde_json::Map<String, serde_json::Value>,
+) -> Result<()> {
+    if let Some(cal) = reads.maybe_one("calibration")
+        && cal.to_lowercase() == reads.one("table").to_lowercase()
+    {
+        return Err(refused(format!(
+            "`{CALIBRATE_CONFIDENCE}`: `table` and `calibration` are both `{cal}`; leave out `calibration` to fit on `table` itself"
+        )));
+    }
+    Ok(())
+}
+
+/// Numerically stable logistic sigmoid expression over linear predictor `z`.
+fn stable_sigmoid(z: &str) -> String {
+    format!(
+        "CASE WHEN ({z}) >= 0 THEN 1.0 / (1.0 + exp(-({z}))) ELSE exp({z}) / (1.0 + exp({z})) END"
+    )
+}
+
+fn calibrate_confidence_sql(recording: &Recording) -> String {
+    let prelude = load_extensions_sql(&["stats_duck"]);
+    let body = if recording.arguments.contains_key("score_column") {
+        calibrate_binary_sql(recording)
+    } else {
+        calibrate_multiclass_sql(recording)
+    };
+    format!("{prelude}{body}")
+}
+
+fn calibrate_binary_sql(recording: &Recording) -> String {
+    let step = quote_ident(recording.name);
+    let table = from_ident(recording.on);
+    let fit_table = from_ident(
+        recording
+            .reads
+            .maybe_one("calibration")
+            .unwrap_or(recording.on),
+    );
+    let label = recording.column("label_column");
+    let score = recording.column("score_column");
+    let prob_col = column_ident(
+        arg_str(recording.arguments, "probability_column").unwrap_or("calibrated_probability"),
+    );
+    let guard = refuse_working_columns(CALIBRATE_CONFIDENCE, &[(recording.on, &["__arc_rn"])]);
+    let target_cte = match arg_str(recording.arguments, "positive_class") {
+        Some(pos) => {
+            let lit = sql_literal(pos);
+            format!(
+                "__arc_target AS MATERIALIZED (\n  \
+                   SELECT CASE\n    \
+                     WHEN count(*) FILTER (WHERE __arc_y = {lit}) = 0 OR count(*) FILTER (WHERE __arc_y <> {lit}) = 0\n      \
+                     THEN error('calibrate-confidence: positive_class ' || {lit} || ' needs both positive and negative rows to fit Platt scaling')\n    \
+                     ELSE {lit} END AS __arc_pos\n  \
+                   FROM __arc_cal\n\
+                 )"
+            )
+        }
+        None => "__arc_target AS MATERIALIZED (\n  \
+               SELECT CASE\n    \
+                 WHEN count(DISTINCT __arc_y) <> 2\n      \
+                 THEN error('calibrate-confidence: binary Platt scaling needs exactly two classes and the label holds ' || count(DISTINCT __arc_y) || '; set positive_class or class_scores')\n    \
+                 ELSE max(__arc_y) END AS __arc_pos\n  \
+               FROM __arc_cal\n\
+             )"
+        .to_string(),
+    };
+    let z =
+        format!("__arc_params.__arc_b + __arc_params.__arc_a * CAST(__arc_t.{score} AS DOUBLE)");
+    let sig = stable_sigmoid(&z);
+    format!(
+        "BEGIN TRANSACTION;\n\
+         {guard}CREATE OR REPLACE TABLE {step} AS\n\
+         WITH __arc_cal AS MATERIALIZED (\n  \
+           SELECT CAST({label} AS VARCHAR) AS __arc_y,\n         \
+             CAST({score} AS DOUBLE) AS __arc_s\n  \
+           FROM {fit_table}\n  \
+           WHERE {label} IS NOT NULL AND {score} IS NOT NULL\n\
+         ),\n\
+         {target_cte},\n\
+         __arc_fit AS (\n  \
+           SELECT glm_fit(CASE WHEN __arc_y = __arc_pos THEN 1.0::DOUBLE ELSE 0.0::DOUBLE END, [__arc_s], 'binomial') AS __arc_model\n  \
+           FROM __arc_cal CROSS JOIN __arc_target\n\
+         ),\n\
+         __arc_checked AS (\n  \
+           SELECT CASE\n    \
+             WHEN __arc_model IS NULL\n      \
+             THEN error('calibrate-confidence: too few complete rows to fit Platt scaling')\n    \
+             WHEN __arc_model.separation OR NOT __arc_model.converged\n      \
+             THEN error('calibrate-confidence: Platt scaling did not settle, because the score separates the two classes completely')\n    \
+             ELSE __arc_model END AS __arc_model\n  \
+           FROM __arc_fit\n\
+         ),\n\
+         __arc_params AS MATERIALIZED (\n  \
+           SELECT max(CASE WHEN __arc_c.term = '(Intercept)' THEN coalesce(__arc_c.estimate, 0.0::DOUBLE) END) AS __arc_b,\n         \
+             coalesce(max(CASE WHEN __arc_c.term = 'x1' THEN __arc_c.estimate END), 0.0::DOUBLE) AS __arc_a\n  \
+           FROM (SELECT unnest(__arc_model.coefficients) AS __arc_c FROM __arc_checked)\n\
+         ),\n\
+         __arc_t AS MATERIALIZED (\n  \
+           SELECT row_number() OVER () AS __arc_rn, * FROM {table}\n\
+         ),\n\
+         __arc_p AS (\n  \
+           SELECT __arc_t.__arc_rn,\n         \
+             CASE WHEN __arc_t.{score} IS NULL THEN NULL ELSE {sig} END AS __arc_calibrated\n  \
+           FROM __arc_t CROSS JOIN __arc_params\n\
+         )\n\
+         SELECT __arc_t.* EXCLUDE (__arc_rn), __arc_p.__arc_calibrated\n\
+         FROM __arc_t JOIN __arc_p USING (__arc_rn)\n\
+         ORDER BY __arc_t.__arc_rn;\n\
+         ALTER TABLE {step} RENAME COLUMN __arc_calibrated TO {prob_col};\n\
+         COMMIT;\n"
+    )
+}
+
+fn calibrate_multiclass_sql(recording: &Recording) -> String {
+    let step = quote_ident(recording.name);
+    let table = from_ident(recording.on);
+    let fit_table = from_ident(
+        recording
+            .reads
+            .maybe_one("calibration")
+            .unwrap_or(recording.on),
+    );
+    let label = recording.column("label_column");
+    let entries = parse_class_scores(recording.arguments);
+    let k = entries.len();
+    let guard = refuse_working_columns(CALIBRATE_CONFIDENCE, &[(recording.on, &["__arc_rn"])]);
+
+    let pairs_sql: Vec<String> = entries
+        .iter()
+        .enumerate()
+        .map(|(idx, e)| {
+            let cls = sql_literal(e.class);
+            let sc = column_ident(e.score_column);
+            format!(
+                "SELECT {idx} AS __arc_idx, {cls} AS __arc_class,\n         \
+                   CASE WHEN CAST({label} AS VARCHAR) = {cls} THEN 1.0::DOUBLE ELSE 0.0::DOUBLE END AS __arc_y,\n         \
+                   CAST({sc} AS DOUBLE) AS __arc_s\n  \
+                 FROM {fit_table}\n  \
+                 WHERE {label} IS NOT NULL AND {sc} IS NOT NULL"
+            )
+        })
+        .collect();
+    let expected_vals: Vec<String> = entries
+        .iter()
+        .enumerate()
+        .map(|(idx, e)| format!("({idx}, {})", sql_literal(e.class)))
+        .collect();
+    let param_cols: Vec<String> = (0..k)
+        .flat_map(|idx| {
+            [
+                format!("max(CASE WHEN __arc_idx = {idx} THEN __arc_b END) AS __arc_b_{idx}"),
+                format!("max(CASE WHEN __arc_idx = {idx} THEN __arc_a END) AS __arc_a_{idx}"),
+            ]
+        })
+        .collect();
+    let complete_cond: Vec<String> = entries
+        .iter()
+        .map(|e| format!("__arc_t.{} IS NOT NULL", column_ident(e.score_column)))
+        .collect();
+    let raw_q_cols: Vec<String> = entries
+        .iter()
+        .enumerate()
+        .map(|(idx, e)| {
+            let sc = column_ident(e.score_column);
+            let z = format!("__arc_params.__arc_b_{idx} + __arc_params.__arc_a_{idx} * CAST(__arc_t.{sc} AS DOUBLE)");
+            format!("{} AS __arc_q_{idx}", stable_sigmoid(&z))
+        })
+        .collect();
+    let sum_expr: String = (0..k)
+        .map(|idx| format!("__arc_q_{idx}"))
+        .collect::<Vec<_>>()
+        .join(" + ");
+    let uniform = format!("1.0::DOUBLE / {k}.0::DOUBLE");
+    let out_selects: Vec<String> = (0..k)
+        .map(|idx| {
+            format!(
+                "CASE WHEN NOT __arc_complete THEN NULL WHEN __arc_sum > 0 THEN __arc_q_{idx} / __arc_sum ELSE {uniform} END AS __arc_cal_{idx}"
+            )
+        })
+        .collect();
+    let pred_select = if arg_str(recording.arguments, "prediction_column").is_some() {
+        let class_list: Vec<String> = entries.iter().map(|e| sql_literal(e.class)).collect();
+        let q_list: Vec<String> = (0..k).map(|idx| format!("__arc_q_{idx}")).collect();
+        format!(
+            ",\n       CASE WHEN NOT __arc_complete THEN NULL ELSE list_extract([{}], list_position([{}], list_max([{}]))) END AS __arc_cal_pred",
+            class_list.join(", "),
+            q_list.join(", "),
+            q_list.join(", "),
+        )
+    } else {
+        String::new()
+    };
+    let final_cols: Vec<String> = (0..k)
+        .map(|idx| format!("__arc_p.__arc_cal_{idx}"))
+        .chain(
+            arg_str(recording.arguments, "prediction_column")
+                .map(|_| "__arc_p.__arc_cal_pred".to_string()),
+        )
+        .collect();
+    let mut renames: String = entries
+        .iter()
+        .enumerate()
+        .map(|(idx, e)| {
+            format!(
+                "ALTER TABLE {step} RENAME COLUMN __arc_cal_{idx} TO {};\n",
+                column_ident(&e.output_column)
+            )
+        })
+        .collect();
+    if let Some(pred) = arg_str(recording.arguments, "prediction_column") {
+        renames.push_str(&format!(
+            "ALTER TABLE {step} RENAME COLUMN __arc_cal_pred TO {};\n",
+            column_ident(pred)
+        ));
+    }
+
+    format!(
+        "BEGIN TRANSACTION;\n\
+         {guard}CREATE OR REPLACE TABLE {step} AS\n\
+         WITH __arc_cal_pairs AS (\n  {}\n),\n\
+         __arc_cal_counts AS (\n  \
+           SELECT __arc_idx, __arc_class,\n         \
+             count(*) FILTER (WHERE __arc_y = 1.0) AS __arc_pos,\n         \
+             count(*) FILTER (WHERE __arc_y = 0.0) AS __arc_neg\n  \
+           FROM __arc_cal_pairs\n  \
+           GROUP BY __arc_idx, __arc_class\n\
+         ),\n\
+         __arc_cal_expected AS (\n  \
+           SELECT * FROM (VALUES {}) AS __arc_e(__arc_idx, __arc_class)\n\
+         ),\n\
+         __arc_cal_presence AS MATERIALIZED (\n  \
+           SELECT CASE\n    \
+             WHEN coalesce(c.__arc_pos, 0) = 0 OR coalesce(c.__arc_neg, 0) = 0\n      \
+             THEN error('calibrate-confidence: class ' || e.__arc_class || ' needs both positive and negative rows to fit Platt scaling')\n    \
+             ELSE e.__arc_idx END AS __arc_idx\n  \
+           FROM __arc_cal_expected e LEFT JOIN __arc_cal_counts c USING (__arc_idx)\n\
+         ),\n\
+         __arc_fits AS (\n  \
+           SELECT pr.__arc_idx, any_value(p.__arc_class) AS __arc_class,\n         \
+             glm_fit(p.__arc_y, [p.__arc_s], 'binomial') AS __arc_model\n  \
+           FROM __arc_cal_presence pr LEFT JOIN __arc_cal_pairs p USING (__arc_idx)\n  \
+           GROUP BY pr.__arc_idx\n\
+         ),\n\
+         __arc_checked AS (\n  \
+           SELECT __arc_idx, __arc_class,\n         \
+             CASE\n    \
+               WHEN __arc_model IS NULL\n      \
+               THEN error('calibrate-confidence: too few complete rows to fit Platt scaling for class ' || __arc_class)\n    \
+               WHEN __arc_model.separation OR NOT __arc_model.converged\n      \
+               THEN error('calibrate-confidence: Platt scaling did not settle for class ' || __arc_class || ', because its score separates the class completely')\n    \
+               ELSE __arc_model END AS __arc_model\n  \
+           FROM __arc_fits\n\
+         ),\n\
+         __arc_coefs AS MATERIALIZED (\n  \
+           SELECT __arc_idx,\n         \
+             max(CASE WHEN __arc_c.term = '(Intercept)' THEN coalesce(__arc_c.estimate, 0.0::DOUBLE) END) AS __arc_b,\n         \
+             coalesce(max(CASE WHEN __arc_c.term = 'x1' THEN __arc_c.estimate END), 0.0::DOUBLE) AS __arc_a\n  \
+           FROM (SELECT __arc_idx, unnest(__arc_model.coefficients) AS __arc_c FROM __arc_checked)\n  \
+           GROUP BY __arc_idx\n\
+         ),\n\
+         __arc_params AS MATERIALIZED (\n  \
+           SELECT {}\n  \
+           FROM __arc_coefs\n\
+         ),\n\
+         __arc_t AS MATERIALIZED (\n  \
+           SELECT row_number() OVER () AS __arc_rn, * FROM {table}\n\
+         ),\n\
+         __arc_raw AS (\n  \
+           SELECT __arc_t.__arc_rn,\n         \
+             ({}) AS __arc_complete,\n         \
+             {}\n  \
+           FROM __arc_t CROSS JOIN __arc_params\n\
+         ),\n\
+         __arc_p AS (\n  \
+           SELECT __arc_rn,\n         \
+             {}{pred_select}\n  \
+           FROM (SELECT *, ({sum_expr}) AS __arc_sum FROM __arc_raw)\n\
+         )\n\
+         SELECT __arc_t.* EXCLUDE (__arc_rn), {}\n\
+         FROM __arc_t JOIN __arc_p USING (__arc_rn)\n\
+         ORDER BY __arc_t.__arc_rn;\n\
+         {renames}\
+         COMMIT;\n",
+        pairs_sql.join("\n  UNION ALL\n  "),
+        expected_vals.join(", "),
+        param_cols.join(",\n         "),
+        complete_cond.join(" AND "),
+        raw_q_cols.join(",\n         "),
+        out_selects.join(",\n         "),
+        final_cols.join(", "),
     )
 }

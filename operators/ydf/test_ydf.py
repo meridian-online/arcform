@@ -93,6 +93,81 @@ class PlanProblems(unittest.TestCase):
         self.assertEqual(problems(score=score, label="size", task="regression"), [])
         self.assertEqual(problems(score=score, prediction_column="guess"), [])
 
+    def test_select_features_needs_at_least_two_features(self):
+        ps = op.plan_problems(
+            TRAIN, TRAIN, "kind", ["size"], "classification", "prediction", select_features=True
+        )
+        self.assertTrue(any("at least two feature columns" in p for p in ps), ps)
+        self.assertEqual(
+            op.plan_problems(
+                TRAIN, TRAIN, "kind", ["size", "colour"], "classification", "prediction",
+                select_features=True,
+            ),
+            [],
+        )
+
+    def test_out_of_fold_refuses_fold_or_prediction_collision_on_train(self):
+        with_fold = dict(TRAIN, fold="int64")
+        ps = op.plan_problems(
+            with_fold, TRAIN, "kind", ["size", "colour"], "classification", "prediction",
+            out_of_fold=True,
+        )
+        self.assertTrue(any("column 'fold'" in p for p in ps), ps)
+
+
+class TuneSpace(unittest.TestCase):
+    def test_valid_space_parses_in_sorted_order(self):
+        space, probs = op.parse_tune_space('{"shrinkage": [0.05, 0.1], "max_depth": [3, 5]}')
+        self.assertEqual(probs, [])
+        self.assertEqual(list(space.keys()), ["max_depth", "shrinkage"])
+        # Mixed integer and float values promote cleanly to floats; all-int stays int.
+        mixed, probs = op.parse_tune_space('{"subsample": [0.5, 1], "max_depth": [3, 5]}')
+        self.assertEqual(probs, [])
+        self.assertEqual(mixed["subsample"], [0.5, 1.0])
+        self.assertTrue(all(type(v) is float for v in mixed["subsample"]))
+        self.assertTrue(all(type(v) is int for v in mixed["max_depth"]))
+
+    def test_invalid_spaces_are_refused(self):
+        for raw, needle in [
+            ("{", "not valid JSON"),
+            ("{}", "non-empty mapping"),
+            ('{"trial": [1, 2]}', "reserved"),
+            ('{"max_depth": []}', "non-empty list"),
+            ('{"max_depth": [3, "five"]}', "mixes incompatible"),
+            ('{"flag": [true, 1]}', "mixes incompatible"),
+            ('{"max_depth": [null]}', "unsupported value"),
+        ]:
+            space, probs = op.parse_tune_space(raw)
+            self.assertIsNone(space, raw)
+            self.assertTrue(any(needle in p for p in probs), (raw, probs))
+
+
+class AssignFolds(unittest.TestCase):
+    def test_stratified_folds_are_balanced_and_deterministic(self):
+        labels = ["a"] * 10 + ["b"] * 10
+        f1, err1 = op.assign_folds(labels, 5, 42, stratified=True)
+        f2, err2 = op.assign_folds(labels, 5, 42, stratified=True)
+        f3, _ = op.assign_folds(labels, 5, 99, stratified=True)
+        self.assertIsNone(err1)
+        self.assertIsNone(err2)
+        self.assertEqual(f1, f2)
+        self.assertNotEqual(f1, f3)
+        for fold in range(1, 6):
+            a_count = sum(1 for i in range(10) if f1[i] == fold)
+            b_count = sum(1 for i in range(10, 20) if f1[i] == fold)
+            self.assertEqual((a_count, b_count), (2, 2))
+
+    def test_too_few_rows_in_a_class_is_refused(self):
+        _, err = op.assign_folds(["a", "a", "b", "b", "b"], 3, 1, stratified=True)
+        self.assertIn("class 'a' has 2", err)
+
+    def test_regression_folds_are_deterministic(self):
+        f1, err = op.assign_folds(15, 5, 7, stratified=False)
+        f2, _ = op.assign_folds(15, 5, 7, stratified=False)
+        self.assertIsNone(err)
+        self.assertEqual(f1, f2)
+        self.assertEqual(sorted(f1), [1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4, 5, 5, 5])
+
 
 class Predicted(unittest.TestCase):
     def test_regression_passes_the_values_through(self):
@@ -203,6 +278,76 @@ class Arguments(unittest.TestCase):
             said = self.refused("--train", "t", "--label", "y", "--out", "o", "--model", d)
             self.assertIn("holds no YDF model", said)
             self.assertTrue(Path(d, "keep.txt").exists())
+
+    def test_tuning_and_selection_and_fold_refusals(self):
+        said = self.refused("--train", "t", "--label", "y", "--out", "o", "--tune-trials", "5")
+        self.assertIn("tune_trials is set without tune", said)
+        said = self.refused("--train", "t", "--label", "y", "--out", "o", "--tune-log", "l.parquet")
+        self.assertIn("tune_log is set without tune", said)
+        said = self.refused(
+            "--train", "t", "--label", "y", "--out", "o",
+            "--tune-json", '{"num_trees": [10, 20]}', "--num-trees", "15",
+        )
+        self.assertIn("both at top level and inside tune", said)
+        said = self.refused(
+            "--train", "t", "--label", "y", "--out", "o",
+            "--task", "regression", "--tune-json", '{"max_depth": [3, 5]}', "--tune-metric", "auc",
+        )
+        self.assertIn("tune_metric 'auc' is not valid for regression", said)
+        said = self.refused(
+            "--train", "t", "--label", "y", "--out", "o",
+            "--task", "regression", "--learner", "random_forest",
+            "--tune-json", '{"max_depth": [3, 5]}', "--tune-metric", "loss",
+        )
+        self.assertIn("not produced by random_forest regression", said)
+        said = self.refused(
+            "--train", "t", "--label", "y", "--out", "o",
+            "--task", "classification", "--learner", "random_forest",
+            "--tune-json", '{"max_depth": [3, 5]}', "--tune-metric", "loss",
+        )
+        self.assertIn("not produced by random_forest classification", said)
+        said = self.refused(
+            "--train", "t", "--label", "y", "--out", "o",
+            "--task", "regression", "--learner", "cart",
+            "--select-features", "backward", "--select-metric", "loss",
+        )
+        self.assertIn("not produced by cart regression", said)
+        said = self.refused(
+            "--train", "t", "--label", "y", "--out", "o", "--feature-selection-log", "fs.parquet"
+        )
+        self.assertIn("feature_selection_log is set without select_features", said)
+        said = self.refused(
+            "--train", "t", "--label", "y", "--out", "o", "--select-features", "backward",
+            "--select-removal-ratio", "0.2", "--select-removal-count", "1",
+        )
+        self.assertIn("at most one of select_removal_ratio and select_removal_count", said)
+        said = self.refused(
+            "--train", "t", "--label", "y", "--out", "o", "--folds", "5"
+        )
+        self.assertIn("folds is set without out_of_fold", said)
+        said = self.refused(
+            "--train", "t", "--label", "y", "--out", "o", "--out-of-fold", "oof.parquet", "--folds", "1"
+        )
+        self.assertIn("folds 1 must be at least 2", said)
+
+    def test_prediction_column_fold_refused_only_with_out_of_fold(self):
+        schema = {"x": "double", "y": "string"}
+        self.assertEqual(
+            op.plan_problems(
+                train=schema, score=schema, label="y", task="classification",
+                features=[], prediction_column="fold", out_of_fold=False,
+            ),
+            [],
+        )
+        for name in ("fold", "FOLD"):
+            found = op.plan_problems(
+                train=schema, score=schema, label="y", task="classification",
+                features=[], prediction_column=name, out_of_fold=True,
+            )
+            self.assertTrue(
+                any("collides with the fold column" in p for p in found),
+                found,
+            )
 
 
 if __name__ == "__main__":

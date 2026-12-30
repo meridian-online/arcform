@@ -1203,6 +1203,7 @@ const CATALOGUE: &[Operation] = &[
     extension_ops::TOKENISE_TEXT_OP,
     ml_ops::TRAIN_LINEAR_MODEL_OP,
     ml_ops::APPLY_MODEL_OP,
+    ml_ops::CALIBRATE_CONFIDENCE_OP,
     ml_ops::CLUSTER_ROWS_OP,
     ml_ops::TEST_MEANS_OP,
     ml_ops::TEST_GROUPS_OP,
