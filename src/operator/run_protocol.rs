@@ -3118,6 +3118,7 @@ allow_publish: false
             child_run: None,
             block: None,
             block_info: None,
+            notes: Vec::new(),
         };
         let fail_contract = sample_contract(
             "20260101-000001-fail",
@@ -3285,6 +3286,7 @@ allow_publish: false
             child_run: None,
             block: None,
             block_info: None,
+            notes: Vec::new(),
         };
         let export_step = StepEntry {
             name: "export".to_string(),
@@ -3313,6 +3315,7 @@ allow_publish: false
             child_run: None,
             block: None,
             block_info: None,
+            notes: Vec::new(),
         };
         let fail_contract = sample_contract(
             "20260101-000010-export-fail",

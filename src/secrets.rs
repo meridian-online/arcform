@@ -1955,6 +1955,9 @@ impl SecretScrubber {
             for tag in &mut step.narrative.tags {
                 *tag = self.scrub(tag);
             }
+            for note in &mut step.notes {
+                *note = self.scrub(note);
+            }
             if let Some(ref mut check) = step.check {
                 self.scrub_check_section(check);
             }
@@ -4517,5 +4520,94 @@ steps:
         )
         .unwrap();
         assert!(all_declared_secret_vars(&bad_manifest).is_err());
+    }
+
+    #[test]
+    fn scrub_contract_redacts_secrets_in_step_notes() {
+        use crate::contract::{
+            CONTRACT_VERSION, ChecksSummary, Contract, EngineInfo, IoInfo, Narrative, ProtocolInfo,
+            RunInfo, StatusInfo, StepEntry, StepKind,
+        };
+
+        let mut contract = Contract {
+            contract_version: CONTRACT_VERSION.to_string(),
+            run: RunInfo {
+                run_id: "20261230-000000-00000001".to_string(),
+                attempt_id: "20261230-000000-00000001".to_string(),
+                protocol: ProtocolInfo {
+                    name: "demo".to_string(),
+                    manifest_sha256: Some("a".repeat(64)),
+                    dir: ".".to_string(),
+                    possible_copies: Vec::new(),
+                    git: None,
+                    reference: None,
+                },
+                engine: EngineInfo {
+                    arc: "0.3.0".to_string(),
+                    arc_git: None,
+                    duckdb: Some("v2.0.1".to_string()),
+                    duckdb_cli: None,
+                    platform: None,
+                    extensions: None,
+                    skipped_installs: Vec::new(),
+                    extensions_unreported: Vec::new(),
+                    connections: Vec::new(),
+                },
+                params: Vec::new(),
+                target: None,
+                started_at: Some("2026-12-30T00:00:00Z".to_string()),
+                finished_at: Some("2026-12-30T00:00:01Z".to_string()),
+                outcome: "success".to_string(),
+                error: None,
+                checks: ChecksSummary::default(),
+                notify: None,
+            },
+            assets: Vec::new(),
+            steps: vec![StepEntry {
+                name: "s".to_string(),
+                kind: StepKind::Sql,
+                op_ref: None,
+                resolved_with: None,
+                sql: None,
+                status: StatusInfo {
+                    state: "success".to_string(),
+                    skip_reason: None,
+                    error: None,
+                },
+                attempts: 1,
+                start_sec: None,
+                duration_sec: None,
+                retry: None,
+                timeout_sec: None,
+                io: IoInfo::default(),
+                ingress_meta: None,
+                report: None,
+                narrative: Narrative::default(),
+                check: None,
+                measure: None,
+                packs: Vec::new(),
+                child_run: None,
+                connection: None,
+                block: None,
+                block_info: None,
+                notes: vec![
+                    "could not check whether BigQuery tables on 'bq' are views: token supersecret123"
+                        .to_string(),
+                ],
+            }],
+            outputs: Vec::new(),
+        };
+        let scrubber = SecretScrubber::new(vec!["supersecret123".to_string()]);
+        scrubber.scrub_contract(&mut contract);
+        assert!(
+            !contract.steps[0].notes[0].contains("supersecret123"),
+            "{}",
+            contract.steps[0].notes[0]
+        );
+        assert!(
+            contract.steps[0].notes[0].contains(REDACTED),
+            "{}",
+            contract.steps[0].notes[0]
+        );
     }
 }

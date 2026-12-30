@@ -281,7 +281,7 @@ const WORDS_EXPORTED: [(&str, &str); 8] = [
 
 /// Every module file in the crate. Frozen so a new one cannot be added without
 /// passing under the checks below.
-const MODULE_FILES: [&str; 239] = [
+const MODULE_FILES: [&str; 243] = [
     "asset.rs",
     "asset_kind.rs",
     // Who made a version, and the configuration file that names the explorer.
@@ -301,6 +301,8 @@ const MODULE_FILES: [&str; 239] = [
     "cli.rs",
     // The `arc assets` verbs. Private to the crate.
     "cli/assets.rs",
+    // Clap CLI argument and subcommand definitions. Private to the crate.
+    "cli/commands.rs",
     // How `arc run` and `arc registry run` start a run. Private to the crate.
     "cli/run.rs",
     "cli/tests.rs",
@@ -319,6 +321,9 @@ const MODULE_FILES: [&str; 239] = [
     // `arc database`: opens a database other than the Protocol's own, read-only, behind
     // one interface. Private to the crate.
     "database.rs",
+    // Google BigQuery specifics for `arc database` and SQL view rewriting: catalogue
+    // queries, dry-run byte budgets, sampling and quoting. Private to the crate.
+    "database/bigquery.rs",
     // What each kind of database says of its tables, keys and kept statistics. Private
     // to the crate.
     "database/catalog.rs",
@@ -574,6 +579,9 @@ const MODULE_FILES: [&str; 239] = [
     "operator/with_schema_tests.rs",
     // `ydf`, over an embedded Python script. Private to the crate: it exports nothing.
     "operator/ydf.rs",
+    // `ydf_analyze`, explaining a forest `ydf` saved. Private to the crate: it exports
+    // nothing.
+    "operator/ydf_analyze.rs",
     // `ydf_apply`, scoring with a forest `ydf` saved. Private to the crate: it exports
     // nothing.
     "operator/ydf_apply.rs",
@@ -609,6 +617,7 @@ const MODULE_FILES: [&str; 239] = [
     "record/simulate_ops.rs",
     "record/sink_ops.rs",
     "record/spatial_ops.rs",
+    "record/stats_ops.rs",
     "record/table_ops.rs",
     "record/tests.rs",
     "record/tests/arguments.rs",

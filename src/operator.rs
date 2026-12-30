@@ -90,6 +90,7 @@ mod table_load;
 mod umap_project;
 mod uv;
 mod ydf;
+mod ydf_analyze;
 mod ydf_apply;
 
 use archive_extract::ArchiveExtract;
@@ -113,7 +114,7 @@ use statsforecast::{STATSFORECAST_MODELS, Statsforecast};
 use surprise::{SURPRISE_ALGORITHMS, Surprise};
 use umap_project::{UMAP_METRICS, UmapProject};
 use uv::Uv;
-use ydf::{YDF_LEARNERS, YDF_TASKS, Ydf};
+use ydf::{YDF_LEARNERS, YDF_SELECT_METHODS, YDF_SELECT_METRICS, YDF_TASKS, YDF_TUNE_METRICS, Ydf};
 
 /// Assets an operator step reads and produces — merged into the [`crate::asset::AssetGraph`]
 /// exactly as SQL introspection and command `produces`/`depends_on` are.
@@ -513,6 +514,7 @@ static HMMLEARN: hmmlearn::Hmmlearn = hmmlearn::Hmmlearn;
 static HIGHS: highs::Highs = highs::Highs;
 static SKLEARN_MLP: sklearn_mlp::SklearnMlp = sklearn_mlp::SklearnMlp;
 static RULES: rules::Rules = rules::Rules;
+static YDF_ANALYZE: ydf_analyze::YdfAnalyze = ydf_analyze::YdfAnalyze;
 static YDF_APPLY: ydf_apply::YdfApply = ydf_apply::YdfApply;
 static SKLEARN_LINEAR: sklearn_linear::SklearnLinear = sklearn_linear::SklearnLinear;
 static MODEL_STORE: model_store::ModelStore = model_store::ModelStore;
@@ -567,6 +569,7 @@ fn catalog() -> Vec<&'static dyn Operator> {
         &FRICTIONLESS_VALIDATE,
         &SPLINK,
         &YDF,
+        &YDF_ANALYZE,
         &YDF_APPLY,
         &SKLEARN_LINEAR,
         &MODEL_STORE,
@@ -850,11 +853,10 @@ pub(crate) fn default_stage(op_ref: &str) -> Option<&'static str> {
         | "encrypt_column"
         | "standardise_contact"
         | "parse_international_address" => Some("shape"),
-        "splink" | "ydf" | "ydf_apply" | "sklearn_linear" | "model_store" | "statsforecast"
-        | "surprise" | "hmmlearn" | "highs" | "sklearn_mlp" | "rules" | "umap_project"
-        | "reconcile" | "image_embed" | "analyse_text" | "find_topics" | "reduce_columns" => {
-            Some("model")
-        }
+        "splink" | "ydf" | "ydf_analyze" | "ydf_apply" | "sklearn_linear" | "model_store"
+        | "statsforecast" | "surprise" | "hmmlearn" | "highs" | "sklearn_mlp" | "rules"
+        | "umap_project" | "reconcile" | "image_embed" | "analyse_text" | "find_topics"
+        | "reduce_columns" => Some("model"),
         "parquet_export"
         | "datapackage_describe"
         | "describe_write"
@@ -1093,21 +1095,66 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
                 json!(["threshold_match_probability", "threshold_match_weight"]);
             schema
         }
-        "ydf" => object(
+        "ydf" => {
+            let mut schema = object(
+                json!({
+                    "train": { "type": "string", "description": "The Parquet file the model is trained on, relative to the protocol directory." },
+                    "label": { "type": "string", "description": "The column the model learns to predict. A training row with a NULL label is refused: filter it out in a SQL step first." },
+                    "task": { "type": "string", "enum": YDF_TASKS, "default": "classification", "description": "What the label is. `classification`: a class, held as text, an integer or a boolean (a floating-point label is refused), and the prediction is the most probable class. `regression`: a number, and the prediction is a number." },
+                    "learner": { "type": "string", "enum": YDF_LEARNERS, "default": "gradient_boosted_trees", "description": "The decision-forest learner: a single CART tree, gradient boosted trees, or a random forest." },
+                    "features": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "The columns the model learns from, in order. Leave it out to learn from every column of `train` but the label, which includes an id column if the table has one; name the features to leave such a column out." },
+                    "num_trees": { "type": "integer", "minimum": 1, "description": "How many trees to grow. Unset, YDF's default for the learner (300). Refused with `learner: cart`, which grows one tree, or when `tune` sets `num_trees`." },
+                    "seed": { "type": "integer", "minimum": 0, "default": 123456, "description": "The random seed. The same seed and data train the same model: training runs on one thread, because YDF's training is the same for a seed only at the same thread count." },
+                    "score": { "type": "string", "description": "The Parquet file the model is applied to, relative to the protocol directory. Unset, the training table is scored. It needs every feature, with the same types; it need not hold the label." },
+                    "out": { "type": "string", "description": "The Parquet file predictions are written to: every row and column of the scored table, in the file's order, plus the prediction column, and for classification `<prediction column>_probability`, the probability of the predicted class. Two runs on the same inputs and seed write the same bytes." },
+                    "prediction_column": { "type": "string", "default": "prediction", "description": "The name of the prediction column in `out`. The prediction has the label's type for classification and is DOUBLE for regression. Refused when the scored table already has the column, or when `out_of_fold` is set and the name is `fold` (in any letter case)." },
+                    "model": { "type": "string", "description": "A directory the trained model is saved to, in YDF's own format, which YDF's tools read. Replaced on every run, so it must be absent, empty or a YDF model already; the step refuses to replace any other directory. YDF's saved files differ in their bytes from run to run even when the model is the same, so a step reading the directory re-runs after every training." },
+                    "tune": {
+                        "type": "object",
+                        "minProperties": 1,
+                        "additionalProperties": {
+                            "type": "array",
+                            "minItems": 1,
+                            "items": {
+                                "oneOf": [
+                                    { "type": "string" },
+                                    { "type": "number" },
+                                    { "type": "boolean" }
+                                ]
+                            }
+                        },
+                        "description": "Random-search hyperparameter space: each key names a YDF learner parameter and holds a non-empty list of candidate values to try."
+                    },
+                    "tune_trials": { "type": "integer", "minimum": 1, "description": "How many random-search trials `tune` evaluates. Unset, 20 when `tune` is set. Refused without `tune`." },
+                    "tune_folds": { "type": "integer", "minimum": 2, "description": "When set, evaluates each `tune` trial by cross-validation over this many folds instead of the learner's own hold-out split. Refused without `tune`." },
+                    "tune_metric": { "type": "string", "enum": YDF_TUNE_METRICS, "description": "Metric `tune` maximises (or minimises for losses and errors): `accuracy`, `auc`, `pr-auc` or (for `gradient_boosted_trees` only) `loss` for classification (`auc` and `pr-auc` require exactly two classes); `rmse`, `mae`, `mse` or (for `gradient_boosted_trees` only) `loss` for regression. Unset, YDF's default for the task. Refused without `tune`." },
+                    "tune_log": { "type": "string", "description": "Optional Parquet file recording every `tune` trial: `trial`, `score`, `is_best`, `params_json` and one column per tuned parameter. Refused without `tune`." },
+                    "select_features": { "type": "string", "enum": YDF_SELECT_METHODS, "description": "When set to `backward`, runs backward feature selection to keep the most useful subset of inputs. Needs at least two features." },
+                    "select_metric": { "type": "string", "enum": YDF_SELECT_METRICS, "description": "Objective metric for `select_features`: `loss` or `accuracy` for classification; `rmse` or (for `gradient_boosted_trees` only) `loss` for regression. Unset, YDF's default. Refused without `select_features`." },
+                    "select_removal_ratio": { "type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1, "description": "Fraction of remaining features removed per backward-selection round. Refused with `select_removal_count` or without `select_features`." },
+                    "select_removal_count": { "type": "integer", "minimum": 1, "description": "Number of features removed per backward-selection round. Refused with `select_removal_ratio` or without `select_features`." },
+                    "feature_selection_log": { "type": "string", "description": "Optional Parquet file recording each round of `select_features`: `round`, `num_features`, `features`, `score`, `is_best` and `metrics_json`. Refused without `select_features`." },
+                    "out_of_fold": { "type": "string", "description": "Optional Parquet file holding out-of-fold predictions for every row of `train`, in original row order, with `fold` and the prediction columns so models can be stacked. Classification splits are stratified by label." },
+                    "folds": { "type": "integer", "minimum": 2, "description": "Number of folds for `out_of_fold`. Unset, 5 when `out_of_fold` is set. Refused without `out_of_fold`." }
+                }),
+                &["train", "label", "out"],
+            );
+            schema["x-at-most-one-of"] = json!(["select_removal_ratio", "select_removal_count"]);
+            schema
+        }
+        "ydf_analyze" => object(
             json!({
-                "train": { "type": "string", "description": "The Parquet file the model is trained on, relative to the protocol directory." },
-                "label": { "type": "string", "description": "The column the model learns to predict. A training row with a NULL label is refused: filter it out in a SQL step first." },
-                "task": { "type": "string", "enum": YDF_TASKS, "default": "classification", "description": "What the label is. `classification`: a class, held as text, an integer or a boolean (a floating-point label is refused), and the prediction is the most probable class. `regression`: a number, and the prediction is a number." },
-                "learner": { "type": "string", "enum": YDF_LEARNERS, "default": "gradient_boosted_trees", "description": "The decision-forest learner: a single CART tree, gradient boosted trees, or a random forest." },
-                "features": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "The columns the model learns from, in order. Leave it out to learn from every column of `train` but the label, which includes an id column if the table has one; name the features to leave such a column out." },
-                "num_trees": { "type": "integer", "minimum": 1, "description": "How many trees to grow. Unset, YDF's default for the learner (300). Refused with `learner: cart`, which grows one tree." },
-                "seed": { "type": "integer", "minimum": 0, "default": 123456, "description": "The random seed. The same seed and data train the same model: training runs on one thread, because YDF's training is the same for a seed only at the same thread count." },
-                "score": { "type": "string", "description": "The Parquet file the model is applied to, relative to the protocol directory. Unset, the training table is scored. It needs every feature, with the same types; it need not hold the label." },
-                "out": { "type": "string", "description": "The Parquet file predictions are written to: every row and column of the scored table, in the file's order, plus the prediction column, and for classification `<prediction column>_probability`, the probability of the predicted class. Two runs on the same inputs and seed write the same bytes." },
-                "prediction_column": { "type": "string", "default": "prediction", "description": "The name of the prediction column in `out`. The prediction has the label's type for classification and is DOUBLE for regression. Refused when the scored table already has the column." },
-                "model": { "type": "string", "description": "A directory the trained model is saved to, in YDF's own format, which YDF's tools read. Replaced on every run, so it must be absent, empty or a YDF model already; the step refuses to replace any other directory. YDF's saved files differ in their bytes from run to run even when the model is the same, so a step reading the directory re-runs after every training." }
+                "model": { "type": "string", "description": "The directory holding the saved YDF model, as the `model` of a `ydf@1` step names it, relative to the protocol directory." },
+                "mode": { "type": "string", "enum": ydf_analyze::MODES, "description": "What to write: `importance` (variable importances from the model, plus permutation importances when `data` is given), `partial_dependence` (mean predictions across a grid of values for each feature), `shap` (TreeSHAP contributions per row of `data`), or `structure` (tree nodes and readable text diagrams)." },
+                "out": { "type": "string", "description": "The Parquet file the explanation table is written to. Two runs on the same model and data write the same bytes." },
+                "data": { "type": "string", "description": "The Parquet file of rows to analyse, relative to the protocol directory. Required for `partial_dependence` and `shap` (label not needed); optional for `importance` (adds permutation importances and requires the label column); refused for `structure`." },
+                "features": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "Optional subset of the model's features to compute partial dependence for, in order. Leave out for every input feature. Used in `partial_dependence`; ignored in other modes." },
+                "num_bins": { "type": "integer", "minimum": 2, "description": "How many quantile grid points to evaluate for each numerical feature in `partial_dependence`. Unset, 20. Used in `partial_dependence`; ignored in other modes." },
+                "permutation_rounds": { "type": "integer", "minimum": 1, "description": "How many permutation rounds to average for permutation variable importance when `data` is supplied in `importance`. Unset, 1. Ignored in other modes." },
+                "max_trees": { "type": "integer", "minimum": 1, "description": "At most this many trees from the forest, starting from tree 0. Unset, every tree. Used in `structure`; ignored in other modes." },
+                "max_depth": { "type": "integer", "minimum": 1, "description": "At most this depth from each tree's root. Unset, full depth. Used in `structure`; ignored in other modes." }
             }),
-            &["train", "label", "out"],
+            &["model", "mode", "out"],
         ),
         "ydf_apply" => object(
             json!({
@@ -1925,7 +1972,7 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
         "database_write" => object(
             json!({
                 "table": { "type": "string", "description": "Table or view in the pipeline database (`table` or `schema.table`) whose rows are written." },
-                "connection": { "type": "string", "pattern": "^[a-z][a-z0-9_]*$", "description": "The connection to write to, declared under `connections:` with `read_only: false`: a `postgres`, `mysql`, `mssql`, `sqlite`, `duckdb` or `mongodb` one." },
+                "connection": { "type": "string", "pattern": "^[a-z][a-z0-9_]*$", "description": "The connection to write to, declared under `connections:` with `read_only: false`: a `postgres`, `mysql`, `mssql`, `sqlite`, `duckdb`, `bigquery` or `mongodb` one." },
                 "into": { "type": "string", "description": "The table or collection to write, as `name` or `schema.name`; a part that holds anything but letters, digits and `_` goes in double quotes. With no schema it is the connection's own: its `schema:`, else `public` in PostgreSQL, `dbo` in SQL Server, the connection's `database:` in MySQL, `main` in a file, or the collection name in MongoDB. A table or collection that is not there is created." },
                 "mode": { "type": "string", "enum": ["replace", "add_new"], "description": "`replace` makes the destination hold exactly the step's rows: SQL rows are deleted and inserted in one transaction without dropping the table; a MongoDB collection this step made is loaded to a staging collection with the same indexes and swapped, and one made elsewhere is replaced in a replica-set transaction. `add_new` inserts the rows whose `key` is not there yet and leaves every row already there as it is." },
                 "key": { "type": "array", "items": { "type": "string" }, "x-required-for": "add_new", "description": "With `mode: add_new` only, and required there: the columns that say whether a row is already in the table. No row of the step may hold NULL in one, and no two rows may share a key." },
@@ -2860,7 +2907,73 @@ const DESCRIBED: &[Described] = &[
                 "directory",
                 "The trained model, in YDF's own format.",
             ),
+            role(
+                "tune_log",
+                "file",
+                "The Parquet log of random-search tuning trials.",
+            ),
+            role(
+                "feature_selection_log",
+                "file",
+                "The Parquet log of backward feature-selection rounds.",
+            ),
+            role(
+                "out_of_fold",
+                "file",
+                "The Parquet file of out-of-fold predictions for stacking (adds `fold` and the prediction columns).",
+            ),
         ],
+        sources: &[],
+    },
+    Described {
+        name: "ydf_analyze",
+        stage: crate::words::Stage::Model,
+        explorer_facing: true,
+        summary: "Explains a saved decision forest with variable importance, partial dependence, per-row SHAP values, or a readable tree structure.",
+        wraps: &[
+            Wraps {
+                id: "ydf",
+                name: "YDF (Yggdrasil Decision Forests)",
+                url: "https://ydf.readthedocs.io",
+                use_: "Loads the saved model and computes variable importances, partial dependence, TreeSHAP values and tree structure.",
+            },
+            Wraps {
+                id: "pyarrow",
+                name: "Apache Arrow (pyarrow)",
+                url: "https://arrow.apache.org/docs/python/",
+                use_: "Reads the Parquet data input and writes the explanation table.",
+            },
+        ],
+        example: r#"- name: explain_churn
+  op: ydf_analyze@1
+  with:
+    model: build/churn_model
+    mode: shap
+    data: build/customers_current.parquet
+    out: build/churn_shap.parquet
+"#,
+        reads: &[
+            role(
+                "model",
+                "directory",
+                "The directory holding the saved YDF model.",
+            ),
+            role(
+                "data",
+                "file",
+                "The Parquet file of rows to explain (required for `partial_dependence` and `shap`, optional for `importance`).",
+            ),
+            column_of(
+                "features",
+                "data",
+                "Optional subset of model features for `partial_dependence`.",
+            ),
+        ],
+        writes: &[role(
+            "out",
+            "file",
+            "The Parquet file holding the explanation table for the chosen mode.",
+        )],
         sources: &[],
     },
     Described {
@@ -4338,7 +4451,7 @@ const DESCRIBED: &[Described] = &[
                 id: "duckdb",
                 name: "DuckDB",
                 url: "https://duckdb.org",
-                use_: "Reads the table and, through its postgres, mysql, mssql and sqlite extensions, writes it to SQL databases in one transaction.",
+                use_: "Reads the table and, through its postgres, mysql, mssql, sqlite and bigquery extensions, writes it to SQL databases in one transaction.",
             },
             Wraps {
                 id: "pymongo",

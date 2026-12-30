@@ -410,6 +410,7 @@ struct HookRun<'a> {
     db_path: &'a Path,
     dir: &'a Path,
     env: &'a HashMap<String, String>,
+    offline: bool,
 }
 
 /// Execute the lifecycle hook in `slot`.
@@ -429,6 +430,7 @@ fn execute_hook(
         db_path,
         dir,
         env,
+        offline,
     } = run;
     let StepContext {
         engine,
@@ -444,6 +446,22 @@ fn execute_hook(
         let prepared = check_and_prepare(extensions, engine, &source)?;
         let step_session =
             StepSqlSession::for_hook(hook, &source.path, &context, session, extensions)?;
+        let mut hook_notes = Vec::new();
+        let prepared = step_run::rewrite_bigquery_views_for_step(
+            &step_run::BqViewRewriteContext {
+                manifest: context.manifest,
+                dir,
+                secret_resolver: resolver,
+                scrubber,
+                step_name: &hook.name,
+                timeout: None,
+                offline,
+            },
+            step_session.needs.as_ref(),
+            &source.path,
+            prepared,
+            &mut hook_notes,
+        )?;
         execute_prepared_sql(
             &SqlRun {
                 engine,
@@ -520,6 +538,10 @@ struct StepQuery<'a> {
     local_catalog: &'a str,
     measures: &'a IndexMap<String, Option<f64>>,
     history: &'a [check::HistoryRow],
+    secret_resolver: &'a crate::secrets::SecretResolver,
+    scrubber: &'a crate::secrets::SecretScrubber,
+    needs: Option<&'a crate::connection::Needs>,
+    offline: bool,
 }
 
 /// Run a check or measure step's one query inside arc's wrapper. Callers run
@@ -528,6 +550,7 @@ struct StepQuery<'a> {
 fn run_step_query<T>(
     sql: &SqlRun,
     of: &StepQuery,
+    step_notes: &mut Vec<String>,
     extensions: &mut ExtensionRecheck,
     run: impl FnOnce(&check::CheckQuery, &mut check::QueryContext) -> Result<T>,
 ) -> Result<T> {
@@ -546,8 +569,34 @@ fn run_step_query<T>(
         local_catalog,
         measures,
         history,
+        secret_resolver,
+        scrubber,
+        needs,
+        offline,
     } = of;
-    let query = check::check_query(dir, manifest, step, local_catalog)?;
+    let mut query = check::check_query(dir, manifest, step, local_catalog)?;
+    let timeout = if step.connection.is_none() {
+        let probe_start = Instant::now();
+        if let Some(rewritten) = step_run::rewrite_bigquery_views_in_sql(
+            &step_run::BqViewRewriteContext {
+                manifest,
+                dir,
+                secret_resolver,
+                scrubber,
+                step_name: &step.name,
+                timeout,
+                offline,
+            },
+            needs,
+            &query.query.sql,
+            step_notes,
+        )? {
+            query.query.sql = rewritten;
+        }
+        step_run::remaining_after_probe(timeout, probe_start.elapsed(), &step.name)?
+    } else {
+        timeout
+    };
     let mut ctx = check::QueryContext {
         engine,
         db_path,
@@ -737,6 +786,33 @@ impl ConnectionSession {
         if self.has_connections() {
             self.definitions.record_sql(sql, &self.names);
         }
+    }
+
+    /// Which declared connections `step` reaches indirectly through stored Protocol views or
+    /// macros (or `Needs::All` when definitions are unknown, `step`'s SQL cannot be read, or
+    /// any referenced view or macro is dynamic).
+    fn indirect_needs_for_step(
+        &self,
+        manifest: &Manifest,
+        step: &crate::manifest::Step,
+    ) -> crate::connection::Needs {
+        if !self.has_connections() {
+            return crate::connection::Needs::none();
+        }
+        if let Some(sql_file) = step.sql_file() {
+            let Ok(sql_text) = std::fs::read_to_string(self.dir.join(sql_file)) else {
+                return crate::connection::Needs::All;
+            };
+            return crate::connection::step_reaches_via_definitions(
+                manifest,
+                step,
+                &sql_text,
+                None,
+                &self.names,
+                &self.definitions,
+            );
+        }
+        crate::connection::Needs::none()
     }
 
     /// Compute each SQL step's and hook's [`crate::connection::Needs`] in execution order,
@@ -2501,6 +2577,7 @@ pub(crate) fn run_with_request(
             db_path: &db_path,
             dir,
             env: &env_map,
+            offline: assets.offline || crate::local_assets::run_plan::offline_from_env(),
         };
         if let Err(e) = execute_hook(
             "on_init",
@@ -2555,6 +2632,8 @@ pub(crate) fn run_with_request(
         yes_blocks: Vec::new(),
         list_active_files: Vec::new(),
         list_active_tables: Vec::new(),
+        step_indirect_needs: HashMap::new(),
+        sql_changed_from_graph: std::collections::HashSet::new(),
         executed: 0,
         succeeded: 0,
         skipped: 0,
@@ -2681,6 +2760,7 @@ pub(crate) fn run_with_request(
                     db_path: &db_path,
                     dir,
                     env: &env_map,
+                    offline: assets.offline || crate::local_assets::run_plan::offline_from_env(),
                 };
                 if let Err(e) = execute_hook(
                     "on_success",
@@ -2735,6 +2815,7 @@ pub(crate) fn run_with_request(
                     db_path: &db_path,
                     dir,
                     env: &failure_env,
+                    offline: assets.offline || crate::local_assets::run_plan::offline_from_env(),
                 };
                 if let Err(hook_err) = execute_hook(
                     "on_failure",
@@ -2904,6 +2985,7 @@ pub(crate) fn run_with_request(
             db_path: &db_path,
             dir,
             env: &exit_env,
+            offline: assets.offline || crate::local_assets::run_plan::offline_from_env(),
         };
         if let Err(exit_err) = execute_hook(
             "on_exit",

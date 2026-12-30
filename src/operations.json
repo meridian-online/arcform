@@ -5401,6 +5401,29 @@
   {
    "aliases": [
     {
+     "word": "Calibrate probabilities"
+    },
+    {
+     "source": "scikit-learn",
+     "word": "CalibratedClassifierCV"
+    },
+    {
+     "word": "Platt scaling"
+    },
+    {
+     "word": "Probability calibration"
+    },
+    {
+     "word": "Rescale confidences"
+    }
+   ],
+   "long_name": "calibrate-confidence",
+   "sentence": "Turn a model's scores into calibrated probabilities by Platt scaling, fitting one logistic regression per class.",
+   "title": "Calibrate confidence"
+  },
+  {
+   "aliases": [
+    {
      "source": "scikit-learn",
      "word": "AgglomerativeClustering"
     },
@@ -5525,6 +5548,78 @@
    "long_name": "simulate-rows",
    "sentence": "Draw random samples from named distributions such as normal, triangular or Poisson, with a seed that repeats, to simulate uncertain outcomes.",
    "title": "Simulate random samples"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Cox proportional hazards"
+    },
+    {
+     "word": "Cox regression"
+    },
+    {
+     "word": "Hazard ratio"
+    },
+    {
+     "word": "Kaplan-Meier"
+    },
+    {
+     "word": "Survival analysis"
+    },
+    {
+     "word": "Time to event"
+    }
+   ],
+   "long_name": "fit-survival",
+   "sentence": "Fit a Kaplan-Meier survival curve, one row per event time, or a Cox proportional hazards regression on censored time-to-event data.",
+   "title": "Fit a survival model"
+  },
+  {
+   "aliases": [
+    {
+     "word": "CDF"
+    },
+    {
+     "word": "Cumulative distribution"
+    },
+    {
+     "word": "PDF"
+    },
+    {
+     "word": "PMF"
+    },
+    {
+     "word": "Probability distribution"
+    },
+    {
+     "word": "Quantile"
+    }
+   ],
+   "long_name": "evaluate-distribution",
+   "sentence": "Add a column evaluated from a named probability distribution's density, cumulative probability, quantile or random sample.",
+   "title": "Evaluate a probability distribution"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Density estimation tree"
+    },
+    {
+     "word": "Gaussian KDE"
+    },
+    {
+     "word": "KDE"
+    },
+    {
+     "word": "Kernel density"
+    },
+    {
+     "word": "Kernel density estimation"
+    }
+   ],
+   "long_name": "estimate-density",
+   "sentence": "Fit a probability density to a sample by Gaussian kernels or a density tree and evaluate it at query points or on a grid.",
+   "title": "Estimate a probability density"
   },
   {
    "aliases": [
@@ -7414,8 +7509,38 @@
    ],
    "kind": "operator",
    "long_name": "ydf",
-   "sentence": "Train a gradient boosted trees, random forest or CART model on a Parquet file with YDF and write its predictions, and the model when asked.",
+   "sentence": "Train a gradient boosted trees, random forest or CART model on a Parquet file with YDF, with optional tuning, feature selection and out-of-fold predictions, and write its predictions and model.",
    "title": "Train and apply a decision forest with YDF"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Explain model"
+    },
+    {
+     "word": "Feature importance"
+    },
+    {
+     "word": "Partial dependence"
+    },
+    {
+     "source": "YDF",
+     "word": "predict_shap"
+    },
+    {
+     "word": "SHAP"
+    },
+    {
+     "word": "Tree structure"
+    },
+    {
+     "word": "Variable importance"
+    }
+   ],
+   "kind": "operator",
+   "long_name": "ydf_analyze",
+   "sentence": "Explain a saved decision forest through variable importance, partial dependence, per-row SHAP values, or a readable tree structure.",
+   "title": "Explain a saved decision forest"
   },
   {
    "aliases": [

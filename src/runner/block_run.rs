@@ -368,6 +368,7 @@ pub(super) fn skip_leaf(
             packs: Vec::new(),
             child_run: None,
             block_info: None,
+            notes: Vec::new(),
         },
     );
 }
@@ -454,6 +455,7 @@ pub(super) fn run_block(
                     packs: Vec::new(),
                     child_run: None,
                     block_info: condition_block_info(sql_text, None),
+                    notes: Vec::new(),
                 },
             );
             return Err(err);
@@ -488,6 +490,7 @@ pub(super) fn run_block(
                 packs: Vec::new(),
                 child_run: None,
                 block_info: condition_block_info(sql_text, None),
+                notes: Vec::new(),
             },
         );
         for inner in block.steps.as_deref().unwrap_or_default() {
@@ -531,6 +534,7 @@ pub(super) fn run_block(
                     packs: Vec::new(),
                     child_run: None,
                     block_info: condition_block_info(sql_text, None),
+                    notes: Vec::new(),
                 },
             );
             return Err(err);
@@ -541,6 +545,7 @@ pub(super) fn run_block(
     let start_sec = block_start.duration_since(run.pipeline_start).as_secs_f64();
 
     let mut condition_info: Option<ConditionInfo> = None;
+    let mut block_notes: Vec<String> = Vec::new();
     if let Some(sql_text) = sql_text {
         let step_timeout = run
             .pipeline_timeout
@@ -566,13 +571,36 @@ pub(super) fn run_block(
                     )
                 })
                 .and_then(|step_session| {
-                    let query = check::condition_query(run.manifest, block)?;
+                    let mut query = check::condition_query(run.manifest, block)?;
+                    let probe_start = Instant::now();
+                    if let Some(rewritten) = super::step_run::rewrite_bigquery_views_in_sql(
+                        &super::step_run::BqViewRewriteContext {
+                            manifest: run.manifest,
+                            dir: run.dir,
+                            secret_resolver: run.secret_resolver,
+                            scrubber: run.scrubber,
+                            step_name: &block.name,
+                            timeout: step_timeout,
+                            offline: run.assets.offline
+                                || crate::local_assets::run_plan::offline_from_env(),
+                        },
+                        step_session.needs.as_ref(),
+                        &query.query.sql,
+                        &mut block_notes,
+                    )? {
+                        query.query.sql = rewritten;
+                    }
+                    let remaining_timeout = super::step_run::remaining_after_probe(
+                        step_timeout,
+                        probe_start.elapsed(),
+                        &block.name,
+                    )?;
                     let extra = step_session.extra();
                     let mut ctx = check::QueryContext {
                         engine: run.engine,
                         db_path: run.db_path,
                         env: &progress.env_map,
-                        timeout: step_timeout,
+                        timeout: remaining_timeout,
                         source: &source,
                         loaded: run.extensions.loaded_mut(),
                         measures: &progress.run_measures,
@@ -623,6 +651,7 @@ pub(super) fn run_block(
                         packs: Vec::new(),
                         child_run: None,
                         block_info: condition_block_info(Some(sql_text), None),
+                        notes: block_notes,
                     },
                 );
                 return Err(err);
@@ -667,6 +696,7 @@ pub(super) fn run_block(
                         packs: Vec::new(),
                         child_run: None,
                         block_info: condition_block_info(Some(sql_text), Some(false)),
+                        notes: block_notes,
                     },
                 );
                 return Err(err);
@@ -702,6 +732,7 @@ pub(super) fn run_block(
                     packs: Vec::new(),
                     child_run: None,
                     block_info: condition_block_info(Some(sql_text), Some(false)),
+                    notes: block_notes,
                 },
             );
             for inner in block.steps.as_deref().unwrap_or_default() {
@@ -810,6 +841,7 @@ pub(super) fn run_block(
                         packs: Vec::new(),
                         child_run: None,
                         block_info: condition_block_info(Some(sql_text), Some(true)),
+                        notes: block_notes,
                     },
                 );
                 return Err(err);
@@ -831,7 +863,15 @@ pub(super) fn run_block(
     }
 
     if block.for_each.is_some() {
-        return run_list_block(run, block, progress, condition_info, block_start, start_sec);
+        return run_list_block(
+            run,
+            block,
+            progress,
+            condition_info,
+            block_notes,
+            block_start,
+            start_sec,
+        );
     }
 
     for inner in block.steps.as_deref().unwrap_or_default() {
@@ -856,6 +896,7 @@ pub(super) fn run_block(
                         condition: Some(c),
                         ..BlockInfo::default()
                     }),
+                    notes: block_notes,
                 },
             );
             return Err(err);
@@ -891,6 +932,7 @@ pub(super) fn run_block(
                     condition: Some(c),
                     ..BlockInfo::default()
                 }),
+                notes: block_notes,
             },
         );
         return Err(err);
@@ -916,6 +958,7 @@ pub(super) fn run_block(
                 condition: Some(c),
                 ..BlockInfo::default()
             }),
+            notes: block_notes,
         },
     );
     Ok(())
@@ -1056,6 +1099,7 @@ fn run_list_block(
     block: &crate::manifest::Step,
     progress: &mut Progress,
     condition_info: Option<ConditionInfo>,
+    block_notes: Vec<String>,
     block_start: Instant,
     start_sec: f64,
 ) -> Result<()> {
@@ -1101,6 +1145,7 @@ fn run_list_block(
                     list: list_info,
                     ..BlockInfo::default()
                 }),
+                notes: block_notes.clone(),
             },
         );
         err
@@ -3147,6 +3192,7 @@ fn run_list_block(
                 packs: agg.packs.clone(),
                 child_run: agg.child_run.clone(),
                 block_info: None,
+                notes: Vec::new(),
             },
         );
     }
@@ -3188,6 +3234,7 @@ fn run_list_block(
                     items: item_entries,
                     tries: Vec::new(),
                 }),
+                notes: block_notes,
             },
         );
         return Err(err);
@@ -3247,6 +3294,7 @@ fn run_list_block(
                 packs: Vec::new(),
                 child_run: None,
                 block_info,
+                notes: block_notes,
             },
         );
         return Err(err);
@@ -3303,6 +3351,7 @@ fn run_list_block(
                 packs: Vec::new(),
                 child_run: None,
                 block_info,
+                notes: block_notes,
             },
         );
         return Err(err);
@@ -3351,6 +3400,7 @@ fn run_list_block(
                 packs: Vec::new(),
                 child_run: None,
                 block_info,
+                notes: block_notes,
             },
         );
         return Err(err);
@@ -3385,6 +3435,7 @@ fn run_list_block(
                 packs: Vec::new(),
                 child_run: None,
                 block_info,
+                notes: block_notes,
             },
         );
         return Err(err);
@@ -3451,6 +3502,7 @@ fn run_list_block(
                     packs: Vec::new(),
                     child_run: None,
                     block_info,
+                    notes: block_notes,
                 },
             );
             return Err(err);
@@ -3485,6 +3537,7 @@ fn run_list_block(
                 packs: Vec::new(),
                 child_run: None,
                 block_info,
+                notes: block_notes,
             },
         );
         return Err(err);
@@ -3564,6 +3617,7 @@ fn run_list_block(
             packs: Vec::new(),
             child_run: None,
             block_info,
+            notes: block_notes,
         },
     );
     Ok(())
@@ -4359,6 +4413,7 @@ mod tests {
             packs: Vec::new(),
             child_run: None,
             block_info: None,
+            notes: Vec::new(),
         }
     }
 

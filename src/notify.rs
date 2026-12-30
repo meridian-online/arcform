@@ -734,6 +734,7 @@ mod tests {
             child_run,
             block: None,
             block_info: None,
+            notes: Vec::new(),
         };
 
         let child_warn = make_check("warn_dates", false, "warn", "stale child dates", 3);

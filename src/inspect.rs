@@ -321,6 +321,7 @@ fn attach_connections(
     let env = inspection_env(env);
     let mut skipped: Vec<SkippedConnection> = Vec::new();
     let mut attached_secrets: Vec<String> = Vec::new();
+    let mut attached_preludes: Vec<crate::connection::ConnectionPrelude> = Vec::new();
     let mut skip = |name: &str, reason: String| {
         skipped.push(SkippedConnection {
             name: name.to_string(),
@@ -391,6 +392,12 @@ fn attach_connections(
             );
             continue;
         }
+        if let Some(reason) = attached_preludes.iter().find_map(|prev| {
+            crate::connection::check_bigquery_prelude_overlap(prev, &prelude).err()
+        }) {
+            skip(&name, reason);
+            continue;
+        }
         let lookup = env.clone();
         let secrets = crate::runner::connection_scrub_list(&one, &lookup, &prelude);
         let failed = prelude
@@ -398,7 +405,10 @@ fn attach_connections(
             .iter()
             .find_map(|statement| conn.execute_batch(statement).err());
         match failed {
-            None => attached_secrets.extend(secrets),
+            None => {
+                attached_secrets.extend(secrets);
+                attached_preludes.push(prelude);
+            }
             Some(e) => {
                 // A secret made before the ATTACH failed is dropped, so nothing of this
                 // connection is left in the session.
@@ -467,8 +477,10 @@ fn one_connection_manifest(
 
 /// Install the extension `connection` needs where DuckDB does not hold it and a run
 /// would admit it, before [`attach_one_read_only`]: someone who asks to see a database
-/// has asked for what reaches it, where a Protocol only being read has not. The reason
-/// it could not be, when arc is offline or the download fails.
+/// has asked for what reaches it, where a Protocol only being read has not. Also honours
+/// an explicit `offline` flag (such as `arc run --offline`) in addition to
+/// `ARCFORM_OFFLINE`. Returns the reason it could not be installed when offline or the
+/// download fails.
 pub(crate) fn install_for_one(
     conn: &Connection,
     name: &str,
@@ -476,9 +488,17 @@ pub(crate) fn install_for_one(
     dir: &Path,
     env: &HashMap<String, String>,
     pins: &crate::engine::ExtensionPins,
+    offline: bool,
 ) -> std::result::Result<(), String> {
     let manifest = one_connection_manifest(name, connection, pins);
-    install_missing(conn, &manifest, dir, env, &ExtensionsOnHand::read(conn))
+    install_missing(
+        conn,
+        &manifest,
+        dir,
+        env,
+        &ExtensionsOnHand::read(conn),
+        offline,
+    )
 }
 
 /// Install each extension `manifest`'s connections need that DuckDB does not hold, where
@@ -490,6 +510,7 @@ fn install_missing(
     dir: &Path,
     env: &HashMap<String, String>,
     on_hand: &ExtensionsOnHand,
+    offline: bool,
 ) -> std::result::Result<(), String> {
     let Some(installed) = &on_hand.installed else {
         return Ok(());
@@ -527,10 +548,16 @@ fn install_missing(
     }
     if crate::local_assets::run_plan::offline_from_env() {
         return Err(format!(
-            "it needs the {} extension, which DuckDB does not hold, and arc is offline ({} \
-             is set); unset it once to let arc install the extension",
-            missing.join(" and "),
-            crate::local_assets::run_plan::OFFLINE_ENV
+            "it needs the {} extension, which DuckDB does not hold, and ARCFORM_OFFLINE \
+             is set; unset ARCFORM_OFFLINE once to let arc install the extension",
+            missing.join(" and ")
+        ));
+    }
+    if offline {
+        return Err(format!(
+            "it needs the {} extension, which DuckDB does not hold, and arc is offline; \
+             run online once to let arc install the extension",
+            missing.join(" and ")
         ));
     }
     for statement in &probe.install_statements {
@@ -2072,20 +2099,16 @@ mod tests {
         assert_eq!(attached_catalogues(&conn), ["memory"]);
     }
 
-    /// A connection whose extension `arc run` does not admit is not loaded: BigQuery is
-    /// not on the vetted list, so it is skipped with `arc run`'s reason, before its key
-    /// is written anywhere.
+    /// A connection whose extension `arc run` does not admit is not loaded: Snowflake is
+    /// not on the vetted list, so it is skipped with `arc run`'s reason, before its secret
+    /// is handed to DuckDB.
     #[test]
     fn a_connection_extension_arc_run_does_not_admit_is_skipped() {
         let (dir, manifest) = manifest(
-            "name: p\ndb: data.duckdb\nconnections:\n  wh:\n    type: bigquery\n    \
-             database: proj\n    credentials:\n      service_account_json: BQ_KEY\nsteps: []\n",
+            "name: p\ndb: data.duckdb\nconnections:\n  wh:\n    type: snowflake\n    \
+             host: acct\n    credentials:\n      password: SF_PW\nsteps: []\n",
         );
-        let env: HashMap<String, String> = [(
-            "BQ_KEY".to_string(),
-            "{\"private_key\": \"k-123456\"}".to_string(),
-        )]
-        .into();
+        let env: HashMap<String, String> = [("SF_PW".to_string(), "k-123456".to_string())].into();
         let conn = crate::scratch_duckdb::open_in_memory().unwrap();
         let before = std::fs::read_dir(dir.path()).unwrap().count();
         let attached = attach_connections(
@@ -2094,13 +2117,13 @@ mod tests {
             dir.path(),
             &env,
             &|_| None,
-            &installed(&["bigquery"]),
+            &installed(&["snowflake"]),
             PostgresSession::default(),
         );
         assert_eq!(attached.skipped.len(), 1);
         let reason = &attached.skipped[0].reason;
         assert!(
-            reason.contains("connection 'wh' needs the bigquery extension")
+            reason.contains("connection 'wh' needs the snowflake extension")
                 && reason.contains("not on the vetted list"),
             "{reason}"
         );

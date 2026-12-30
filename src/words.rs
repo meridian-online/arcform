@@ -665,11 +665,15 @@ mod tests {
                 | "tokenise-text"
                 | "train-linear-model"
                 | "apply-model"
+                | "calibrate-confidence"
                 | "cluster-rows"
                 | "test-means"
                 | "test-groups"
                 | "test-counts"
                 | "simulate-rows"
+                | "fit-survival"
+                | "evaluate-distribution"
+                | "estimate-density"
                 | "embed-text"
                 | "train-text-classifier"
                 | "classify-text"
@@ -1015,6 +1019,7 @@ mod tests {
             ("reconcile", Stage::Model),
             ("splink", Stage::Model),
             ("ydf", Stage::Model),
+            ("ydf_analyze", Stage::Model),
             ("ydf_apply", Stage::Model),
             ("sklearn_linear", Stage::Model),
             ("model_store", Stage::Model),

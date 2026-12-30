@@ -161,9 +161,9 @@ impl Shop {
             .collect()
     }
 
-    /// One `arc run` that must succeed, returning the `send` step's report and what the
+    /// One `arc run` that must succeed, returning the whole parsed run log and what the
     /// run printed.
-    fn run(&self) -> (Value, String) {
+    fn run_log(&self) -> (Value, String) {
         let before = self.logs();
         let (code, stdout, stderr) = self.arc(&["run"]);
         assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
@@ -171,13 +171,33 @@ impl Shop {
         let new: Vec<_> = after.difference(&before).collect();
         assert_eq!(new.len(), 1, "one run writes one run log: {new:?}");
         let log: Value = serde_json::from_slice(&std::fs::read(new[0]).unwrap()).unwrap();
+        (log, format!("{stdout}{stderr}"))
+    }
+
+    /// One `arc run` that must succeed, returning the `send` step's report and what the
+    /// run printed.
+    fn run(&self) -> (Value, String) {
+        let (log, out) = self.run_log();
         let send = log["steps"]
             .as_array()
             .unwrap()
             .iter()
             .find(|s| s["name"] == "send")
             .unwrap_or_else(|| panic!("no send step in {log}"));
-        (send["report"].clone(), format!("{stdout}{stderr}"))
+        (send["report"].clone(), out)
+    }
+
+    /// The rows of `sql`, read from the Protocol's own DuckDB database (`build/shop.duckdb`).
+    fn protocol_rows(&self, sql: &str) -> Vec<String> {
+        let conn = duckdb::Connection::open(self.dir.join("build/shop.duckdb")).unwrap();
+        let mut statement = conn
+            .prepare(&format!("SELECT t::VARCHAR FROM ({sql}) AS t ORDER BY 1"))
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
     }
 
     /// One `arc run` that must fail, returning everything it printed.
@@ -747,6 +767,1890 @@ fn a_column_the_made_table_has_lost_is_refused() {
     );
 }
 
+/// A Protocol may read one table of a database file, write another table of the same
+/// file with `database_write@1`, and read the file again in a later SQL step: order
+/// validation accepts it, and the later step re-runs whenever the write changes.
+fn read_write_then_read_again_reruns_later_step(kind: Kind) {
+    let kind_name = kind.name();
+    let shop = Shop::with_manifest(
+        kind,
+        &format!(
+            "name: shop\nengine: duckdb\ndb: build/shop.duckdb\n\n\
+             connections:\n  app_db:\n    type: {kind_name}\n    path: data/app.{kind_name}\n    \
+             read_only: false\n\n\
+             steps:\n  - name: summary\n    sql: models/summary.sql\n  \
+             - name: send\n    op: database_write@1\n    with:\n      table: region_summary\n      \
+             connection: app_db\n      into: summary\n      mode: replace\n  \
+             - name: after\n    sql: models/after.sql\n"
+        ),
+    );
+    shop.app(
+        "CREATE TABLE app_db.main.orders AS \
+         SELECT * FROM (VALUES ('north', 4), ('north', 6), ('south', 20)) AS t(region, amount);",
+    );
+    shop.model("SELECT region, sum(amount)::INTEGER AS amount FROM app_db.main.orders GROUP BY 1");
+    std::fs::write(
+        shop.dir.join("models/after.sql"),
+        "CREATE OR REPLACE TABLE after_summary AS \
+         SELECT region, amount FROM app_db.main.summary;\n",
+    )
+    .unwrap();
+
+    let (log1, _) = shop.run_log();
+    let step_state = |log: &Value, name: &str| {
+        log["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == name)
+            .unwrap_or_else(|| panic!("no step {name} in {log}"))["status"]["state"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(step_state(&log1, "summary"), "success", "{log1}");
+    assert_eq!(step_state(&log1, "send"), "success", "{log1}");
+    assert_eq!(step_state(&log1, "after"), "success", "{log1}");
+    assert_eq!(
+        shop.protocol_rows("SELECT region, amount FROM after_summary"),
+        rows(&[("north", 10), ("south", 20)])
+    );
+
+    // An unchanged re-run skips `summary` (its baseline advanced past `send`'s disjoint
+    // table write); `send` still runs (`always_runs`).
+    let (log_unchanged, _) = shop.run_log();
+    assert_eq!(
+        step_state(&log_unchanged, "summary"),
+        "skipped",
+        "{log_unchanged}"
+    );
+    assert_eq!(
+        step_state(&log_unchanged, "send"),
+        "success",
+        "{log_unchanged}"
+    );
+
+    // Add a new order in the database file outside the Protocol; the next run must pick
+    // it up, write the updated summary, and re-run `after` with the new rows.
+    shop.app("INSERT INTO app_db.main.orders VALUES ('west', 31);");
+    let (log2, _) = shop.run_log();
+    assert_eq!(step_state(&log2, "summary"), "success", "{log2}");
+    assert_eq!(step_state(&log2, "send"), "success", "{log2}");
+    assert_eq!(step_state(&log2, "after"), "success", "{log2}");
+    assert_eq!(
+        shop.protocol_rows("SELECT region, amount FROM after_summary"),
+        rows(&[("north", 10), ("south", 20), ("west", 31)])
+    );
+
+    // Changing the written table from a step that does not read the file still re-runs
+    // `after` when `send` writes new rows.
+    shop.rows(THREE);
+    let (log3, _) = shop.run_log();
+    assert_eq!(step_state(&log3, "summary"), "success", "{log3}");
+    assert_eq!(step_state(&log3, "send"), "success", "{log3}");
+    assert_eq!(step_state(&log3, "after"), "success", "{log3}");
+    assert_eq!(
+        shop.protocol_rows("SELECT region, amount FROM after_summary"),
+        rows(&[("north", 11), ("south", 21), ("west", 31)])
+    );
+}
+
+#[test]
+fn read_write_then_read_again_reruns_later_step_when_write_changes() {
+    read_write_then_read_again_reruns_later_step(Kind::Duckdb);
+}
+
+/// The same read -> write -> read order works when a SQL step writes to the database file,
+/// and the later reader re-runs when the write changes.
+#[test]
+fn sql_read_write_then_read_same_database_file_passes_order_and_reruns_later_step() {
+    let shop = Shop::with_manifest(
+        Kind::Duckdb,
+        "name: shop\nengine: duckdb\ndb: build/shop.duckdb\n\n\
+         connections:\n  app_db:\n    type: duckdb\n    path: data/app.duckdb\n    \
+         read_only: false\n\n\
+         steps:\n  - name: summary\n    sql: models/summary.sql\n  \
+         - name: send\n    sql: models/send.sql\n  \
+         - name: after\n    sql: models/after.sql\n",
+    );
+    shop.app(
+        "CREATE TABLE app_db.main.orders AS \
+         SELECT * FROM (VALUES ('north', 4), ('north', 6), ('south', 20)) AS t(region, amount);",
+    );
+    shop.model("SELECT region, sum(amount)::INTEGER AS amount FROM app_db.main.orders GROUP BY 1");
+    std::fs::write(
+        shop.dir.join("models/send.sql"),
+        "CREATE OR REPLACE TABLE app_db.main.summary AS \
+         SELECT region, amount FROM region_summary;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        shop.dir.join("models/after.sql"),
+        "CREATE OR REPLACE TABLE after_summary AS \
+         SELECT region, amount FROM app_db.main.summary;\n",
+    )
+    .unwrap();
+
+    let (log1, _) = shop.run_log();
+    let step_state = |log: &Value, name: &str| {
+        log["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == name)
+            .unwrap_or_else(|| panic!("no step {name} in {log}"))["status"]["state"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(step_state(&log1, "summary"), "success", "{log1}");
+    assert_eq!(step_state(&log1, "send"), "success", "{log1}");
+    assert_eq!(step_state(&log1, "after"), "success", "{log1}");
+    assert_eq!(
+        shop.protocol_rows("SELECT region, amount FROM after_summary"),
+        rows(&[("north", 10), ("south", 20)])
+    );
+
+    shop.app("INSERT INTO app_db.main.orders VALUES ('west', 31);");
+    let (log2, _) = shop.run_log();
+    assert_eq!(step_state(&log2, "summary"), "success", "{log2}");
+    assert_eq!(step_state(&log2, "send"), "success", "{log2}");
+    assert_eq!(step_state(&log2, "after"), "success", "{log2}");
+    assert_eq!(
+        shop.protocol_rows("SELECT region, amount FROM after_summary"),
+        rows(&[("north", 10), ("south", 20), ("west", 31)])
+    );
+}
+
+/// An unchanged re-run of a SQL read -> INSERT -> read Protocol on one database file
+/// skips every step without repeating the INSERT, while an external edit to the source
+/// table re-runs the chain.
+#[test]
+fn sql_read_insert_then_read_skips_unchanged_and_reruns_on_external_change() {
+    let shop = Shop::with_manifest(
+        Kind::Duckdb,
+        "name: shop\nengine: duckdb\ndb: build/shop.duckdb\n\n\
+         connections:\n  app_db:\n    type: duckdb\n    path: data/app.duckdb\n    \
+         read_only: false\n\n\
+         steps:\n  - name: summary\n    sql: models/summary.sql\n  \
+         - name: send\n    sql: models/send.sql\n  \
+         - name: after\n    sql: models/after.sql\n",
+    );
+    shop.app(
+        "CREATE TABLE app_db.main.orders AS \
+         SELECT * FROM (VALUES ('north', 4), ('north', 6), ('south', 20)) AS t(region, amount); \
+         CREATE TABLE app_db.main.history (region VARCHAR, amount INTEGER);",
+    );
+    shop.model("SELECT region, sum(amount)::INTEGER AS amount FROM app_db.main.orders GROUP BY 1");
+    std::fs::write(
+        shop.dir.join("models/send.sql"),
+        "INSERT INTO app_db.main.history SELECT region, amount FROM region_summary;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        shop.dir.join("models/after.sql"),
+        "CREATE OR REPLACE TABLE after_history AS \
+         SELECT count(*)::INTEGER AS n FROM app_db.main.history;\n",
+    )
+    .unwrap();
+
+    let step_state = |log: &Value, name: &str| {
+        log["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == name)
+            .unwrap_or_else(|| panic!("no step {name} in {log}"))["status"]["state"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+
+    let (log1, _) = shop.run_log();
+    assert_eq!(step_state(&log1, "summary"), "success", "{log1}");
+    assert_eq!(step_state(&log1, "send"), "success", "{log1}");
+    assert_eq!(step_state(&log1, "after"), "success", "{log1}");
+    assert_eq!(
+        shop.read("SELECT count(*)::INTEGER AS n FROM app_db.main.history"),
+        ["{'n': 2}"]
+    );
+    assert_eq!(
+        shop.protocol_rows("SELECT n FROM after_history"),
+        ["{'n': 2}"]
+    );
+
+    // Run 2 with nothing changed: every step skips and the INSERT does not duplicate rows.
+    let (log2, _) = shop.run_log();
+    assert_eq!(step_state(&log2, "summary"), "skipped", "{log2}");
+    assert_eq!(step_state(&log2, "send"), "skipped", "{log2}");
+    assert_eq!(step_state(&log2, "after"), "skipped", "{log2}");
+    assert_eq!(
+        shop.read("SELECT count(*)::INTEGER AS n FROM app_db.main.history"),
+        ["{'n': 2}"]
+    );
+
+    // External edit to `orders`: the chain re-runs and `after` picks up the new rows.
+    shop.app("INSERT INTO app_db.main.orders VALUES ('west', 31);");
+    let (log3, _) = shop.run_log();
+    assert_eq!(step_state(&log3, "summary"), "success", "{log3}");
+    assert_eq!(step_state(&log3, "send"), "success", "{log3}");
+    assert_eq!(step_state(&log3, "after"), "success", "{log3}");
+    assert_eq!(
+        shop.read("SELECT count(*)::INTEGER AS n FROM app_db.main.history"),
+        ["{'n': 5}"]
+    );
+    assert_eq!(
+        shop.protocol_rows("SELECT n FROM after_history"),
+        ["{'n': 5}"]
+    );
+
+    // Run 4 with nothing changed again: every step skips cleanly.
+    let (log4, _) = shop.run_log();
+    assert_eq!(step_state(&log4, "summary"), "skipped", "{log4}");
+    assert_eq!(step_state(&log4, "send"), "skipped", "{log4}");
+    assert_eq!(step_state(&log4, "after"), "skipped", "{log4}");
+    assert_eq!(
+        shop.read("SELECT count(*)::INTEGER AS n FROM app_db.main.history"),
+        ["{'n': 5}"]
+    );
+}
+
+/// A reader sitting between two INSERT writers on one database file tracks the file via
+/// `input_hash`; advancing both `artifact_hash` and `input_hash` after a disjoint write
+/// keeps an unchanged re-run from repeating either INSERT, while an external edit still
+/// re-runs the whole chain.
+#[test]
+fn sql_read_insert_read_insert_skips_unchanged_and_reruns_on_external_change() {
+    let shop = Shop::with_manifest(
+        Kind::Duckdb,
+        "name: shop\nengine: duckdb\ndb: build/shop.duckdb\n\n\
+         connections:\n  app_db:\n    type: duckdb\n    path: data/app.duckdb\n    \
+         read_only: false\n\n\
+         steps:\n  - name: summary\n    sql: models/summary.sql\n  \
+         - name: send\n    sql: models/send.sql\n  \
+         - name: after\n    sql: models/after.sql\n  \
+         - name: send2\n    sql: models/send2.sql\n",
+    );
+    shop.app(
+        "CREATE TABLE app_db.main.orders AS \
+         SELECT * FROM (VALUES ('north', 4), ('north', 6), ('south', 20)) AS t(region, amount); \
+         CREATE TABLE app_db.main.history (region VARCHAR, amount INTEGER); \
+         CREATE TABLE app_db.main.audit (region VARCHAR, amount INTEGER);",
+    );
+    shop.model("SELECT region, sum(amount)::INTEGER AS amount FROM app_db.main.orders GROUP BY 1");
+    std::fs::write(
+        shop.dir.join("models/send.sql"),
+        "INSERT INTO app_db.main.history SELECT region, amount FROM region_summary;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        shop.dir.join("models/after.sql"),
+        "CREATE OR REPLACE TABLE audit_staging AS SELECT region, amount FROM app_db.main.history;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        shop.dir.join("models/send2.sql"),
+        "INSERT INTO app_db.main.audit SELECT region, amount FROM audit_staging;\n",
+    )
+    .unwrap();
+
+    let step_state = |log: &Value, name: &str| {
+        log["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == name)
+            .unwrap_or_else(|| panic!("no step {name} in {log}"))["status"]["state"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+
+    let (log1, _) = shop.run_log();
+    for s in ["summary", "send", "after", "send2"] {
+        assert_eq!(step_state(&log1, s), "success", "{s}: {log1}");
+    }
+    assert_eq!(
+        shop.read("SELECT count(*)::INTEGER AS n FROM app_db.main.history"),
+        ["{'n': 2}"]
+    );
+    assert_eq!(
+        shop.read("SELECT count(*)::INTEGER AS n FROM app_db.main.audit"),
+        ["{'n': 2}"]
+    );
+
+    // Run 2 unchanged: every step skips and neither table gains rows.
+    let (log2, _) = shop.run_log();
+    for s in ["summary", "send", "after", "send2"] {
+        assert_eq!(step_state(&log2, s), "skipped", "{s}: {log2}");
+    }
+    assert_eq!(
+        shop.read("SELECT count(*)::INTEGER AS n FROM app_db.main.history"),
+        ["{'n': 2}"]
+    );
+    assert_eq!(
+        shop.read("SELECT count(*)::INTEGER AS n FROM app_db.main.audit"),
+        ["{'n': 2}"]
+    );
+
+    // External edit to `orders`: the whole chain re-runs.
+    shop.app("INSERT INTO app_db.main.orders VALUES ('west', 31);");
+    let (log3, _) = shop.run_log();
+    for s in ["summary", "send", "after", "send2"] {
+        assert_eq!(step_state(&log3, s), "success", "{s}: {log3}");
+    }
+    assert_eq!(
+        shop.read("SELECT count(*)::INTEGER AS n FROM app_db.main.history"),
+        ["{'n': 5}"]
+    );
+    assert_eq!(
+        shop.read("SELECT count(*)::INTEGER AS n FROM app_db.main.audit"),
+        ["{'n': 7}"]
+    );
+
+    // Run 4 unchanged: settles cleanly.
+    let (log4, _) = shop.run_log();
+    for s in ["summary", "send", "after", "send2"] {
+        assert_eq!(step_state(&log4, s), "skipped", "{s}: {log4}");
+    }
+}
+
+/// An unrelated later step that mutates a local table read by an earlier INSERT writer
+/// (`summary` -> `send` (INSERT) -> `mark` (UPDATE local table) -> `send2` (INSERT))
+/// must not block `send`'s `artifact_hash` from advancing past `send2`, nor absorb
+/// `mark`'s run into `send`'s `input_hash`.
+#[test]
+fn later_local_table_update_does_not_block_rebaseline_or_repeat_insert() {
+    let shop = Shop::with_manifest(
+        Kind::Duckdb,
+        "name: shop\nengine: duckdb\ndb: build/shop.duckdb\n\n\
+         connections:\n  app_db:\n    type: duckdb\n    path: data/app.duckdb\n    \
+         read_only: false\n\n\
+         steps:\n  - name: summary\n    sql: models/summary.sql\n  \
+         - name: send\n    sql: models/send.sql\n  \
+         - name: mark\n    sql: models/mark.sql\n  \
+         - name: send2\n    sql: models/send2.sql\n",
+    );
+    shop.app(
+        "CREATE TABLE app_db.main.history (region VARCHAR, amount INTEGER); \
+         CREATE TABLE app_db.main.audit (region VARCHAR, amount INTEGER);",
+    );
+    shop.rows(TWO);
+    std::fs::write(
+        shop.dir.join("models/send.sql"),
+        "INSERT INTO app_db.main.history SELECT region, amount FROM region_summary;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        shop.dir.join("models/mark.sql"),
+        "UPDATE region_summary SET amount = amount + 1;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        shop.dir.join("models/send2.sql"),
+        "INSERT INTO app_db.main.audit SELECT region, amount FROM region_summary;\n",
+    )
+    .unwrap();
+
+    let step_state = |log: &Value, name: &str| {
+        log["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == name)
+            .unwrap_or_else(|| panic!("no step {name} in {log}"))["status"]["state"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+
+    let (log1, _) = shop.run_log();
+    for s in ["summary", "send", "mark", "send2"] {
+        assert_eq!(step_state(&log1, s), "success", "{s}: {log1}");
+    }
+    assert_eq!(
+        shop.read("SELECT count(*)::INTEGER AS n FROM app_db.main.history"),
+        ["{'n': 2}"]
+    );
+    assert_eq!(
+        shop.read("SELECT count(*)::INTEGER AS n FROM app_db.main.audit"),
+        ["{'n': 2}"]
+    );
+
+    // Run 2 unchanged: every step skips and neither table gains rows.
+    let (log2, _) = shop.run_log();
+    for s in ["summary", "send", "mark", "send2"] {
+        assert_eq!(step_state(&log2, s), "skipped", "{s}: {log2}");
+    }
+    assert_eq!(
+        shop.read("SELECT count(*)::INTEGER AS n FROM app_db.main.history"),
+        ["{'n': 2}"]
+    );
+    assert_eq!(
+        shop.read("SELECT count(*)::INTEGER AS n FROM app_db.main.audit"),
+        ["{'n': 2}"]
+    );
+}
+
+/// Deleting an earlier upstream mutator (`fix`) and editing a later writer (`send2`) in a
+/// multi-writer Protocol (`summary` -> `fix` -> `send0` -> `send` -> `send2`) must not
+/// block `send`'s `artifact_hash` from advancing past `send2` when `send` does not track
+/// the file in `input_hash`, so a following unchanged run skips `send` and keeps the
+/// `history` row count intact.
+#[test]
+fn deleted_upstream_mutator_does_not_block_rebaseline_or_repeat_insert() {
+    let manifest_with_fix = "\
+name: shop
+engine: duckdb
+db: build/shop.duckdb
+
+connections:
+  app_db:
+    type: duckdb
+    path: data/app.duckdb
+    read_only: false
+
+steps:
+  - name: summary
+    sql: models/summary.sql
+  - name: fix
+    sql: models/fix.sql
+  - name: send0
+    sql: models/send0.sql
+  - name: send
+    sql: models/send.sql
+  - name: send2
+    sql: models/send2.sql
+";
+    let shop = Shop::with_manifest(Kind::Duckdb, manifest_with_fix);
+    shop.app(
+        "CREATE TABLE app_db.main.log0 (region VARCHAR, amount INTEGER); \
+         CREATE TABLE app_db.main.history (region VARCHAR, amount INTEGER); \
+         CREATE TABLE app_db.main.audit (region VARCHAR, amount INTEGER);",
+    );
+    shop.rows(TWO);
+    std::fs::write(
+        shop.dir.join("models/fix.sql"),
+        "UPDATE region_summary SET amount = amount + 1;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        shop.dir.join("models/send0.sql"),
+        "INSERT INTO app_db.main.log0 SELECT region, amount FROM region_summary;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        shop.dir.join("models/send.sql"),
+        "INSERT INTO app_db.main.history SELECT region, amount FROM region_summary;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        shop.dir.join("models/send2.sql"),
+        "INSERT INTO app_db.main.audit SELECT region, amount FROM region_summary;\n",
+    )
+    .unwrap();
+
+    let step_state = |log: &Value, name: &str| {
+        log["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == name)
+            .unwrap_or_else(|| panic!("no step {name} in {log}"))["status"]["state"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+
+    let (log1, _) = shop.run_log();
+    for s in ["summary", "fix", "send0", "send", "send2"] {
+        assert_eq!(step_state(&log1, s), "success", "{s}: {log1}");
+    }
+    assert_eq!(
+        shop.read("SELECT count(*)::INTEGER AS n FROM app_db.main.history"),
+        ["{'n': 2}"]
+    );
+
+    // Delete `fix` from the manifest and edit `send2`'s SQL.
+    let manifest_without_fix = "\
+name: shop
+engine: duckdb
+db: build/shop.duckdb
+
+connections:
+  app_db:
+    type: duckdb
+    path: data/app.duckdb
+    read_only: false
+
+steps:
+  - name: summary
+    sql: models/summary.sql
+  - name: send0
+    sql: models/send0.sql
+  - name: send
+    sql: models/send.sql
+  - name: send2
+    sql: models/send2.sql
+";
+    std::fs::write(shop.dir.join("arcform.yaml"), manifest_without_fix).unwrap();
+    std::fs::write(
+        shop.dir.join("models/send2.sql"),
+        "-- edited\nINSERT INTO app_db.main.audit SELECT region, amount FROM region_summary;\n",
+    )
+    .unwrap();
+
+    // Run 2: `send0` and `send` skip; `send2` runs and advances `send0`/`send`'s baselines.
+    let (log2, _) = shop.run_log();
+    assert_eq!(step_state(&log2, "summary"), "skipped", "{log2}");
+    assert_eq!(step_state(&log2, "send0"), "skipped", "{log2}");
+    assert_eq!(step_state(&log2, "send"), "skipped", "{log2}");
+    assert_eq!(step_state(&log2, "send2"), "success", "{log2}");
+    assert_eq!(
+        shop.read("SELECT count(*)::INTEGER AS n FROM app_db.main.history"),
+        ["{'n': 2}"]
+    );
+
+    // Run 3 unchanged: every step skips and `history` still has 2 rows (no duplication).
+    let (log3, _) = shop.run_log();
+    for s in ["summary", "send0", "send", "send2"] {
+        assert_eq!(step_state(&log3, s), "skipped", "{s}: {log3}");
+    }
+    assert_eq!(
+        shop.read("SELECT count(*)::INTEGER AS n FROM app_db.main.history"),
+        ["{'n': 2}"]
+    );
+}
+
+/// A step reading a view stored in the local database file over a table that a later step
+/// mutates is not re-baselined, so it re-runs on the next run to pick up the new rows.
+#[test]
+fn reader_of_database_view_over_mutated_table_reruns_after_write() {
+    let shop = Shop::with_manifest(
+        Kind::Duckdb,
+        "name: shop\nengine: duckdb\ndb: build/shop.duckdb\n\n\
+         connections:\n  app_db:\n    type: duckdb\n    path: data/app.duckdb\n    \
+         read_only: false\n\n\
+         steps:\n  - name: read_view\n    sql: models/read_view.sql\n  \
+         - name: send\n    sql: models/send.sql\n",
+    );
+    shop.app(
+        "CREATE TABLE app_db.main.history (region VARCHAR, amount INTEGER); \
+         CREATE VIEW app_db.main.history_view AS SELECT * FROM app_db.main.history;",
+    );
+    std::fs::write(
+        shop.dir.join("models/read_view.sql"),
+        "CREATE OR REPLACE TABLE seen AS SELECT count(*)::INTEGER AS n FROM app_db.main.history_view;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        shop.dir.join("models/send.sql"),
+        "INSERT INTO app_db.main.history VALUES ('north', 10);\n",
+    )
+    .unwrap();
+
+    let step_state = |log: &Value, name: &str| {
+        log["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == name)
+            .unwrap_or_else(|| panic!("no step {name} in {log}"))["status"]["state"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+
+    let (log1, _) = shop.run_log();
+    assert_eq!(step_state(&log1, "read_view"), "success", "{log1}");
+    assert_eq!(step_state(&log1, "send"), "success", "{log1}");
+    assert_eq!(shop.protocol_rows("SELECT n FROM seen"), ["{'n': 0}"]);
+
+    // Run 2: `read_view` was not re-baselined (its relation is a view), so it re-runs and
+    // sees the row `send` inserted in Run 1; `send` itself stays skipped.
+    let (log2, _) = shop.run_log();
+    assert_eq!(step_state(&log2, "read_view"), "success", "{log2}");
+    assert_eq!(step_state(&log2, "send"), "skipped", "{log2}");
+    assert_eq!(shop.protocol_rows("SELECT n FROM seen"), ["{'n': 1}"]);
+
+    // Run 3: both settle cleanly.
+    let (log3, _) = shop.run_log();
+    assert_eq!(step_state(&log3, "read_view"), "skipped", "{log3}");
+    assert_eq!(step_state(&log3, "send"), "skipped", "{log3}");
+}
+
+/// A step reading a stored database view over an untouched base table (`orders_view` over
+/// `orders`) expands to its base table, proves disjoint from `history`, and skips on an
+/// unchanged re-run without repeating the `INSERT`, while an external edit to `orders`
+/// still re-runs the chain.
+#[test]
+fn reader_of_view_over_untouched_table_skips_unchanged_and_reruns_on_external_change() {
+    let shop = Shop::with_manifest(
+        Kind::Duckdb,
+        "name: shop\nengine: duckdb\ndb: build/shop.duckdb\n\n\
+         connections:\n  app_db:\n    type: duckdb\n    path: data/app.duckdb\n    \
+         read_only: false\n\n\
+         steps:\n  - name: summary\n    sql: models/summary.sql\n  \
+         - name: send\n    sql: models/send.sql\n  \
+         - name: after\n    sql: models/after.sql\n",
+    );
+    shop.app(
+        "CREATE TABLE app_db.main.orders AS \
+         SELECT * FROM (VALUES ('north', 4), ('north', 6), ('south', 20)) AS t(region, amount); \
+         CREATE VIEW app_db.main.orders_view AS SELECT region, amount FROM app_db.main.orders; \
+         CREATE TABLE app_db.main.history (region VARCHAR, amount INTEGER);",
+    );
+    shop.model(
+        "SELECT region, sum(amount)::INTEGER AS amount FROM app_db.main.orders_view GROUP BY 1",
+    );
+    std::fs::write(
+        shop.dir.join("models/send.sql"),
+        "INSERT INTO app_db.main.history SELECT region, amount FROM region_summary;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        shop.dir.join("models/after.sql"),
+        "CREATE OR REPLACE TABLE after_history AS \
+         SELECT count(*)::INTEGER AS n FROM app_db.main.history;\n",
+    )
+    .unwrap();
+
+    let step_state = |log: &Value, name: &str| {
+        log["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == name)
+            .unwrap_or_else(|| panic!("no step {name} in {log}"))["status"]["state"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+
+    let (log1, _) = shop.run_log();
+    for s in ["summary", "send", "after"] {
+        assert_eq!(step_state(&log1, s), "success", "{s}: {log1}");
+    }
+    assert_eq!(
+        shop.read("SELECT count(*)::INTEGER AS n FROM app_db.main.history"),
+        ["{'n': 2}"]
+    );
+
+    // Run 2 unchanged: `orders_view` expanded to `orders` (disjoint from `history`), so
+    // every step skips and `history` does not gain duplicate rows.
+    let (log2, _) = shop.run_log();
+    for s in ["summary", "send", "after"] {
+        assert_eq!(step_state(&log2, s), "skipped", "{s}: {log2}");
+    }
+    assert_eq!(
+        shop.read("SELECT count(*)::INTEGER AS n FROM app_db.main.history"),
+        ["{'n': 2}"]
+    );
+
+    // External edit to `orders`: the chain re-runs.
+    shop.app("INSERT INTO app_db.main.orders VALUES ('west', 31);");
+    let (log3, _) = shop.run_log();
+    for s in ["summary", "send", "after"] {
+        assert_eq!(step_state(&log3, s), "success", "{s}: {log3}");
+    }
+    assert_eq!(
+        shop.read("SELECT count(*)::INTEGER AS n FROM app_db.main.history"),
+        ["{'n': 5}"]
+    );
+}
+
+/// A DuckDB trigger on a written table (`orders`) can mutate another table (`stock`) read
+/// by an earlier step, so the earlier reader is not re-baselined and re-runs on the next
+/// run to observe the trigger's change.
+#[test]
+fn reader_reruns_when_duckdb_trigger_modifies_read_table() {
+    let shop = Shop::with_manifest(
+        Kind::Duckdb,
+        "name: shop\nengine: duckdb\ndb: build/shop.duckdb\n\n\
+         connections:\n  app_db:\n    type: duckdb\n    path: data/app.duckdb\n    \
+         read_only: false\n\n\
+         steps:\n  - name: read_stock\n    sql: models/read_stock.sql\n  \
+         - name: write_order\n    sql: models/write_order.sql\n",
+    );
+    // Recreate `data/app.duckdb` in DuckDB 2.0 storage format so it can hold triggers.
+    std::fs::remove_file(shop.file()).unwrap();
+    let conn = duckdb::Connection::open_in_memory().unwrap();
+    conn.execute_batch(&format!(
+        "ATTACH '{}' AS app_db (STORAGE_VERSION 'v2.0.0'); \
+         USE app_db; \
+         CREATE TABLE stock (qty INTEGER); \
+         INSERT INTO stock VALUES (0); \
+         CREATE TABLE orders (id INTEGER); \
+         CREATE TRIGGER bump_stock AFTER INSERT ON orders \
+             FOR EACH STATEMENT UPDATE app_db.main.stock SET qty = qty + 1;",
+        shop.file().display()
+    ))
+    .unwrap();
+    drop(conn);
+
+    std::fs::write(
+        shop.dir.join("models/read_stock.sql"),
+        "CREATE OR REPLACE TABLE seen_stock AS SELECT qty FROM app_db.main.stock;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        shop.dir.join("models/write_order.sql"),
+        "INSERT INTO app_db.main.orders VALUES (1);\n",
+    )
+    .unwrap();
+
+    let step_state = |log: &Value, name: &str| {
+        log["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == name)
+            .unwrap_or_else(|| panic!("no step {name} in {log}"))["status"]["state"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+
+    let (log1, _) = shop.run_log();
+    assert_eq!(step_state(&log1, "read_stock"), "success", "{log1}");
+    assert_eq!(step_state(&log1, "write_order"), "success", "{log1}");
+    assert_eq!(
+        shop.protocol_rows("SELECT qty FROM seen_stock"),
+        ["{'qty': 0}"]
+    );
+
+    // Run 2: `orders` has a trigger, so `read_stock` was not re-baselined and re-runs to
+    // observe `qty = 1`; `write_order` stays skipped.
+    let (log2, _) = shop.run_log();
+    assert_eq!(step_state(&log2, "read_stock"), "success", "{log2}");
+    assert_eq!(step_state(&log2, "write_order"), "skipped", "{log2}");
+    assert_eq!(
+        shop.protocol_rows("SELECT qty FROM seen_stock"),
+        ["{'qty': 1}"]
+    );
+
+    // Run 3: both settle cleanly.
+    let (log3, _) = shop.run_log();
+    assert_eq!(step_state(&log3, "read_stock"), "skipped", "{log3}");
+    assert_eq!(step_state(&log3, "write_order"), "skipped", "{log3}");
+}
+
+/// A step that reads a disjoint base table directly AND also reads a stored Protocol view
+/// (defined in `on_init`) over the mutated table is not re-baselined, so it re-runs on
+/// the next run.
+#[test]
+fn reader_via_protocol_view_over_mutated_table_reruns_after_write() {
+    let shop = Shop::with_manifest(
+        Kind::Duckdb,
+        "name: shop\nengine: duckdb\ndb: build/shop.duckdb\n\n\
+         connections:\n  app_db:\n    type: duckdb\n    path: data/app.duckdb\n    \
+         read_only: false\n\n\
+         hooks:\n  on_init:\n    name: define_view\n    sql: models/define_view.sql\n\n\
+         steps:\n  - name: read_both\n    sql: models/read_both.sql\n  \
+         - name: send\n    sql: models/send.sql\n",
+    );
+    shop.app(
+        "CREATE TABLE app_db.main.orders (region VARCHAR, amount INTEGER); \
+         INSERT INTO app_db.main.orders VALUES ('north', 10); \
+         CREATE TABLE app_db.main.history (region VARCHAR, amount INTEGER);",
+    );
+    std::fs::write(
+        shop.dir.join("models/define_view.sql"),
+        "CREATE OR REPLACE VIEW v_history AS SELECT * FROM app_db.main.history;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        shop.dir.join("models/read_both.sql"),
+        "CREATE OR REPLACE TABLE seen AS \
+         SELECT (SELECT count(*)::INTEGER FROM app_db.main.orders) AS orders_n, \
+                (SELECT count(*)::INTEGER FROM v_history) AS history_n;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        shop.dir.join("models/send.sql"),
+        "INSERT INTO app_db.main.history VALUES ('north', 10);\n",
+    )
+    .unwrap();
+
+    let step_state = |log: &Value, name: &str| {
+        log["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == name)
+            .unwrap_or_else(|| panic!("no step {name} in {log}"))["status"]["state"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+
+    let (log1, _) = shop.run_log();
+    assert_eq!(step_state(&log1, "read_both"), "success", "{log1}");
+    assert_eq!(step_state(&log1, "send"), "success", "{log1}");
+    assert_eq!(
+        shop.protocol_rows("SELECT orders_n, history_n FROM seen"),
+        ["{'orders_n': 1, 'history_n': 0}"]
+    );
+
+    // Run 2: `read_both` reaches `app_db` indirectly via `v_history`, so it was not
+    // re-baselined and re-runs to observe the row `send` inserted; `send` stays skipped.
+    let (log2, _) = shop.run_log();
+    assert_eq!(step_state(&log2, "read_both"), "success", "{log2}");
+    assert_eq!(step_state(&log2, "send"), "skipped", "{log2}");
+    assert_eq!(
+        shop.protocol_rows("SELECT orders_n, history_n FROM seen"),
+        ["{'orders_n': 1, 'history_n': 1}"]
+    );
+}
+
+/// An earlier step reading `outer_view` -> `inner_view` -> `orders` must not be
+/// re-baselined when a later step replaces `inner_view`: intermediate views passed
+/// through during expansion count as dependencies of the reader.
+#[test]
+fn reader_of_outer_view_reruns_when_later_step_replaces_inner_view() {
+    let shop = Shop::with_manifest(
+        Kind::Duckdb,
+        "name: shop\nengine: duckdb\ndb: build/shop.duckdb\n\n\
+         connections:\n  app_db:\n    type: duckdb\n    path: data/app.duckdb\n    \
+         read_only: false\n\n\
+         steps:\n  - name: read_outer\n    sql: models/read_outer.sql\n  \
+         - name: update_inner\n    sql: models/update_inner.sql\n",
+    );
+    shop.app(
+        "CREATE TABLE app_db.main.orders (region VARCHAR, amount INTEGER); \
+         INSERT INTO app_db.main.orders VALUES ('north', 10), ('south', 20); \
+         CREATE VIEW app_db.main.inner_view AS \
+             SELECT region, amount FROM app_db.main.orders WHERE region = 'north'; \
+         CREATE VIEW app_db.main.outer_view AS \
+             SELECT region, amount FROM app_db.main.inner_view;",
+    );
+    std::fs::write(
+        shop.dir.join("models/read_outer.sql"),
+        "CREATE OR REPLACE TABLE seen AS SELECT region, amount FROM app_db.main.outer_view ORDER BY region;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        shop.dir.join("models/update_inner.sql"),
+        "CREATE OR REPLACE VIEW app_db.main.inner_view AS \
+         SELECT region, amount FROM app_db.main.orders WHERE region = 'south';\n",
+    )
+    .unwrap();
+
+    let step_state = |log: &Value, name: &str| {
+        log["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == name)
+            .unwrap_or_else(|| panic!("no step {name} in {log}"))["status"]["state"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+
+    let (log1, _) = shop.run_log();
+    assert_eq!(step_state(&log1, "read_outer"), "success", "{log1}");
+    assert_eq!(step_state(&log1, "update_inner"), "success", "{log1}");
+    assert_eq!(
+        shop.protocol_rows("SELECT region, amount FROM seen"),
+        ["{'region': north, 'amount': 10}"]
+    );
+
+    // Run 2: `update_inner` replaced `inner_view` on run 1, so `read_outer` was not
+    // re-baselined and re-runs to observe the new view definition.
+    let (log2, _) = shop.run_log();
+    assert_eq!(step_state(&log2, "read_outer"), "success", "{log2}");
+    assert_eq!(step_state(&log2, "update_inner"), "skipped", "{log2}");
+    assert_eq!(
+        shop.protocol_rows("SELECT region, amount FROM seen"),
+        ["{'region': south, 'amount': 20}"]
+    );
+
+    // Run 3: both settle cleanly.
+    let (log3, _) = shop.run_log();
+    assert_eq!(step_state(&log3, "read_outer"), "skipped", "{log3}");
+    assert_eq!(step_state(&log3, "update_inner"), "skipped", "{log3}");
+}
+
+/// A stored view over an untouched table that calls a scalar macro stored in the same
+/// DuckDB file can depend on a written table through the macro, so its reader must not be
+/// re-baselined and must re-run after the write.
+#[test]
+fn reader_of_view_calling_database_macro_reruns_after_write() {
+    let shop = Shop::with_manifest(
+        Kind::Duckdb,
+        "name: shop\nengine: duckdb\ndb: build/shop.duckdb\n\n\
+         connections:\n  app_db:\n    type: duckdb\n    path: data/app.duckdb\n    \
+         read_only: false\n\n\
+         steps:\n  - name: read_view\n    sql: models/read_view.sql\n  \
+         - name: write_history\n    sql: models/write_history.sql\n",
+    );
+    shop.app(
+        "CREATE TABLE app_db.main.orders (region VARCHAR); \
+         INSERT INTO app_db.main.orders VALUES ('north'); \
+         CREATE TABLE app_db.main.history (amount INTEGER); \
+         CREATE MACRO app_db.main.total() AS \
+             (SELECT coalesce(sum(amount), 0)::INTEGER FROM app_db.main.history); \
+         CREATE VIEW app_db.main.v AS \
+             SELECT region, app_db.main.total() AS total FROM app_db.main.orders;",
+    );
+    std::fs::write(
+        shop.dir.join("models/read_view.sql"),
+        "CREATE OR REPLACE TABLE seen AS SELECT region, total FROM app_db.main.v;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        shop.dir.join("models/write_history.sql"),
+        "INSERT INTO app_db.main.history VALUES (10);\n",
+    )
+    .unwrap();
+
+    let step_state = |log: &Value, name: &str| {
+        log["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == name)
+            .unwrap_or_else(|| panic!("no step {name} in {log}"))["status"]["state"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+
+    let (log1, _) = shop.run_log();
+    assert_eq!(step_state(&log1, "read_view"), "success", "{log1}");
+    assert_eq!(step_state(&log1, "write_history"), "success", "{log1}");
+    assert_eq!(
+        shop.protocol_rows("SELECT region, total FROM seen"),
+        ["{'region': north, 'total': 0}"]
+    );
+
+    // Run 2: `v` calls user macro `total()`, so `read_view` was not re-baselined and
+    // re-runs to observe the row `write_history` inserted; `write_history` stays skipped.
+    let (log2, _) = shop.run_log();
+    assert_eq!(step_state(&log2, "read_view"), "success", "{log2}");
+    assert_eq!(step_state(&log2, "write_history"), "skipped", "{log2}");
+    assert_eq!(
+        shop.protocol_rows("SELECT region, total FROM seen"),
+        ["{'region': north, 'total': 10}"]
+    );
+}
+
+/// An earlier SQL step calling a scalar macro stored in the local DuckDB file directly
+/// must not be re-baselined when a later step writes to another table in the same file.
+#[test]
+fn reader_calling_database_macro_directly_reruns_after_write() {
+    let shop = Shop::with_manifest(
+        Kind::Duckdb,
+        "name: shop\nengine: duckdb\ndb: build/shop.duckdb\n\n\
+         connections:\n  app_db:\n    type: duckdb\n    path: data/app.duckdb\n    \
+         read_only: false\n\n\
+         steps:\n  - name: read_orders\n    sql: models/read_orders.sql\n  \
+         - name: write_history\n    sql: models/write_history.sql\n",
+    );
+    shop.app(
+        "CREATE TABLE app_db.main.orders (region VARCHAR); \
+         INSERT INTO app_db.main.orders VALUES ('north'); \
+         CREATE TABLE app_db.main.history (amount INTEGER); \
+         CREATE MACRO app_db.main.total() AS \
+             (SELECT coalesce(sum(amount), 0)::INTEGER FROM app_db.main.history);",
+    );
+    std::fs::write(
+        shop.dir.join("models/read_orders.sql"),
+        "CREATE OR REPLACE TABLE seen AS \
+         SELECT region, app_db.main.total() AS total FROM app_db.main.orders;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        shop.dir.join("models/write_history.sql"),
+        "INSERT INTO app_db.main.history VALUES (10);\n",
+    )
+    .unwrap();
+
+    let step_state = |log: &Value, name: &str| {
+        log["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == name)
+            .unwrap_or_else(|| panic!("no step {name} in {log}"))["status"]["state"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+
+    let (log1, _) = shop.run_log();
+    assert_eq!(step_state(&log1, "read_orders"), "success", "{log1}");
+    assert_eq!(step_state(&log1, "write_history"), "success", "{log1}");
+    assert_eq!(
+        shop.protocol_rows("SELECT region, total FROM seen"),
+        ["{'region': north, 'total': 0}"]
+    );
+
+    let (log2, _) = shop.run_log();
+    assert_eq!(step_state(&log2, "read_orders"), "success", "{log2}");
+    assert_eq!(step_state(&log2, "write_history"), "skipped", "{log2}");
+    assert_eq!(
+        shop.protocol_rows("SELECT region, total FROM seen"),
+        ["{'region': north, 'total': 10}"]
+    );
+}
+
+/// An earlier SQL step defining a `CREATE TEMP MACRO` whose body reads another table in
+/// the local DuckDB file must fail closed on re-baselining so a later write to that table
+/// causes the reader to re-run on the next run.
+#[test]
+fn reader_defining_temp_macro_reruns_after_write() {
+    let shop = Shop::with_manifest(
+        Kind::Duckdb,
+        "name: shop\nengine: duckdb\ndb: build/shop.duckdb\n\n\
+         connections:\n  app_db:\n    type: duckdb\n    path: data/app.duckdb\n    \
+         read_only: false\n\n\
+         steps:\n  - name: read_orders\n    sql: models/read_orders.sql\n  \
+         - name: write_history\n    sql: models/write_history.sql\n",
+    );
+    shop.app(
+        "CREATE TABLE app_db.main.orders (region VARCHAR); \
+         INSERT INTO app_db.main.orders VALUES ('north'); \
+         CREATE TABLE app_db.main.history (amount INTEGER);",
+    );
+    std::fs::write(
+        shop.dir.join("models/read_orders.sql"),
+        "CREATE TEMP MACRO total() AS \
+             (SELECT coalesce(sum(amount), 0)::INTEGER FROM app_db.main.history);\n\
+         CREATE OR REPLACE TABLE seen AS \
+             SELECT region, total() AS total FROM app_db.main.orders;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        shop.dir.join("models/write_history.sql"),
+        "INSERT INTO app_db.main.history VALUES (10);\n",
+    )
+    .unwrap();
+
+    let step_state = |log: &Value, name: &str| {
+        log["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == name)
+            .unwrap_or_else(|| panic!("no step {name} in {log}"))["status"]["state"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+
+    let (log1, _) = shop.run_log();
+    assert_eq!(step_state(&log1, "read_orders"), "success", "{log1}");
+    assert_eq!(step_state(&log1, "write_history"), "success", "{log1}");
+    assert_eq!(
+        shop.protocol_rows("SELECT region, total FROM seen"),
+        ["{'region': north, 'total': 0}"]
+    );
+
+    let (log2, _) = shop.run_log();
+    assert_eq!(step_state(&log2, "read_orders"), "success", "{log2}");
+    assert_eq!(step_state(&log2, "write_history"), "skipped", "{log2}");
+    assert_eq!(
+        shop.protocol_rows("SELECT region, total FROM seen"),
+        ["{'region': north, 'total': 10}"]
+    );
+}
+
+/// An earlier write-only step must not be re-baselined when the later writer's table
+/// carries a trigger that can mutate the earlier step's own table.
+#[test]
+fn write_only_step_reruns_when_later_writer_table_has_trigger() {
+    let shop = Shop::with_manifest(
+        Kind::Duckdb,
+        "name: shop\nengine: duckdb\ndb: build/shop.duckdb\n\n\
+         connections:\n  app_db:\n    type: duckdb\n    path: data/app.duckdb\n    \
+         read_only: false\n\n\
+         steps:\n  - name: seed_history\n    sql: models/seed_history.sql\n  \
+         - name: write_audit\n    sql: models/write_audit.sql\n",
+    );
+    shop.app(
+        "CREATE TABLE app_db.main.history (id INTEGER); \
+         CREATE TABLE app_db.main.audit (id INTEGER); \
+         CREATE TRIGGER clear_history AFTER INSERT ON app_db.main.audit \
+         FOR EACH STATEMENT DELETE FROM app_db.main.history;",
+    );
+    std::fs::write(
+        shop.dir.join("models/seed_history.sql"),
+        "INSERT INTO app_db.main.history VALUES (1);\n",
+    )
+    .unwrap();
+    std::fs::write(
+        shop.dir.join("models/write_audit.sql"),
+        "INSERT INTO app_db.main.audit VALUES (1);\n",
+    )
+    .unwrap();
+
+    let step_state = |log: &Value, name: &str| {
+        log["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == name)
+            .unwrap_or_else(|| panic!("no step {name} in {log}"))["status"]["state"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+
+    let (log1, _) = shop.run_log();
+    assert_eq!(step_state(&log1, "seed_history"), "success", "{log1}");
+    assert_eq!(step_state(&log1, "write_audit"), "success", "{log1}");
+    assert!(shop.read("SELECT id FROM app_db.main.history").is_empty());
+
+    // Run 2: `audit` has a trigger, so `seed_history` was not re-baselined and re-runs
+    // because the database file changed after it ran.
+    let (log2, _) = shop.run_log();
+    assert_eq!(step_state(&log2, "seed_history"), "success", "{log2}");
+    assert_eq!(
+        shop.read("SELECT id FROM app_db.main.history"),
+        ["{'id': 1}"]
+    );
+}
+
+/// An earlier SQL step that both reads one table (`orders`) and creates another
+/// (`summary`) in the same local database file must not be re-baselined when a later step
+/// mutates `summary`, so editing the later mutation rebuilds `summary` cleanly instead of
+/// applying the mutation twice on a stale table.
+#[test]
+fn read_and_write_step_reruns_when_later_step_mutates_its_output_table() {
+    let shop = Shop::with_manifest(
+        Kind::Duckdb,
+        "name: shop\nengine: duckdb\ndb: build/shop.duckdb\n\n\
+         connections:\n  app_db:\n    type: duckdb\n    path: data/app.duckdb\n    \
+         read_only: false\n\n\
+         steps:\n  - name: build_summary\n    sql: models/build_summary.sql\n  \
+         - name: adjust_summary\n    sql: models/adjust_summary.sql\n",
+    );
+    shop.app(
+        "CREATE TABLE app_db.main.orders (region VARCHAR, amount INTEGER); \
+         INSERT INTO app_db.main.orders VALUES ('north', 10);",
+    );
+    std::fs::write(
+        shop.dir.join("models/build_summary.sql"),
+        "CREATE OR REPLACE TABLE app_db.main.summary AS \
+         SELECT region, sum(amount)::INTEGER AS total FROM app_db.main.orders GROUP BY 1;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        shop.dir.join("models/adjust_summary.sql"),
+        "UPDATE app_db.main.summary SET total = total + 5;\n",
+    )
+    .unwrap();
+
+    let step_state = |log: &Value, name: &str| {
+        log["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == name)
+            .unwrap_or_else(|| panic!("no step {name} in {log}"))["status"]["state"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+
+    let (log1, _) = shop.run_log();
+    assert_eq!(step_state(&log1, "build_summary"), "success", "{log1}");
+    assert_eq!(step_state(&log1, "adjust_summary"), "success", "{log1}");
+    assert_eq!(
+        shop.read("SELECT region, total FROM app_db.main.summary"),
+        ["{'region': north, 'total': 15}"]
+    );
+
+    // Edit the later mutation (`+ 5` -> `+ 7`): because `build_summary` was not
+    // re-baselined past `adjust_summary`, it re-runs to rebuild `summary` from `orders`
+    // (`10`) before `adjust_summary` applies `+ 7` (`17`, not `15 + 7 = 22`).
+    std::fs::write(
+        shop.dir.join("models/adjust_summary.sql"),
+        "UPDATE app_db.main.summary SET total = total + 7;\n",
+    )
+    .unwrap();
+    let (log2, _) = shop.run_log();
+    assert_eq!(step_state(&log2, "build_summary"), "success", "{log2}");
+    assert_eq!(step_state(&log2, "adjust_summary"), "success", "{log2}");
+    assert_eq!(
+        shop.read("SELECT region, total FROM app_db.main.summary"),
+        ["{'region': north, 'total': 17}"]
+    );
+}
+
+/// Quoted and dot-containing table names in `database_write@1`'s `into:` and in SQL
+/// writes normalise to unquoted `(schema, table)` keys so overlapping earlier readers
+/// are never re-baselined past writes to those tables.
+#[test]
+fn quoted_and_dotted_table_names_prevent_stale_rebaseline() {
+    let shop = Shop::with_manifest(
+        Kind::Duckdb,
+        "name: shop\nengine: duckdb\ndb: build/shop.duckdb\n\n\
+         connections:\n  app_db:\n    type: duckdb\n    path: data/app.duckdb\n    \
+         read_only: false\n\n\
+         steps:\n  - name: read_quoted\n    sql: models/read_quoted.sql\n  \
+         - name: payload\n    sql: models/payload.sql\n  \
+         - name: send_quoted\n    op: database_write@1\n    with:\n      \
+         table: payload\n      connection: app_db\n      into: 'main.\"Order Items\"'\n      \
+         mode: replace\n      existing: true\n  \
+         - name: write_dotted\n    sql: models/write_dotted.sql\n",
+    );
+    shop.app(
+        "CREATE TABLE app_db.main.\"Order Items\" (region VARCHAR, amount INTEGER); \
+         INSERT INTO app_db.main.\"Order Items\" VALUES ('north', 10); \
+         CREATE TABLE app_db.main.\"a.b\" (x INTEGER); \
+         INSERT INTO app_db.main.\"a.b\" VALUES (1);",
+    );
+    std::fs::write(
+        shop.dir.join("models/read_quoted.sql"),
+        "CREATE OR REPLACE TABLE seen AS \
+         SELECT (SELECT sum(amount)::INTEGER FROM app_db.main.\"Order Items\") AS order_sum, \
+                (SELECT sum(x)::INTEGER FROM app_db.main.\"a.b\") AS dotted_sum;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        shop.dir.join("models/payload.sql"),
+        "CREATE OR REPLACE TABLE payload AS SELECT 'north' AS region, 25::INTEGER AS amount;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        shop.dir.join("models/write_dotted.sql"),
+        "INSERT INTO app_db.main.\"a.b\" VALUES (2);\n",
+    )
+    .unwrap();
+
+    let step_state = |log: &Value, name: &str| {
+        log["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == name)
+            .unwrap_or_else(|| panic!("no step {name} in {log}"))["status"]["state"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+
+    let (log1, _) = shop.run_log();
+    assert_eq!(step_state(&log1, "read_quoted"), "success", "{log1}");
+    assert_eq!(step_state(&log1, "send_quoted"), "success", "{log1}");
+    assert_eq!(step_state(&log1, "write_dotted"), "success", "{log1}");
+    assert_eq!(
+        shop.protocol_rows("SELECT order_sum, dotted_sum FROM seen"),
+        ["{'order_sum': 10, 'dotted_sum': 1}"]
+    );
+
+    // Run 2: neither `send_quoted` (`main."Order Items"`) nor `write_dotted` (`"a.b"`)
+    // re-baselined `read_quoted`, so `read_quoted` re-runs and sees both updated totals.
+    let (log2, _) = shop.run_log();
+    assert_eq!(step_state(&log2, "read_quoted"), "success", "{log2}");
+    assert_eq!(step_state(&log2, "write_dotted"), "skipped", "{log2}");
+    assert_eq!(
+        shop.protocol_rows("SELECT order_sum, dotted_sum FROM seen"),
+        ["{'order_sum': 25, 'dotted_sum': 3}"]
+    );
+}
+
+/// Session catalogue switches (`USE app_db`) in a writer and catalogue metadata queries
+/// (`duckdb_tables()`) in a reader fail closed in `rebaseline_check` so earlier readers
+/// re-run instead of skipping stale results.
+#[test]
+fn use_statement_and_catalog_metadata_query_prevent_stale_rebaseline() {
+    let step_state = |log: &Value, name: &str| {
+        log["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == name)
+            .unwrap_or_else(|| panic!("no step {name} in {log}"))["status"]["state"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+
+    // 1. Writer switches catalogue with `USE app_db;` and mutates unqualified `orders`.
+    let shop1 = Shop::with_manifest(
+        Kind::Duckdb,
+        "name: shop\nengine: duckdb\ndb: build/shop.duckdb\n\n\
+         connections:\n  app_db:\n    type: duckdb\n    path: data/app.duckdb\n    \
+         read_only: false\n\n\
+         steps:\n  - name: read_orders\n    sql: models/read_orders.sql\n  \
+         - name: write_with_use\n    sql: models/write_with_use.sql\n",
+    );
+    shop1.app(
+        "CREATE TABLE app_db.main.orders (region VARCHAR, amount INTEGER); \
+         INSERT INTO app_db.main.orders VALUES ('north', 10); \
+         CREATE TABLE app_db.main.audit (id INTEGER);",
+    );
+    std::fs::write(
+        shop1.dir.join("models/read_orders.sql"),
+        "CREATE OR REPLACE TABLE seen AS SELECT count(*)::INTEGER AS n FROM app_db.main.orders;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        shop1.dir.join("models/write_with_use.sql"),
+        "INSERT INTO app_db.main.audit VALUES (1);\n\
+         USE app_db;\n\
+         INSERT INTO orders VALUES ('south', 20);\n",
+    )
+    .unwrap();
+
+    let (log1, _) = shop1.run_log();
+    assert_eq!(step_state(&log1, "read_orders"), "success", "{log1}");
+    assert_eq!(step_state(&log1, "write_with_use"), "success", "{log1}");
+    assert_eq!(shop1.protocol_rows("SELECT n FROM seen"), ["{'n': 1}"]);
+
+    let (log2, _) = shop1.run_log();
+    assert_eq!(step_state(&log2, "read_orders"), "success", "{log2}");
+    assert_eq!(step_state(&log2, "write_with_use"), "skipped", "{log2}");
+    assert_eq!(shop1.protocol_rows("SELECT n FROM seen"), ["{'n': 2}"]);
+
+    // 2. Reader queries `duckdb_tables()` alongside a disjoint table read while a later
+    // step creates a new table in `app_db`.
+    let shop2 = Shop::with_manifest(
+        Kind::Duckdb,
+        "name: shop\nengine: duckdb\ndb: build/shop.duckdb\n\n\
+         connections:\n  app_db:\n    type: duckdb\n    path: data/app.duckdb\n    \
+         read_only: false\n\n\
+         steps:\n  - name: read_catalog\n    sql: models/read_catalog.sql\n  \
+         - name: create_extra\n    sql: models/create_extra.sql\n",
+    );
+    shop2.app(
+        "CREATE TABLE app_db.main.orders (id INTEGER); \
+         INSERT INTO app_db.main.orders VALUES (1);",
+    );
+    std::fs::write(
+        shop2.dir.join("models/read_catalog.sql"),
+        "CREATE OR REPLACE TABLE seen AS \
+         SELECT (SELECT count(*)::INTEGER FROM app_db.main.orders) AS orders_n, \
+                (SELECT count(*)::INTEGER FROM duckdb_tables() \
+                 WHERE database_name = 'app_db') AS tables_n;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        shop2.dir.join("models/create_extra.sql"),
+        "CREATE OR REPLACE TABLE app_db.main.extra AS SELECT 1 AS id;\n",
+    )
+    .unwrap();
+
+    let (clog1, _) = shop2.run_log();
+    assert_eq!(step_state(&clog1, "read_catalog"), "success", "{clog1}");
+    assert_eq!(step_state(&clog1, "create_extra"), "success", "{clog1}");
+    assert_eq!(
+        shop2.protocol_rows("SELECT orders_n, tables_n FROM seen"),
+        ["{'orders_n': 1, 'tables_n': 1}"]
+    );
+
+    let (clog2, _) = shop2.run_log();
+    assert_eq!(step_state(&clog2, "read_catalog"), "success", "{clog2}");
+    assert_eq!(step_state(&clog2, "create_extra"), "skipped", "{clog2}");
+    assert_eq!(
+        shop2.protocol_rows("SELECT orders_n, tables_n FROM seen"),
+        ["{'orders_n': 1, 'tables_n': 2}"]
+    );
+
+    // Case 3: bare DuckDB catalogue views (`FROM duckdb_tables`, `FROM pg_tables`) without
+    // parentheses also read catalogue metadata and must not be re-baselined.
+    let shop3 = Shop::with_manifest(
+        Kind::Duckdb,
+        "name: shop\nengine: duckdb\ndb: build/shop.duckdb\n\n\
+         connections:\n  app_db:\n    type: duckdb\n    path: data/app.duckdb\n    \
+         read_only: false\n\n\
+         steps:\n  - name: read_bare_catalog\n    sql: models/read_bare_catalog.sql\n  \
+         - name: create_extra\n    sql: models/create_extra.sql\n",
+    );
+    shop3.app(
+        "CREATE TABLE app_db.main.orders (id INTEGER); \
+         INSERT INTO app_db.main.orders VALUES (1);",
+    );
+    std::fs::write(
+        shop3.dir.join("models/read_bare_catalog.sql"),
+        "CREATE OR REPLACE TABLE seen AS \
+         SELECT (SELECT count(*)::INTEGER FROM app_db.main.orders) AS orders_n, \
+                (SELECT count(*)::INTEGER FROM duckdb_tables \
+                 WHERE database_name = 'app_db') AS tables_n, \
+                (SELECT count(*)::INTEGER FROM pg_tables \
+                 WHERE schemaname = 'main') AS pg_n;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        shop3.dir.join("models/create_extra.sql"),
+        "CREATE OR REPLACE TABLE app_db.main.extra AS SELECT 1 AS id;\n",
+    )
+    .unwrap();
+
+    let (blog1, _) = shop3.run_log();
+    assert_eq!(
+        step_state(&blog1, "read_bare_catalog"),
+        "success",
+        "{blog1}"
+    );
+    assert_eq!(step_state(&blog1, "create_extra"), "success", "{blog1}");
+    assert_eq!(
+        shop3.protocol_rows("SELECT orders_n, tables_n FROM seen"),
+        ["{'orders_n': 1, 'tables_n': 1}"]
+    );
+
+    let (blog2, _) = shop3.run_log();
+    assert_eq!(
+        step_state(&blog2, "read_bare_catalog"),
+        "success",
+        "{blog2}"
+    );
+    assert_eq!(step_state(&blog2, "create_extra"), "skipped", "{blog2}");
+    assert_eq!(
+        shop3.protocol_rows("SELECT orders_n, tables_n FROM seen"),
+        ["{'orders_n': 1, 'tables_n': 2}"]
+    );
+}
+
+/// Rewriting a SQL file mid-run invalidates the pre-run `AssetGraph`'s table-disjointness
+/// reading, so re-baselining must not advance an earlier reader past a rewritten writer or
+/// advance a reader whose own SQL was rewritten when it ran.
+#[test]
+fn mid_run_sql_rewrite_prevents_stale_rebaseline() {
+    let step_state = |log: &Value, name: &str| {
+        log["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == name)
+            .unwrap_or_else(|| panic!("no step {name} in {log}"))["status"]["state"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+
+    // Case 1: writer SQL file starts targeting `audit` at graph build, but an intermediate
+    // command rewrites it to write `orders` before the writer executes.
+    let shop1 = Shop::with_manifest(
+        Kind::Duckdb,
+        "name: shop\nengine: duckdb\ndb: build/shop.duckdb\n\n\
+         connections:\n  app_db:\n    type: duckdb\n    path: data/app.duckdb\n    \
+         read_only: false\n\n\
+         steps:\n  - name: read_orders\n    sql: models/read_orders.sql\n  \
+         - name: rewrite_send\n    command: |\n      \
+           printf '%s\\n' 'INSERT INTO app_db.main.orders VALUES (2);' > models/send.sql\n      \
+           printf 'ok\\n' > build/rewrote.txt\n    \
+         preconditions:\n      - command: \"test -f build/rewrote.txt\"\n    \
+         produces:\n      - build/rewrote.txt\n  \
+         - name: send\n    sql: models/send.sql\n",
+    );
+    std::fs::create_dir_all(shop1.dir.join("build")).unwrap();
+    shop1.app(
+        "CREATE TABLE app_db.main.orders (id INTEGER); \
+         INSERT INTO app_db.main.orders VALUES (1); \
+         CREATE TABLE app_db.main.audit (id INTEGER);",
+    );
+    std::fs::write(
+        shop1.dir.join("models/read_orders.sql"),
+        "CREATE OR REPLACE TABLE seen AS SELECT count(*)::INTEGER AS n FROM app_db.main.orders;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        shop1.dir.join("models/send.sql"),
+        "INSERT INTO app_db.main.audit VALUES (99);\n",
+    )
+    .unwrap();
+
+    let (log1, _) = shop1.run_log();
+    assert_eq!(step_state(&log1, "read_orders"), "success", "{log1}");
+    assert_eq!(step_state(&log1, "rewrite_send"), "success", "{log1}");
+    assert_eq!(step_state(&log1, "send"), "success", "{log1}");
+    assert_eq!(shop1.protocol_rows("SELECT n FROM seen"), ["{'n': 1}"]);
+
+    // Run 2: `send`'s executed SQL differed from the pre-run graph, so `read_orders` was
+    // not re-baselined and re-runs to observe the newly inserted `orders` row.
+    let (log2, _) = shop1.run_log();
+    assert_eq!(step_state(&log2, "read_orders"), "success", "{log2}");
+    assert_eq!(step_state(&log2, "rewrite_send"), "skipped", "{log2}");
+    assert_eq!(step_state(&log2, "send"), "skipped", "{log2}");
+    assert_eq!(shop1.protocol_rows("SELECT n FROM seen"), ["{'n': 2}"]);
+
+    // Case 2: earlier reader's SQL is rewritten before it runs to read `audit`, then
+    // restored before `write_audit` runs. `sql_changed_from_graph` must still prevent
+    // re-baselining `read_orders` past `write_audit`.
+    let shop2 = Shop::with_manifest(
+        Kind::Duckdb,
+        "name: shop\nengine: duckdb\ndb: build/shop.duckdb\n\n\
+         connections:\n  app_db:\n    type: duckdb\n    path: data/app.duckdb\n    \
+         read_only: false\n\n\
+         steps:\n  - name: rewrite_reader\n    command: |\n      \
+           printf '%s\\n' 'CREATE OR REPLACE TABLE seen AS SELECT count(*)::INTEGER AS n FROM app_db.main.audit;' > models/read_orders.sql\n      \
+           printf 'ok\\n' > build/rewrote_reader.txt\n    \
+         preconditions:\n      - command: \"test -f build/rewrote_reader.txt\"\n    \
+         produces:\n      - build/rewrote_reader.txt\n  \
+         - name: read_orders\n    sql: models/read_orders.sql\n  \
+         - name: restore_reader\n    command: |\n      \
+           printf '%s\\n' 'CREATE OR REPLACE TABLE seen AS SELECT count(*)::INTEGER AS n FROM app_db.main.orders;' > models/read_orders.sql\n      \
+           printf 'ok\\n' > build/restored_reader.txt\n    \
+         preconditions:\n      - command: \"test -f build/restored_reader.txt\"\n    \
+         produces:\n      - build/restored_reader.txt\n  \
+         - name: write_audit\n    sql: models/write_audit.sql\n",
+    );
+    std::fs::create_dir_all(shop2.dir.join("build")).unwrap();
+    shop2.app(
+        "CREATE TABLE app_db.main.orders (id INTEGER); \
+         INSERT INTO app_db.main.orders VALUES (1), (2); \
+         CREATE TABLE app_db.main.audit (id INTEGER);",
+    );
+    std::fs::write(
+        shop2.dir.join("models/read_orders.sql"),
+        "CREATE OR REPLACE TABLE seen AS SELECT count(*)::INTEGER AS n FROM app_db.main.orders;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        shop2.dir.join("models/write_audit.sql"),
+        "INSERT INTO app_db.main.audit VALUES (99);\n",
+    )
+    .unwrap();
+
+    let (rlog1, _) = shop2.run_log();
+    assert_eq!(step_state(&rlog1, "read_orders"), "success", "{rlog1}");
+    assert_eq!(step_state(&rlog1, "write_audit"), "success", "{rlog1}");
+    assert_eq!(shop2.protocol_rows("SELECT n FROM seen"), ["{'n': 0}"]);
+
+    // Match the SQL text `read_orders` actually executed on run 1 so run 2 has a clean
+    // `sql_hash` and staleness depends strictly on whether `write_audit` advanced
+    // `read_orders`'s `artifact_hash` (blocked only by `sql_changed_from_graph` because
+    // `restore_reader` put the original `orders` query back on disk before `write_audit`).
+    std::fs::write(
+        shop2.dir.join("models/read_orders.sql"),
+        "CREATE OR REPLACE TABLE seen AS SELECT count(*)::INTEGER AS n FROM app_db.main.audit;\n",
+    )
+    .unwrap();
+
+    // Run 2: `read_orders` re-runs (not skipped) because `sql_changed_from_graph` blocked
+    // re-baselining, and sees `audit` count = 1 (distinct from both 0 and `orders`'s 2).
+    let (rlog2, _) = shop2.run_log();
+    assert_eq!(step_state(&rlog2, "read_orders"), "success", "{rlog2}");
+    assert_eq!(step_state(&rlog2, "write_audit"), "skipped", "{rlog2}");
+    assert_eq!(shop2.protocol_rows("SELECT n FROM seen"), ["{'n': 1}"]);
+}
+
+/// When `on_init` defines a Protocol view (`v_history`) over `app_db.main.history`, step 1
+/// reads `app_db.main.orders` and `v_history`, step 2 drops `v_history`, and step 3
+/// inserts into `app_db.main.history`, step 1's indirect connection reach captured when
+/// step 1 ran must still block re-baselining so step 1 re-runs on the next run.
+#[test]
+fn dropped_protocol_view_still_prevents_rebaseline_of_earlier_reader() {
+    let shop = Shop::with_manifest(
+        Kind::Duckdb,
+        "name: shop\nengine: duckdb\ndb: build/shop.duckdb\n\n\
+         connections:\n  app_db:\n    type: duckdb\n    path: data/app.duckdb\n    \
+         read_only: false\n\n\
+         hooks:\n  on_init:\n    name: init_views\n    sql: models/on_init.sql\n\n\
+         steps:\n  - name: read_both\n    sql: models/read_both.sql\n  \
+         - name: drop_view\n    sql: models/drop_view.sql\n  \
+         - name: write_history\n    sql: models/write_history.sql\n",
+    );
+    shop.app(
+        "CREATE TABLE app_db.main.orders (id INTEGER); \
+         INSERT INTO app_db.main.orders VALUES (1); \
+         CREATE TABLE app_db.main.history (id INTEGER);",
+    );
+    std::fs::write(
+        shop.dir.join("models/on_init.sql"),
+        "CREATE OR REPLACE VIEW v_history AS SELECT id FROM app_db.main.history;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        shop.dir.join("models/read_both.sql"),
+        "CREATE OR REPLACE TABLE seen AS \
+         SELECT (SELECT count(*)::INTEGER FROM app_db.main.orders) AS orders_n, \
+                (SELECT count(*)::INTEGER FROM v_history) AS history_n;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        shop.dir.join("models/drop_view.sql"),
+        "DROP VIEW IF EXISTS v_history;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        shop.dir.join("models/write_history.sql"),
+        "INSERT INTO app_db.main.history VALUES (42);\n",
+    )
+    .unwrap();
+
+    let step_state = |log: &Value, name: &str| {
+        log["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == name)
+            .unwrap_or_else(|| panic!("no step {name} in {log}"))["status"]["state"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+
+    let (log1, _) = shop.run_log();
+    assert_eq!(step_state(&log1, "read_both"), "success", "{log1}");
+    assert_eq!(step_state(&log1, "drop_view"), "success", "{log1}");
+    assert_eq!(step_state(&log1, "write_history"), "success", "{log1}");
+    assert_eq!(
+        shop.protocol_rows("SELECT orders_n, history_n FROM seen"),
+        ["{'orders_n': 1, 'history_n': 0}"]
+    );
+
+    // Run 2: `on_init` recreates `v_history`, and `read_both` was not re-baselined past
+    // `write_history` even though `drop_view` dropped `v_history` in between.
+    let (log2, _) = shop.run_log();
+    assert_eq!(step_state(&log2, "read_both"), "success", "{log2}");
+    assert_eq!(step_state(&log2, "write_history"), "skipped", "{log2}");
+    assert_eq!(
+        shop.protocol_rows("SELECT orders_n, history_n FROM seen"),
+        ["{'orders_n': 1, 'history_n': 1}"]
+    );
+}
+
+/// When an earlier step reads both a local database table (`app_db.main.orders`) and a
+/// file glob (`build/notes/*.csv`), and a later step mutates a disjoint table in the same
+/// database while also writing a file matching the glob (`build/notes/b.csv`), post-write
+/// re-baselining must not absorb the glob's changed digest into the earlier step's
+/// `artifact_hash`: the earlier step must re-run on the next run and see `b.csv`.
+#[test]
+fn writer_file_side_effect_matching_earlier_glob_is_not_absorbed_by_rebaseline() {
+    let shop = Shop::with_manifest(
+        Kind::Duckdb,
+        "name: shop\nengine: duckdb\ndb: build/shop.duckdb\n\n\
+         connections:\n  app_db:\n    type: duckdb\n    path: data/app.duckdb\n    \
+         read_only: false\n\n\
+         steps:\n  - name: read_orders_and_notes\n    sql: models/read_orders_and_notes.sql\n  \
+         - name: write_audit_and_note\n    sql: models/write_audit_and_note.sql\n",
+    );
+    shop.app(
+        "CREATE TABLE app_db.main.orders (id INTEGER); \
+         INSERT INTO app_db.main.orders VALUES (1); \
+         CREATE TABLE app_db.main.audit (id INTEGER);",
+    );
+    std::fs::create_dir_all(shop.dir.join("build/notes")).unwrap();
+    std::fs::write(shop.dir.join("build/notes/a.csv"), "id\n1\n").unwrap();
+    std::fs::write(
+        shop.dir.join("models/read_orders_and_notes.sql"),
+        "CREATE OR REPLACE TABLE seen AS \
+         SELECT (SELECT count(*)::INTEGER FROM app_db.main.orders) AS orders_n, \
+                (SELECT count(*)::INTEGER FROM read_csv('build/notes/*.csv')) AS notes_n;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        shop.dir.join("models/write_audit_and_note.sql"),
+        "INSERT INTO app_db.main.audit VALUES (1);\n\
+         COPY (SELECT 2 AS id) TO 'build/notes/b.csv' (HEADER, FORMAT CSV);\n",
+    )
+    .unwrap();
+
+    let step_state = |log: &Value, name: &str| {
+        log["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == name)
+            .unwrap_or_else(|| panic!("no step {name} in {log}"))["status"]["state"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+
+    let (log1, _) = shop.run_log();
+    assert_eq!(
+        step_state(&log1, "read_orders_and_notes"),
+        "success",
+        "{log1}"
+    );
+    assert_eq!(
+        step_state(&log1, "write_audit_and_note"),
+        "success",
+        "{log1}"
+    );
+    assert_eq!(
+        shop.protocol_rows("SELECT orders_n, notes_n FROM seen"),
+        ["{'orders_n': 1, 'notes_n': 1}"]
+    );
+
+    // Run 2: `write_audit_and_note` created `build/notes/b.csv` matching the earlier
+    // step's glob, so `read_orders_and_notes` was not re-baselined and re-runs to see
+    // both CSV files (`notes_n = 2`), while `write_audit_and_note` stays skipped.
+    let (log2, _) = shop.run_log();
+    assert_eq!(
+        step_state(&log2, "read_orders_and_notes"),
+        "success",
+        "{log2}"
+    );
+    assert_eq!(
+        step_state(&log2, "write_audit_and_note"),
+        "skipped",
+        "{log2}"
+    );
+    assert_eq!(
+        shop.protocol_rows("SELECT orders_n, notes_n FROM seen"),
+        ["{'orders_n': 1, 'notes_n': 2}"]
+    );
+}
+
+/// `database_write@1` with an unqualified quoted dotted table name (`into: '"a.b"'`)
+/// resolves to `("main", "a.b")` from `step.with["into"]` (not `("a", "b")`), so an
+/// earlier reader of `app_db.main."a.b"` is not re-baselined past the write; and a SQL
+/// writer executing `DROP SCHEMA ... CASCADE` beside a disjoint write fails closed so an
+/// earlier reader of that schema is not re-baselined past the drop.
+#[test]
+fn database_write_dotted_unqualified_into_and_drop_schema_prevent_stale_rebaseline() {
+    let step_state = |log: &Value, name: &str| {
+        log["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == name)
+            .unwrap_or_else(|| panic!("no step {name} in {log}"))["status"]["state"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+
+    // 1. `database_write@1` with `into: '"a.b"'` overlaps an earlier reader of
+    // `app_db.main."a.b"`.
+    let shop1 = Shop::with_manifest(
+        Kind::Duckdb,
+        "name: shop\nengine: duckdb\ndb: build/shop.duckdb\n\n\
+         connections:\n  app_db:\n    type: duckdb\n    path: data/app.duckdb\n    \
+         read_only: false\n\n\
+         steps:\n  - name: read_dotted\n    sql: models/read_dotted.sql\n  \
+         - name: payload\n    sql: models/payload.sql\n  \
+         - name: send_dotted\n    op: database_write@1\n    with:\n      \
+         table: payload\n      connection: app_db\n      into: '\"a.b\"'\n      \
+         mode: replace\n      existing: true\n",
+    );
+    shop1.app(
+        "CREATE TABLE app_db.main.\"a.b\" (x INTEGER); \
+         INSERT INTO app_db.main.\"a.b\" VALUES (1);",
+    );
+    std::fs::write(
+        shop1.dir.join("models/read_dotted.sql"),
+        "CREATE OR REPLACE TABLE seen AS SELECT sum(x)::INTEGER AS total FROM app_db.main.\"a.b\";\n",
+    )
+    .unwrap();
+    std::fs::write(
+        shop1.dir.join("models/payload.sql"),
+        "CREATE OR REPLACE TABLE payload AS SELECT 9::INTEGER AS x;\n",
+    )
+    .unwrap();
+
+    let (log1, _) = shop1.run_log();
+    assert_eq!(step_state(&log1, "read_dotted"), "success", "{log1}");
+    assert_eq!(step_state(&log1, "send_dotted"), "success", "{log1}");
+    assert_eq!(
+        shop1.protocol_rows("SELECT total FROM seen"),
+        ["{'total': 1}"]
+    );
+
+    let (log2, _) = shop1.run_log();
+    assert_eq!(step_state(&log2, "read_dotted"), "success", "{log2}");
+    assert_eq!(
+        shop1.protocol_rows("SELECT total FROM seen"),
+        ["{'total': 9}"]
+    );
+
+    // 2. A SQL writer running `DROP SCHEMA app_db.sales CASCADE` alongside a disjoint
+    // insert into `app_db.main.audit` must not re-baseline an earlier reader of
+    // `app_db.sales.orders`: on run 2 the reader re-runs (and fails because the schema
+    // was dropped) rather than skipping with stale rows.
+    let shop2 = Shop::with_manifest(
+        Kind::Duckdb,
+        "name: shop\nengine: duckdb\ndb: build/shop.duckdb\n\n\
+         connections:\n  app_db:\n    type: duckdb\n    path: data/app.duckdb\n    \
+         read_only: false\n\n\
+         steps:\n  - name: read_sales\n    sql: models/read_sales.sql\n  \
+         - name: audit_and_drop\n    sql: models/audit_and_drop.sql\n",
+    );
+    shop2.app(
+        "CREATE SCHEMA app_db.sales; \
+         CREATE TABLE app_db.sales.orders (id INTEGER); \
+         INSERT INTO app_db.sales.orders VALUES (1); \
+         CREATE TABLE app_db.main.audit (id INTEGER);",
+    );
+    std::fs::write(
+        shop2.dir.join("models/read_sales.sql"),
+        "CREATE OR REPLACE TABLE seen AS SELECT count(*)::INTEGER AS n FROM app_db.sales.orders;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        shop2.dir.join("models/audit_and_drop.sql"),
+        "INSERT INTO app_db.main.audit VALUES (1);\n\
+         DROP SCHEMA app_db.sales CASCADE;\n",
+    )
+    .unwrap();
+
+    let (dlog1, _) = shop2.run_log();
+    assert_eq!(step_state(&dlog1, "read_sales"), "success", "{dlog1}");
+    assert_eq!(step_state(&dlog1, "audit_and_drop"), "success", "{dlog1}");
+    assert_eq!(shop2.protocol_rows("SELECT n FROM seen"), ["{'n': 1}"]);
+
+    let said = shop2.run_fails();
+    assert!(
+        said.contains("read_sales") || said.contains("sales") || said.contains("orders"),
+        "run 2 should re-run read_sales and fail on the dropped schema: {said}"
+    );
+}
+
+/// A multi-statement step that reads a disjoint table on a local database connection AND
+/// runs `EXPORT DATABASE <conn> TO ...` reads every table in that database, so a later
+/// write to another table in the same database must not re-baseline the export step.
+#[test]
+fn export_database_of_local_connection_prevents_stale_rebaseline() {
+    let shop = Shop::with_manifest(
+        Kind::Duckdb,
+        "name: shop\nengine: duckdb\ndb: build/shop.duckdb\n\n\
+         connections:\n  app_db:\n    type: duckdb\n    path: data/app.duckdb\n    \
+         read_only: false\n\n\
+         steps:\n  - name: export_app\n    sql: models/export_app.sql\n  \
+         - name: write_audit\n    sql: models/write_audit.sql\n",
+    );
+    shop.app(
+        "CREATE TABLE app_db.main.orders (id INTEGER); \
+         INSERT INTO app_db.main.orders VALUES (1); \
+         CREATE TABLE app_db.main.audit (id INTEGER);",
+    );
+    std::fs::write(
+        shop.dir.join("models/export_app.sql"),
+        "CREATE OR REPLACE TABLE seen AS SELECT count(*)::INTEGER AS n FROM app_db.main.orders;\n\
+         EXPORT DATABASE app_db TO 'build/dump';\n",
+    )
+    .unwrap();
+    std::fs::write(
+        shop.dir.join("models/write_audit.sql"),
+        "INSERT INTO app_db.main.audit VALUES (99);\n",
+    )
+    .unwrap();
+
+    let step_state = |log: &Value, name: &str| {
+        log["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == name)
+            .unwrap_or_else(|| panic!("no step {name} in {log}"))["status"]["state"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+
+    let (log1, _) = shop.run_log();
+    assert_eq!(step_state(&log1, "export_app"), "success", "{log1}");
+    assert_eq!(step_state(&log1, "write_audit"), "success", "{log1}");
+    let dump_audit1 = std::fs::read_to_string(shop.dir.join("build/dump/audit.csv")).unwrap();
+    assert!(!dump_audit1.contains("99"), "{dump_audit1}");
+
+    // Run 2: `export_app` ran `EXPORT DATABASE app_db`, so it was not re-baselined past
+    // `write_audit` and re-runs to include the new `audit` row in `build/dump/audit.csv`.
+    let (log2, _) = shop.run_log();
+    assert_eq!(step_state(&log2, "export_app"), "success", "{log2}");
+    assert_eq!(step_state(&log2, "write_audit"), "skipped", "{log2}");
+    let dump_audit2 = std::fs::read_to_string(shop.dir.join("build/dump/audit.csv")).unwrap();
+    assert!(dump_audit2.contains("99"), "{dump_audit2}");
+}
+
 /// A Protocol may read one table of a database file and write another table of the
 /// same file.
 #[test]
@@ -854,8 +2758,8 @@ fn a_view_over_another_connection_is_sent() {
     assert_eq!(shop.summary(), rows(&[("north", 10), ("south", 20)]));
 }
 
-/// A database file that is one of the Protocol's inputs is not written to, though the
-/// connection and table together spell the file's own name.
+/// A database file that is one of the Protocol's inputs is refused before step 1,
+/// though the connection and table together spell the file's own name.
 #[test]
 fn an_input_file_is_not_written_to() {
     let shop = Shop::with_manifest(
@@ -874,7 +2778,7 @@ fn an_input_file_is_not_written_to() {
         .unwrap();
     let said = shop.run_fails();
     assert!(
-        said.contains("which is the declared input inputs.theirs"),
+        said.contains("conflicts with declared input inputs.theirs ('app.duckdb')"),
         "{said}"
     );
     let tables = shop.read_at(
@@ -1226,8 +3130,32 @@ fn a_colon_in_a_unix_duckdb_path_still_runs_the_input_check() {
         .unwrap();
     let said = shop.run_fails();
     assert!(
-        said.contains("which is the declared input inputs.theirs"),
+        said.contains("conflicts with declared input inputs.theirs ('data/2026:01.duckdb')"),
         "{said}"
+    );
+
+    // Reaching the same colon-bearing input through a hard link also triggers the runtime
+    // input-write guard (proving both asset validation and step_run treat it as a local file).
+    let shop_link = Shop::with_manifest(
+        Kind::Duckdb,
+        "name: shop\nengine: duckdb\ndb: build/shop.duckdb\n\n\
+         inputs:\n  theirs:\n    path: data/2026:01.duckdb\n\n\
+         connections:\n  app:\n    type: duckdb\n    path: data/alias:01.duckdb\n    \
+         read_only: false\n\n\
+         steps:\n  - name: summary\n    sql: models/summary.sql\n  \
+         - name: send\n    op: database_write@1\n    with:\n      table: region_summary\n      \
+         connection: app\n      into: region_summary\n      mode: replace\n",
+    );
+    let link_src = shop_link.dir.join("data/2026:01.duckdb");
+    shop_link
+        .open(&link_src)
+        .execute_batch("CREATE TABLE app_db.main.kept (x INTEGER);")
+        .unwrap();
+    std::fs::hard_link(&link_src, shop_link.dir.join("data/alias:01.duckdb")).unwrap();
+    let said_link = shop_link.run_fails();
+    assert!(
+        said_link.contains("which is the declared input inputs.theirs"),
+        "{said_link}"
     );
 }
 
@@ -1301,6 +3229,93 @@ mod sqlite {
     #[ignore = "needs DuckDB's sqlite extension"]
     fn a_new_column_is_added_to_a_table_the_step_made() {
         new_column_is_added(Kind::Sqlite);
+    }
+
+    #[test]
+    #[ignore = "needs DuckDB's sqlite extension"]
+    fn read_write_then_read_again_reruns_later_step_when_write_changes() {
+        read_write_then_read_again_reruns_later_step(Kind::Sqlite);
+    }
+
+    /// A SQLite trigger on a written table (`orders`) can mutate another table (`stock`)
+    /// read by an earlier step, so the earlier reader must not be re-baselined and must
+    /// re-run on the next run to observe the trigger's change.
+    #[test]
+    #[ignore = "needs DuckDB's sqlite extension"]
+    fn reader_reruns_when_sqlite_trigger_modifies_read_table() {
+        let shop = Shop::with_manifest(
+            Kind::Sqlite,
+            "name: shop\nengine: duckdb\ndb: build/shop.duckdb\n\n\
+             connections:\n  app_db:\n    type: sqlite\n    path: data/app.sqlite\n    \
+             read_only: false\n\n\
+             steps:\n  - name: read_stock\n    sql: models/read_stock.sql\n  \
+             - name: write_order\n    sql: models/write_order.sql\n",
+        );
+        let setup = Command::new("python3")
+            .args([
+                "-c",
+                "import sqlite3, sys; con = sqlite3.connect(sys.argv[1]); \
+                 con.executescript(\
+                     'CREATE TABLE stock (qty INTEGER); \
+                      INSERT INTO stock VALUES (0); \
+                      CREATE TABLE orders (id INTEGER); \
+                      CREATE TRIGGER bump_stock AFTER INSERT ON orders \
+                      BEGIN UPDATE stock SET qty = qty + 1; END;'\
+                 ); con.commit(); con.close()",
+            ])
+            .arg(shop.file())
+            .output()
+            .expect("spawn python3 to seed sqlite trigger");
+        assert!(
+            setup.status.success(),
+            "python3 sqlite setup failed: {}",
+            String::from_utf8_lossy(&setup.stderr)
+        );
+        std::fs::write(
+            shop.dir.join("models/read_stock.sql"),
+            "CREATE OR REPLACE TABLE seen_stock AS SELECT qty FROM app_db.main.stock;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            shop.dir.join("models/write_order.sql"),
+            "INSERT INTO app_db.main.orders VALUES (1);\n",
+        )
+        .unwrap();
+
+        let step_state = |log: &Value, name: &str| {
+            log["steps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|s| s["name"] == name)
+                .unwrap_or_else(|| panic!("no step {name} in {log}"))["status"]["state"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+
+        let (log1, _) = shop.run_log();
+        assert_eq!(step_state(&log1, "read_stock"), "success", "{log1}");
+        assert_eq!(step_state(&log1, "write_order"), "success", "{log1}");
+        assert_eq!(
+            shop.protocol_rows("SELECT qty FROM seen_stock"),
+            ["{'qty': 0}"]
+        );
+
+        // Run 2: `orders` has a trigger, so `read_stock` was not re-baselined and re-runs
+        // to see the updated `stock` row (`qty = 1`); `write_order` stays skipped.
+        let (log2, _) = shop.run_log();
+        assert_eq!(step_state(&log2, "read_stock"), "success", "{log2}");
+        assert_eq!(step_state(&log2, "write_order"), "skipped", "{log2}");
+        assert_eq!(
+            shop.protocol_rows("SELECT qty FROM seen_stock"),
+            ["{'qty': 1}"]
+        );
+
+        // Run 3: both settle cleanly.
+        let (log3, _) = shop.run_log();
+        assert_eq!(step_state(&log3, "read_stock"), "skipped", "{log3}");
+        assert_eq!(step_state(&log3, "write_order"), "skipped", "{log3}");
     }
 
     #[test]

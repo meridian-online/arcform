@@ -534,6 +534,16 @@ fn a_script_cache_that_cannot_be_written_stops_the_step() {
                     .expect_err("a script cache that cannot be written must stop the step"),
                 STATSFORECAST_CACHE_DIR,
             ),
+            "ydf_analyze" => {
+                let with: Value =
+                    serde_yaml::from_str("model: m\nmode: structure\nout: out.parquet").unwrap();
+                (
+                    ydf_analyze::YdfAnalyze
+                        .run(&with, &ctx)
+                        .expect_err("a script cache that cannot be written must stop the step"),
+                    ydf_analyze::CACHE_DIR,
+                )
+            }
             "ydf_apply" => {
                 let with: Value =
                     serde_yaml::from_str("model: m\nscore: in.parquet\nout: out.parquet").unwrap();
@@ -656,6 +666,7 @@ fn a_script_cache_that_cannot_be_written_stops_the_step() {
         ("umap_project", UMAP_PROJECT_CACHE_DIR, "umap_project.py"),
         ("splink", SPLINK_CACHE_DIR, "splink.py"),
         ("ydf", YDF_CACHE_DIR, YDF_SCRIPT_FILE),
+        ("ydf_analyze", ydf_analyze::CACHE_DIR, "ydf_analyze.py"),
         ("ydf_apply", ydf_apply::CACHE_DIR, "ydf_apply.py"),
         (
             "sklearn_linear",

@@ -48,7 +48,7 @@ impl Protocol {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("proto");
         std::fs::create_dir_all(dir.join("models")).unwrap();
-        for name in ["iris.csv", "moons.csv"] {
+        for name in ["iris.csv", "iris_scores.csv", "moons.csv"] {
             std::fs::copy(fixture(name), dir.join(name)).unwrap();
         }
         std::fs::write(
@@ -932,6 +932,350 @@ fn statistical_tests_match_scipy_live() {
     let err = p.fails(&["run"]);
     assert!(
         err.contains("exactly two groups and the column holds 3"),
+        "{err}"
+    );
+}
+
+#[test]
+fn calibrate_confidence_refuses_bad_arguments_before_recording() {
+    let p = Protocol::iris();
+    let err = p.fails(&Protocol::record_args(
+        "calibrate-confidence",
+        "iris",
+        "bad_neither",
+        &["label_column=species"],
+    ));
+    assert!(
+        err.contains("either `score_column` (binary) or `class_scores`"),
+        "{err}"
+    );
+
+    let err = p.fails(&Protocol::record_args(
+        "calibrate-confidence",
+        "iris",
+        "bad_both",
+        &[
+            "label_column=species",
+            "score_column=sepal_length",
+            r#"class_scores=[{"class":"setosa","score_column":"sepal_length"},{"class":"virginica","score_column":"petal_length"}]"#,
+        ],
+    ));
+    assert!(
+        err.contains("either `score_column` (binary) or `class_scores`"),
+        "{err}"
+    );
+
+    let err = p.fails(&Protocol::record_args(
+        "calibrate-confidence",
+        "iris",
+        "bad_same_cal",
+        &[
+            "read:calibration=iris",
+            "label_column=species",
+            "score_column=sepal_length",
+        ],
+    ));
+    assert!(err.contains("leave out `calibration`"), "{err}");
+
+    let err = p.fails(&Protocol::record_args(
+        "calibrate-confidence",
+        "iris",
+        "bad_dup_class",
+        &[
+            "label_column=species",
+            r#"class_scores=[{"class":"setosa","score_column":"sepal_length"},{"class":"setosa","score_column":"petal_length"}]"#,
+        ],
+    ));
+    assert!(err.contains("names class `setosa` more than once"), "{err}");
+}
+
+#[test]
+fn calibrate_confidence_records_binary_and_multiclass_platt_sql() {
+    let p = Protocol::iris();
+    p.record(
+        "calibrate-confidence",
+        "iris",
+        "cal_bin",
+        &[
+            "label_column=species",
+            "score_column=sepal_length",
+            "positive_class=virginica",
+            "probability_column=p_virginica",
+        ],
+    );
+    let bin_sql = std::fs::read_to_string(p.dir.join("models/02_cal_bin.sql")).unwrap();
+    assert!(bin_sql.contains("LOAD stats_duck;"), "{bin_sql}");
+    assert!(bin_sql.contains("glm_fit("), "{bin_sql}");
+    assert!(bin_sql.contains("CASE WHEN ("), "{bin_sql}");
+    assert!(
+        bin_sql.contains("RENAME COLUMN __arc_calibrated TO p_virginica;"),
+        "{bin_sql}"
+    );
+
+    p.record(
+        "calibrate-confidence",
+        "iris",
+        "cal_mc",
+        &[
+            "label_column=species",
+            r#"class_scores=[{"class":"setosa","score_column":"sepal_length","output_column":"p_setosa"},{"class":"virginica","score_column":"petal_length","output_column":"p_virginica"}]"#,
+            "prediction_column=cal_species",
+        ],
+    );
+    let mc_sql = std::fs::read_to_string(p.dir.join("models/03_cal_mc.sql")).unwrap();
+    assert!(mc_sql.contains("LOAD stats_duck;"), "{mc_sql}");
+    assert!(
+        mc_sql.contains("__arc_cal_presence AS MATERIALIZED"),
+        "{mc_sql}"
+    );
+    assert!(
+        mc_sql.contains("RENAME COLUMN __arc_cal_0 TO p_setosa;"),
+        "{mc_sql}"
+    );
+    assert!(
+        mc_sql.contains("RENAME COLUMN __arc_cal_1 TO p_virginica;"),
+        "{mc_sql}"
+    );
+    assert!(
+        mc_sql.contains("RENAME COLUMN __arc_cal_pred TO cal_species;"),
+        "{mc_sql}"
+    );
+}
+
+#[test]
+#[ignore = "needs DuckDB 2.0.1 and the community stats_duck extension: run under ci.yml's \
+            DuckDB 2.0.1 job, which passes --include-ignored"]
+fn calibrate_confidence_matches_scikit_learn_and_scales_past_2048_rows() {
+    let reference = reference();
+    let bin_scores = numbers(&reference["platt_binary_scores"]);
+    let values_sql: String = bin_scores
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            let cls = if i < 50 { "versicolor" } else { "virginica" };
+            format!("({i}, '{cls}', {s}::DOUBLE)")
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    let seed = format!(
+        "CREATE OR REPLACE TABLE bin_scores AS \
+           SELECT * FROM (VALUES {values_sql}) AS t(id, species, score) ORDER BY id;\n\
+         CREATE OR REPLACE TABLE bin_apply AS \
+           SELECT id, score FROM bin_scores UNION ALL SELECT 999, NULL::DOUBLE;\n\
+         CREATE OR REPLACE TABLE mc_scores AS FROM 'iris_scores.csv' ORDER BY id;\n\
+         CREATE OR REPLACE TABLE big_scores AS \
+           SELECT i AS id, \
+                  (i - 1500.0) / 600.0 AS score, \
+                  CASE WHEN (i - 1500.0) / 600.0 + sin(i * 1.7) * 0.8 > 0 THEN 'pos' ELSE 'neg' END AS label \
+           FROM range(3000) t(i);\n"
+    );
+    let p = Protocol::new(&seed).live();
+
+    // 1. Binary Platt scaling fitted on bin_scores and applied to itself.
+    p.record(
+        "calibrate-confidence",
+        "bin_scores",
+        "cal_bin",
+        &["label_column=species", "score_column=score"],
+    );
+    // 2. Binary Platt scaling fitted on a separate calibration table and applied to a table
+    //    without the label column (and containing a NULL score).
+    p.record(
+        "calibrate-confidence",
+        "bin_apply",
+        "cal_bin_apply",
+        &[
+            "read:calibration=bin_scores",
+            "label_column=species",
+            "score_column=score",
+            "positive_class=virginica",
+            "probability_column=p_virginica",
+        ],
+    );
+    // 3. Multi-class Platt scaling: one logistic regression fit per class, normalised.
+    p.record(
+        "calibrate-confidence",
+        "mc_scores",
+        "cal_mc",
+        &[
+            "label_column=species",
+            r#"class_scores=[{"class":"setosa","score_column":"score_setosa","output_column":"p_setosa"},{"class":"versicolor","score_column":"score_versicolor","output_column":"p_versicolor"},{"class":"virginica","score_column":"score_virginica","output_column":"p_virginica"}]"#,
+            "prediction_column=cal_species",
+        ],
+    );
+    // 4. Confirm stats_duck logistic regression handles > 2,048 rows cleanly.
+    p.record(
+        "calibrate-confidence",
+        "big_scores",
+        "cal_big",
+        &[
+            "label_column=label",
+            "score_column=score",
+            "positive_class=pos",
+        ],
+    );
+    p.ok(&["run"]);
+
+    let expected_bin = numbers(&reference["platt_binary_probability"]);
+    close(
+        "binary Platt scaling",
+        &p.column::<f64>("SELECT calibrated_probability FROM cal_bin ORDER BY id"),
+        &expected_bin,
+        1e-5,
+    );
+
+    let applied: Vec<Option<f64>> = p.column("SELECT p_virginica FROM cal_bin_apply ORDER BY id");
+    assert_eq!(applied.len(), expected_bin.len() + 1);
+    assert!(
+        applied.last().unwrap().is_none(),
+        "NULL score must stay NULL"
+    );
+    let non_null: Vec<f64> = applied[..expected_bin.len()]
+        .iter()
+        .map(|v| v.unwrap())
+        .collect();
+    close(
+        "applied binary Platt scaling",
+        &non_null,
+        &expected_bin,
+        1e-5,
+    );
+
+    close(
+        "multiclass Platt setosa",
+        &p.column::<f64>("SELECT p_setosa FROM cal_mc ORDER BY id"),
+        &numbers(&reference["platt_multiclass_setosa"]),
+        1e-5,
+    );
+    close(
+        "multiclass Platt versicolor",
+        &p.column::<f64>("SELECT p_versicolor FROM cal_mc ORDER BY id"),
+        &numbers(&reference["platt_multiclass_versicolor"]),
+        1e-5,
+    );
+    close(
+        "multiclass Platt virginica",
+        &p.column::<f64>("SELECT p_virginica FROM cal_mc ORDER BY id"),
+        &numbers(&reference["platt_multiclass_virginica"]),
+        1e-5,
+    );
+    assert_eq!(
+        p.column::<String>("SELECT cal_species FROM cal_mc ORDER BY id"),
+        texts(&reference["platt_multiclass_prediction"])
+    );
+    let sums: Vec<f64> =
+        p.column("SELECT p_setosa + p_versicolor + p_virginica FROM cal_mc ORDER BY id");
+    assert!(sums.iter().all(|s| (s - 1.0).abs() < 1e-12), "{sums:?}");
+
+    let big_probs: Vec<f64> = p.column("SELECT calibrated_probability FROM cal_big ORDER BY id");
+    assert_eq!(big_probs.len(), 3000);
+    assert!(big_probs.iter().all(|&v| (0.0..=1.0).contains(&v)));
+    // Monotonic with score: last row (highest score) has much higher probability than first.
+    assert!(big_probs[2999] > 0.9 && big_probs[0] < 0.1);
+
+    // Calibrating into an output column that already exists on the table fails the run
+    // rather than silently suffixing it `_1`.
+    p.record(
+        "calibrate-confidence",
+        "cal_bin",
+        "cal_clash",
+        &["label_column=species", "score_column=score"],
+    );
+    let err = p.fails(&["run"]);
+    assert!(err.contains("calibrated_probability"), "{err}");
+
+    // Data refusals: complete separation, missing positive_class, >2 classes without
+    // positive_class, and a class_scores entry with no rows.
+    let sep = Protocol::new(
+        "CREATE OR REPLACE TABLE sep AS \
+           SELECT i, i::DOUBLE AS score, CASE WHEN i >= 10 THEN 'hi' ELSE 'lo' END AS label \
+           FROM range(20) t(i);\n",
+    )
+    .live();
+    sep.record(
+        "calibrate-confidence",
+        "sep",
+        "cal_sep",
+        &["label_column=label", "score_column=score"],
+    );
+    let err = sep.fails(&["run"]);
+    assert!(
+        err.contains("separates the two classes completely"),
+        "{err}"
+    );
+
+    let missing_pos = Protocol::new(
+        "CREATE OR REPLACE TABLE t AS \
+           SELECT i, (i % 5)::DOUBLE AS score, CASE WHEN i % 2 = 0 THEN 'a' ELSE 'b' END AS label \
+           FROM range(20) t(i);\n",
+    )
+    .live();
+    missing_pos.record(
+        "calibrate-confidence",
+        "t",
+        "cal_missing_pos",
+        &[
+            "label_column=label",
+            "score_column=score",
+            "positive_class=ghost",
+        ],
+    );
+    let err = missing_pos.fails(&["run"]);
+    assert!(
+        err.contains("needs both positive and negative rows"),
+        "{err}"
+    );
+
+    let three_cls =
+        Protocol::new("CREATE OR REPLACE TABLE mc AS FROM 'iris_scores.csv' ORDER BY id;\n").live();
+    three_cls.record(
+        "calibrate-confidence",
+        "mc",
+        "cal_three",
+        &["label_column=species", "score_column=score_setosa"],
+    );
+    let err = three_cls.fails(&["run"]);
+    assert!(
+        err.contains("needs exactly two classes and the label holds 3"),
+        "{err}"
+    );
+
+    let missing_mc =
+        Protocol::new("CREATE OR REPLACE TABLE mc AS FROM 'iris_scores.csv' ORDER BY id;\n").live();
+    missing_mc.record(
+        "calibrate-confidence",
+        "mc",
+        "cal_missing_mc",
+        &[
+            "label_column=species",
+            r#"class_scores=[{"class":"setosa","score_column":"score_setosa"},{"class":"ghost","score_column":"score_virginica"}]"#,
+        ],
+    );
+    let err = missing_mc.fails(&["run"]);
+    assert!(
+        err.contains("class ghost needs both positive and negative rows"),
+        "{err}"
+    );
+
+    let empty_mc = Protocol::new(
+        "CREATE OR REPLACE TABLE mc AS FROM 'iris_scores.csv' ORDER BY id;\n\
+         CREATE OR REPLACE TABLE empty_cal AS SELECT * FROM mc WHERE FALSE;\n",
+    )
+    .live();
+    empty_mc.record(
+        "calibrate-confidence",
+        "mc",
+        "cal_empty_mc",
+        &[
+            "read:calibration=empty_cal",
+            "label_column=species",
+            r#"class_scores=[{"class":"setosa","score_column":"score_setosa"},{"class":"versicolor","score_column":"score_versicolor"}]"#,
+        ],
+    );
+    let err = empty_mc.fails(&["run"]);
+    assert!(
+        err.contains("needs both positive and negative rows to fit Platt scaling"),
         "{err}"
     );
 }

@@ -150,9 +150,86 @@ fn ydf_refuses_what_the_script_would_before_uv_starts() {
         ("features: [size, size]", "more than once"),
         ("prediction_column: ''", "`prediction_column` is empty"),
         ("threads: 4", "unknown field"),
+        ("tune_log: build/log.parquet", "without `tune`"),
+        ("tune:\n  trial: [1, 2]", "is reserved"),
+        ("tune:\n  max_depth: [3, 'five']", "mixes incompatible"),
+        (
+            "task: regression\ntune:\n  max_depth: [3, 5]\ntune_metric: auc",
+            "not valid for regression; use one of loss, rmse, mae, mse",
+        ),
+        (
+            "task: regression\nlearner: random_forest\ntune:\n  max_depth: [3, 5]\ntune_metric: loss",
+            "not produced by random_forest regression; use rmse, mae or mse",
+        ),
+        (
+            "task: classification\nlearner: random_forest\ntune:\n  max_depth: [3, 5]\ntune_metric: loss",
+            "not produced by random_forest classification; use accuracy, auc or pr-auc",
+        ),
+        (
+            "tune:\n  max_depth: [3, 5]\ntune_trials: 0",
+            "`tune_trials` must be at least 1",
+        ),
+        (
+            "tune:\n  max_depth: [3, 5]\ntune_folds: 1",
+            "`tune_folds` must be at least 2",
+        ),
+        (
+            "features: [size]\nselect_features: backward",
+            "at least two features",
+        ),
+        (
+            "select_features: backward\nselect_metric: rmse",
+            "not valid for classification",
+        ),
+        (
+            "task: regression\nlearner: random_forest\nselect_features: backward\nselect_metric: loss",
+            "not produced by random_forest regression",
+        ),
+        (
+            "select_features: backward\nselect_removal_ratio: 0.0",
+            "strictly between 0 and 1",
+        ),
+        (
+            "select_features: backward\nselect_removal_ratio: 1.0",
+            "strictly between 0 and 1",
+        ),
+        (
+            "select_features: backward\nselect_removal_count: 0",
+            "`select_removal_count` must be at least 1",
+        ),
+        (
+            "select_features: backward\nselect_removal_ratio: 0.2\nselect_removal_count: 1",
+            "at most one of",
+        ),
+        ("folds: 5", "without `out_of_fold`"),
+        (
+            "out_of_fold: build/oof.parquet\nfolds: 1",
+            "`folds` must be at least 2",
+        ),
+        (
+            "out_of_fold: build/oof.parquet\nprediction_column: FOLD",
+            "`prediction_column` cannot be `fold`",
+        ),
+        (
+            "feature_selection_log: build/fs.parquet",
+            "without `select_features`",
+        ),
     ] {
         let err = ydf_refusal(extra);
         assert!(err.contains(says), "{extra}: {err}");
+    }
+    for ok in [
+        "task: regression\nlearner: gradient_boosted_trees\ntune:\n  max_depth: [3, 5]\ntune_metric: loss",
+        "task: classification\nlearner: gradient_boosted_trees\ntune:\n  max_depth: [3, 5]\ntune_metric: loss",
+        "task: regression\nlearner: gradient_boosted_trees\nselect_features: backward\nselect_metric: loss",
+        "select_features: backward\nselect_removal_ratio: 0.5",
+        "select_features: backward\nselect_removal_count: 1",
+        "out_of_fold: build/oof.parquet\nfolds: 2",
+    ] {
+        assert!(
+            assets_for("ydf", Some(&ydf_with(ok))).is_ok(),
+            "{ok} should be admitted"
+        );
     }
     assert!(
         assets_for(
@@ -177,6 +254,15 @@ fn ydf_writes_only_inside_the_protocol_and_never_over_what_it_reads() {
         "model: build",
         "model: build/train.parquet",
         "score: build/out.parquet",
+        "tune:\n  max_depth: [3, 5]\ntune_log: ../x.parquet",
+        "tune:\n  max_depth: [3, 5]\ntune_log: build/train.parquet",
+        "tune:\n  max_depth: [3, 5]\ntune_log: build/out.parquet",
+        "select_features: backward\nfeature_selection_log: ../x.parquet",
+        "select_features: backward\nfeature_selection_log: build/train.parquet",
+        "select_features: backward\nfeature_selection_log: build/out.parquet",
+        "out_of_fold: ../x.parquet",
+        "out_of_fold: build/train.parquet",
+        "out_of_fold: build/out.parquet",
     ] {
         assert!(
             assets_for("ydf", Some(&ydf_with(extra))).is_err(),
@@ -210,6 +296,18 @@ fn ydf_refuses_a_write_a_symbolic_link_carries_outside_the_protocol() {
         (
             "train: t.parquet\nlabel: kind\nout: out.parquet\nmodel: build/m/",
             "model",
+        ),
+        (
+            "train: t.parquet\nlabel: kind\nout: out.parquet\ntune:\n  max_depth: [3, 5]\ntune_log: build/tune.parquet",
+            "tune_log",
+        ),
+        (
+            "train: t.parquet\nlabel: kind\nout: out.parquet\nselect_features: backward\nfeature_selection_log: build/fs.parquet",
+            "feature_selection_log",
+        ),
+        (
+            "train: t.parquet\nlabel: kind\nout: out.parquet\nout_of_fold: build/oof.parquet",
+            "out_of_fold",
         ),
     ] {
         let with: Value = serde_yaml::from_str(with).unwrap();
@@ -289,6 +387,11 @@ fn no_packaged_script_writes_over_the_spec() {
             "splink",
             "out",
             "inputs: [{role: a, path: a.parquet}]\nmodel: m.json\nout: arcform.yaml",
+        ),
+        (
+            "ydf_analyze",
+            "out",
+            "model: m\nmode: structure\nout: arcform.yaml",
         ),
         (
             "ydf_apply",

@@ -93,6 +93,10 @@ jobs:
       # here with the standard library alone.
       - name: ydf tests
         run: python3 operators/ydf/test_ydf.py
+      # ydf_analyze.py is the same shape: its option and data refusals are tested here
+      # with the standard library alone.
+      - name: ydf_analyze tests
+        run: python3 operators/ydf_analyze/test_ydf_analyze.py
       # ydf_apply.py is the same shape: its refusals and its reading of a raw prediction
       # are tested here with the standard library alone.
       - name: ydf_apply tests
@@ -572,8 +576,8 @@ jobs:
         run: cargo test --workspace --features mcp --doc
 
   # The reader in src/duckdb_lineage.rs asks a DuckDB 2.0 command line for its parse of
-  # a step, and the refusals in src/engine.rs read each SQL file's tokens from one
-  # (src/duckdb_tokens.rs). Their tests that start a named DuckDB, the reader gate in
+  # a step, and the refusals in src/engine/extension_scan.rs read each SQL file's tokens
+  # from one (src/duckdb_tokens.rs). Their tests that start a named DuckDB, the reader gate in
   # tests/reader_parity.rs, the token-cache test in tests/vetted_extensions.rs,
   # `arc test`'s .xlsx fixture round trips, and the extension/SQLite/database tests
   # are #[ignore]d and run here on the v2.0.1 release command line under cargo-nextest.
@@ -658,7 +662,7 @@ jobs:
           ARC_DUCKDB_BIN="$HOME/duckdb/duckdb" ./target/debug/arc extensions ensure \
             --ext avro --ext delta --ext excel --ext fts --ext h3 --ext httpfs \
             --ext iceberg --ext nanoarrow --ext onager --ext orc --ext rusty_sheet \
-            --ext spatial --ext stats_duck --ext subtoken --ext us_address_standardizer \
+            --ext spatial --ext stats_duck --ext stochastic --ext subtoken --ext us_address_standardizer \
             --ext webbed --ext yaml
 
       - name: test (DuckDB lineage reader, tokens, and extension/database suites)
@@ -681,6 +685,7 @@ jobs:
             extension_operations:: \
             sink_operations:: \
             ml_operations:: \
+            stats_operations:: \
             file_readers:: \
             spatial_operations:: \
             connections:: \
@@ -763,6 +768,9 @@ jobs:
 
       - name: ydf end to end
         run: uv run operators/ydf/test_ydf_e2e.py
+
+      - name: ydf_analyze end to end
+        run: uv run operators/ydf_analyze/test_ydf_analyze_e2e.py
 
       - name: ydf_apply end to end
         run: uv run operators/ydf_apply/test_ydf_apply_e2e.py

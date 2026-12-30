@@ -1573,8 +1573,558 @@ pub(super) fn is_hash_stale(
     }
 }
 
-/// Whether `step` has a read hashed by `produced_artifact_hash` (absent from
-/// `all_produced` and not under an earlier produced directory) that an earlier step feeds.
+/// Whether `asset` is produced by a step that runs strictly before `step_name` in
+/// `asset_graph.step_order` (falling back to `all_produced` when `step_order` does not
+/// list `step_name`). A step that only mutates an existing file after `step_name` does
+/// not own `asset` yet, so `step_name` still hashes it as an external input.
+pub(super) fn is_produced_before_step(
+    asset_graph: &AssetGraph,
+    all_produced: &std::collections::HashSet<String>,
+    step_name: &str,
+    asset: &str,
+) -> bool {
+    match asset_graph.step_order.iter().position(|s| s == step_name) {
+        Some(step_pos) => asset_graph.step_order[..step_pos].iter().any(|earlier| {
+            asset_graph
+                .steps
+                .get(earlier)
+                .is_some_and(|sa| sa.produces.contains(asset))
+        }),
+        None => all_produced.contains(asset),
+    }
+}
+
+/// Pre-write snapshot of `input_hash` when an earlier step tracks one or more mutated
+/// database files by content digest (`read\x1f<file>`) in `UpstreamInputs::before`.
+pub(super) struct InputHashRebaseline {
+    /// `read\x1f<file>` keys in `recorded_before` for files mutated by the writer.
+    pub(super) tracked_keys: std::collections::BTreeSet<String>,
+    /// The step's recorded `UpstreamInputs::before` map before the writer ran.
+    pub(super) recorded_before: std::collections::BTreeMap<String, String>,
+    /// The step's recorded `UpstreamInputs::all` hash before the writer ran.
+    pub(super) recorded_all: String,
+    /// Whether `now.all == recorded.all` held right before the writer ran.
+    pub(super) all_matched_before_write: bool,
+}
+
+/// An earlier step whose recorded file hashes (`artifact_hash` and, when `input_hash` is
+/// `Some`, its mutated-file entries in `input_hash`) may be advanced once a later disjoint
+/// local-database writer commits.
+pub(super) struct RebaselineCandidate<'a> {
+    pub(super) step: &'a crate::manifest::Step,
+    pub(super) mutated_files_norm: std::collections::BTreeSet<String>,
+    pub(super) pre_artifact_entries: std::collections::BTreeMap<String, String>,
+    pub(super) input_hash: Option<InputHashRebaseline>,
+}
+
+/// Snapshot earlier steps whose recorded `artifact_hash` currently matches disk, and when
+/// `recorded.before` in `input_hash` holds `read\x1f<file>` content-digest entries for
+/// mutated files the step reads, whose tracked entries also match disk (differences in
+/// unrelated `before` entries do not block eligibility and are kept as recorded by
+/// [`rebaselined_input_hash`]).
+///
+/// Only steps whose reads of each mutated local SQLite or DuckDB database file resolve
+/// (after expanding stored views) to relations disjoint from the written tables, with no
+/// trigger on any written table, no call to a user macro stored in the database, and no
+/// indirect reach through stored Protocol views or macros (or that only mutated the file
+/// without reading it) are included.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn earlier_steps_to_rebaseline<'a>(
+    writer: &crate::manifest::Step,
+    leaves: &[&'a crate::manifest::Step],
+    manifest: &Manifest,
+    dir: &Path,
+    state: &dyn StateBackend,
+    asset_graph: &AssetGraph,
+    all_produced: &std::collections::HashSet<String>,
+    indirect_needs: impl Fn(&crate::manifest::Step) -> crate::connection::Needs,
+) -> Result<Vec<RebaselineCandidate<'a>>> {
+    if !asset_graph.steps.get(&writer.name).is_some_and(|wa| {
+        wa.changes
+            .iter()
+            .any(|asset| asset_graph.mutates_existing_file(wa, asset))
+    }) {
+        return Ok(Vec::new());
+    }
+    let mut catalogue_cache: HashMap<String, Option<LocalDbCatalogue>> = HashMap::new();
+    let mut eligible = Vec::new();
+
+    for &earlier in leaves {
+        if earlier.name == writer.name {
+            break;
+        }
+        if !step_can_skip(earlier) {
+            continue;
+        }
+        let indirect = indirect_needs(earlier);
+        let Some(file_plans) = asset_graph.rebaseline_check(writer, earlier, manifest, &indirect)
+        else {
+            continue;
+        };
+        let Some(prior) = state.get_step_state(&earlier.name)? else {
+            continue;
+        };
+        if prior.status != StepStatus::Success
+            || prior.artifact_hash.is_empty()
+            || prior.artifact_hash == "MISSING"
+        {
+            continue;
+        }
+        let Some(pre_artifact_entries) = produced_artifact_entries(
+            earlier,
+            dir,
+            asset_graph,
+            all_produced,
+            Unreadable::for_step(earlier),
+        ) else {
+            continue;
+        };
+        if hash_artifact_entries(&pre_artifact_entries) != prior.artifact_hash {
+            continue;
+        }
+
+        // Inspect and update `input_hash` only when a mutated file read by `earlier` has
+        // an actual `read\x1f<spelling>` content-digest entry in `recorded.before` (using
+        // `earlier`'s own spelling). Write-only mutators and steps without such an entry
+        // advance `artifact_hash` alone and leave `input_hash` untouched.
+        let input_hash = if let Some(recorded) = UpstreamInputs::recorded(&prior.input_hash) {
+            let tracked_keys: std::collections::BTreeSet<String> = file_plans
+                .values()
+                .filter(|plan| !plan.read_tables.is_empty())
+                .flat_map(|plan| plan.reader_spellings.iter())
+                .filter(|spelling| {
+                    is_produced_before_step(asset_graph, all_produced, &earlier.name, spelling)
+                })
+                .map(|spelling| format!("read\u{1f}{spelling}"))
+                .filter(|key| recorded.before.contains_key(key))
+                .collect();
+            if tracked_keys.is_empty() {
+                None
+            } else {
+                let Some(pre_inputs) =
+                    upstream_inputs(earlier, leaves, dir, state, asset_graph, all_produced)?
+                else {
+                    continue;
+                };
+                if !tracked_keys
+                    .iter()
+                    .all(|key| pre_inputs.before.get(key) == recorded.before.get(key))
+                {
+                    continue;
+                }
+                Some(InputHashRebaseline {
+                    tracked_keys,
+                    recorded_before: recorded.before,
+                    all_matched_before_write: pre_inputs.all == recorded.all,
+                    recorded_all: recorded.all,
+                })
+            }
+        } else {
+            None
+        };
+
+        // Verify against each mutated database file's read-only catalogue that no written
+        // table carries a trigger, neither `earlier` nor any read view calls a user macro
+        // stored in the file, and `earlier`'s read relations (including every view passed
+        // through and its underlying base tables) are disjoint from `writer_tables`. Fail
+        // closed on any read error, cycle, unparseable SQL, or dynamic view.
+        let mut all_disjoint = true;
+        let mut earlier_funcs: Option<Option<std::collections::BTreeSet<String>>> = None;
+        for (file_norm, plan) in &file_plans {
+            let catalogue = catalogue_cache
+                .entry(file_norm.clone())
+                .or_insert_with(|| load_local_db_catalogue(manifest, dir, file_norm));
+            let Some(cat) = catalogue.as_ref() else {
+                all_disjoint = false;
+                break;
+            };
+            if !cat.macro_names.is_empty() {
+                let funcs = earlier_funcs.get_or_insert_with(|| {
+                    let sql_file = earlier.sql_file()?;
+                    let sql = std::fs::read_to_string(dir.join(sql_file)).ok()?;
+                    crate::introspect::read_sql_function_names(&sql, cat.dialect)
+                });
+                let Some(called) = funcs.as_ref() else {
+                    all_disjoint = false;
+                    break;
+                };
+                if called.iter().any(|name| cat.macro_names.contains(name)) {
+                    all_disjoint = false;
+                    break;
+                }
+            }
+            if !cat.verify_disjoint(&plan.read_tables, &plan.writer_tables) {
+                all_disjoint = false;
+                break;
+            }
+        }
+        if !all_disjoint {
+            continue;
+        }
+
+        eligible.push(RebaselineCandidate {
+            step: earlier,
+            mutated_files_norm: file_plans.keys().cloned().collect(),
+            pre_artifact_entries,
+            input_hash,
+        });
+    }
+    Ok(eligible)
+}
+
+/// Recompute `cand`'s `artifact_hash` after the disjoint local-database writer succeeds,
+/// failing closed (`None`) if any hashed entry other than the eligible mutated database
+/// files in `cand.mutated_files_norm` changed, disappeared, or appeared on disk.
+pub(super) fn rebaselined_artifact_hash(
+    cand: &RebaselineCandidate<'_>,
+    dir: &Path,
+    record_graph: &AssetGraph,
+    all_produced: &std::collections::HashSet<String>,
+) -> Option<String> {
+    let post_entries = produced_artifact_entries(
+        cand.step,
+        dir,
+        record_graph,
+        all_produced,
+        Unreadable::for_step(cand.step),
+    )?;
+    if post_entries.len() != cand.pre_artifact_entries.len() {
+        return None;
+    }
+    for (name, pre_digest) in &cand.pre_artifact_entries {
+        let post_digest = post_entries.get(name)?;
+        if !cand
+            .mutated_files_norm
+            .contains(&crate::asset::normalize_fs_key(name))
+            && post_digest != pre_digest
+        {
+            return None;
+        }
+    }
+    Some(hash_artifact_entries(&post_entries))
+}
+
+/// Build the updated `input_hash` row for `cand` after `writer` succeeds, refreshing only
+/// the tracked `read\x1f<file>` entries in `recorded_before` (leaving any unrelated entries
+/// as recorded) and preserving `recorded_all` whenever `all` already differed before the
+/// write, any unrelated entry in `before` differed, or `writer` also wrote another asset
+/// `cand_step` reads.
+pub(super) fn rebaselined_input_hash(
+    writer: &crate::manifest::Step,
+    cand_step: &crate::manifest::Step,
+    snap: &InputHashRebaseline,
+    post_inputs: UpstreamInputs,
+    record_graph: &AssetGraph,
+) -> Option<String> {
+    let mut updated_before = snap.recorded_before.clone();
+    for key in &snap.tracked_keys {
+        let post_val = post_inputs.before.get(key)?;
+        updated_before.insert(key.clone(), post_val.clone());
+    }
+    let writer_touched_other_read = record_graph
+        .steps
+        .get(&writer.name)
+        .zip(record_graph.steps.get(&cand_step.name))
+        .is_none_or(|(wa, ea)| {
+            wa.produces
+                .iter()
+                .any(|p| ea.reads.contains(p) && !record_graph.mutates_existing_file(wa, p))
+        });
+    let all = if snap.all_matched_before_write
+        && !writer_touched_other_read
+        && post_inputs.before == updated_before
+    {
+        post_inputs.all
+    } else {
+        snap.recorded_all.clone()
+    };
+    Some(
+        UpstreamInputs {
+            before: updated_before,
+            all,
+            runs: std::collections::BTreeMap::new(),
+        }
+        .to_row(),
+    )
+}
+
+/// Resolve the raw declared path, [`ConnectionType`](crate::connection::ConnectionType),
+/// and all connection aliases for a normalised local database file asset in
+/// `manifest.connections`, failing closed on conflicting connection types.
+fn local_connection_for_file<'a>(
+    manifest: &'a Manifest,
+    file_norm: &str,
+) -> Option<(
+    &'a str,
+    crate::connection::ConnectionType,
+    std::collections::BTreeSet<String>,
+)> {
+    let mut found: Option<(&'a str, crate::connection::ConnectionType)> = None;
+    let mut aliases = std::collections::BTreeSet::new();
+    for (alias, conn) in &manifest.connections {
+        let Some(raw_path) = conn.path.as_deref() else {
+            continue;
+        };
+        if !conn.r#type.is_local_file(Some(raw_path)) {
+            continue;
+        }
+        if crate::manifest::normalize_declared_path(raw_path).to_lowercase() != file_norm {
+            continue;
+        }
+        aliases.insert(alias.to_lowercase());
+        match found {
+            None => found = Some((raw_path, conn.r#type)),
+            Some((_, prev_type)) if prev_type == conn.r#type => {}
+            Some(_) => return None,
+        }
+    }
+    found.map(|(path, kind)| (path, kind, aliases))
+}
+
+/// Read-only catalogue snapshot of a local DuckDB or SQLite database file used to expand
+/// stored views to every relation they depend on and detect triggers on written tables or
+/// user macros stored in the database.
+struct LocalDbCatalogue {
+    dialect: &'static str,
+    base_tables: std::collections::BTreeSet<(String, String)>,
+    views: std::collections::BTreeMap<(String, String), String>,
+    triggered_tables: std::collections::BTreeSet<(String, String)>,
+    macro_names: std::collections::BTreeSet<String>,
+    allowed_catalogs: std::collections::BTreeSet<String>,
+}
+
+impl LocalDbCatalogue {
+    /// Whether no table in `writer_tables` has a trigger and every relation in
+    /// `read_tables` resolves (recursively through stored views, recording every view
+    /// passed through as well as base tables) to relations disjoint from `writer_tables`
+    /// without calling any user macro in `macro_names`. Fails closed on unknown relations,
+    /// cycles, or unparseable/dynamic views.
+    fn verify_disjoint(
+        &self,
+        read_tables: &std::collections::BTreeSet<(String, String)>,
+        writer_tables: &std::collections::BTreeSet<(String, String)>,
+    ) -> bool {
+        if writer_tables
+            .iter()
+            .any(|t| self.triggered_tables.contains(t))
+        {
+            return false;
+        }
+        let mut resolved = std::collections::BTreeSet::new();
+        let mut visiting = std::collections::BTreeSet::new();
+        let mut visited = std::collections::BTreeSet::new();
+        for rel in read_tables {
+            if !self.expand_relation(rel, &mut visiting, &mut visited, &mut resolved) {
+                return false;
+            }
+        }
+        resolved.is_disjoint(writer_tables)
+    }
+
+    fn expand_relation(
+        &self,
+        rel: &(String, String),
+        visiting: &mut std::collections::BTreeSet<(String, String)>,
+        visited: &mut std::collections::BTreeSet<(String, String)>,
+        resolved: &mut std::collections::BTreeSet<(String, String)>,
+    ) -> bool {
+        if self.base_tables.contains(rel) {
+            resolved.insert(rel.clone());
+            return true;
+        }
+        if visited.contains(rel) {
+            return true;
+        }
+        let Some(view_sql) = self.views.get(rel) else {
+            return false;
+        };
+        if !visiting.insert(rel.clone()) {
+            return false;
+        }
+        resolved.insert(rel.clone());
+        let Some(reading) = crate::introspect::read_view_relations(
+            view_sql,
+            self.dialect,
+            &rel.0,
+            &self.allowed_catalogs,
+        ) else {
+            return false;
+        };
+        if reading
+            .function_names
+            .iter()
+            .any(|name| self.macro_names.contains(name))
+        {
+            return false;
+        }
+        for child in reading.relations {
+            if !self.expand_relation(&child, visiting, visited, resolved) {
+                return false;
+            }
+        }
+        visiting.remove(rel);
+        visited.insert(rel.clone());
+        true
+    }
+}
+
+/// Read base tables, stored view definitions, trigger target tables, and (for DuckDB) user
+/// macro names from a local DuckDB or SQLite database file using an in-memory read-only
+/// DuckDB attach, dropping the handle before returning. Fails closed (`None`) on
+/// unsupported types or read errors.
+fn load_local_db_catalogue(
+    manifest: &Manifest,
+    dir: &Path,
+    file_norm: &str,
+) -> Option<LocalDbCatalogue> {
+    use crate::connection::ConnectionType;
+
+    let (raw_path, kind, mut allowed_catalogs) = local_connection_for_file(manifest, file_norm)?;
+    let full_path = dir.join(raw_path);
+    if !full_path.is_file() {
+        return None;
+    }
+    allowed_catalogs.insert("__arc_chk".to_string());
+    if let Some(stem) = full_path.file_stem().and_then(|s| s.to_str()) {
+        allowed_catalogs.insert(stem.to_lowercase());
+    }
+    let escaped = full_path.to_string_lossy().replace('\'', "''");
+    let conn = crate::scratch_duckdb::open_in_memory().ok()?;
+    let mut base_tables = std::collections::BTreeSet::new();
+    let mut views = std::collections::BTreeMap::new();
+    let mut triggered_tables = std::collections::BTreeSet::new();
+    let mut macro_names = std::collections::BTreeSet::new();
+    let dialect = match kind {
+        ConnectionType::Duckdb => {
+            conn.execute_batch(&format!("ATTACH '{escaped}' AS __arc_chk (READ_ONLY);"))
+                .ok()?;
+            let mut tbl_stmt = conn
+                .prepare(
+                    "SELECT lower(schema_name), lower(table_name) \
+                     FROM duckdb_tables() \
+                     WHERE database_name = '__arc_chk' AND NOT internal AND NOT temporary",
+                )
+                .ok()?;
+            let tbl_rows = tbl_stmt
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .ok()?;
+            for row in tbl_rows {
+                base_tables.insert(row.ok()?);
+            }
+            let mut view_stmt = conn
+                .prepare(
+                    "SELECT lower(schema_name), lower(view_name), sql \
+                     FROM duckdb_views() \
+                     WHERE database_name = '__arc_chk' AND NOT internal AND NOT temporary",
+                )
+                .ok()?;
+            let view_rows = view_stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                })
+                .ok()?;
+            for row in view_rows {
+                let (schema, name, sql) = row.ok()?;
+                views.insert((schema, name), sql);
+            }
+            let mut trig_stmt = conn
+                .prepare(
+                    "SELECT lower(schema_name), lower(table_name) \
+                     FROM duckdb_triggers() \
+                     WHERE database_name = '__arc_chk'",
+                )
+                .ok()?;
+            let trig_rows = trig_stmt
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .ok()?;
+            for row in trig_rows {
+                triggered_tables.insert(row.ok()?);
+            }
+            let mut macro_stmt = conn
+                .prepare(
+                    "SELECT lower(function_name) \
+                     FROM duckdb_functions() \
+                     WHERE database_name = '__arc_chk' AND NOT internal \
+                       AND macro_definition IS NOT NULL",
+                )
+                .ok()?;
+            let macro_rows = macro_stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .ok()?;
+            for row in macro_rows {
+                macro_names.insert(row.ok()?);
+            }
+            "duckdb"
+        }
+        ConnectionType::Sqlite => {
+            conn.execute_batch(&format!(
+                "LOAD sqlite; ATTACH '{escaped}' AS __arc_chk (TYPE sqlite, READ_ONLY);"
+            ))
+            .ok()?;
+            let mut tbl_stmt = conn
+                .prepare(
+                    "SELECT lower(name) FROM sqlite_query('__arc_chk', \
+                     'SELECT name FROM sqlite_master \
+                      WHERE type = ''table'' AND name NOT LIKE ''sqlite\\_%'' ESCAPE ''\\''')",
+                )
+                .ok()?;
+            let tbl_rows = tbl_stmt.query_map([], |row| row.get::<_, String>(0)).ok()?;
+            for row in tbl_rows {
+                base_tables.insert(("main".to_string(), row.ok()?));
+            }
+            let mut view_stmt = conn
+                .prepare(
+                    "SELECT lower(name), sql FROM sqlite_query('__arc_chk', \
+                     'SELECT name, sql FROM sqlite_master \
+                      WHERE type = ''view'' AND name NOT LIKE ''sqlite\\_%'' ESCAPE ''\\''')",
+                )
+                .ok()?;
+            let view_rows = view_stmt
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .ok()?;
+            for row in view_rows {
+                let (name, sql) = row.ok()?;
+                views.insert(("main".to_string(), name), sql);
+            }
+            let mut trig_stmt = conn
+                .prepare(
+                    "SELECT lower(tbl_name) FROM sqlite_query('__arc_chk', \
+                     'SELECT tbl_name FROM sqlite_master WHERE type = ''trigger''')",
+                )
+                .ok()?;
+            let trig_rows = trig_stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .ok()?;
+            for row in trig_rows {
+                triggered_tables.insert(("main".to_string(), row.ok()?));
+            }
+            "sqlite"
+        }
+        _ => return None,
+    };
+    Some(LocalDbCatalogue {
+        dialect,
+        base_tables,
+        views,
+        triggered_tables,
+        macro_names,
+        allowed_catalogs,
+    })
+}
+
+/// Whether `step` has a read hashed by `produced_artifact_hash` (not produced by an
+/// earlier step or by `step` itself, and not under an earlier produced directory) that an
+/// earlier step feeds.
 fn has_upstream_fed_artifact_read(
     step: &crate::manifest::Step,
     asset_graph: &AssetGraph,
@@ -1587,7 +2137,8 @@ fn has_upstream_fed_artifact_read(
         sa.reads.iter().any(|read| {
             let kind = declared_kind_of(sa, read);
             is_hashable_kind(sa, read)
-                && !all_produced.contains(read.as_str())
+                && !sa.produces.contains(read.as_str())
+                && !is_produced_before_step(asset_graph, all_produced, &step.name, read.as_str())
                 && !asset_graph.is_under_earlier_produced_directory(&step.name, read, kind)
                 && asset_graph.step_order[..pos].iter().any(|earlier| {
                     asset_graph
@@ -2114,6 +2665,83 @@ pub(super) fn glob_match(p: &[char], n: &[char]) -> bool {
     }
 }
 
+/// Compute the ordered `(asset_name, digest)` pairs hashed by [`produced_artifact_hash`].
+fn produced_artifact_entries(
+    step: &crate::manifest::Step,
+    dir: &Path,
+    asset_graph: &AssetGraph,
+    all_produced: &std::collections::HashSet<String>,
+    unreadable: Unreadable,
+) -> Option<std::collections::BTreeMap<String, String>> {
+    let step_assets = asset_graph.steps.get(&step.name);
+    let mut names: Vec<&String> = Vec::new();
+    if let Some(assets) = step_assets {
+        names.extend(
+            assets
+                .produces
+                .iter()
+                .filter(|n| is_hashable_kind(assets, n)),
+        );
+        names.extend(assets.reads.iter().filter(|n| {
+            is_hashable_kind(assets, n)
+                && !is_produced_before_step(asset_graph, all_produced, &step.name, n.as_str())
+                && !asset_graph.is_under_earlier_produced_directory(
+                    &step.name,
+                    n,
+                    declared_kind_of(assets, n),
+                )
+        }));
+    }
+    names.sort();
+    names.dedup();
+
+    let declared_case = step_assets.map(|a| &a.declared_case);
+    let home = process_home_dir();
+    let expand_tilde = step_expands_tilde(step);
+
+    let mut entries = std::collections::BTreeMap::new();
+    for name in names {
+        // The declared, case-preserved spelling — never the lowercased graph node,
+        // which is identity, not a path. `raws.len() > 1` is the ambiguous-spelling
+        // backstop described above; `None` (no entry at all) falls back to the
+        // lowered name itself, defensive against a future insertion site that forgets
+        // to populate `declared_case` — every current one does.
+        let raw = match declared_case.and_then(|dc| dc.get(name)) {
+            Some(raws) if raws.len() == 1 => raws.iter().next().unwrap(),
+            Some(raws) if raws.len() > 1 => return None,
+            _ => name,
+        };
+        // Dispatch on the kind carried from declaration — see the doc comment above
+        // for why this replaced an `is_dir()` presence check. `step_assets` is
+        // `Some` whenever `names` is non-empty (the only source of `names`), so the
+        // `unwrap_or(File)` default here is unreachable in practice; it exists so
+        // this function has no path that panics.
+        let kind = step_assets
+            .map(|a| declared_kind_of(a, name))
+            .unwrap_or(AssetKind::File);
+        let digest = hash_asset_for_step(step, name, dir, raw, kind, home.as_deref(), expand_tilde);
+        let Some(digest) = digest else {
+            match unreadable {
+                Unreadable::WithholdsTheHash => return None,
+                Unreadable::LeavesTheNameOut => continue,
+            }
+        };
+        entries.insert(name.clone(), digest);
+    }
+    Some(entries)
+}
+
+fn hash_artifact_entries(entries: &std::collections::BTreeMap<String, String>) -> String {
+    let mut buf = String::new();
+    for (name, digest) in entries {
+        buf.push_str(name);
+        buf.push('\u{1f}'); // unit separator — cheap guard against name/hash collision
+        buf.push_str(digest);
+        buf.push('\n');
+    }
+    state::content_hash(buf.as_bytes())
+}
+
 /// A combined content hash over every asset a step is answerable for that is
 /// actually backed by bytes on disk — `File`, `Directory` and `Pattern` kinds, per
 /// `declared_kind`: what it produces, plus what it reads directly that nothing in
@@ -2193,65 +2821,8 @@ pub(super) fn produced_artifact_hash(
     all_produced: &std::collections::HashSet<String>,
     unreadable: Unreadable,
 ) -> Option<String> {
-    let step_assets = asset_graph.steps.get(&step.name);
-    let mut names: Vec<&String> = Vec::new();
-    if let Some(assets) = step_assets {
-        names.extend(
-            assets
-                .produces
-                .iter()
-                .filter(|n| is_hashable_kind(assets, n)),
-        );
-        names.extend(assets.reads.iter().filter(|n| {
-            is_hashable_kind(assets, n)
-                && !all_produced.contains(n.as_str())
-                && !asset_graph.is_under_earlier_produced_directory(
-                    &step.name,
-                    n,
-                    declared_kind_of(assets, n),
-                )
-        }));
-    }
-    names.sort();
-    names.dedup();
-
-    let declared_case = step_assets.map(|a| &a.declared_case);
-    let home = process_home_dir();
-    let expand_tilde = step_expands_tilde(step);
-
-    let mut buf = String::new();
-    for name in names {
-        // The declared, case-preserved spelling — never the lowercased graph node,
-        // which is identity, not a path. `raws.len() > 1` is the ambiguous-spelling
-        // backstop described above; `None` (no entry at all) falls back to the
-        // lowered name itself, defensive against a future insertion site that forgets
-        // to populate `declared_case` — every current one does.
-        let raw = match declared_case.and_then(|dc| dc.get(name)) {
-            Some(raws) if raws.len() == 1 => raws.iter().next().unwrap(),
-            Some(raws) if raws.len() > 1 => return None,
-            _ => name,
-        };
-        // Dispatch on the kind carried from declaration — see the doc comment above
-        // for why this replaced an `is_dir()` presence check. `step_assets` is
-        // `Some` whenever `names` is non-empty (the only source of `names`), so the
-        // `unwrap_or(File)` default here is unreachable in practice; it exists so
-        // this function has no path that panics.
-        let kind = step_assets
-            .map(|a| declared_kind_of(a, name))
-            .unwrap_or(AssetKind::File);
-        let digest = hash_asset_for_step(step, name, dir, raw, kind, home.as_deref(), expand_tilde);
-        let Some(digest) = digest else {
-            match unreadable {
-                Unreadable::WithholdsTheHash => return None,
-                Unreadable::LeavesTheNameOut => continue,
-            }
-        };
-        buf.push_str(name);
-        buf.push('\u{1f}'); // unit separator — cheap guard against name/hash collision
-        buf.push_str(&digest);
-        buf.push('\n');
-    }
-    Some(state::content_hash(buf.as_bytes()))
+    produced_artifact_entries(step, dir, asset_graph, all_produced, unreadable)
+        .map(|entries| hash_artifact_entries(&entries))
 }
 
 /// What an [`upstream_inputs`] starts with, naming the entries it is made of. Change
@@ -2317,8 +2888,9 @@ pub(super) fn missed_upstream(read: &UpstreamInputs, read_at: &str, now: &Upstre
 ///   read (such as a step writing one file into a read glob), those partial producers
 ///   enter by the read's content hash (with their latest run in `runs`) so unchanged
 ///   rewrites stay skipped.
-/// - otherwise, a FILE, DIRECTORY or PATTERN whose raw name is absent from `all_produced`
-///   and not under an earlier produced directory (for example a read fed only by partial
+/// - otherwise, a FILE, DIRECTORY or PATTERN whose raw name is not produced by an earlier
+///   step (falling back to `all_produced` when the step is absent from `step_order`) and
+///   not under an earlier produced directory (for example a read fed only by partial
 ///   producers, or a single file/pattern producer of the same kind spelled differently
 ///   such as `./build/out.csv` vs `build/out.csv`), with at most one exact producer, read
 ///   but not also written by this step, is already hashed on disk by
@@ -2399,11 +2971,14 @@ fn upstream_inputs_inner(
                 if *name == &step.name {
                     return false;
                 }
-                if sa.produces.contains(read) {
-                    return true;
-                }
                 let earlier =
                     step_pos.is_some_and(|pos| steps[..pos].iter().any(|s| &s.name == *name));
+                if sa.produces.contains(read) {
+                    // A later step that only mutates an existing local database file does
+                    // not feed an earlier reader (the earlier reader reads the pre-write
+                    // file and hashes it as an external input in `produced_artifact_hash`).
+                    return earlier || !asset_graph.mutates_existing_file(sa, read);
+                }
                 earlier && sa.feeds_read(read, read_kind)
             })
             .collect();
@@ -2487,7 +3062,7 @@ fn upstream_inputs_inner(
                 .iter()
                 .all(|(_, sa, p)| declared_kind_of(sa, p) == read_kind)
             && is_hashable_kind(assets, read)
-            && !all_produced.contains(read.as_str())
+            && !is_produced_before_step(asset_graph, all_produced, &step.name, read.as_str())
             && !asset_graph.is_under_earlier_produced_directory(&step.name, read, read_kind)
         {
             // Already hashed on disk by `produced_artifact_hash`, which `upstream_unchanged`
@@ -2603,14 +3178,25 @@ fn upstream_inputs_inner(
     }
     // A captured value reaches every later step as `ARC_PARAM_<NAME>`, through any
     // number of steps in between, so every capturing step upstream of this one counts.
+    let order_index: HashMap<&str, usize> = asset_graph
+        .step_order
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.as_str(), i))
+        .collect();
     let mut upstream: std::collections::BTreeSet<&String> = std::collections::BTreeSet::new();
     let mut frontier: Vec<&String> = vec![&step.name];
     while let Some(current) = frontier.pop() {
         let Some(reads) = asset_graph.steps.get(current).map(|sa| &sa.reads) else {
             continue;
         };
+        let current_pos = order_index.get(current.as_str());
         for (name, sa) in &asset_graph.steps {
+            let earlier = current_pos
+                .zip(order_index.get(name.as_str()))
+                .is_none_or(|(&cur, &pos)| pos < cur);
             if name != &step.name
+                && earlier
                 && sa.produces.iter().any(|p| reads.contains(p))
                 && upstream.insert(name)
             {
@@ -3035,6 +3621,268 @@ mod tests {
             .unwrap();
         assert!(
             !upstream_unchanged(bare_dir_step, &leaves, p, &state, &graph, &all_produced).unwrap()
+        );
+    }
+
+    #[test]
+    fn rebaselined_input_hash_refreshes_only_mutated_file_and_preserves_mismatched_all() {
+        use std::collections::{BTreeMap, BTreeSet};
+
+        let manifest = Manifest::from_yaml_str(
+            "name: t\nsteps:\n  - name: after\n    command: true\n  - name: send2\n    command: true\n",
+        )
+        .unwrap();
+        let leaves = manifest.leaves();
+        let reader = leaves[0];
+        let writer = leaves[1];
+        let mut graph = AssetGraph {
+            steps: BTreeMap::new(),
+            step_order: vec!["after".to_string(), "send2".to_string()],
+            in_place_db_files: BTreeSet::from(["data/app.duckdb".to_string()]),
+            warnings: Vec::new(),
+            unreadable: Vec::new(),
+            passthrough_refusals: Vec::new(),
+        };
+        let mut ra = StepAssets::default();
+        ra.reads.insert("data/app.duckdb".to_string());
+        ra.reads.insert("t".to_string());
+        ra.declared_kind
+            .insert("data/app.duckdb".to_string(), AssetKind::File);
+        ra.declared_kind.insert("t".to_string(), AssetKind::Table);
+        let mut wa = StepAssets::default();
+        wa.changes.insert("data/app.duckdb".to_string());
+        wa.produces.insert("data/app.duckdb".to_string());
+        wa.declared_kind
+            .insert("data/app.duckdb".to_string(), AssetKind::File);
+        graph.steps.insert("after".to_string(), ra);
+        graph.steps.insert("send2".to_string(), wa);
+
+        let snap = InputHashRebaseline {
+            tracked_keys: BTreeSet::from(["read\u{1f}data/app.duckdb".to_string()]),
+            recorded_before: BTreeMap::from([
+                ("read\u{1f}data/app.duckdb".to_string(), "h1".to_string()),
+                ("ran\u{1f}make_t".to_string(), "t1".to_string()),
+            ]),
+            recorded_all: "all_recorded".to_string(),
+            all_matched_before_write: true,
+        };
+        let post = UpstreamInputs {
+            before: BTreeMap::from([
+                ("read\u{1f}data/app.duckdb".to_string(), "h2".to_string()),
+                ("ran\u{1f}make_t".to_string(), "t1".to_string()),
+            ]),
+            all: "all_post".to_string(),
+            runs: BTreeMap::new(),
+        };
+
+        // Clean case: `all` matched before the write and `writer` did not touch `t`.
+        let row = rebaselined_input_hash(writer, reader, &snap, post, &graph).unwrap();
+        let parsed = UpstreamInputs::recorded(&row).unwrap();
+        assert_eq!(parsed.before["read\u{1f}data/app.duckdb"], "h2");
+        assert_eq!(parsed.all, "all_post");
+
+        // When `all` already differed before the write, keep `recorded_all` so
+        // `upstream_unchanged` still detects the earlier later-step write.
+        let snap_mismatch = InputHashRebaseline {
+            all_matched_before_write: false,
+            tracked_keys: snap.tracked_keys.clone(),
+            recorded_before: snap.recorded_before.clone(),
+            recorded_all: snap.recorded_all.clone(),
+        };
+        let post2 = UpstreamInputs {
+            before: BTreeMap::from([
+                ("read\u{1f}data/app.duckdb".to_string(), "h2".to_string()),
+                ("ran\u{1f}make_t".to_string(), "t1".to_string()),
+            ]),
+            all: "all_post".to_string(),
+            runs: BTreeMap::new(),
+        };
+        let row2 = rebaselined_input_hash(writer, reader, &snap_mismatch, post2, &graph).unwrap();
+        let parsed2 = UpstreamInputs::recorded(&row2).unwrap();
+        assert_eq!(parsed2.before["read\u{1f}data/app.duckdb"], "h2");
+        assert_eq!(parsed2.all, "all_recorded");
+
+        // When an unrelated entry in `before` changed (or a removed step dropped out of
+        // `post.before`), refresh only the mutated-file key in `recorded_before` without
+        // absorbing the unrelated change, and preserve `recorded_all`.
+        let post_unrelated = UpstreamInputs {
+            before: BTreeMap::from([
+                ("read\u{1f}data/app.duckdb".to_string(), "h2".to_string()),
+                ("ran\u{1f}make_t".to_string(), "t2".to_string()),
+            ]),
+            all: "all_post".to_string(),
+            runs: BTreeMap::new(),
+        };
+        let row_unrelated =
+            rebaselined_input_hash(writer, reader, &snap, post_unrelated, &graph).unwrap();
+        let parsed_unrelated = UpstreamInputs::recorded(&row_unrelated).unwrap();
+        assert_eq!(parsed_unrelated.before["read\u{1f}data/app.duckdb"], "h2");
+        assert_eq!(parsed_unrelated.before["ran\u{1f}make_t"], "t1");
+        assert_eq!(parsed_unrelated.all, "all_recorded");
+
+        // When `writer` also writes another table `reader` reads (`t`), keep `recorded_all`.
+        graph
+            .steps
+            .get_mut("send2")
+            .unwrap()
+            .produces
+            .insert("t".to_string());
+        graph
+            .steps
+            .get_mut("send2")
+            .unwrap()
+            .declared_kind
+            .insert("t".to_string(), AssetKind::Table);
+        let post3 = UpstreamInputs {
+            before: BTreeMap::from([
+                ("read\u{1f}data/app.duckdb".to_string(), "h2".to_string()),
+                ("ran\u{1f}make_t".to_string(), "t1".to_string()),
+            ]),
+            all: "all_post".to_string(),
+            runs: BTreeMap::new(),
+        };
+        let row3 = rebaselined_input_hash(writer, reader, &snap, post3, &graph).unwrap();
+        let parsed3 = UpstreamInputs::recorded(&row3).unwrap();
+        assert_eq!(parsed3.before["read\u{1f}data/app.duckdb"], "h2");
+        assert_eq!(parsed3.all, "all_recorded");
+
+        // When the tracked file key is absent from `post_inputs.before`, fail closed.
+        let post_missing = UpstreamInputs {
+            before: BTreeMap::from([("ran\u{1f}make_t".to_string(), "t1".to_string())]),
+            all: "all_post".to_string(),
+            runs: BTreeMap::new(),
+        };
+        assert!(rebaselined_input_hash(writer, reader, &snap, post_missing, &graph).is_none());
+    }
+
+    #[test]
+    fn rebaselined_artifact_hash_rejects_changes_to_non_mutated_files() {
+        use std::collections::{BTreeSet, HashSet};
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("data")).unwrap();
+        std::fs::write(dir.path().join("data/app.duckdb"), b"db-v1").unwrap();
+        std::fs::write(dir.path().join("data/extra.csv"), b"x\n1\n").unwrap();
+        std::fs::write(
+            dir.path().join("read.sql"),
+            "CREATE TABLE seen AS SELECT 1;\n",
+        )
+        .unwrap();
+        let manifest: Manifest = serde_yaml::from_str(
+            "\
+name: test
+engine: duckdb
+connections:
+  app_db:
+    type: duckdb
+    path: data/app.duckdb
+    read_only: false
+steps:
+  - name: reader
+    sql: read.sql
+    depends_on: [data/app.duckdb, data/extra.csv]
+",
+        )
+        .unwrap();
+        let graph = AssetGraph::build(&manifest, dir.path());
+        let all_produced: HashSet<String> = HashSet::new();
+        let leaves = manifest.leaves();
+        let reader = leaves[0];
+        let pre_entries = produced_artifact_entries(
+            reader,
+            dir.path(),
+            &graph,
+            &all_produced,
+            Unreadable::for_step(reader),
+        )
+        .unwrap();
+        let cand = RebaselineCandidate {
+            step: reader,
+            mutated_files_norm: BTreeSet::from(["data/app.duckdb".to_string()]),
+            pre_artifact_entries: pre_entries.clone(),
+            input_hash: None,
+        };
+
+        // Changing only the eligible mutated DB file advances `artifact_hash`.
+        std::fs::write(dir.path().join("data/app.duckdb"), b"db-v2").unwrap();
+        let expected_after_db = produced_artifact_hash(
+            reader,
+            dir.path(),
+            &graph,
+            &all_produced,
+            Unreadable::for_step(reader),
+        )
+        .unwrap();
+        assert_eq!(
+            rebaselined_artifact_hash(&cand, dir.path(), &graph, &all_produced),
+            Some(expected_after_db)
+        );
+
+        // Changing an unrelated file in `reader`'s artifact hash fails closed (`None`).
+        std::fs::write(dir.path().join("data/extra.csv"), b"x\n1\n2\n").unwrap();
+        assert!(rebaselined_artifact_hash(&cand, dir.path(), &graph, &all_produced).is_none());
+
+        // Removing a pre-write entry (different entry count) also fails closed.
+        let mut extra_pre = pre_entries;
+        extra_pre.insert("data/ghost.csv".to_string(), "h".to_string());
+        let cand_extra = RebaselineCandidate {
+            step: reader,
+            mutated_files_norm: BTreeSet::from(["data/app.duckdb".to_string()]),
+            pre_artifact_entries: extra_pre,
+            input_hash: None,
+        };
+        std::fs::write(dir.path().join("data/extra.csv"), b"x\n1\n").unwrap();
+        assert!(
+            rebaselined_artifact_hash(&cand_extra, dir.path(), &graph, &all_produced).is_none()
+        );
+    }
+
+    #[test]
+    fn earlier_steps_to_rebaseline_skips_indirect_needs_when_writer_changes_no_db_file() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("models")).unwrap();
+        std::fs::write(
+            dir.path().join("models/read_one.sql"),
+            "CREATE OR REPLACE TABLE t1 AS SELECT 1 AS id;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("models/read_two.sql"),
+            "CREATE OR REPLACE TABLE t2 AS SELECT id FROM t1;\n",
+        )
+        .unwrap();
+        let yaml = "name: shop\nengine: duckdb\ndb: build/shop.duckdb\n\n\
+            steps:\n  - name: read_one\n    sql: models/read_one.sql\n  \
+            - name: read_two\n    sql: models/read_two.sql\n";
+        let manifest = Manifest::from_yaml_str(yaml).unwrap();
+        let graph = AssetGraph::build(&manifest, dir.path());
+        let all_produced: std::collections::HashSet<String> = graph
+            .steps
+            .values()
+            .flat_map(|s| s.produces.iter().cloned())
+            .collect();
+        let state = crate::state::mock::MockStateBackend::new();
+        let leaves = manifest.leaves();
+        let calls = std::cell::Cell::new(0usize);
+        let candidates = earlier_steps_to_rebaseline(
+            leaves[1],
+            &leaves,
+            &manifest,
+            dir.path(),
+            &state,
+            &graph,
+            &all_produced,
+            |_| {
+                calls.set(calls.get() + 1);
+                crate::connection::Needs::none()
+            },
+        )
+        .unwrap();
+        assert!(candidates.is_empty());
+        assert_eq!(
+            calls.get(),
+            0,
+            "non-mutating writer must short-circuit before probing earlier steps' indirect needs"
         );
     }
 }

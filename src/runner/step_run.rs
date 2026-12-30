@@ -1,7 +1,11 @@
 //! Running one step of a Protocol: whether it is due, its attempts, and what the run records
 //! of it.
 
-use super::staleness::Staleness;
+use sha2::{Digest, Sha256};
+
+use super::staleness::{
+    Staleness, earlier_steps_to_rebaseline, rebaselined_artifact_hash, rebaselined_input_hash,
+};
 use super::*;
 
 /// What a run holds for each step.
@@ -73,6 +77,13 @@ pub(super) struct Progress {
     /// `(block_name, table_lower)` pairs written by earlier `for_each` blocks in this run,
     /// so a later list block filling the same concrete table name is refused before item 1.
     pub(super) list_active_tables: Vec<(String, String)>,
+    /// Indirect connection needs captured against the live Protocol `Definitions` active
+    /// when each step was reached in this run, so a later `DROP VIEW` / `CREATE OR REPLACE`
+    /// cannot erase an earlier step's indirect reach before re-baselining checks run.
+    pub(super) step_indirect_needs: HashMap<String, crate::connection::Needs>,
+    /// Steps whose on-disk `sql:` file differed from the text `AssetGraph` read before
+    /// the run when they executed (for example, generated or rewritten by an earlier step).
+    pub(super) sql_changed_from_graph: std::collections::HashSet<String>,
     pub(super) executed: usize,
     pub(super) succeeded: usize,
     pub(super) skipped: usize,
@@ -131,6 +142,13 @@ impl StepRun<'_> {
         step: &crate::manifest::Step,
         progress: &mut Progress,
     ) -> Result<()> {
+        let at_step = self.session.indirect_needs_for_step(self.manifest, step);
+        progress
+            .step_indirect_needs
+            .entry(step.name.clone())
+            .and_modify(|existing| existing.merge(at_step.clone()))
+            .or_insert(at_step);
+
         if super::block_run::is_upstream_skipped(
             step,
             self.manifest,
@@ -226,6 +244,7 @@ impl StepRun<'_> {
                     packs: Vec::new(),
                     child_run: None,
                     block_info: None,
+                    notes: Vec::new(),
                 },
             );
             return Ok(());
@@ -272,6 +291,7 @@ impl StepRun<'_> {
                         packs: Vec::new(),
                         child_run: None,
                         block_info: None,
+                        notes: Vec::new(),
                     },
                 );
                 return Err(err);
@@ -327,6 +347,7 @@ impl StepRun<'_> {
                             packs: Vec::new(),
                             child_run: None,
                             block_info: None,
+                            notes: Vec::new(),
                         },
                     );
                     return Err(err);
@@ -393,12 +414,39 @@ impl StepRun<'_> {
         // Live connection needs actually attached by a regular SQL step when it ran, so
         // generated/rewritten SQL files and view-redirected steps record accurate hashes.
         let mut executed_needs: Option<crate::connection::Needs> = None;
+        // Advisory notes recorded on the step's last attempt (e.g. BigQuery view rewrites).
+        let mut step_notes: Vec<String> = Vec::new();
 
         // Wall-clock timer for this step — spans every attempt and its backoff sleep,
         // captured into the contract as `duration_sec` (per-step timing, replacing the
         // discarded pipeline-wide retry count).
         let step_start = Instant::now();
         let start_sec = step_start.duration_since(self.pipeline_start).as_secs_f64();
+
+        // Snapshot earlier steps that read verified disjoint base tables of any local
+        // database file this step mutates in place (and currently match their recorded
+        // `artifact_hash` and `input_hash`), so their baseline advances once this step
+        // succeeds without hiding external edits or view dependencies.
+        let leaves = self.manifest.leaves();
+        let rebaseline_candidates = match earlier_steps_to_rebaseline(
+            step,
+            &leaves,
+            self.manifest,
+            self.dir,
+            self.state,
+            self.asset_graph,
+            self.all_produced,
+            |earlier| {
+                let mut indirect = self.session.indirect_needs_for_step(self.manifest, earlier);
+                if let Some(at_step) = progress.step_indirect_needs.get(&earlier.name) {
+                    indirect.merge(at_step.clone());
+                }
+                indirect
+            },
+        ) {
+            Ok(candidates) => candidates,
+            Err(err) => return Err(self.fail_step_state(step, progress, None, err)),
+        };
 
         // The attempts made, which `retry.on` can end before `max_attempts`.
         let mut attempts_made = 0;
@@ -499,6 +547,7 @@ impl StepRun<'_> {
                         )
                     })
                     .and_then(|step_session| {
+                        step_notes.clear();
                         run_step_query(
                             &SqlRun {
                                 engine: self.engine,
@@ -515,7 +564,13 @@ impl StepRun<'_> {
                                 local_catalog: self.local_catalog,
                                 measures: &progress.run_measures,
                                 history: &progress.run_history,
+                                secret_resolver: self.secret_resolver,
+                                scrubber: self.scrubber,
+                                needs: step_session.needs.as_ref(),
+                                offline: self.assets.offline
+                                    || crate::local_assets::run_plan::offline_from_env(),
                             },
+                            &mut step_notes,
                             self.extensions,
                             |query, ctx| check::run_check(step, query, ctx),
                         )
@@ -563,6 +618,7 @@ impl StepRun<'_> {
                         )
                     })
                     .and_then(|step_session| {
+                        step_notes.clear();
                         run_step_query(
                             &SqlRun {
                                 engine: self.engine,
@@ -579,7 +635,13 @@ impl StepRun<'_> {
                                 local_catalog: self.local_catalog,
                                 measures: &progress.run_measures,
                                 history: &progress.run_history,
+                                secret_resolver: self.secret_resolver,
+                                scrubber: self.scrubber,
+                                needs: step_session.needs.as_ref(),
+                                offline: self.assets.offline
+                                    || crate::local_assets::run_plan::offline_from_env(),
                             },
+                            &mut step_notes,
                             self.extensions,
                             |query, ctx| check::run_measure(step, query, ctx),
                         )
@@ -637,6 +699,30 @@ impl StepRun<'_> {
                         let prepared = PreparedSql::copy(&source.path, wrapped.as_bytes())?;
                         return execute_prepared_sql(&sql_run, &prepared, self.extensions);
                     }
+                    step_notes.clear();
+                    let probe_start = Instant::now();
+                    let prepared = rewrite_bigquery_views_for_step(
+                        &BqViewRewriteContext {
+                            manifest: self.manifest,
+                            dir: self.dir,
+                            secret_resolver: self.secret_resolver,
+                            scrubber: self.scrubber,
+                            step_name: &step.name,
+                            timeout: step_timeout,
+                            offline: self.assets.offline
+                                || crate::local_assets::run_plan::offline_from_env(),
+                        },
+                        executed_needs.as_ref(),
+                        &source.path,
+                        prepared,
+                        &mut step_notes,
+                    )?;
+                    let remaining_timeout =
+                        remaining_after_probe(step_timeout, probe_start.elapsed(), &step.name)?;
+                    let sql_run = SqlRun {
+                        timeout: remaining_timeout,
+                        ..sql_run
+                    };
                     let prepared = if rerun_owned_rename {
                         let sql_text =
                             std::fs::read_to_string(prepared.path()).map_err(|e| {
@@ -692,10 +778,22 @@ impl StepRun<'_> {
 
             match result {
                 Ok(mut output) => {
-                    if let Some(sql_file) = step.sql_file()
-                        && let Ok(sql_text) = std::fs::read_to_string(self.dir.join(sql_file))
-                    {
-                        self.session.record_sql(&sql_text);
+                    if let Some(sql_file) = step.sql_file() {
+                        let bytes = std::fs::read(self.dir.join(sql_file)).ok();
+                        if let Some(sql_text) =
+                            bytes.as_deref().and_then(|b| std::str::from_utf8(b).ok())
+                        {
+                            self.session.record_sql(sql_text);
+                        }
+                        let expected = self
+                            .asset_graph
+                            .steps
+                            .get(&step.name)
+                            .and_then(|sa| sa.sql_file_digest);
+                        let actual = bytes.map(|b| <[u8; 32]>::from(Sha256::digest(&b)));
+                        if actual.is_none_or(|digest| expected != Some(digest)) {
+                            progress.sql_changed_from_graph.insert(step.name.clone());
+                        }
                     }
                     let runtime_graph = executed_needs
                         .as_ref()
@@ -910,6 +1008,88 @@ impl StepRun<'_> {
                             err,
                         ));
                     }
+                    if step_sql_matches_graph(step, self.dir, record_graph, progress) {
+                        for cand in &rebaseline_candidates {
+                            if !step_sql_matches_graph(cand.step, self.dir, record_graph, progress)
+                            {
+                                continue;
+                            }
+                            let mut indirect = self
+                                .session
+                                .indirect_needs_for_step(self.manifest, cand.step);
+                            if let Some(at_step) = progress.step_indirect_needs.get(&cand.step.name)
+                            {
+                                indirect.merge(at_step.clone());
+                            }
+                            if record_graph
+                                .rebaseline_check(step, cand.step, self.manifest, &indirect)
+                                .is_none()
+                            {
+                                continue;
+                            }
+                            let Some(post_artifact) = rebaselined_artifact_hash(
+                                cand,
+                                self.dir,
+                                record_graph,
+                                self.all_produced,
+                            ) else {
+                                continue;
+                            };
+                            let post_input = if let Some(snap) = &cand.input_hash {
+                                match upstream_inputs(
+                                    cand.step,
+                                    &leaves,
+                                    self.dir,
+                                    self.state,
+                                    record_graph,
+                                    self.all_produced,
+                                ) {
+                                    Ok(Some(inputs)) => {
+                                        let Some(row) = rebaselined_input_hash(
+                                            step,
+                                            cand.step,
+                                            snap,
+                                            inputs,
+                                            record_graph,
+                                        ) else {
+                                            continue;
+                                        };
+                                        Some(row)
+                                    }
+                                    Ok(None) => continue,
+                                    Err(err) => {
+                                        // `step` has already executed and committed `Success`
+                                        // in `_arcform_state`. Re-baselining is a skip
+                                        // optimisation; skipping it keeps every run record in
+                                        // agreement and safely lets `cand` re-run next time.
+                                        terminal::eprintln_warning_scrubbed(
+                                            format!(
+                                                "could not refresh recorded inputs for '{}' after '{}': {err}",
+                                                cand.step.name, step.name
+                                            ),
+                                            self.scrubber,
+                                        );
+                                        continue;
+                                    }
+                                }
+                            } else {
+                                None
+                            };
+                            if let Err(err) = self.state.update_step_hashes(
+                                &cand.step.name,
+                                &post_artifact,
+                                post_input.as_deref(),
+                            ) {
+                                terminal::eprintln_warning_scrubbed(
+                                    format!(
+                                        "could not refresh recorded hashes for '{}' after '{}': {err}",
+                                        cand.step.name, step.name
+                                    ),
+                                    self.scrubber,
+                                );
+                            }
+                        }
+                    }
                     progress.succeeded += 1;
                     progress.live_stale.extend(downstream_for_step(
                         &step.name,
@@ -1048,6 +1228,7 @@ impl StepRun<'_> {
                             packs: pack_usages,
                             child_run: output.child_run,
                             block_info: None,
+                            notes: std::mem::take(&mut step_notes),
                         },
                     );
                     break;
@@ -1170,6 +1351,7 @@ impl StepRun<'_> {
                             packs: Vec::new(),
                             child_run: None,
                             block_info: None,
+                            notes: std::mem::take(&mut step_notes),
                         },
                     );
                     return Err(e);
@@ -1219,6 +1401,7 @@ impl StepRun<'_> {
                     packs: Vec::new(),
                     child_run,
                     block_info: None,
+                    notes: std::mem::take(&mut step_notes),
                 },
             );
             return Err(err);
@@ -1276,6 +1459,7 @@ impl StepRun<'_> {
                 packs: Vec::new(),
                 child_run,
                 block_info: None,
+                notes: Vec::new(),
             },
         );
         err
@@ -2548,6 +2732,198 @@ fn hash_item_state(reads: &[(String, String)], produced: &[ProducedFile]) -> Str
     crate::state::content_hash(joined.as_bytes())
 }
 
+pub(super) struct BqViewRewriteContext<'a> {
+    pub(super) manifest: &'a Manifest,
+    pub(super) dir: &'a Path,
+    pub(super) secret_resolver: &'a crate::secrets::SecretResolver,
+    pub(super) scrubber: &'a crate::secrets::SecretScrubber,
+    pub(super) step_name: &'a str,
+    pub(super) timeout: Option<Duration>,
+    pub(super) offline: bool,
+}
+
+/// Subtract `elapsed` from an optional step timeout, returning `Error::StepTimeout`
+/// when the metadata probe exhausts the budget.
+pub(super) fn remaining_after_probe(
+    timeout: Option<Duration>,
+    elapsed: Duration,
+    step_name: &str,
+) -> Result<Option<Duration>> {
+    match timeout {
+        Some(limit) => {
+            let left = limit.saturating_sub(elapsed);
+            if left.is_zero() {
+                return Err(Error::StepTimeout {
+                    step: step_name.to_string(),
+                });
+            }
+            Ok(Some(left))
+        }
+        None => Ok(None),
+    }
+}
+
+fn needed_bigquery_connections<'a>(
+    manifest: &'a Manifest,
+    needs: Option<&crate::connection::Needs>,
+) -> std::collections::BTreeMap<String, &'a crate::connection::Connection> {
+    let Some(needs) = needs else {
+        return std::collections::BTreeMap::new();
+    };
+    manifest
+        .connections
+        .iter()
+        .filter(|(name, conn)| {
+            conn.r#type == crate::connection::ConnectionType::Bigquery && needs.includes(name)
+        })
+        .map(|(name, conn)| (name.clone(), conn))
+        .collect()
+}
+
+/// If a DuckDB SQL string names any BigQuery view or external table directly, rewrite
+/// each reference to `bigquery_query(...)` over the whole view/table, emit each warning,
+/// record it in `step_notes`, and return `Ok(Some(rewritten))`.
+pub(super) fn rewrite_bigquery_views_in_sql(
+    ctx: &BqViewRewriteContext<'_>,
+    needs: Option<&crate::connection::Needs>,
+    sql_text: &str,
+    step_notes: &mut Vec<String>,
+) -> Result<Option<String>> {
+    let bq_conns = needed_bigquery_connections(ctx.manifest, needs);
+    if bq_conns.is_empty() {
+        return Ok(None);
+    }
+    let refs = crate::database::find_bigquery_refs(sql_text, &bq_conns);
+    if refs.is_empty() {
+        return Ok(None);
+    }
+    let deadline = ctx.timeout.map(|limit| Instant::now() + limit);
+    let remaining_secs = || -> Result<u64> {
+        match deadline {
+            Some(limit) => {
+                let left = limit.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(Error::StepTimeout {
+                        step: ctx.step_name.to_string(),
+                    });
+                }
+                Ok((left.as_secs_f64().ceil() as u64).max(1))
+            }
+            None => Ok(30),
+        }
+    };
+    let mut by_conn_dataset: std::collections::BTreeMap<(String, String), Vec<String>> =
+        std::collections::BTreeMap::new();
+    for r in &refs {
+        by_conn_dataset
+            .entry((r.alias.clone(), r.dataset.clone()))
+            .or_default()
+            .push(r.table.clone());
+    }
+    let env = ctx.secret_resolver.connection_env_map();
+    let mut catalogue: std::collections::BTreeMap<(String, String), Vec<(String, String)>> =
+        std::collections::BTreeMap::new();
+    // Memoise failed opens as `None` so an unreachable connection is attempted at most once.
+    let mut opened: std::collections::BTreeMap<String, Option<crate::database::Attached>> =
+        std::collections::BTreeMap::new();
+    for ((alias, dataset), tables) in &by_conn_dataset {
+        let Some(conn) = bq_conns.get(alias) else {
+            continue;
+        };
+        if !opened.contains_key(alias) {
+            let secs = remaining_secs()?;
+            // If BigQuery cannot be contacted for the metadata probe, warn and leave the
+            // original SQL untouched so base tables still run and any real view or
+            // connection error surfaces with the failed probe reason alongside it.
+            let handle = match crate::database::open_before_write_offline(
+                alias,
+                conn,
+                &env,
+                ctx.dir,
+                secs,
+                ctx.manifest.extensions.clone(),
+                ctx.offline,
+            ) {
+                Ok(attached) => Some(attached),
+                Err(err) => {
+                    let note = ctx.scrubber.scrub(&format!(
+                        "could not check whether BigQuery tables on '{alias}' are views or \
+                         external tables (running SQL as written): {}",
+                        err.message
+                    ));
+                    terminal::eprintln_warning_scrubbed(&note, ctx.scrubber);
+                    step_notes.push(note);
+                    None
+                }
+            };
+            opened.insert(alias.clone(), handle);
+        }
+        let Some(Some(attached)) = opened.get(alias) else {
+            continue;
+        };
+        let secs = remaining_secs()?;
+        let names: Vec<&str> = tables.iter().map(String::as_str).collect();
+        match attached.bq_table_types(dataset, &names, secs) {
+            Ok(found) if !found.is_empty() => {
+                let entry = catalogue
+                    .entry((alias.to_ascii_lowercase(), dataset.clone()))
+                    .or_default();
+                for pair in found {
+                    if !entry.contains(&pair) {
+                        entry.push(pair);
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(err) => {
+                let note = ctx.scrubber.scrub(&format!(
+                    "could not check whether BigQuery tables in '{alias}.{dataset}' are views \
+                     or external tables (running SQL as written): {}",
+                    err.message
+                ));
+                terminal::eprintln_warning_scrubbed(&note, ctx.scrubber);
+                step_notes.push(note);
+            }
+        }
+    }
+    if catalogue.is_empty() {
+        return Ok(None);
+    }
+    let (rewritten, notes) =
+        crate::database::rewrite_bigquery_views(sql_text, &bq_conns, &catalogue);
+    if notes.is_empty() {
+        return Ok(None);
+    }
+    for note in &notes {
+        terminal::eprintln_warning(note);
+    }
+    step_notes.extend(notes);
+    Ok(Some(rewritten))
+}
+
+/// If a DuckDB SQL step or hook names any BigQuery view or external table directly,
+/// rewrite each reference to `bigquery_query(...)` over the whole view/table and record
+/// a note saying that filters in the query were not applied in BigQuery.
+pub(super) fn rewrite_bigquery_views_for_step(
+    ctx: &BqViewRewriteContext<'_>,
+    needs: Option<&crate::connection::Needs>,
+    source_path: &Path,
+    prepared: PreparedSql,
+    step_notes: &mut Vec<String>,
+) -> Result<PreparedSql> {
+    if needed_bigquery_connections(ctx.manifest, needs).is_empty() {
+        return Ok(prepared);
+    }
+    let sql_text = std::fs::read_to_string(prepared.path()).map_err(|e| Error::FileRead {
+        path: source_path.to_path_buf(),
+        source: e,
+    })?;
+    let Some(rewritten) = rewrite_bigquery_views_in_sql(ctx, needs, &sql_text, step_notes)? else {
+        return Ok(prepared);
+    };
+    PreparedSql::copy(source_path, rewritten.as_bytes())
+}
+
 /// What a step had already produced before a post-execution state read or write failed.
 struct ExecutedState {
     attempts: u32,
@@ -2555,6 +2931,31 @@ struct ExecutedState {
     elapsed: Duration,
     check: Option<contract::CheckSection>,
     child_run: Option<contract::ChildRunInfo>,
+}
+
+/// Whether `step`'s executed SQL matches the text `AssetGraph` inspected before the run.
+/// Returns `false` if the step's `sql:` file was generated or rewritten mid-run, so
+/// re-baselining never trusts stale table-disjointness keys.
+fn step_sql_matches_graph(
+    step: &crate::manifest::Step,
+    dir: &Path,
+    graph: &AssetGraph,
+    progress: &Progress,
+) -> bool {
+    if progress.sql_changed_from_graph.contains(&step.name) {
+        return false;
+    }
+    let Some(sql_file) = step.sql_file() else {
+        return true;
+    };
+    let expected = graph
+        .steps
+        .get(&step.name)
+        .and_then(|sa| sa.sql_file_digest);
+    std::fs::read(dir.join(sql_file))
+        .ok()
+        .map(|bytes| <[u8; 32]>::from(Sha256::digest(&bytes)))
+        .is_some_and(|actual| expected == Some(actual))
 }
 
 /// Record a failed step's row in the state backend, warning on stderr if the write also
@@ -2670,6 +3071,8 @@ mod tests {
             yes_blocks: Vec::new(),
             list_active_files: Vec::new(),
             list_active_tables: Vec::new(),
+            step_indirect_needs: HashMap::new(),
+            sql_changed_from_graph: std::collections::HashSet::new(),
             executed: 0,
             succeeded: 0,
             skipped: 0,
@@ -2912,5 +3315,56 @@ steps:
             !res.files.owned_slice().is_empty(),
             "files actually produced before record_step failed must stay marked owned"
         );
+    }
+
+    #[test]
+    fn remaining_after_probe_subtracts_elapsed_and_fails_on_expiry() {
+        assert_eq!(
+            remaining_after_probe(None, Duration::from_secs(5), "s").unwrap(),
+            None
+        );
+        assert_eq!(
+            remaining_after_probe(Some(Duration::from_secs(10)), Duration::from_secs(3), "s")
+                .unwrap(),
+            Some(Duration::from_secs(7))
+        );
+        let err = remaining_after_probe(
+            Some(Duration::from_secs(5)),
+            Duration::from_secs(5),
+            "check_view",
+        )
+        .expect_err("exhausted probe budget must time out");
+        assert!(matches!(err, Error::StepTimeout { step } if step == "check_view"));
+    }
+
+    #[test]
+    fn needed_bigquery_connections_filters_by_type_and_needs() {
+        let manifest: Manifest = serde_yaml::from_str(
+            r#"
+name: demo
+connections:
+  bq_used:
+    type: bigquery
+    database: proj-a
+  bq_unused:
+    type: bigquery
+    database: proj-b
+  pg_used:
+    type: postgres
+    host: localhost
+steps:
+  - name: s
+    command: echo ok
+"#,
+        )
+        .unwrap();
+        assert!(needed_bigquery_connections(&manifest, None).is_empty());
+        let needs = crate::connection::Needs::Only(std::collections::BTreeSet::from([
+            "bq_used".to_string(),
+            "pg_used".to_string(),
+        ]));
+        let picked = needed_bigquery_connections(&manifest, Some(&needs));
+        let keys: Vec<&str> = picked.keys().map(String::as_str).collect();
+        assert_eq!(keys, vec!["bq_used"]);
     }
 }

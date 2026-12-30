@@ -550,6 +550,7 @@ steps:
         db_path: &db_path,
         dir: &proj,
         env: &env,
+        offline: false,
     };
     let mut session = ConnectionSession::new(&manifest, &proj, &db_path, &resolver, None);
     let mut extensions = ExtensionRecheck::default();

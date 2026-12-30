@@ -813,6 +813,7 @@ fn nothing_in_a_block_escapes_scrubbing() {
                     check: make_check("retry_check"),
                 }],
             }),
+            notes: Vec::new(),
         }],
         outputs: Vec::new(),
     };

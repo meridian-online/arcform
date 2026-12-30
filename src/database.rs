@@ -3,19 +3,20 @@
 //! `arc database`.
 //!
 //! One interface, [`Remote`], sits over every kind of database, so a caller does not
-//! know which route reaches it. PostgreSQL, MySQL, SQL Server, SQLite and DuckDB files
-//! are attached to a DuckDB that lives in memory inside arc's own process ([`Attached`]),
-//! under the connection's name and always `READ_ONLY`, whatever the connection's
-//! `read_only:` says. Nothing here writes to the database it reads.
+//! know which route reaches it. PostgreSQL, MySQL, SQL Server, BigQuery, SQLite and
+//! DuckDB files are attached to a DuckDB that lives in memory inside arc's own process
+//! ([`Attached`]), under the connection's name and always `READ_ONLY`, whatever the
+//! connection's `read_only:` says. Nothing here writes to the database it reads.
 //!
 //! Each request runs under a time limit ([`Limits::seconds`], ten seconds unless the
 //! caller asks for another). A server is told the limit itself, so that a statement
 //! which runs over is stopped there: PostgreSQL as its `statement_timeout`, MySQL as a
 //! `MAX_EXECUTION_TIME` hint on every query arc writes (the MySQL extension's own
-//! catalogue reads carry none), and SQL Server via `mssql_query_timeout`, refreshed
-//! before each statement. DuckDB is interrupted at the limit too, which is all that stops
-//! a read of a SQLite or DuckDB file. A message from the database is scrubbed of every
-//! credential the connection was given before it leaves this module.
+//! catalogue reads carry none), SQL Server via `mssql_query_timeout`, refreshed before
+//! each statement, and BigQuery via `timeout_ms` on each `bigquery_query` call. DuckDB
+//! is interrupted at the limit too, which is all that stops a read of a SQLite or DuckDB
+//! file. A message from the database is scrubbed of every credential the connection was
+//! given before it leaves this module.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -27,6 +28,7 @@ use std::time::{Duration, Instant};
 use crate::connection::{Connection, ConnectionType, PostgresSession, mongodb_sql_refusal};
 use crate::secrets::SecretResolver;
 
+mod bigquery;
 mod catalog;
 pub(crate) mod mongodb;
 mod mssql;
@@ -34,6 +36,9 @@ mod sample;
 pub(crate) mod serve;
 pub(crate) mod types;
 
+pub(crate) use bigquery::{
+    bq_ident, bq_literal, bq_table, find_bigquery_refs, rewrite_bigquery_views,
+};
 pub(crate) use catalog::{Destination, resolved_name};
 pub(crate) use mssql::{MssqlColumnInfo, format_tsql_temporal, mssql_ident, mssql_literal};
 pub(crate) use types::{
@@ -112,7 +117,7 @@ fn ambient_port(kind: Kind) -> Option<&'static str> {
     match kind {
         Kind::Postgres => Some("PGPORT"),
         Kind::Mysql => Some("MYSQL_TCP_PORT"),
-        Kind::Mssql | Kind::Sqlite | Kind::Duckdb => None,
+        Kind::Mssql | Kind::Sqlite | Kind::Duckdb | Kind::Bigquery => None,
     }
 }
 
@@ -429,6 +434,7 @@ fn open_handle_with(
         seconds,
         application_name,
         pins,
+        false,
     )
     .map(|a| ConnectionHandle::Attached(Box::new(a)))
 }
@@ -452,22 +458,35 @@ pub(super) fn open_attached(
         seconds,
         application_name,
         crate::engine::ExtensionPins::new(),
+        false,
     )
 }
 
-/// Open `connection`, read-only, for a step that is about to write to it and first
-/// needs to know what is there. `env` is where its credentials are read from.
-pub(crate) fn open_before_write(
+/// Open `connection`, read-only, for a step that is about to write to it or probe its
+/// metadata. `env` is where its credentials are read from, `pins` carries the Protocol's
+/// extension pins, and `offline` forbids downloading missing extensions over the network.
+pub(crate) fn open_before_write_offline(
     name: &str,
     connection: &Connection,
     env: &HashMap<String, String>,
     dir: &Path,
     seconds: u64,
     pins: crate::engine::ExtensionPins,
+    offline: bool,
 ) -> Result<Attached, DatabaseError> {
-    open_attached_with(name, connection, env.clone(), dir, seconds, None, pins)
+    open_attached_with(
+        name,
+        connection,
+        env.clone(),
+        dir,
+        seconds,
+        None,
+        pins,
+        offline,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn open_attached_with(
     name: &str,
     connection: &Connection,
@@ -476,6 +495,7 @@ fn open_attached_with(
     seconds: u64,
     application_name: Option<String>,
     pins: crate::engine::ExtensionPins,
+    offline: bool,
 ) -> Result<Attached, DatabaseError> {
     open_attached_with_probe(
         name,
@@ -485,6 +505,7 @@ fn open_attached_with(
         seconds,
         application_name,
         pins,
+        offline,
         answers,
     )
 }
@@ -498,6 +519,7 @@ fn open_attached_with_probe(
     seconds: u64,
     application_name: Option<String>,
     pins: crate::engine::ExtensionPins,
+    offline: bool,
     probe: impl FnOnce(Kind, &Connection, u64) -> Result<(), DatabaseError>,
 ) -> Result<Attached, DatabaseError> {
     if let Some(reason) = crate::connection::apple_silicon_refusal(connection.r#type) {
@@ -509,6 +531,7 @@ fn open_attached_with_probe(
         ConnectionType::Mssql => Kind::Mssql,
         ConnectionType::Sqlite => Kind::Sqlite,
         ConnectionType::Duckdb => Kind::Duckdb,
+        ConnectionType::Bigquery => Kind::Bigquery,
         other => {
             return Err(DatabaseError::new(
                 DatabaseErrorCode::Refused,
@@ -563,7 +586,7 @@ fn open_attached_with_probe(
         .map_err(|e| failed(&e.to_string(), &[]))?;
     let conn = crate::scratch_duckdb::open_in_memory_with_flags(config)
         .map_err(|e| failed(&e.to_string(), &[]))?;
-    crate::inspect::install_for_one(&conn, name, &connection, dir, &env, &pins).map_err(
+    crate::inspect::install_for_one(&conn, name, &connection, dir, &env, &pins, offline).map_err(
         |reason| {
             DatabaseError::new(
                 DatabaseErrorCode::Failed,
@@ -694,6 +717,7 @@ pub(super) enum Kind {
     Mssql,
     Sqlite,
     Duckdb,
+    Bigquery,
 }
 
 /// Everything a second short-lived connection needs to cancel a running PostgreSQL
@@ -874,7 +898,10 @@ impl Attached {
     /// Whether this connection talks to a network server (so a dropped connection is
     /// worth re-opening once).
     pub(super) fn is_network(&self) -> bool {
-        matches!(self.kind, Kind::Postgres | Kind::Mysql | Kind::Mssql)
+        matches!(
+            self.kind,
+            Kind::Postgres | Kind::Mysql | Kind::Mssql | Kind::Bigquery
+        )
     }
 
     /// The clock a request of `seconds` runs on: the one that began when the connection
@@ -1031,6 +1058,7 @@ impl Attached {
             Kind::Postgres => "postgres_query",
             Kind::Mysql => "mysql_query",
             Kind::Mssql => "mssql_scan",
+            Kind::Bigquery => "bigquery_query",
             Kind::Sqlite | Kind::Duckdb => "sqlite_query",
         };
         format!("{function}({}, {})", literal(&self.alias), literal(sql))
@@ -1057,7 +1085,7 @@ impl Attached {
                     )
                 })
             }
-            Kind::Postgres | Kind::Mysql | Kind::Mssql => {
+            Kind::Postgres | Kind::Mysql | Kind::Mssql | Kind::Bigquery => {
                 crate::connection::extract_single_select(sql, self.connection.r#type)
                     .map_err(|reason| DatabaseError::new(DatabaseErrorCode::Refused, reason))
             }
@@ -1084,6 +1112,33 @@ impl Attached {
                 ),
             )
         })?;
+        // Run the BigQuery byte cap and Protocol view/macro check before attaching the
+        // Protocol file to `self.conn` so reading `__arc_protocol` never triggers remote
+        // BigQuery catalogue calls and only one connection holds the Protocol file at a time.
+        let (stmt, view_lookup_note) = if self.kind == Kind::Bigquery {
+            let bq_conns = BTreeMap::from([(self.alias.clone(), &self.connection)]);
+            match bigquery::prepare_duckdb_bigquery_query(
+                &self.conn,
+                &bq_conns,
+                &stmt,
+                protocol,
+                &clock,
+                limits.bytes,
+                &self.secrets.borrow(),
+            ) {
+                Ok(prepared) => prepared,
+                Err(err) if err.code == DatabaseErrorCode::TimeLimit => {
+                    return Ok(Sample {
+                        files: Vec::new(),
+                        method: "duckdb".to_string(),
+                        stopped_by: Some(Limit::Time),
+                    });
+                }
+                Err(err) => return Err(err),
+            }
+        } else {
+            (stmt, None)
+        };
         let _proto_guard = match protocol {
             Some(path) => Some(
                 ProtocolAttachGuard::attach(&self.conn, path, &self.secrets.borrow())
@@ -1119,7 +1174,10 @@ impl Attached {
                 method: "duckdb".to_string(),
                 stopped_by: Some(Limit::Time),
             }),
-            Err(e) => Err(e),
+            Err(e) => Err(bigquery::attach_view_lookup_note(
+                e,
+                view_lookup_note.as_deref(),
+            )),
         }
     }
 }
@@ -1257,6 +1315,39 @@ pub(super) fn query_duckdb_many(
         stopped_by: Some(Limit::Time),
     };
     let env = req.secrets.connection_env_map();
+    // Check BigQuery secret-scope clashes across all BigQuery connections in this
+    // multi-connection DuckDB session before attaching any of them.
+    {
+        let bq_only: indexmap::IndexMap<String, Connection> = req
+            .connections
+            .iter()
+            .filter(|(_, c)| c.r#type == ConnectionType::Bigquery)
+            .map(|(n, c)| (n.clone(), c.clone()))
+            .collect();
+        if bq_only.len() > 1 {
+            let mut bq_manifest = crate::manifest::Manifest::new_project("arc_database");
+            bq_manifest.connections = bq_only;
+            let opts = crate::connection::PreludeOptions {
+                mode: crate::connection::PreludeMode::Strict,
+                force_read_only: true,
+                include_install: false,
+                statically_linked: std::collections::BTreeSet::new(),
+                installed_extensions: None,
+            };
+            if let Err(e) = crate::connection::connection_prelude_within(
+                &bq_manifest,
+                req.dir,
+                &env,
+                &opts,
+                crate::connection::PostgresSession::default(),
+            ) {
+                return Err(DatabaseError::new(
+                    DatabaseErrorCode::Refused,
+                    e.to_string(),
+                ));
+            }
+        }
+    }
     let mut all_secrets = Vec::new();
     let mut has_mssql = false;
     let no_pins = crate::engine::ExtensionPins::new();
@@ -1279,6 +1370,7 @@ pub(super) fn query_duckdb_many(
             ConnectionType::Mssql => Kind::Mssql,
             ConnectionType::Sqlite => Kind::Sqlite,
             ConnectionType::Duckdb => Kind::Duckdb,
+            ConnectionType::Bigquery => Kind::Bigquery,
             other => {
                 return Err(DatabaseError::new(
                     DatabaseErrorCode::Refused,
@@ -1356,6 +1448,28 @@ pub(super) fn query_duckdb_many(
             has_mssql = true;
         }
     }
+    // Enforce the byte cap, inspect Protocol views/macros on a separate local-only
+    // connection, and rewrite any referenced BigQuery views/external tables before
+    // attaching the Protocol file to `conn`.
+    let bq_conns: BTreeMap<String, &Connection> = req
+        .connections
+        .iter()
+        .filter(|(_, c)| c.r#type == ConnectionType::Bigquery)
+        .map(|(name, c)| (name.clone(), c))
+        .collect();
+    let (stmt, view_lookup_note) = match bigquery::prepare_duckdb_bigquery_query(
+        &conn,
+        &bq_conns,
+        &stmt,
+        req.protocol,
+        &clock,
+        req.limits.bytes,
+        &all_secrets,
+    ) {
+        Ok(prepared) => prepared,
+        Err(err) if err.code == DatabaseErrorCode::TimeLimit => return Ok(time_stopped()),
+        Err(err) => return Err(err),
+    };
     let _proto_guard = match req.protocol {
         Some(path) => Some(
             ProtocolAttachGuard::attach(&conn, path, &all_secrets)
@@ -1464,7 +1578,10 @@ pub(super) fn query_duckdb_many(
                     stopped_by: Some(Limit::Time),
                 })
             } else {
-                Err(failed(&message, &all_secrets))
+                Err(bigquery::attach_view_lookup_note(
+                    failed(&message, &all_secrets),
+                    view_lookup_note.as_deref(),
+                ))
             }
         }
     }
@@ -1568,6 +1685,11 @@ impl Remote for Attached {
                     )
                 })
                 .map_err(clarify_duplicate_column),
+            Kind::Bigquery => {
+                let mut bytes_used = 0u64;
+                self.bq_copy_budgeted(&clock, &wrapped, &path, limits.bytes, &mut bytes_used)
+                    .map_err(clarify_duplicate_column)
+            }
         };
         match result {
             Ok(rows) => Ok(Sample {
@@ -1593,9 +1715,13 @@ impl Remote for Attached {
 
     fn estimate(&self, sql: &str) -> Result<Option<u64>, DatabaseError> {
         let clock = self.clock(Limits::default().seconds);
-        self.validate_database_select(sql)
+        let validated = self
+            .validate_database_select(sql)
             .map_err(|e| map_cancel(&clock, e))?;
-        Ok(None)
+        match self.kind {
+            Kind::Bigquery => self.bq_dry_run(&clock, &validated).map(Some),
+            _ => Ok(None),
+        }
     }
 }
 
@@ -1650,6 +1776,8 @@ fn says_timed_out(message: &str) -> bool {
         "maximum statement execution time exceeded",
         "mssql query timed out",
         "interrupted!",
+        "deadline exceeded",
+        "bigquery query timed out",
     ]
     .iter()
     .any(|sign| lower.contains(sign))
@@ -1670,8 +1798,12 @@ fn classify(message: &str) -> DatabaseErrorCode {
         ])
     {
         DatabaseErrorCode::Refused
-    } else if says(&["unknown database", "cannot open database"])
-        || (says(&["database \""]) && says(&["does not exist"]))
+    } else if says(&[
+        "unknown database",
+        "cannot open database",
+        "not found: dataset",
+        "not found: table",
+    ]) || (says(&["database \""]) && says(&["does not exist"]))
     {
         // The server answered, and holds no such database: DuckDB still opens its
         // message with "unable to connect", and SQL Server's error 4063 opens with
@@ -1683,6 +1815,9 @@ fn classify(message: &str) -> DatabaseErrorCode {
         "password authentication failed",
         "authentication failed",
         "login failed for user",
+        "bigquery authentication failed",
+        "invalid_grant",
+        "unauthenticated",
         "no password supplied",
         "access denied for user",
         "which is set in neither",
@@ -1894,6 +2029,7 @@ mod tests {
             1,
             None,
             crate::engine::ExtensionPins::new(),
+            false,
             |_, _, _| {
                 std::thread::sleep(Duration::from_millis(1_050));
                 Ok(())
@@ -1914,6 +2050,7 @@ mod tests {
             10,
             None,
             crate::engine::ExtensionPins::new(),
+            false,
             |_, _, _| {
                 std::thread::sleep(Duration::from_millis(120));
                 Ok(())
@@ -1943,6 +2080,7 @@ mod tests {
             0,
             None,
             crate::engine::ExtensionPins::new(),
+            false,
             |_, _, _| Ok(()),
         )
         .expect("zero-second open must succeed");

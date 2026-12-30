@@ -145,6 +145,44 @@ fn list_of_integers_parses_csv_and_json_and_refuses_bad_json() {
 }
 
 #[test]
+fn object_value_and_typed_arguments_admit_and_refuse() {
+    let parsed = object_value("test-op", "parameters", r#"{"mean":0,"stddev":1}"#).unwrap();
+    assert_eq!(parsed, serde_json::json!({"mean": 0, "stddev": 1}));
+    for bad in ["not-json", "[1, 2]", "42", "\"text\""] {
+        let err = object_value("test-op", "parameters", bad)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("must be a JSON object"), "{bad:?}: {err}");
+    }
+
+    let typed = typed_arguments(
+        stats_ops::EVALUATE_DISTRIBUTION,
+        arguments(serde_json::json!({
+            "distribution": "normal",
+            "function": "density",
+            "column": "x",
+            "parameters": r#"{"mean":0,"stddev":1}"#
+        })),
+    )
+    .unwrap();
+    assert_eq!(
+        typed["parameters"],
+        serde_json::json!({"mean": 0, "stddev": 1})
+    );
+    assert_eq!(typed["distribution"], serde_json::json!("normal"));
+
+    let err = typed_arguments(
+        stats_ops::EVALUATE_DISTRIBUTION,
+        arguments(serde_json::json!({
+            "parameters": "[1, 2]"
+        })),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("must be a JSON object"), "{err}");
+}
+
+#[test]
 fn list_of_objects_and_nested_object_items_admit_and_refuse() {
     let parsed = list_of_objects("test-op", "rules", r#"[{"col":"a","expr":"x + 1"}]"#).unwrap();
     assert_eq!(parsed, serde_json::json!([{"col": "a", "expr": "x + 1"}]));

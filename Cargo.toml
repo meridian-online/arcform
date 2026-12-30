@@ -36,6 +36,7 @@ include = [
     "/operators/splink/splink.py",
     "/operators/umap_project/umap_project.py",
     "/operators/ydf/ydf_forest.py",
+    "/operators/ydf_analyze/ydf_analyze.py",
     "/operators/ydf_apply/ydf_apply.py",
     "/Cargo.toml",
     "/README.md",
@@ -82,6 +83,12 @@ path = "tests/library.rs"
 [[test]]
 name = "live_services"
 path = "tests/live_services.rs"
+required-features = ["cli"]
+
+# Against a real BigQuery project; run by hand.
+[[test]]
+name = "cloud_databases"
+path = "tests/cloud_databases.rs"
 required-features = ["cli"]
 
 # These two set an environment variable for the whole process, so each has its own.

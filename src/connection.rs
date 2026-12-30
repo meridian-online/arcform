@@ -24,7 +24,7 @@ mod prelude;
 
 pub(crate) use needs::{
     Definitions, Needs, all_connection_names, mongodb_connections_named, needed, prelude_for,
-    step_needs,
+    step_needs, step_reaches_via_definitions,
 };
 pub(crate) use passthrough::{
     PassthroughRejection, extract_passthrough_query, extract_passthrough_select,
@@ -35,7 +35,10 @@ pub use prelude::{
     ConnectionDescriptor, ConnectionPrelude, IMPLICIT_ENGINE_ALIAS, PreludeMode, PreludeOptions,
     PreludeTempFile, RequiredExtension, SkippedConnection, connection_prelude,
 };
-pub(crate) use prelude::{PostgresSession, connection_prelude_within, resolved_step_connection};
+pub(crate) use prelude::{
+    PostgresSession, check_bigquery_prelude_overlap, connection_prelude_within,
+    resolved_step_connection,
+};
 pub(crate) use prelude::{ambient_secret_env_vars, ambient_secret_slot};
 
 /// The kind of database a connection reaches, which decides the DuckDB extension that
