@@ -576,8 +576,8 @@ jobs:
         run: cargo test --workspace --features mcp --doc
 
   # The reader in src/duckdb_lineage.rs asks a DuckDB 2.0 command line for its parse of
-  # a step, and the refusals in src/engine.rs read each SQL file's tokens from one
-  # (src/duckdb_tokens.rs). Their tests that start a named DuckDB, the reader gate in
+  # a step, and the refusals in src/engine/extension_scan.rs read each SQL file's tokens
+  # from one (src/duckdb_tokens.rs). Their tests that start a named DuckDB, the reader gate in
   # tests/reader_parity.rs, the token-cache test in tests/vetted_extensions.rs,
   # `arc test`'s .xlsx fixture round trips, and the extension/SQLite/database tests
   # are #[ignore]d and run here on the v2.0.1 release command line under cargo-nextest.

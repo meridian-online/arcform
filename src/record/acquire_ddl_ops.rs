@@ -2,8 +2,9 @@
 //! `read-delimited`, `list-files`, `generate-rows`, and `manage-ddl`.
 //!
 //! Kept in a private submodule of `record` (alongside `table_ops`) so
-//! `src/record.rs` stays focused on the recording pipeline and shared probes
-//! while every catalogue entry still flows through one `CATALOGUE` table.
+//! `src/record.rs` stays focused on the recording pipeline (shared probes live
+//! in `src/record/arguments.rs`) while every catalogue entry still flows
+//! through one `CATALOGUE` table.
 
 use std::collections::HashSet;
 
