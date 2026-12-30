@@ -2778,6 +2778,14 @@ fn run_list_block(
             && item_failed_step.is_none()
             && !item_not_found
         {
+            for f in &owned_item_files {
+                let rec = to_recorded(f);
+                if all_nf_absent_files.contains(&rec.path)
+                    && !all_nf_created_outputs.iter().any(|e| e.path == rec.path)
+                {
+                    all_nf_created_outputs.push(rec);
+                }
+            }
             let mut merged = prior_outputs.remove(&rec_key).unwrap_or_default();
             let refreshed_prior_dirs = rehashed_overlapped_prior_dirs(
                 run.dir,
@@ -3157,18 +3165,24 @@ fn run_list_block(
         }
     }
 
-    // Determine whether every item returned `not_found` before carrying out any deferred
-    // file/state cleanup or recording inner step summaries: an all-`not_found` fault
-    // restores any files overwritten by earlier inner steps and preserves the last good
-    // outputs, state rows, and `list_outputs` record untouched.
+    // Determine whether every item returned `not_found`, or a pipeline timeout interrupted
+    // a run where every item asked so far returned `not_found` (undecided fault), before
+    // carrying out any deferred file/state cleanup or recording inner step summaries: both
+    // cases restore any files/folders/tables/state modified by earlier inner steps and keep
+    // the last good outputs and `:list_outputs:<block>` record untouched.
     let all_not_found = pipeline_timed_out.is_none()
         && counts.failed == 0
         && counts.done == 0
         && counts.not_found == total;
+    let undecided_not_found_timeout = pipeline_timed_out.is_some()
+        && counts.failed == 0
+        && counts.done == 0
+        && counts.not_found > 0;
+    let rollback_not_found = all_not_found || undecided_not_found_timeout;
 
     let mut inner_state_err: Option<Error> = None;
     let mut all_nf_restore_errors: Vec<String> = Vec::new();
-    if all_not_found {
+    if rollback_not_found {
         // Attempt every restoration action independently (files, folders, local DuckDB
         // tables, newly created output removals, and modified per-item state rows) so one
         // failure never leaves remaining outputs or state rows unrestored, and surface all
@@ -3734,7 +3748,7 @@ fn run_list_block(
         // "skipped" but a per-item Success row is newer than the plain summary row (or
         // the summary row is missing) after an earlier partial failure or timeout.
         let mut summary_caught_up = false;
-        if !all_not_found && (state_str == "success" || state_str == "skipped") {
+        if !rollback_not_found && (state_str == "success" || state_str == "skipped") {
             let mut summary_buf = String::new();
             for (k, files) in &agg.item_file_hashes {
                 summary_buf.push_str(k);
@@ -3923,6 +3937,14 @@ fn run_list_block(
                 run.scrubber,
             );
             outcome_err.push_str(&format!("; cleanup error: {cleanup_msg}"));
+        }
+        if !all_nf_restore_errors.is_empty() {
+            let restore_msg = run.scrubber.scrub(&all_nf_restore_errors.join("; "));
+            terminal::eprintln_warning_scrubbed(
+                format!("block '{}': rollback error: {restore_msg}", block.name),
+                run.scrubber,
+            );
+            outcome_err.push_str(&format!("; rollback error: {restore_msg}"));
         }
         let elapsed = block_start.elapsed();
         println!(

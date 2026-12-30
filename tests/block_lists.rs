@@ -8544,3 +8544,121 @@ steps:
     );
     assert!(dir_meta.path().join("build/a/f.txt").is_file());
 }
+
+#[test]
+fn pipeline_timeout_after_only_not_found_items_preserves_prior_outputs_and_state() {
+    let site = companies_site();
+    site.pages(
+        "/A.csv",
+        &[(200, "ticker,v\nA,1\n"), (404, "gone"), (404, "gone")],
+    );
+    site.pages(
+        "/B.csv",
+        &[(200, "ticker,v\nB,2\n"), (404, "gone"), (404, "gone")],
+    );
+    site.pages(
+        "/C.csv",
+        &[
+            (200, "ticker,v\nC,3\n"),
+            (404, "gone"),
+            (200, "ticker,v\nC,30\n"),
+        ],
+    );
+    let manifest = |timeout_line: &str, pause_line: &str| {
+        format!(
+            r#"name: p
+db: build/p.duckdb
+{timeout_line}
+steps:
+  - name: fetch_all
+    for_each:
+      values: [A, B, C]
+      key: ticker
+      not_found: [404]
+      {pause_line}
+    steps:
+      - name: fetch
+        op: http_fetch@1
+        with:
+          url: "{}/{{{{ticker}}}}.csv"
+          out: "build/{{{{ticker}}}}.csv"
+"#,
+            site.url
+        )
+    };
+    let dir = folder(&[("arcform.yaml", &manifest("", ""))]);
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "run 1: stdout:\n{stdout}\nstderr:\n{stderr}");
+    for ticker in ["A", "B", "C"] {
+        assert!(dir.path().join(format!("build/{ticker}.csv")).is_file());
+    }
+    let state_keys_after_run1 = rows(
+        dir.path(),
+        "SELECT step_name FROM _arcform_state WHERE step_name LIKE 'fetch:%' ORDER BY step_name",
+    );
+    assert_eq!(
+        state_keys_after_run1,
+        vec![vec!["fetch:A"], vec!["fetch:B"], vec!["fetch:C"]]
+    );
+
+    // Run 2: all items answer 404, and the pause exceeds the remaining pipeline timeout
+    // after item A answers 404 so B and C are `not_run`. Every prior output file and
+    // per-item state row must survive because the run is undecided (done == 0, failed == 0).
+    std::fs::write(
+        dir.path().join("arcform.yaml"),
+        manifest("timeout_sec: 1.5", "pause_sec: 5.0"),
+    )
+    .unwrap();
+    let (code, _stdout, stderr) = run(dir.path());
+    assert_ne!(code, Some(0), "run 2 must fail with pipeline timeout");
+    assert!(
+        stderr.to_lowercase().contains("timed out") || stderr.to_lowercase().contains("timeout"),
+        "expected timeout error: {stderr}"
+    );
+    for ticker in ["A", "B", "C"] {
+        assert!(
+            dir.path().join(format!("build/{ticker}.csv")).is_file(),
+            "build/{ticker}.csv must survive undecided not_found timeout"
+        );
+    }
+    let state_keys_after_run2 = rows(
+        dir.path(),
+        "SELECT step_name FROM _arcform_state WHERE step_name LIKE 'fetch:%' ORDER BY step_name",
+    );
+    assert_eq!(
+        state_keys_after_run2,
+        vec![vec!["fetch:A"], vec!["fetch:B"], vec!["fetch:C"]],
+        "per-item state rows must survive undecided not_found timeout"
+    );
+    let item_outcomes = rows(
+        dir.path(),
+        "SELECT ticker, outcome FROM fetch_all_items ORDER BY ticker",
+    );
+    assert_eq!(
+        item_outcomes,
+        vec![
+            vec!["A", "not_found"],
+            vec!["B", "not_run"],
+            vec!["C", "not_run"],
+        ]
+    );
+
+    // Run 3: remove timeout and let C succeed while A and B return 404 -> now that one
+    // item succeeded, A and B's recorded files must be removed while C stays.
+    std::fs::write(dir.path().join("arcform.yaml"), manifest("", "")).unwrap();
+    // Ensure fresh queue entries for Run 3 (B and C were not asked during Run 2).
+    site.pages("/A.csv", &[(404, "gone")]);
+    site.pages("/B.csv", &[(404, "gone")]);
+    site.pages("/C.csv", &[(200, "ticker,v\nC,30\n")]);
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "run 3: stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        !dir.path().join("build/A.csv").exists(),
+        "build/A.csv must be removed once a completed run has a surviving item"
+    );
+    assert!(
+        !dir.path().join("build/B.csv").exists(),
+        "build/B.csv must be removed once a completed run has a surviving item"
+    );
+    assert!(dir.path().join("build/C.csv").is_file());
+}
