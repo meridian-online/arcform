@@ -3843,6 +3843,15 @@ fn run_list_block(
                     }
                 }
                 if !waiting_on.is_empty() {
+                    let exact_in_waiting = deferred_file_protectors
+                        .iter()
+                        .any(|(_, idx)| idx.contains_same(&mut cleanup_resolver, &norm_cand))
+                        || deferred_hash_protectors
+                            .iter()
+                            .any(|(_, hashes)| hashes.contains(&cand_hash));
+                    if !exact_in_waiting {
+                        retain_entry(&mut next_outputs, owner_key, rec, hashed.as_ref());
+                    }
                     progress.deferred_list_cleanups.push(DeferredListCleanup {
                         block_name: block.name.clone(),
                         waiting_on_blocks: waiting_on,
@@ -3946,6 +3955,7 @@ fn run_list_block(
             prune_claimed_outputs_from_other_lists(
                 run.state,
                 run.manifest,
+                Some(&block.name),
                 &block.name,
                 &next_outputs,
                 &cleaned_paths,
@@ -4056,8 +4066,8 @@ fn run_list_block(
                 // `full`, even across a failed middle run), advance this step's summary
                 // row so downstream multi-producer readers rebuild against this block's
                 // files rather than keeping the other block's data.
-                let overwritten_since =
-                    block.only_if.is_some() && {
+                let overwritten_since = block.only_if.is_some()
+                    && {
                         let my_last_run = prior_state.as_ref().map(|p| p.last_run_at.as_str());
                         let mut found = false;
                         if let Some(sa) = run.asset_graph.steps.get(&inner.name) {
@@ -4104,6 +4114,22 @@ fn run_list_block(
                                                             asset,
                                                             kind == AssetKind::Directory,
                                                         ),
+                                                        (
+                                                            AssetKind::Directory,
+                                                            AssetKind::File | AssetKind::Directory,
+                                                        )
+                                                        | (AssetKind::File, AssetKind::Directory) => {
+                                                            crate::manifest::normalized_paths_overlap(
+                                                                &crate::manifest::normalize_declared_path(
+                                                                    asset,
+                                                                )
+                                                                .to_lowercase(),
+                                                                &crate::manifest::normalize_declared_path(
+                                                                    oa,
+                                                                )
+                                                                .to_lowercase(),
+                                                            )
+                                                        }
                                                         _ => false,
                                                     }
                                                 })
@@ -4786,13 +4812,14 @@ fn resolve_deferred_list_cleanups_on_skip(
     });
     let mut resolver = PathResolver::new(run.dir);
     let mut active_claimed = ResolvedPathIndex::default();
-    for active in progress
-        .list_active_files
-        .iter()
-        .chain(progress.list_active_unowned_dirs.iter())
-    {
+    for active in &progress.list_active_files {
         active_claimed.insert(&mut resolver, active);
     }
+    let active_unowned_dirs: Vec<String> = progress
+        .list_active_unowned_dirs
+        .iter()
+        .map(|d| resolver.resolve(d))
+        .collect();
     let leaves = run.manifest.leaves();
     let empty_claimed = std::collections::BTreeMap::new();
     let mut block_errors: IndexMap<String, Error> = IndexMap::new();
@@ -4805,6 +4832,22 @@ fn resolve_deferred_list_cleanups_on_skip(
             .overlapping_path(&mut resolver, &norm_item)
             .is_some()
         {
+            continue;
+        }
+        let resolved_item = resolver.resolve(&norm_item);
+        if active_unowned_dirs.iter().any(|dir| match item.rec.kind {
+            RecordedKind::File => resolved_writes_clash(
+                run.dir,
+                &resolved_item,
+                AssetKind::File,
+                dir,
+                AssetKind::Directory,
+            ),
+            RecordedKind::Dir => {
+                resolved_paths_overlap(run.dir, &resolved_item, dir)
+                    && !resolved_is_strict_parent(run.dir, dir, &resolved_item)
+            }
+        }) {
             continue;
         }
         if refused_dirs
@@ -4831,6 +4874,7 @@ fn resolve_deferred_list_cleanups_on_skip(
                 if let Err(err) = prune_claimed_outputs_from_other_lists(
                     run.state,
                     run.manifest,
+                    None,
                     &item.block_name,
                     &empty_claimed,
                     &cleaned_paths,
@@ -5319,10 +5363,12 @@ fn seed_prior_outputs_from_other_lists(
 /// cleanly deleted during this block's cleanup (`cleaned_paths` / `cleaned_hashes`) from
 /// every other list block's `:list_outputs:<other>` record so no two list blocks retain
 /// conflicting or stale hashes for the same output path.
+#[allow(clippy::too_many_arguments)]
 fn prune_claimed_outputs_from_other_lists(
     state: &dyn crate::state::StateBackend,
     manifest: &Manifest,
-    block_name: &str,
+    skip_block: Option<&str>,
+    caller_block: &str,
     claimed_outputs: &std::collections::BTreeMap<String, RecordedItemOutputs>,
     cleaned_paths: &[String],
     cleaned_hashes: &std::collections::HashSet<String>,
@@ -5344,7 +5390,7 @@ fn prune_claimed_outputs_from_other_lists(
         }
     }
     for other_block in manifest.blocks() {
-        if other_block.name == block_name || other_block.for_each.is_none() {
+        if skip_block == Some(other_block.name.as_str()) || other_block.for_each.is_none() {
             continue;
         }
         let mut other_outputs = load_recorded_outputs(state, &other_block.name)?;
@@ -5374,7 +5420,7 @@ fn prune_claimed_outputs_from_other_lists(
             let json = serde_json::to_string(&other_outputs).map_err(|e| {
                 Error::StateBackend(format!(
                     "block '{}': could not serialize pruned item outputs for '{}': {e}",
-                    block_name, other_block.name
+                    caller_block, other_block.name
                 ))
             })?;
             state.record_step(

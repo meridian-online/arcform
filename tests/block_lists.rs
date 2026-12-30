@@ -11088,3 +11088,102 @@ steps:
         "conditional list overwritten by a non-list conditional Directory step must rebuild downstream SQL"
     );
 }
+
+#[test]
+fn two_earlier_lists_failing_deferred_cleanup_on_same_skip_both_record_failed() {
+    let site = companies_site();
+    site.pages("/a/X.csv", &[(200, "k,v\nX,1\n"), (200, "k,v\nX,2\n")]);
+    site.pages("/a/Y.csv", &[(200, "k,v\nY,1\n"), (404, "gone")]);
+    site.pages("/b/X.csv", &[(200, "k,v\nX,1\n"), (200, "k,v\nX,2\n")]);
+    site.pages("/b/Y.csv", &[(200, "k,v\nY,1\n"), (404, "gone")]);
+    let manifest_for = |mode: &str| {
+        format!(
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: full_a
+    only_if: "SELECT '{mode}' = 'full'"
+    for_each: {{ values: [X, Y], key: ak, not_found: [404] }}
+    steps:
+      - name: fetch_a
+        op: http_fetch@1
+        with:
+          url: "{site}/a/{{{{ak}}}}.csv"
+          out: "build/a/{{{{ak}}}}.csv"
+  - name: full_b
+    only_if: "SELECT '{mode}' = 'full'"
+    for_each: {{ values: [X, Y], key: bk, not_found: [404] }}
+    steps:
+      - name: fetch_b
+        op: http_fetch@1
+        with:
+          url: "{site}/b/{{{{bk}}}}.csv"
+          out: "build/b/{{{{bk}}}}.csv"
+  - name: incr_both
+    only_if: "SELECT '{mode}' = 'incr'"
+    for_each: {{ values: [X, Y], key: ik, not_found: [404] }}
+    steps:
+      - name: fetch_ia
+        op: http_fetch@1
+        with:
+          url: "{site}/a/{{{{ik}}}}.csv"
+          out: "build/a/{{{{ik}}}}.csv"
+      - name: fetch_ib
+        op: http_fetch@1
+        with:
+          url: "{site}/b/{{{{ik}}}}.csv"
+          out: "build/b/{{{{ik}}}}.csv"
+"#,
+            site = site.url
+        )
+    };
+    let dir = folder(&[("arcform.yaml", &manifest_for("incr"))]);
+    let ya = dir.path().join("build/a/Y.csv");
+    let yb = dir.path().join("build/b/Y.csv");
+
+    // Step 1: `incr_both` creates both build/a/Y.csv and build/b/Y.csv.
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(
+        code,
+        Some(0),
+        "step 1: stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(ya.is_file() && yb.is_file());
+
+    // Step 2: user edits BOTH Y files, then runs `full_a` and `full_b` (both defer Y on
+    // `incr_both`). When `incr_both` skips, BOTH `full_a` and `full_b` must be marked
+    // failed in the run log, _arcform_state, and JSONL status stream.
+    std::fs::write(&ya, "k,v\nY,user_a\n").unwrap();
+    std::fs::write(&yb, "k,v\nY,user_b\n").unwrap();
+    std::fs::write(dir.path().join("arcform.yaml"), manifest_for("full")).unwrap();
+    let (code, _stdout, _stderr) = run(dir.path());
+    assert_ne!(code, Some(0));
+    assert_eq!(std::fs::read_to_string(&ya).unwrap(), "k,v\nY,user_a\n");
+    assert_eq!(std::fs::read_to_string(&yb).unwrap(), "k,v\nY,user_b\n");
+
+    let run_log = log(dir.path());
+    let lines = stream_lines(dir.path());
+    for blk in ["full_a", "full_b"] {
+        assert_eq!(
+            entry(&run_log, blk)["status"]["state"],
+            "failed",
+            "run log must mark {blk} failed"
+        );
+        assert_eq!(
+            rows(
+                dir.path(),
+                &format!("SELECT status FROM _arcform_state WHERE step_name = '{blk}'")
+            ),
+            [["failed"]],
+            "_arcform_state must mark {blk} failed"
+        );
+        let last_stream = lines
+            .iter()
+            .rfind(|v| v.get("step").and_then(Value::as_str) == Some(blk))
+            .expect("stream event for block");
+        assert_eq!(
+            last_stream["state"], "failed",
+            "last stream event for {blk} must be failed"
+        );
+    }
+}
