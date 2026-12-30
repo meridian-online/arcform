@@ -63,10 +63,29 @@ pub(super) struct Progress {
     pub(super) run_written: Vec<WrittenOutput>,
     /// Downstream steps made stale at runtime after an upstream step executed.
     pub(super) live_stale: std::collections::HashSet<String>,
+    /// Downstream steps forced stale at runtime even when `upstream_unchanged` would see
+    /// an unchanged block timestamp (for example, readers of `asked_at` after a refresh).
+    pub(super) forced_stale: std::collections::HashSet<String>,
     /// Conditional blocks that already answered yes in this run, with the assets and
     /// connection-table targets their inner steps create, so a second block saying yes
     /// and sharing one is stopped before its steps start.
     pub(super) yes_blocks: Vec<YesBlock>,
+    /// Normalised lowercase paths claimed by surviving items of earlier `for_each` blocks
+    /// in this run (including files from precondition-gated skips that were not recorded
+    /// in `list_outputs`), so a later list block's stale-output cleanup never deletes them.
+    pub(super) list_active_files: Vec<String>,
+    /// Pre-existing unowned directories declared by earlier `for_each` blocks in this run:
+    /// kept out of `list_active_files` so they still block overlapping writes from later
+    /// list blocks and protect the directory itself without masking cleanup of moved,
+    /// dropped, or `not_found` child files recorded by a later list block.
+    pub(super) list_active_unowned_dirs: Vec<String>,
+    /// `(block_name, table_lower)` pairs written by earlier `for_each` blocks in this run,
+    /// so a later list block filling the same concrete table name is refused before item 1.
+    pub(super) list_active_tables: Vec<(String, String)>,
+    /// Seeded `not_found` cleanup candidates held until later unevaluated conditional list
+    /// blocks are decided: deleted and pruned if those blocks are skipped, dropped if any
+    /// answers yes.
+    pub(super) deferred_list_cleanups: Vec<super::block_run::DeferredListCleanup>,
     /// Indirect connection needs captured against the live Protocol `Definitions` active
     /// when each step was reached in this run, so a later `DROP VIEW` / `CREATE OR REPLACE`
     /// cannot erase an earlier step's indirect reach before re-baselining checks run.
@@ -95,6 +114,7 @@ pub(super) fn run_status(err: &Error) -> &'static str {
         // Failures `retry:` may try again, once the attempts are used up.
         Error::StepFailed { .. }
         | Error::SourceAnswered { .. }
+        | Error::ItemsFailed { .. }
         | Error::ChildRunFailed { .. }
         | Error::StepTimeout { .. } => "failed",
         _ => "error",
@@ -152,7 +172,9 @@ impl StepRun<'_> {
         let (is_stale, skip_reason) = if self.overrides.no_publish && step_publishes(step) {
             (false, Some(SkipReason::ChildPublishDisabled))
         } else {
-            let mut is_stale = self.staleness.stale.contains(&step.name)
+            let forced = progress.forced_stale.contains(&step.name);
+            let mut is_stale = forced
+                || self.staleness.stale.contains(&step.name)
                 || progress.live_stale.contains(&step.name);
             let mut skip_reason = self.staleness.skip_reasons.get(&step.name).copied();
             // Stale only because a step upstream of it is: if the steps that ran left
@@ -163,7 +185,10 @@ impl StepRun<'_> {
                 .get(&step.name)
                 .copied()
                 .or(skip_reason);
-            if is_stale && let Some(reason) = propagated_reason {
+            if !forced
+                && is_stale
+                && let Some(reason) = propagated_reason
+            {
                 match upstream_unchanged(
                     step,
                     &self.manifest.leaves(),
@@ -738,160 +763,10 @@ impl StepRun<'_> {
                     }
                     result
                 })
-            } else if let Some(ref op_ref) = step.op {
-                operator::resolve(op_ref)
-                    .and_then(|op| Ok((op, self.pack_plan.resolved_for_step(&step.name)?)))
-                    .and_then(|(op, packs)| {
-                        let with = step.with.clone().unwrap_or(serde_yaml::Value::Null);
-                        let (step_env_owned, step_secrets) =
-                            if operator::pinned_script::runs_a_carried_script(op.name()) {
-                                (
-                                    Some(env_with_step_secrets(
-                                        &progress.env_map,
-                                        &step.secrets,
-                                        self.secret_resolver,
-                                    )),
-                                    self.secret_resolver.resolve_step_secrets(
-                                        step.secrets.iter().map(String::as_str),
-                                    ),
-                                )
-                            } else {
-                                let reqs = op.required_secrets(&with)?;
-                                (
-                                    None,
-                                    self.secret_resolver.resolve_step_secrets(
-                                        reqs.iter().map(|r| r.env_var.as_str()),
-                                    ),
-                                )
-                            };
-                        let op_env = step_env_owned.as_ref().unwrap_or(&progress.env_map);
-                        // The connection the operator named, attached for this step
-                        // alone, with what arc remembers the step to have made there.
-                        let connection = match op.connection(&with) {
-                            Some(uses) => {
-                                let Some(declared) = self.manifest.connections.get(uses.name)
-                                else {
-                                    return Err(Error::ManifestValidation(format!(
-                                        "step '{}': connection '{}' is not declared under \
-                                         connections:",
-                                        step.name, uses.name
-                                    )));
-                                };
-                                // A file the step writes is not one of the Protocol's
-                                // inputs, by whatever links its path reaches it.
-                                if uses.writes
-                                    && let Some(path) = declared.path.as_deref()
-                                    && declared.r#type.is_local_file(Some(path))
-                                {
-                                    let file = operator::canonical_path(&self.dir.join(path));
-                                    for (input, spec) in &self.manifest.inputs {
-                                        let theirs =
-                                            operator::canonical_path(&self.dir.join(&spec.path));
-                                        if file.starts_with(&theirs)
-                                            || operator::same_file_within(&file, &theirs)
-                                        {
-                                            return Err(Error::ManifestValidation(format!(
-                                                "step '{}': connection '{}' writes to \
-                                                 '{path}', which is the declared input \
-                                                 inputs.{input} ('{}') (an input comes from \
-                                                 outside the Protocol)",
-                                                step.name, uses.name, spec.path
-                                            )));
-                                        }
-                                    }
-                                }
-                                let attaches = self.session.for_operator(
-                                    self.manifest,
-                                    &uses,
-                                    self.db_path,
-                                    self.engine,
-                                    self.extensions,
-                                )?;
-                                Some(operator::OpConnection {
-                                    name: uses.name.to_string(),
-                                    connection: declared.clone(),
-                                    prelude: attaches.prelude,
-                                    sources: attaches.sources,
-                                    made: self.state.made_table(&step.name)?,
-                                    made_now: std::sync::Mutex::new(None),
-                                    env: self.session.lookup.clone(),
-                                    scrub: attaches.scrub,
-                                    extensions: self.manifest.extensions.clone(),
-                                })
-                            }
-                            None => None,
-                        };
-                        // The dotenv variables ride separately, for an operator
-                        // that asks for a credential by name; `env` is the run's
-                        // own (plus declared `step.secrets` for a carried script), and
-                        // `strip_env` clears every other declared secret from child
-                        // processes.
-                        let ctx = operator::OpContext {
-                            dir: self.dir,
-                            db_path: self.db_path,
-                            env: op_env,
-                            dotenv: self.dotenv_vars,
-                            timeout: step_timeout
-                                .map(|limit| limit.saturating_sub(attempt_start.elapsed())),
-                            cache: self.fetch_cache,
-                            packs,
-                            step_name: &step.name,
-                            source_dir: self.effective_source_dir,
-                            force: self.force,
-                            publish: self.publish,
-                            no_publish: self.overrides.no_publish,
-                            offline: self.assets.offline
-                                || crate::local_assets::run_plan::offline_from_env(),
-                            assets: self.assets,
-                            forwarded_secrets: self.forwarded_secrets,
-                            secrets: &step_secrets,
-                            strip_env: self.all_declared_secret_vars,
-                            scrubber: self.scrubber,
-                            parent_inputs: &self.manifest.inputs,
-                            connection,
-                        };
-                        let ran = op.run(&with, &ctx);
-                        // A table the step made is remembered once its write has
-                        // committed, whether or not the step then went on to fail: the
-                        // table is there either way.
-                        let made = ctx.connection.as_ref().and_then(|handed| {
-                            handed
-                                .made_now
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .take()
-                        });
-                        match made {
-                            Some(made) => {
-                                let recorded = self.state.record_made_table(&step.name, &made);
-                                match (ran, recorded) {
-                                    (Ok(output), Ok(())) => Ok(output),
-                                    (Err(e), _) => Err(e),
-                                    (Ok(_), Err(e)) => Err(Error::StateBackend(format!(
-                                        "step '{}' wrote {}, but arc could not record that \
-                                         it made that table, so its next run will refuse \
-                                         it unless the step says existing: true: {e}",
-                                        step.name, made.table
-                                    ))),
-                                }
-                            }
-                            None => ran,
-                        }
-                    })
-            } else if let Some(ref command) = step.command {
-                let step_env =
-                    env_with_step_secrets(&progress.env_map, &step.secrets, self.secret_resolver);
-                let step_readonly_vars =
-                    crate::precondition::ToolConfig::env_vars_for(&step.preconditions);
-                self.engine.execute_command(
-                    command,
-                    &step_env,
-                    self.all_declared_secret_vars,
-                    &step_readonly_vars,
-                    capture_stdout,
-                    Some(&*self.scrubber),
-                    step_timeout,
-                )
+            } else if step.op.is_some() {
+                self.execute_op_once(step, step_timeout, attempt_start, None, progress)
+            } else if step.command.is_some() {
+                self.execute_command_once(step, capture_stdout, step_timeout, progress)
             } else {
                 unreachable!("validation ensures sql, command, or op is present")
             };
@@ -1598,6 +1473,1692 @@ impl StepRun<'_> {
         );
         err
     }
+
+    /// Run an operator step once, resolving packs, secrets, and any operator connection.
+    fn execute_op_once(
+        &mut self,
+        step: &crate::manifest::Step,
+        step_timeout: Option<Duration>,
+        attempt_start: Instant,
+        workspace_key: Option<&str>,
+        progress: &Progress,
+    ) -> Result<StepOutput> {
+        self.execute_op_once_tracking_contact(
+            step,
+            step_timeout,
+            attempt_start,
+            workspace_key,
+            progress,
+        )
+        .map(|(out, _)| out)
+    }
+
+    fn execute_op_once_tracking_contact(
+        &mut self,
+        step: &crate::manifest::Step,
+        step_timeout: Option<Duration>,
+        attempt_start: Instant,
+        workspace_key: Option<&str>,
+        progress: &Progress,
+    ) -> Result<(StepOutput, bool)> {
+        let op_ref = step.op.as_deref().expect("execute_op_once requires op");
+        operator::resolve(op_ref)
+            .and_then(|op| Ok((op, self.pack_plan.resolved_for_step(&step.name)?)))
+            .and_then(|(op, packs)| {
+                let with = step.with.clone().unwrap_or(serde_yaml::Value::Null);
+                let (step_env_owned, step_secrets) =
+                    if operator::pinned_script::runs_a_carried_script(op.name()) {
+                        (
+                            Some(env_with_step_secrets(
+                                &progress.env_map,
+                                &step.secrets,
+                                self.secret_resolver,
+                            )),
+                            self.secret_resolver
+                                .resolve_step_secrets(step.secrets.iter().map(String::as_str)),
+                        )
+                    } else {
+                        let reqs = op.required_secrets(&with)?;
+                        (
+                            None,
+                            self.secret_resolver
+                                .resolve_step_secrets(reqs.iter().map(|r| r.env_var.as_str())),
+                        )
+                    };
+                let op_env = step_env_owned.as_ref().unwrap_or(&progress.env_map);
+                let connection = match op.connection(&with) {
+                    Some(uses) => {
+                        let Some(declared) = self.manifest.connections.get(uses.name) else {
+                            return Err(Error::ManifestValidation(format!(
+                                "step '{}': connection '{}' is not declared under connections:",
+                                step.name, uses.name
+                            )));
+                        };
+                        if uses.writes
+                            && let Some(path) = declared.path.as_deref()
+                            && declared.r#type.is_local_file(Some(path))
+                        {
+                            let file = operator::canonical_path(&self.dir.join(path));
+                            for (input, spec) in &self.manifest.inputs {
+                                let theirs = operator::canonical_path(&self.dir.join(&spec.path));
+                                if file.starts_with(&theirs)
+                                    || operator::same_file_within(&file, &theirs)
+                                {
+                                    return Err(Error::ManifestValidation(format!(
+                                        "step '{}': connection '{}' writes to '{path}', which is \
+                                         the declared input inputs.{input} ('{}') (an input comes \
+                                         from outside the Protocol)",
+                                        step.name, uses.name, spec.path
+                                    )));
+                                }
+                            }
+                        }
+                        let attaches = self.session.for_operator(
+                            self.manifest,
+                            &uses,
+                            self.db_path,
+                            self.engine,
+                            self.extensions,
+                        )?;
+                        Some(operator::OpConnection {
+                            name: uses.name.to_string(),
+                            connection: declared.clone(),
+                            prelude: attaches.prelude,
+                            sources: attaches.sources,
+                            made: self.state.made_table(workspace_key.unwrap_or(&step.name))?,
+                            made_now: std::sync::Mutex::new(None),
+                            env: self.session.lookup.clone(),
+                            scrub: attaches.scrub,
+                            extensions: self.manifest.extensions.clone(),
+                        })
+                    }
+                    None => None,
+                };
+                let ctx = operator::OpContext {
+                    dir: self.dir,
+                    db_path: self.db_path,
+                    env: op_env,
+                    dotenv: self.dotenv_vars,
+                    timeout: step_timeout
+                        .map(|limit| limit.saturating_sub(attempt_start.elapsed())),
+                    cache: self.fetch_cache,
+                    packs,
+                    step_name: &step.name,
+                    workspace_key,
+                    source_dir: self.effective_source_dir,
+                    force: self.force,
+                    publish: self.publish,
+                    no_publish: self.overrides.no_publish,
+                    offline: self.assets.offline
+                        || crate::local_assets::run_plan::offline_from_env(),
+                    assets: self.assets,
+                    forwarded_secrets: self.forwarded_secrets,
+                    secrets: &step_secrets,
+                    strip_env: self.all_declared_secret_vars,
+                    scrubber: self.scrubber,
+                    parent_inputs: &self.manifest.inputs,
+                    connection,
+                };
+                let ran = op.run_tracking_contact(&with, &ctx);
+                let made = ctx.connection.as_ref().and_then(|handed| {
+                    handed
+                        .made_now
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take()
+                });
+                match made {
+                    Some(made) => {
+                        let recorded = self
+                            .state
+                            .record_made_table(workspace_key.unwrap_or(&step.name), &made);
+                        match (ran, recorded) {
+                            (Ok(output), Ok(())) => Ok(output),
+                            (Err(e), _) => Err(e),
+                            (Ok(_), Err(e)) => Err(Error::StateBackend(format!(
+                                "step '{}' wrote {}, but arc could not record that it made that \
+                                 table, so its next run will refuse it unless the step says \
+                                 existing: true: {e}",
+                                step.name, made.table
+                            ))),
+                        }
+                    }
+                    None => ran,
+                }
+            })
+    }
+
+    /// Run a `command:` step once with its resolved environment and secret stripping.
+    fn execute_command_once(
+        &mut self,
+        step: &crate::manifest::Step,
+        capture_stdout: bool,
+        step_timeout: Option<Duration>,
+        progress: &Progress,
+    ) -> Result<StepOutput> {
+        let command = step
+            .command
+            .as_deref()
+            .expect("execute_command_once requires command");
+        let step_env =
+            env_with_step_secrets(&progress.env_map, &step.secrets, self.secret_resolver);
+        let step_readonly_vars = crate::precondition::ToolConfig::env_vars_for(&step.preconditions);
+        self.engine.execute_command(
+            command,
+            &step_env,
+            self.all_declared_secret_vars,
+            &step_readonly_vars,
+            capture_stdout,
+            Some(&*self.scrubber),
+            step_timeout,
+        )
+    }
+
+    /// Run one filled step for a single item of a `for_each` block. Evaluates any filled
+    /// preconditions, uses the step's own retry policy and timeout, stops immediately
+    /// without retrying on a `not_found:` answer, records per-item state under a key that
+    /// never exposes a declared secret, captures `output:` into `progress.env_map` (which
+    /// the caller resets after the item), and returns the item-step record alongside any
+    /// child run and pack usage without emitting top-level stream lines or stdout verbs.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_item_step(
+        &mut self,
+        step: &crate::manifest::Step,
+        item: &crate::block::Item,
+        not_found: &[crate::block::NotFound],
+        prior_owned_paths: &std::collections::HashSet<(String, bool)>,
+        preexisting_unowned_dirs: &HashMap<String, HashMap<String, PreFileState>>,
+        same_list_table_producers: &HashMap<String, (String, String)>,
+        progress: &mut Progress,
+    ) -> ItemStepRun {
+        let item_key = item.key.as_str();
+        let state_key = item_state_key(&step.name, item_key, self.scrubber);
+
+        if let Some(pt) = self.pipeline_timeout {
+            let elapsed = self.pipeline_start.elapsed();
+            if elapsed >= pt {
+                let err = Error::PipelineTimeout {
+                    step: step.name.clone(),
+                    elapsed_sec: elapsed.as_secs_f64(),
+                };
+                return ItemStepRun {
+                    entry: contract::ItemStep {
+                        step: step.name.clone(),
+                        state: "failed".to_string(),
+                        attempts: 0,
+                        start_sec: None,
+                        duration_sec: None,
+                        check: None,
+                        child_run: None,
+                    },
+                    files: Vec::new(),
+                    asked: false,
+                    not_found: false,
+                    state_touched: false,
+                    packs: Vec::new(),
+                    child_run: None,
+                    error: Some(err),
+                };
+            }
+        }
+
+        let step_always_runs = super::staleness::always_runs(step);
+        let config_hash: Option<String> =
+            item_step_config_hash(step, item, self.effective_source_dir, step_always_runs);
+        let sql_hash = config_hash.as_deref().unwrap_or_default();
+        let param_hash = with_captures(
+            step_param_fingerprint(step, self.dir, &self.manifest.params, self.resolved_params),
+            step,
+            &self.manifest.leaves(),
+            self.dir,
+            &progress.captured_hashes,
+        );
+
+        let is_prior_owned = |norm: &str, is_dir: bool| {
+            prior_owned_paths.contains(&(norm.to_string(), is_dir))
+                || prior_owned_paths.iter().any(|(p, d)| {
+                    *d == is_dir && super::block_run::same_recorded_path(self.dir, p, norm)
+                })
+        };
+        let is_prior_owned_file = |norm: &str| is_prior_owned(norm, false);
+
+        // Evaluate filled preconditions before executing this item step unless `--force`
+        // or an upstream `asked_at` refresh marked this step forced stale.
+        if !step.preconditions.is_empty()
+            && !self.force
+            && !progress.forced_stale.contains(&step.name)
+        {
+            let eval_env_owned = step_uses_env_secrets(step).then(|| {
+                env_with_step_secrets(&progress.env_map, &step.secrets, self.secret_resolver)
+            });
+            let eval_env = eval_env_owned.as_ref().unwrap_or(&progress.env_map);
+            match precondition::evaluate_all(
+                &step.preconditions,
+                self.dir,
+                &state_key,
+                eval_env,
+                self.all_declared_secret_vars,
+                Some(&*self.scrubber),
+            ) {
+                Ok(true) => {
+                    let current_files = collect_item_produced_files(step, self.dir);
+                    let (current_reads, has_uncacheable_read) = match collect_item_read_fingerprint(
+                        self.manifest,
+                        step,
+                        self.dir,
+                        self.asset_graph,
+                        self.state,
+                        self.scrubber,
+                        same_list_table_producers,
+                    ) {
+                        Ok(res) => res,
+                        Err(err) => {
+                            let err = self.scrubber.scrub_error(err);
+                            return ItemStepRun {
+                                entry: contract::ItemStep {
+                                    step: step.name.clone(),
+                                    state: "failed".to_string(),
+                                    attempts: 0,
+                                    start_sec: None,
+                                    duration_sec: None,
+                                    check: None,
+                                    child_run: None,
+                                },
+                                files: Vec::new(),
+                                asked: false,
+                                not_found: false,
+                                state_touched: false,
+                                packs: Vec::new(),
+                                child_run: None,
+                                error: Some(err),
+                            };
+                        }
+                    };
+                    let current_artifact_hash = hash_item_state(&current_reads, &current_files);
+                    let prior = match self.state.get_step_state(&state_key) {
+                        Ok(prior) => prior,
+                        Err(err) => {
+                            let err = self.scrubber.scrub_error(err);
+                            return ItemStepRun {
+                                entry: contract::ItemStep {
+                                    step: step.name.clone(),
+                                    state: "failed".to_string(),
+                                    attempts: 0,
+                                    start_sec: None,
+                                    duration_sec: None,
+                                    check: None,
+                                    child_run: None,
+                                },
+                                files: Vec::new(),
+                                asked: false,
+                                not_found: false,
+                                state_touched: false,
+                                packs: Vec::new(),
+                                child_run: None,
+                                error: Some(err),
+                            };
+                        }
+                    };
+                    let step_is_ingress = step
+                        .op
+                        .as_deref()
+                        .is_some_and(|op| operator::resolve(op).is_ok_and(|o| o.ingress()));
+                    let op_stale_for_inputs = step.op.as_deref().is_some_and(|op| {
+                        let with = step.with.as_ref().unwrap_or(&serde_yaml::Value::Null);
+                        operator::resolve(op).is_ok_and(|o| {
+                            o.stale_for_inputs(with, self.dir, &self.manifest.inputs)
+                        })
+                    });
+                    // Never skip a step that declares `output:` (so later steps of the same
+                    // item always receive its captured `$ARC_PARAM_<NAME>` value), fetches
+                    // from an ingress source, or reads/writes an uncacheable remote/external
+                    // asset (since remote validators and untracked tables are not probed per item).
+                    let can_skip = if step_always_runs
+                        || step_is_ingress
+                        || step.output.is_some()
+                        || op_stale_for_inputs
+                        || has_uncacheable_read
+                        || step_has_remote_produces(step)
+                        || !missing_item_declared_produces(step, self.dir, self.db_path).is_empty()
+                    {
+                        false
+                    } else {
+                        match prior {
+                            Some(ref prev) => {
+                                prev.status == StepStatus::Success
+                                    && config_hash
+                                        .as_deref()
+                                        .is_some_and(|ch| !ch.is_empty() && prev.sql_hash == ch)
+                                    && prev.param_hash == param_hash
+                                    && prev.artifact_hash == current_artifact_hash
+                                    && self
+                                        .pack_plan
+                                        .staleness_reason(&step.name, &prev.pack_hash)
+                                        .is_none()
+                            }
+                            None => step.command.is_some(),
+                        }
+                    };
+                    if can_skip {
+                        let mut files: Vec<ProducedFile> = Vec::with_capacity(current_files.len());
+                        for mut f in current_files {
+                            if f.is_dir && preexisting_unowned_dirs.contains_key(&f.path) {
+                                f.owned = false;
+                                f.rewritten = false;
+                                let dir_rel = f.path.clone();
+                                files.push(f);
+                                files.extend(prior_owned_files_in_dir(
+                                    self.dir,
+                                    &dir_rel,
+                                    &is_prior_owned_file,
+                                ));
+                            } else {
+                                f.owned = is_prior_owned(&f.path, f.is_dir);
+                                f.rewritten = false;
+                                files.push(f);
+                            }
+                        }
+                        return ItemStepRun {
+                            entry: contract::ItemStep {
+                                step: step.name.clone(),
+                                state: "skipped".to_string(),
+                                attempts: 0,
+                                start_sec: None,
+                                duration_sec: None,
+                                check: None,
+                                child_run: None,
+                            },
+                            files,
+                            asked: false,
+                            not_found: false,
+                            state_touched: false,
+                            packs: Vec::new(),
+                            child_run: None,
+                            error: None,
+                        };
+                    }
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    let err = self.scrubber.scrub_error(err);
+                    record_failed_step_state(self.state, &state_key, sql_hash, self.scrubber);
+                    return ItemStepRun {
+                        entry: contract::ItemStep {
+                            step: step.name.clone(),
+                            state: "failed".to_string(),
+                            attempts: 0,
+                            start_sec: None,
+                            duration_sec: None,
+                            check: None,
+                            child_run: None,
+                        },
+                        files: Vec::new(),
+                        asked: false,
+                        not_found: false,
+                        state_touched: true,
+                        packs: Vec::new(),
+                        child_run: None,
+                        error: Some(err),
+                    };
+                }
+            }
+        }
+
+        // Snapshot pre-existing declared outputs before execution so both successful and
+        // failed/timed-out attempts distinguish newly written or previously owned outputs
+        // from untouched hand-placed files and unrelated files inside pre-existing folders.
+        let before_snapshot = snapshot_item_declared_outputs(step, self.dir);
+        let classify_outputs =
+            |all_after: Vec<ProducedFile>, include_unchanged_prior: bool| -> Vec<ProducedFile> {
+                let mut out: Vec<ProducedFile> = Vec::with_capacity(all_after.len());
+                for mut f in all_after {
+                    if f.is_dir {
+                        if let Some(pre_files) = preexisting_unowned_dirs.get(&f.path) {
+                            // Directory already existed on disk before this item started
+                            // and was not owned by this item: never adopt the directory
+                            // itself for recursive deletion. Track newly created files,
+                            // files modified by this step, and previously owned child
+                            // files inside it (preserving untouched pre-existing user files).
+                            f.owned = false;
+                            f.rewritten = false;
+                            let dir_rel = f.path.clone();
+                            if include_unchanged_prior {
+                                out.push(f);
+                            }
+                            out.extend(owned_files_in_preexisting_dir(
+                                self.dir,
+                                &dir_rel,
+                                pre_files,
+                                include_unchanged_prior,
+                                &is_prior_owned_file,
+                            ));
+                        } else {
+                            let full = self.dir.join(&f.path);
+                            let after_cleanup = crate::state::hash_dir_for_cleanup(&full);
+                            match before_snapshot.dirs.get(&f.path) {
+                                None => {
+                                    // Newly created directory by this step.
+                                    f.owned = true;
+                                    f.rewritten = true;
+                                    out.push(f);
+                                }
+                                Some(prev_dir) => {
+                                    // Either already owned by this item from an earlier
+                                    // run or created by an earlier inner step of this item.
+                                    let changed = prev_dir.cleanup_hash != after_cleanup;
+                                    let newly_made_this_item = !is_prior_owned(&f.path, true);
+                                    f.owned =
+                                        include_unchanged_prior || changed || newly_made_this_item;
+                                    f.rewritten = changed || newly_made_this_item;
+                                    if f.owned {
+                                        out.push(f);
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        match before_snapshot.files.get(&f.path) {
+                            None => {
+                                // Newly created file or sidecar.
+                                f.owned = true;
+                                f.rewritten = true;
+                                out.push(f);
+                            }
+                            Some(prev_file) => {
+                                let after_meta = file_identity(&self.dir.join(&f.path));
+                                let modified = prev_file.hash != f.hash
+                                    || after_meta.as_ref() != Some(&prev_file.identity);
+                                if modified {
+                                    f.owned = true;
+                                    f.rewritten = true;
+                                    out.push(f);
+                                } else if include_unchanged_prior {
+                                    f.owned = is_prior_owned(&f.path, false);
+                                    f.rewritten = false;
+                                    out.push(f);
+                                }
+                            }
+                        }
+                    }
+                }
+                out
+            };
+        let dirty_outputs = || -> Vec<ProducedFile> {
+            classify_outputs(collect_item_produced_files(step, self.dir), false)
+        };
+
+        let capture_stdout = step.output.is_some();
+        let effective_retry = step.retry.as_ref().or_else(|| {
+            self.manifest
+                .defaults
+                .as_ref()
+                .and_then(|d| d.retry.as_ref())
+        });
+        let max_attempts = effective_retry.map_or(1, |r| r.max_attempts);
+
+        let step_start = Instant::now();
+        let start_sec = step_start.duration_since(self.pipeline_start).as_secs_f64();
+        let mut last_error: Option<Error> = None;
+        let mut attempts_made = 0;
+
+        for attempt in 1..=max_attempts {
+            attempts_made = attempt;
+            if attempt > 1 {
+                if let Some(policy) = effective_retry {
+                    let retry_after = match &last_error {
+                        Some(Error::SourceAnswered { answer, .. }) => answer.retry_after(),
+                        _ => None,
+                    };
+                    let delay = wait_before(policy, attempt, retry_after);
+                    if let Some(limit) = self.pipeline_timeout {
+                        let elapsed = self.pipeline_start.elapsed();
+                        if outlasts(elapsed, delay, limit) {
+                            attempts_made = attempt - 1;
+                            // Only turn the failure into PipelineTimeout when the deadline
+                            // has actually elapsed; if time remains and only the retry
+                            // backoff would outlast it, keep the real step error so the
+                            // item records its failure and remaining items can continue.
+                            if elapsed >= limit {
+                                last_error = Some(Error::PipelineTimeout {
+                                    step: step.name.clone(),
+                                    elapsed_sec: elapsed.as_secs_f64(),
+                                });
+                            }
+                            break;
+                        }
+                    }
+                    std::thread::sleep(delay);
+                }
+                progress.total_retries += 1;
+            }
+
+            let attempt_start = Instant::now();
+            let (step_timeout, clamped_by_pipeline) = {
+                let step_t = step.timeout_sec.map(Duration::from_secs_f64);
+                if let Some(pt) = self.pipeline_timeout {
+                    let remaining = pt.saturating_sub(self.pipeline_start.elapsed());
+                    match step_t {
+                        Some(st) if remaining <= st => (Some(remaining), true),
+                        Some(st) => (Some(st), false),
+                        None => (Some(remaining), true),
+                    }
+                } else {
+                    (step_t, false)
+                }
+            };
+
+            let result: Result<(StepOutput, bool)> = if step.op.is_some() {
+                self.execute_op_once_tracking_contact(
+                    step,
+                    step_timeout,
+                    attempt_start,
+                    Some(&state_key),
+                    progress,
+                )
+            } else if step.command.is_some() {
+                self.execute_command_once(step, capture_stdout, step_timeout, progress)
+                    .map(|out| (out, false))
+            } else {
+                Err(Error::ManifestValidation(format!(
+                    "step '{}': SQL steps inside a list are not supported yet",
+                    step.name
+                )))
+            };
+
+            {
+                let forwarded = self
+                    .forwarded_secrets
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if forwarded.len() > *self.synced_forwarded_len {
+                    *self.scrubber = self
+                        .scrubber
+                        .merged_with(&forwarded[*self.synced_forwarded_len..]);
+                    *self.synced_forwarded_len = forwarded.len();
+                    self.stream.set_scrubber(self.scrubber.clone());
+                }
+            }
+
+            match result {
+                Ok((mut output, contacted)) => {
+                    if let Some(ref mut cr) = output.child_run {
+                        for check in &mut cr.flagged_checks {
+                            self.scrubber.scrub_check_section(check);
+                        }
+                    }
+                    write_held_stderr(&self.scrubber.scrub(&output.stderr));
+                    let raw_files = collect_item_produced_files(step, self.dir);
+                    let files = classify_outputs(raw_files.clone(), true);
+                    let (reads, _) = match collect_item_read_fingerprint(
+                        self.manifest,
+                        step,
+                        self.dir,
+                        self.asset_graph,
+                        self.state,
+                        self.scrubber,
+                        same_list_table_producers,
+                    ) {
+                        Ok(res) => res,
+                        Err(err) => {
+                            let err = self.scrubber.scrub_error(err);
+                            let elapsed = step_start.elapsed().as_secs_f64();
+                            return ItemStepRun {
+                                entry: contract::ItemStep {
+                                    step: step.name.clone(),
+                                    state: "failed".to_string(),
+                                    attempts: attempt,
+                                    start_sec: Some(start_sec),
+                                    duration_sec: Some(elapsed),
+                                    check: None,
+                                    child_run: None,
+                                },
+                                files,
+                                asked: contacted,
+                                not_found: false,
+                                state_touched: false,
+                                packs: Vec::new(),
+                                child_run: output.child_run,
+                                error: Some(err),
+                            };
+                        }
+                    };
+                    let artifact_hash = hash_item_state(&reads, &raw_files);
+                    let (pack_usages, pack_hash) = self.pack_plan.usage_for_step(&step.name);
+                    if step.output.is_some() {
+                        let value = output.stdout.as_deref().unwrap_or_default();
+                        progress
+                            .captured_hashes
+                            .insert(step.name.clone(), captured_hash(value, self.scrubber));
+                    }
+                    let recorded_sql_hash = if output
+                        .child_run
+                        .as_ref()
+                        .is_some_and(|c| c.checks.warned > 0 || c.checks.failed > 0)
+                    {
+                        ""
+                    } else {
+                        sql_hash
+                    };
+                    if let Err(err) = self.state.record_step(
+                        &state_key,
+                        RanWith {
+                            sql_hash: recorded_sql_hash,
+                            artifact_hash: &artifact_hash,
+                            pack_hash: &pack_hash,
+                            param_hash: &param_hash,
+                            ..RanWith::default()
+                        },
+                        StepStatus::Success,
+                    ) {
+                        let err = self.scrubber.scrub_error(err);
+                        let elapsed = step_start.elapsed().as_secs_f64();
+                        return ItemStepRun {
+                            entry: contract::ItemStep {
+                                step: step.name.clone(),
+                                state: "failed".to_string(),
+                                attempts: attempt,
+                                start_sec: Some(start_sec),
+                                duration_sec: Some(elapsed),
+                                check: None,
+                                child_run: None,
+                            },
+                            files,
+                            asked: contacted,
+                            not_found: false,
+                            state_touched: true,
+                            packs: pack_usages,
+                            child_run: output.child_run,
+                            error: Some(err),
+                        };
+                    }
+                    let record_env_owned = step_uses_env_secrets(step).then(|| {
+                        env_with_step_secrets(
+                            &progress.env_map,
+                            &step.secrets,
+                            self.secret_resolver,
+                        )
+                    });
+                    let record_env = record_env_owned.as_ref().unwrap_or(&progress.env_map);
+                    precondition::record_all(
+                        &step.preconditions,
+                        self.dir,
+                        &state_key,
+                        record_env,
+                        self.all_declared_secret_vars,
+                        Some(&*self.scrubber),
+                    );
+                    if let Some(ref output_name) = step.output {
+                        let captured = output.stdout.unwrap_or_default();
+                        let env_key = format!("ARC_PARAM_{}", output_name.to_uppercase());
+                        progress.env_map.insert(env_key, captured);
+                    }
+                    let elapsed = step_start.elapsed().as_secs_f64();
+                    return ItemStepRun {
+                        entry: contract::ItemStep {
+                            step: step.name.clone(),
+                            state: "success".to_string(),
+                            attempts: attempt,
+                            start_sec: Some(start_sec),
+                            duration_sec: Some(elapsed),
+                            check: None,
+                            child_run: None,
+                        },
+                        files,
+                        asked: contacted,
+                        not_found: false,
+                        state_touched: true,
+                        packs: pack_usages,
+                        child_run: output.child_run,
+                        error: None,
+                    };
+                }
+                Err(Error::StepFailed { code, stderr, .. }) => {
+                    let stderr = self.scrubber.scrub(&stderr);
+                    let retry = effective_retry.is_some_and(|p| p.retries(Some(code), &stderr));
+                    last_error = Some(Error::StepFailed {
+                        step: step.name.clone(),
+                        code,
+                        stderr,
+                    });
+                    if !retry {
+                        break;
+                    }
+                }
+                Err(Error::SourceAnswered {
+                    answer, message, ..
+                }) => {
+                    let scrubbed = self.scrubber.scrub(&message);
+                    let err = Error::SourceAnswered {
+                        step: step.name.clone(),
+                        answer,
+                        message: scrubbed,
+                    };
+                    if crate::block::is_not_found(not_found, &answer) {
+                        let elapsed = step_start.elapsed().as_secs_f64();
+                        return ItemStepRun {
+                            entry: contract::ItemStep {
+                                step: step.name.clone(),
+                                state: "not_found".to_string(),
+                                attempts: attempt,
+                                start_sec: Some(start_sec),
+                                duration_sec: Some(elapsed),
+                                check: None,
+                                child_run: None,
+                            },
+                            files: dirty_outputs(),
+                            asked: true,
+                            not_found: true,
+                            state_touched: false,
+                            packs: Vec::new(),
+                            child_run: None,
+                            error: Some(err),
+                        };
+                    }
+                    last_error = Some(err);
+                    if !effective_retry.is_some_and(RetryPolicy::retries_answer) {
+                        break;
+                    }
+                }
+                Err(Error::ChildRunFailed {
+                    code,
+                    message,
+                    mut child_run,
+                    retryable,
+                    ..
+                }) => {
+                    let message = self.scrubber.scrub(&message);
+                    if let Some(ref mut cr) = child_run {
+                        for check in &mut cr.flagged_checks {
+                            self.scrubber.scrub_check_section(check);
+                        }
+                    }
+                    let retry = retryable
+                        && effective_retry.is_some_and(|p| p.retries(Some(code), &message));
+                    last_error = Some(Error::ChildRunFailed {
+                        step: step.name.clone(),
+                        code,
+                        message,
+                        child_run,
+                        retryable,
+                    });
+                    if !retry {
+                        break;
+                    }
+                }
+                Err(Error::StepTimeout { .. }) => {
+                    if clamped_by_pipeline
+                        && self
+                            .pipeline_timeout
+                            .is_some_and(|pt| self.pipeline_start.elapsed() >= pt)
+                    {
+                        record_failed_step_state(self.state, &state_key, sql_hash, self.scrubber);
+                        let elapsed = step_start.elapsed().as_secs_f64();
+                        return ItemStepRun {
+                            entry: contract::ItemStep {
+                                step: step.name.clone(),
+                                state: "failed".to_string(),
+                                attempts: attempt,
+                                start_sec: Some(start_sec),
+                                duration_sec: Some(elapsed),
+                                check: None,
+                                child_run: None,
+                            },
+                            files: dirty_outputs(),
+                            asked: false,
+                            not_found: false,
+                            state_touched: true,
+                            packs: Vec::new(),
+                            child_run: None,
+                            error: Some(Error::PipelineTimeout {
+                                step: step.name.clone(),
+                                elapsed_sec: self.pipeline_start.elapsed().as_secs_f64(),
+                            }),
+                        };
+                    }
+                    let retry = effective_retry.is_some_and(|p| p.retries(None, ""));
+                    last_error = Some(Error::StepTimeout {
+                        step: step.name.clone(),
+                    });
+                    if !retry {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    let e = self.scrubber.scrub_error(e);
+                    record_failed_step_state(self.state, &state_key, sql_hash, self.scrubber);
+                    let elapsed = step_start.elapsed().as_secs_f64();
+                    return ItemStepRun {
+                        entry: contract::ItemStep {
+                            step: step.name.clone(),
+                            state: "failed".to_string(),
+                            attempts: attempt,
+                            start_sec: Some(start_sec),
+                            duration_sec: Some(elapsed),
+                            check: None,
+                            child_run: None,
+                        },
+                        files: dirty_outputs(),
+                        asked: false,
+                        not_found: false,
+                        state_touched: true,
+                        packs: Vec::new(),
+                        child_run: None,
+                        error: Some(e),
+                    };
+                }
+            }
+        }
+
+        let err = last_error.expect("retry loop ended without Ok or error");
+        let asked_on_err = matches!(err, Error::SourceAnswered { .. });
+        let child_run = match &err {
+            Error::ChildRunFailed { child_run, .. } => child_run.as_deref().cloned(),
+            _ => None,
+        };
+        record_failed_step_state(self.state, &state_key, sql_hash, self.scrubber);
+        let elapsed = step_start.elapsed().as_secs_f64();
+        ItemStepRun {
+            entry: contract::ItemStep {
+                step: step.name.clone(),
+                state: "failed".to_string(),
+                attempts: attempts_made,
+                start_sec: Some(start_sec),
+                duration_sec: Some(elapsed),
+                check: None,
+                child_run: None,
+            },
+            files: dirty_outputs(),
+            asked: asked_on_err,
+            not_found: false,
+            state_touched: true,
+            packs: Vec::new(),
+            child_run,
+            error: Some(err),
+        }
+    }
+}
+
+/// One file or directory produced by a filled item step, with its content hash and kind.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ProducedFile {
+    pub(super) path: String,
+    pub(super) hash: String,
+    pub(super) is_dir: bool,
+    /// `true` for operator-written `.arcmeta` sidecars or newly created child files inside
+    /// a pre-existing unowned directory tracked independently for cleanup (not hashed into
+    /// the step's own summary artifact hash).
+    pub(super) is_sidecar: bool,
+    /// `true` when arc owns this path (newly written, modified by this step, or already
+    /// owned by this item from a prior run); `false` for untouched pre-existing files or
+    /// pre-existing unowned directories.
+    pub(super) owned: bool,
+    /// `true` when this step created or modified the path on disk during this run.
+    pub(super) rewritten: bool,
+    /// `true` for child files discovered inside a pre-existing unowned directory output
+    /// (as opposed to explicitly declared file outputs or `.arcmeta` sidecars).
+    pub(super) from_dir: bool,
+}
+
+/// Result of running one filled step for a single item of a `for_each` block.
+pub(super) struct ItemStepRun {
+    pub(super) entry: contract::ItemStep,
+    pub(super) files: Vec<ProducedFile>,
+    pub(super) asked: bool,
+    pub(super) not_found: bool,
+    /// Whether this step wrote or modified its `_arcform_state` row during this attempt.
+    pub(super) state_touched: bool,
+    pub(super) packs: Vec<contract::PackUsage>,
+    pub(super) child_run: Option<contract::ChildRunInfo>,
+    pub(super) error: Option<Error>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileIdentity {
+    modified: Option<std::time::SystemTime>,
+    len: u64,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+pub(super) struct PreFileState {
+    pub(super) hash: String,
+    identity: FileIdentity,
+}
+
+struct PreDirState {
+    cleanup_hash: Option<String>,
+}
+
+struct PreStepSnapshot {
+    files: HashMap<String, PreFileState>,
+    dirs: HashMap<String, PreDirState>,
+}
+
+fn file_identity(path: &Path) -> Option<FileIdentity> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(FileIdentity {
+            modified: meta.modified().ok(),
+            len: meta.len(),
+            dev: meta.dev(),
+            ino: meta.ino(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        Some(FileIdentity {
+            modified: meta.modified().ok(),
+            len: meta.len(),
+        })
+    }
+}
+
+pub(super) fn snapshot_dir_files(dir: &Path) -> HashMap<String, PreFileState> {
+    let mut files = HashMap::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let Ok(read_dir) = std::fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in read_dir.flatten() {
+            let path = entry.path();
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                stack.push(path);
+            } else if ft.is_file()
+                && let Ok(rel) = path.strip_prefix(dir)
+                && let Some(identity) = file_identity(&path)
+                && let Ok(bytes) = std::fs::read(&path)
+            {
+                let norm = rel
+                    .to_string_lossy()
+                    .replace(std::path::MAIN_SEPARATOR, "/");
+                files.insert(
+                    norm,
+                    PreFileState {
+                        hash: crate::state::content_hash(&bytes),
+                        identity,
+                    },
+                );
+            }
+        }
+    }
+    files
+}
+
+fn snapshot_item_declared_outputs(step: &crate::manifest::Step, dir: &Path) -> PreStepSnapshot {
+    let mut files = HashMap::new();
+    let mut dirs = HashMap::new();
+    for f in collect_item_produced_files(step, dir) {
+        let full = dir.join(&f.path);
+        if f.is_dir {
+            dirs.insert(
+                f.path,
+                PreDirState {
+                    cleanup_hash: crate::state::hash_dir_for_cleanup(&full),
+                },
+            );
+        } else if let Some(identity) = file_identity(&full) {
+            files.insert(
+                f.path,
+                PreFileState {
+                    hash: f.hash,
+                    identity,
+                },
+            );
+        }
+    }
+    PreStepSnapshot { files, dirs }
+}
+
+fn owned_files_in_preexisting_dir(
+    root: &Path,
+    dir_rel: &str,
+    pre_files: &HashMap<String, PreFileState>,
+    include_unchanged_prior: bool,
+    is_prior_owned: &dyn Fn(&str) -> bool,
+) -> Vec<ProducedFile> {
+    let base = root.join(dir_rel);
+    let mut owned = Vec::new();
+    let mut stack = vec![base.clone()];
+    while let Some(cur) = stack.pop() {
+        let Ok(read_dir) = std::fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in read_dir.flatten() {
+            let path = entry.path();
+            let Ok(rel) = path.strip_prefix(&base) else {
+                continue;
+            };
+            let rel_str = rel
+                .to_string_lossy()
+                .replace(std::path::MAIN_SEPARATOR, "/");
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                stack.push(path);
+            } else if ft.is_file()
+                && let Ok(bytes) = std::fs::read(&path)
+            {
+                let full_rel =
+                    crate::manifest::normalize_declared_path(&format!("{dir_rel}/{rel_str}"));
+                let hash = crate::state::content_hash(&bytes);
+                match pre_files.get(&rel_str) {
+                    None => {
+                        owned.push(ProducedFile {
+                            path: full_rel,
+                            hash,
+                            is_dir: false,
+                            is_sidecar: true,
+                            owned: true,
+                            rewritten: true,
+                            from_dir: true,
+                        });
+                    }
+                    Some(prev_file) => {
+                        let after_meta = file_identity(&path);
+                        let modified = prev_file.hash != hash
+                            || after_meta.as_ref() != Some(&prev_file.identity);
+                        if modified {
+                            owned.push(ProducedFile {
+                                path: full_rel,
+                                hash,
+                                is_dir: false,
+                                is_sidecar: true,
+                                owned: true,
+                                rewritten: true,
+                                from_dir: true,
+                            });
+                        } else if include_unchanged_prior && is_prior_owned(&full_rel) {
+                            owned.push(ProducedFile {
+                                path: full_rel,
+                                hash,
+                                is_dir: false,
+                                is_sidecar: true,
+                                owned: true,
+                                rewritten: false,
+                                from_dir: true,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    owned
+}
+
+fn prior_owned_files_in_dir(
+    root: &Path,
+    dir_rel: &str,
+    is_prior_owned: &dyn Fn(&str) -> bool,
+) -> Vec<ProducedFile> {
+    let base = root.join(dir_rel);
+    let mut owned = Vec::new();
+    let mut stack = vec![base.clone()];
+    while let Some(cur) = stack.pop() {
+        let Ok(read_dir) = std::fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in read_dir.flatten() {
+            let path = entry.path();
+            let Ok(rel) = path.strip_prefix(&base) else {
+                continue;
+            };
+            let rel_str = rel
+                .to_string_lossy()
+                .replace(std::path::MAIN_SEPARATOR, "/");
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                stack.push(path);
+            } else if ft.is_file() {
+                let full_rel =
+                    crate::manifest::normalize_declared_path(&format!("{dir_rel}/{rel_str}"));
+                if is_prior_owned(&full_rel)
+                    && let Ok(bytes) = std::fs::read(&path)
+                {
+                    owned.push(ProducedFile {
+                        path: full_rel,
+                        hash: crate::state::content_hash(&bytes),
+                        is_dir: false,
+                        is_sidecar: true,
+                        owned: true,
+                        rewritten: false,
+                        from_dir: true,
+                    });
+                }
+            }
+        }
+    }
+    owned
+}
+
+/// Collect each file, directory, and operator-owned `.arcmeta` sidecar that a filled item
+/// step produces on disk.
+fn collect_item_produced_files(step: &crate::manifest::Step, dir: &Path) -> Vec<ProducedFile> {
+    use crate::asset_kind::{AssetKind, default_kind_for_declared_name};
+
+    let mut paths: Vec<(String, AssetKind)> = Vec::new();
+    if let Some(op_ref) = &step.op
+        && let Ok(assets) = operator::assets_for(op_ref, step.with.as_ref())
+    {
+        for path in assets.produces {
+            let kind = assets
+                .kinds
+                .get(&path)
+                .copied()
+                .unwrap_or_else(|| default_kind_for_declared_name(&path));
+            if matches!(kind, AssetKind::File | AssetKind::Directory) {
+                paths.push((path, kind));
+            }
+        }
+    }
+    for path in &step.produces {
+        let kind = default_kind_for_declared_name(path);
+        if matches!(kind, AssetKind::File | AssetKind::Directory)
+            && !paths.iter().any(|(existing, _)| existing == path)
+        {
+            paths.push((path.clone(), kind));
+        }
+    }
+    let writes_sidecar = step
+        .op
+        .as_deref()
+        .and_then(|op| operator::resolve(op).ok())
+        .is_some_and(|op| op.writes_sidecar());
+    let mut recorded = Vec::new();
+    for (path, kind) in paths {
+        let full = dir.join(&path);
+        let norm = crate::manifest::normalize_declared_path(&path);
+        match kind {
+            AssetKind::Directory => {
+                if std::fs::symlink_metadata(&full).is_ok_and(|m| m.is_dir())
+                    && let Some(hash) = crate::state::hash_directory_contents(&full)
+                {
+                    recorded.push(ProducedFile {
+                        path: norm,
+                        hash,
+                        is_dir: true,
+                        is_sidecar: false,
+                        owned: false,
+                        rewritten: false,
+                        from_dir: false,
+                    });
+                }
+            }
+            AssetKind::File => {
+                if std::fs::symlink_metadata(&full).is_ok_and(|m| m.is_file())
+                    && let Ok(bytes) = std::fs::read(&full)
+                {
+                    recorded.push(ProducedFile {
+                        path: norm.clone(),
+                        hash: crate::state::content_hash(&bytes),
+                        is_dir: false,
+                        is_sidecar: false,
+                        owned: false,
+                        rewritten: false,
+                        from_dir: false,
+                    });
+                    // Track operator-written `.arcmeta` sidecars explicitly as regular files
+                    // only for operators that actually write sidecars (`http_fetch`,
+                    // `opendal_fetch`), never for `command:` or non-sidecar operators.
+                    if writes_sidecar {
+                        let sidecar_rel = format!("{norm}.arcmeta");
+                        let sidecar_full = dir.join(&sidecar_rel);
+                        if std::fs::symlink_metadata(&sidecar_full).is_ok_and(|m| m.is_file())
+                            && let Ok(sb) = std::fs::read(&sidecar_full)
+                        {
+                            recorded.push(ProducedFile {
+                                path: sidecar_rel,
+                                hash: crate::state::content_hash(&sb),
+                                is_dir: false,
+                                is_sidecar: true,
+                                owned: false,
+                                rewritten: false,
+                                from_dir: false,
+                            });
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    recorded
+}
+
+/// Whether the local DuckDB database at `db_path` already contains a table or view named
+/// `table_name` (in `main` when unqualified, or the named schema when qualified).
+fn local_duckdb_has_relation(db_path: &Path, table_name: &str) -> bool {
+    if !db_path.is_file() {
+        return false;
+    }
+    let Ok(conn) = crate::scratch_duckdb::open(db_path) else {
+        return false;
+    };
+    let norm = crate::block::normalize_local_table_ident(table_name);
+    let (schema, name) = match norm.split_once('.') {
+        Some((s, n)) => (s, n),
+        None => ("main", norm.as_str()),
+    };
+    conn.query_row(
+        "SELECT 1 FROM information_schema.tables \
+         WHERE lower(table_schema) = ? AND lower(table_name) = ? LIMIT 1",
+        duckdb::params![schema, name],
+        |_| Ok(()),
+    )
+    .is_ok()
+}
+
+/// Declared local file or directory outputs of a filled item step that do not exist with
+/// the expected kind on disk right after the step succeeded (also accepting an existing
+/// local DuckDB table/view for bare separator- and extension-free `produces:` names on
+/// commands and carried scripts). Skips operators that always run (such as
+/// `lake_descriptor`), matching the ordinary step warning path.
+pub(super) fn missing_item_declared_produces(
+    step: &crate::manifest::Step,
+    dir: &Path,
+    db_path: &Path,
+) -> Vec<String> {
+    use crate::asset_kind::{AssetKind, default_kind_for_declared_name};
+
+    if always_runs(step) {
+        return Vec::new();
+    }
+    let is_carried_script = step
+        .op
+        .as_deref()
+        .and_then(|op| op.split('@').next())
+        .map(str::trim)
+        .is_some_and(operator::pinned_script::runs_a_carried_script);
+    let mut paths: Vec<(String, AssetKind, bool)> = Vec::new();
+    if let Some(op_ref) = &step.op
+        && let Ok(assets) = operator::assets_for(op_ref, step.with.as_ref())
+    {
+        for path in assets.produces {
+            let kind = assets
+                .kinds
+                .get(&path)
+                .copied()
+                .unwrap_or_else(|| default_kind_for_declared_name(&path));
+            if matches!(kind, AssetKind::File | AssetKind::Directory) {
+                paths.push((path, kind, is_carried_script));
+            }
+        }
+    }
+    for path in &step.produces {
+        let kind = default_kind_for_declared_name(path);
+        if matches!(kind, AssetKind::File | AssetKind::Directory)
+            && !paths.iter().any(|(existing, _, _)| existing == path)
+        {
+            paths.push((path.clone(), kind, true));
+        }
+    }
+    let mut missing = Vec::new();
+    for (path, kind, allow_bare_table) in paths {
+        let full = dir.join(&path);
+        let present = match kind {
+            AssetKind::File => {
+                std::fs::symlink_metadata(&full).is_ok_and(|m| m.is_file())
+                    || (allow_bare_table
+                        && !path.contains(['/', '\\', '.'])
+                        && local_duckdb_has_relation(db_path, &path))
+            }
+            AssetKind::Directory => std::fs::symlink_metadata(&full).is_ok_and(|m| m.is_dir()),
+            _ => true,
+        };
+        if !present {
+            missing.push(path);
+        }
+    }
+    missing
+}
+
+/// Whether a filled item step declares any remote output (`produces:` or operator
+/// `assets.produces` with `AssetKind::Remote`), so a precondition-gated list step does
+/// not skip without probing remote validators.
+fn step_has_remote_produces(step: &crate::manifest::Step) -> bool {
+    use crate::asset_kind::{AssetKind, default_kind_for_declared_name};
+
+    if step
+        .produces
+        .iter()
+        .any(|p| default_kind_for_declared_name(p) == AssetKind::Remote)
+    {
+        return true;
+    }
+    if let Some(op_ref) = &step.op
+        && let Ok(assets) = operator::assets_for(op_ref, step.with.as_ref())
+    {
+        return assets.produces.iter().any(|p| {
+            assets
+                .kinds
+                .get(p)
+                .copied()
+                .unwrap_or_else(|| default_kind_for_declared_name(p))
+                == AssetKind::Remote
+        });
+    }
+    false
+}
+
+/// Never write a declared secret value into `_arcform_state` or `tools.json`: hash
+/// `item_key` when scrubbing alters it so distinct secret keys still stay distinct.
+pub(super) fn item_state_key(
+    step_name: &str,
+    item_key: &str,
+    scrubber: &crate::secrets::SecretScrubber,
+) -> String {
+    if scrubber.scrub(item_key) == item_key {
+        format!("{step_name}:{item_key}")
+    } else {
+        let digest = crate::state::content_hash(item_key.as_bytes());
+        format!("{step_name}:sha256:{}", &digest[..16])
+    }
+}
+
+/// Config hash for one filled item step. Folds a SHA-256 hash of `item.values` (never
+/// storing raw secrets) for `command:` steps and carried-script operators (`uv@1`, `bun@1`,
+/// `uvr@1`), since both receive every item column through `ARC_ITEM_*`.
+fn item_step_config_hash(
+    step: &crate::manifest::Step,
+    item: &crate::block::Item,
+    source_dir: &Path,
+    step_always_runs: bool,
+) -> Option<String> {
+    let item_values_hash = || {
+        let bytes = serde_json::to_vec(&item.values).unwrap_or_default();
+        crate::state::content_hash(&bytes)
+    };
+    if let Some(op_ref) = step.op.as_deref() {
+        if step_always_runs {
+            return None;
+        }
+        let base = op_config_hash(step, source_dir)?;
+        let runs_script = op_ref
+            .split('@')
+            .next()
+            .is_some_and(crate::operator::pinned_script::runs_a_carried_script);
+        if runs_script {
+            Some(format!("{base}:{}", item_values_hash()))
+        } else {
+            Some(base)
+        }
+    } else if step.command.is_some() {
+        Some(format!(
+            "{}:{}",
+            command_config_hash(step),
+            item_values_hash()
+        ))
+    } else {
+        Some(String::new())
+    }
+}
+
+/// Collect `(asset, fingerprint)` for everything a filled item step reads (`depends_on:`
+/// and operator reads) so a precondition-gated list step re-runs when a script, input file,
+/// upstream table (including per-item tables from an earlier step in the same list), or
+/// earlier step's output for that item changes.
+fn collect_item_read_fingerprint(
+    manifest: &Manifest,
+    step: &crate::manifest::Step,
+    dir: &Path,
+    asset_graph: &AssetGraph,
+    state: &dyn StateBackend,
+    scrubber: &crate::secrets::SecretScrubber,
+    same_list_table_producers: &HashMap<String, (String, String)>,
+) -> Result<(Vec<(String, String)>, bool)> {
+    use crate::asset_kind::{AssetKind, default_kind_for_declared_name};
+
+    let strip_main = |name: &str| {
+        let lower = name.to_lowercase();
+        lower.strip_prefix("main.").unwrap_or(&lower).to_string()
+    };
+
+    let declared_input_kinds: HashMap<String, AssetKind> = manifest
+        .inputs
+        .values()
+        .map(|spec| {
+            let key = crate::manifest::normalize_declared_path(&spec.path).to_lowercase();
+            let kind = match spec.kind {
+                crate::manifest::InputKind::File => AssetKind::File,
+                crate::manifest::InputKind::Directory => AssetKind::Directory,
+            };
+            (key, kind)
+        })
+        .collect();
+    let resolve_read_kind = |raw: &str, base_kind: AssetKind| -> AssetKind {
+        if base_kind == AssetKind::File {
+            let key = crate::manifest::normalize_declared_path(raw).to_lowercase();
+            declared_input_kinds.get(&key).copied().unwrap_or(base_kind)
+        } else {
+            base_kind
+        }
+    };
+
+    let mut reads: std::collections::BTreeMap<String, (AssetKind, bool)> =
+        std::collections::BTreeMap::new();
+    let is_carried_script = step
+        .op
+        .as_deref()
+        .and_then(|op| op.split('@').next())
+        .map(str::trim)
+        .is_some_and(operator::pinned_script::runs_a_carried_script);
+    if let Some(op_ref) = &step.op
+        && let Ok(assets) = operator::assets_for(op_ref, step.with.as_ref())
+    {
+        for path in assets.reads {
+            let base_kind = assets
+                .kinds
+                .get(&path)
+                .copied()
+                .unwrap_or_else(|| default_kind_for_declared_name(&path));
+            let kind = resolve_read_kind(&path, base_kind);
+            let may_be_table = is_carried_script && !path.contains(['/', '\\']);
+            let key = match kind {
+                AssetKind::File | AssetKind::Directory | AssetKind::Pattern => {
+                    crate::manifest::normalize_declared_path(&path)
+                }
+                _ => path,
+            };
+            reads
+                .entry(key)
+                .and_modify(|(_, flag)| *flag |= may_be_table)
+                .or_insert((kind, may_be_table));
+        }
+    }
+    for path in &step.depends_on {
+        let kind = resolve_read_kind(path, default_kind_for_declared_name(path));
+        let may_be_table = kind == AssetKind::File && !path.contains(['/', '\\']);
+        let key = match kind {
+            AssetKind::File | AssetKind::Directory | AssetKind::Pattern => {
+                crate::manifest::normalize_declared_path(path)
+            }
+            _ => path.clone(),
+        };
+        reads
+            .entry(key)
+            .and_modify(|(_, flag)| *flag |= may_be_table)
+            .or_insert((kind, may_be_table));
+    }
+
+    let my_pos = asset_graph.step_order.iter().position(|s| s == &step.name);
+    let untyped_producers: std::collections::BTreeSet<&str> = manifest
+        .leaves()
+        .into_iter()
+        .filter(|s| {
+            s.command.is_some()
+                || s.op
+                    .as_deref()
+                    .and_then(|op| op.split('@').next())
+                    .map(str::trim)
+                    .is_some_and(operator::pinned_script::runs_a_carried_script)
+        })
+        .map(|s| s.name.as_str())
+        .collect();
+    let table_producer_stamps = |table_name: &str| -> Result<Option<String>> {
+        let read_key = strip_main(table_name);
+        let mut stamps: Vec<String> = Vec::new();
+        for (producer, sa) in &asset_graph.steps {
+            let prod_pos = asset_graph.step_order.iter().position(|s| s == producer);
+            if my_pos
+                .zip(prod_pos)
+                .is_none_or(|(mine, theirs)| theirs >= mine)
+            {
+                continue;
+            }
+            let producer_untyped = untyped_producers.contains(producer.as_str());
+            let mut matched_exact = false;
+            let mut matched_pattern = false;
+            for p in &sa.produces {
+                let prod_kind = sa
+                    .declared_kind
+                    .get(p)
+                    .copied()
+                    .unwrap_or_else(|| crate::asset_kind::default_kind_for_declared_name(p));
+                let is_bare_untyped_pattern = prod_kind == AssetKind::Pattern
+                    && producer_untyped
+                    && !p.contains(['/', '\\'])
+                    && sa
+                        .declared_case
+                        .get(p)
+                        .is_some_and(|raws| raws.iter().any(|r| !r.contains(['/', '\\'])));
+                let prod_key = if prod_kind == AssetKind::Table || is_bare_untyped_pattern {
+                    strip_main(p)
+                } else {
+                    p.clone()
+                };
+                if crate::asset::assets_match(&prod_key, prod_kind, &read_key, AssetKind::Table) {
+                    matched_exact = true;
+                } else if (prod_kind == AssetKind::Table || is_bare_untyped_pattern)
+                    && p.contains('*')
+                    && (prod_key.contains('.') || !read_key.contains('.'))
+                    && crate::asset_kind::component_patterns_meet(&prod_key, &read_key)
+                {
+                    matched_pattern = true;
+                }
+            }
+            if !matched_exact && !matched_pattern {
+                continue;
+            }
+            // A per-item table producer in the SAME list writes its per-item state row
+            // immediately as each item runs (its plain summary row is written only after
+            // the whole list finishes), so look up the exact item key that produces this
+            // concrete table (even when one item reads a table produced by an earlier item).
+            // A per-item table producer in an EARLIER list has already written its plain
+            // summary row (and may use completely different item keys), so read its plain
+            // summary stamp.
+            let same_block = manifest.block_of(producer).map(|b| b.name.as_str())
+                == manifest.block_of(&step.name).map(|b| b.name.as_str());
+            let lookup_key = if matched_pattern && !matched_exact && same_block {
+                let table_id = crate::block::normalize_local_table_ident(table_name);
+                match same_list_table_producers.get(&table_id) {
+                    Some((prod_item_key, prod_step)) if prod_step == producer => {
+                        item_state_key(producer, prod_item_key, scrubber)
+                    }
+                    _ if !producer_untyped => continue,
+                    _ => return Ok(None),
+                }
+            } else {
+                producer.clone()
+            };
+            let ts = state
+                .get_step_state(&lookup_key)?
+                .map(|s| format!("{}|{}|{}", s.last_run_at, s.remote_state, s.param_hash))
+                .unwrap_or_else(|| "<none>".to_string());
+            stamps.push(format!("{lookup_key}@{ts}"));
+        }
+        if stamps.is_empty() {
+            return Ok(None);
+        }
+        stamps.sort();
+        Ok(Some(stamps.join(",")))
+    };
+
+    let mut out = Vec::with_capacity(reads.len());
+    let mut has_uncacheable_read = false;
+    for (asset, (kind, may_be_table)) in reads {
+        let fp = match kind {
+            AssetKind::File => match std::fs::read(dir.join(&asset)) {
+                Ok(b) => crate::state::content_hash(&b),
+                Err(_) if may_be_table => match table_producer_stamps(&asset)? {
+                    Some(stamps) => stamps,
+                    None => {
+                        has_uncacheable_read = true;
+                        "<external>".to_string()
+                    }
+                },
+                Err(_) => "<missing>".to_string(),
+            },
+            AssetKind::Directory => crate::state::hash_directory_contents(&dir.join(&asset))
+                .unwrap_or_else(|| "<missing>".to_string()),
+            AssetKind::Pattern => {
+                super::staleness::hash_pattern_files(dir, &asset, None, false, false)
+                    .unwrap_or_else(|| "<unreadable>".to_string())
+            }
+            AssetKind::Table => match table_producer_stamps(&asset)? {
+                Some(stamps) => stamps,
+                None => {
+                    // An external or untracked table has no state stamp we can trust;
+                    // mark uncacheable so precondition-gated steps do not skip over edits.
+                    has_uncacheable_read = true;
+                    "<external>".to_string()
+                }
+            },
+            AssetKind::Remote => {
+                has_uncacheable_read = true;
+                "<remote>".to_string()
+            }
+        };
+        out.push((asset, fp));
+    }
+    Ok((out, has_uncacheable_read))
+}
+
+fn hash_item_state(reads: &[(String, String)], produced: &[ProducedFile]) -> String {
+    let mut joined = String::new();
+    for (asset, fp) in reads {
+        joined.push_str("read:");
+        joined.push_str(asset);
+        joined.push('=');
+        joined.push_str(fp);
+        joined.push('\n');
+    }
+    for f in produced {
+        if f.is_sidecar {
+            continue;
+        }
+        joined.push_str("prod:");
+        joined.push_str(&f.path);
+        joined.push('=');
+        joined.push_str(&f.hash);
+        joined.push('\n');
+    }
+    if joined.is_empty() {
+        return String::new();
+    }
+    crate::state::content_hash(joined.as_bytes())
 }
 
 pub(super) struct BqViewRewriteContext<'a> {
@@ -1852,6 +3413,358 @@ fn record_failed_step_state(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::mock::MockEngine;
+    use crate::state::mock::MockStateBackend;
+
+    fn run_one_item_step(
+        manifest: &Manifest,
+        dir: &Path,
+        filled: &crate::manifest::Step,
+        item: &crate::block::Item,
+        state: &dyn crate::state::StateBackend,
+        pack_plan: &PackPlan,
+    ) -> ItemStepRun {
+        let engine = MockEngine::new();
+        let graph = AssetGraph::build(manifest, dir);
+        let all_produced = super::super::staleness::all_produced_assets(&graph);
+        let staleness = super::super::staleness::Staleness {
+            stale: std::collections::HashSet::new(),
+            skip_reasons: HashMap::new(),
+            stale_reasons: HashMap::new(),
+            undecided: std::collections::HashSet::new(),
+            propagated: HashMap::new(),
+            op_config_hashes: std::collections::BTreeMap::new(),
+        };
+        let descriptors = Vec::new();
+        let step_needs = HashMap::new();
+        let mut session = ConnectionSession::default();
+        let resolved_params = HashMap::new();
+        let dotenv_vars = HashMap::new();
+        let secret_resolver = crate::secrets::SecretResolver::new(None, HashMap::new());
+        let all_declared_secret_vars = std::collections::BTreeSet::new();
+        let forwarded_secrets = std::sync::Mutex::new(Vec::new());
+        let mut synced_forwarded_len = 0;
+        let mut scrubber = crate::secrets::SecretScrubber::new(Vec::new());
+        let mut extensions = ExtensionRecheck::default();
+        let mut stream = contract::RunStream::create(dir, "test-run");
+        let overrides = RunOverrides::default();
+        let db_path = dir.join("build/p.duckdb");
+
+        let mut step_run = StepRun {
+            manifest,
+            dir,
+            effective_source_dir: dir,
+            db_path: &db_path,
+            local_catalog: "p",
+            engine: &engine,
+            state,
+            asset_graph: &graph,
+            all_produced: &all_produced,
+            staleness: &staleness,
+            descriptors: &descriptors,
+            step_needs: &step_needs,
+            session: &mut session,
+            pack_plan,
+            fetch_cache: None,
+            resolved_params: &resolved_params,
+            dotenv_vars: &dotenv_vars,
+            secret_resolver: &secret_resolver,
+            all_declared_secret_vars: &all_declared_secret_vars,
+            forwarded_secrets: &forwarded_secrets,
+            synced_forwarded_len: &mut synced_forwarded_len,
+            scrubber: &mut scrubber,
+            extensions: &mut extensions,
+            stream: &mut stream,
+            overrides: &overrides,
+            assets: AssetRunOptions::default(),
+            force: false,
+            publish: false,
+            pipeline_start: Instant::now(),
+            pipeline_timeout: None,
+            stdout_style: terminal::Style::plain(),
+        };
+
+        let mut env_map = HashMap::new();
+        for (k, v) in crate::block::item_env(item) {
+            env_map.insert(k, v);
+        }
+        let mut progress = Progress {
+            env_map,
+            captured_hashes: HashMap::new(),
+            step_outcomes: HashMap::new(),
+            run_measures: IndexMap::new(),
+            run_history: Vec::new(),
+            run_written: Vec::new(),
+            live_stale: std::collections::HashSet::new(),
+            forced_stale: std::collections::HashSet::new(),
+            yes_blocks: Vec::new(),
+            list_active_files: Vec::new(),
+            list_active_unowned_dirs: Vec::new(),
+            list_active_tables: Vec::new(),
+            deferred_list_cleanups: Vec::new(),
+            step_indirect_needs: HashMap::new(),
+            sql_changed_from_graph: std::collections::HashSet::new(),
+            executed: 0,
+            succeeded: 0,
+            skipped: 0,
+            total_retries: 0,
+        };
+        let state_key = item_state_key(&filled.name, &item.key, step_run.scrubber);
+        let prior_owned: std::collections::HashSet<(String, bool)> =
+            if state.get_step_state(&state_key).ok().flatten().is_some() {
+                collect_item_produced_files(filled, dir)
+                    .into_iter()
+                    .map(|f| (f.path, f.is_dir))
+                    .collect()
+            } else {
+                std::collections::HashSet::new()
+            };
+        step_run.run_item_step(
+            filled,
+            item,
+            &[],
+            &prior_owned,
+            &HashMap::new(),
+            &HashMap::new(),
+            &mut progress,
+        )
+    }
+
+    #[test]
+    fn carried_script_item_step_skips_when_unchanged_and_reruns_when_env_column_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = b"print('hi')\n";
+        std::fs::write(dir.path().join("run.py"), script).unwrap();
+        std::fs::write(dir.path().join("in.txt"), b"input\n").unwrap();
+        std::fs::create_dir_all(dir.path().join("build")).unwrap();
+        std::fs::write(dir.path().join("build/ACME.csv"), b"v1\n").unwrap();
+        let sha = crate::state::content_hash(script);
+
+        let yaml = format!(
+            r#"name: p
+steps:
+  - name: items
+    for_each:
+      key: ticker
+      values:
+        - {{ ticker: ACME, url: "https://a.example" }}
+    steps:
+      - name: run_uv
+        op: uv@1
+        with:
+          script: run.py
+          sha256: "{sha}"
+          reads: ["in.txt"]
+          produces: ["build/{{{{ticker}}}}.csv"]
+        preconditions:
+          - command: 'test -f "build/$ARC_ITEM_TICKER_FILE.csv"'
+"#
+        );
+        let manifest = Manifest::from_yaml_str(&yaml).unwrap();
+        let inner = &manifest.top_level_steps()[0].steps.as_ref().unwrap()[0];
+
+        let mut vals_a = IndexMap::new();
+        vals_a.insert("ticker".to_string(), serde_json::json!("ACME"));
+        vals_a.insert("url".to_string(), serde_json::json!("https://a.example"));
+        let item_a = crate::block::Item {
+            key: "ACME".to_string(),
+            values: vals_a,
+        };
+        let mut vals_b = IndexMap::new();
+        vals_b.insert("ticker".to_string(), serde_json::json!("ACME"));
+        vals_b.insert("url".to_string(), serde_json::json!("https://b.example"));
+        let item_b = crate::block::Item {
+            key: "ACME".to_string(),
+            values: vals_b,
+        };
+
+        let filled_a = crate::block::fill(inner, &item_a).unwrap();
+        let filled_b = crate::block::fill(inner, &item_b).unwrap();
+        let hash_a = item_step_config_hash(&filled_a, &item_a, dir.path(), false).unwrap();
+        let hash_b = item_step_config_hash(&filled_b, &item_b, dir.path(), false).unwrap();
+        assert_ne!(
+            hash_a, hash_b,
+            "changing an env-only item column must change a carried-script step's config hash"
+        );
+
+        let state = MockStateBackend::new();
+        let graph = AssetGraph::build(&manifest, dir.path());
+        let scrubber = crate::secrets::SecretScrubber::new(Vec::new());
+        let files = collect_item_produced_files(&filled_a, dir.path());
+        let (reads, _) = collect_item_read_fingerprint(
+            &manifest,
+            &filled_a,
+            dir.path(),
+            &graph,
+            &state,
+            &scrubber,
+            &HashMap::new(),
+        )
+        .unwrap();
+        let artifact_hash = hash_item_state(&reads, &files);
+        state
+            .record_step(
+                "run_uv:ACME",
+                RanWith {
+                    sql_hash: &hash_a,
+                    artifact_hash: &artifact_hash,
+                    ..RanWith::default()
+                },
+                StepStatus::Success,
+            )
+            .unwrap();
+
+        let packs = PackPlan::default();
+        // Unchanged item skips via precondition against its recorded Success row.
+        let skipped = run_one_item_step(&manifest, dir.path(), &filled_a, &item_a, &state, &packs);
+        assert_eq!(skipped.entry.state, "skipped");
+        assert_eq!(skipped.entry.attempts, 0);
+        assert!(skipped.files.iter().any(|f| f.owned));
+
+        // Changing only `url` (read via `ARC_ITEM_URL`) prevents skipping and attempts to run.
+        let rerun = run_one_item_step(&manifest, dir.path(), &filled_b, &item_b, &state, &packs);
+        assert_ne!(rerun.entry.state, "skipped");
+        assert_eq!(rerun.entry.attempts, 1);
+    }
+
+    #[test]
+    fn gated_item_step_reruns_when_pack_digest_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("in.txt"), b"hello\n").unwrap();
+
+        let yaml = r#"name: p
+steps:
+  - name: items
+    for_each: { values: [ACME], key: ticker }
+    steps:
+      - name: pack_it
+        op: archive_create@1
+        with:
+          files: ["in.txt"]
+          dest: "build/{{ticker}}.zip"
+        preconditions:
+          - command: 'test -f "build/$ARC_ITEM_TICKER_FILE.zip"'
+"#;
+        let manifest = Manifest::from_yaml_str(yaml).unwrap();
+        let inner = &manifest.top_level_steps()[0].steps.as_ref().unwrap()[0];
+        let mut vals = IndexMap::new();
+        vals.insert("ticker".to_string(), serde_json::json!("ACME"));
+        let item = crate::block::Item {
+            key: "ACME".to_string(),
+            values: vals,
+        };
+        let filled = crate::block::fill(inner, &item).unwrap();
+
+        let state = MockStateBackend::new();
+        let pack_v1 = PackPlan::for_step_digest("pack_it", "p", "aaa");
+        let pack_v2 = PackPlan::for_step_digest("pack_it", "p", "bbb");
+
+        // Run 1: zip does not exist yet -> runs and records pack_hash `p@aaa`.
+        let r1 = run_one_item_step(&manifest, dir.path(), &filled, &item, &state, &pack_v1);
+        assert_eq!(r1.entry.state, "success", "{:?}", r1.error);
+        assert_eq!(r1.entry.attempts, 1);
+
+        // Run 2: same pack digest -> precondition passes and step skips against prior Success.
+        let r2 = run_one_item_step(&manifest, dir.path(), &filled, &item, &state, &pack_v1);
+        assert_eq!(r2.entry.state, "skipped", "{:?}", r2.error);
+        assert_eq!(r2.entry.attempts, 0);
+        assert!(r2.files.iter().any(|f| f.owned));
+
+        // Run 3: updated pack digest -> pack staleness invalidates skip and step re-runs.
+        let r3 = run_one_item_step(&manifest, dir.path(), &filled, &item, &state, &pack_v2);
+        assert_eq!(r3.entry.state, "success", "{:?}", r3.error);
+        assert_eq!(r3.entry.attempts, 1);
+        assert!(r3.files.iter().any(|f| f.owned));
+        assert_eq!(
+            state
+                .get_step_state("pack_it:ACME")
+                .unwrap()
+                .unwrap()
+                .pack_hash,
+            "p@bbb"
+        );
+    }
+
+    #[test]
+    fn item_step_keeps_owns_files_when_record_step_fails() {
+        struct FailingRecordState(MockStateBackend);
+        impl crate::state::StateBackend for FailingRecordState {
+            fn init(&self) -> Result<()> {
+                self.0.init()
+            }
+            fn get_step_state(&self, step_name: &str) -> Result<Option<crate::state::StepState>> {
+                self.0.get_step_state(step_name)
+            }
+            fn record_step(&self, _: &str, _: RanWith<'_>, _: StepStatus) -> Result<()> {
+                Err(Error::StateBackend("disk full".to_string()))
+            }
+            fn clear_step_state(&self, step_name: &str) -> Result<bool> {
+                self.0.clear_step_state(step_name)
+            }
+            fn record_made_table(
+                &self,
+                step_name: &str,
+                made: &crate::state::MadeTable,
+            ) -> Result<()> {
+                self.0.record_made_table(step_name, made)
+            }
+            fn made_table(&self, step_name: &str) -> Result<Option<crate::state::MadeTable>> {
+                self.0.made_table(step_name)
+            }
+            fn start_run(&self) -> Result<String> {
+                self.0.start_run()
+            }
+            fn finish_run(
+                &self,
+                run_id: &str,
+                steps_run: usize,
+                status: &str,
+                retries: usize,
+            ) -> Result<()> {
+                self.0.finish_run(run_id, steps_run, status, retries)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("in.txt"), b"hello\n").unwrap();
+        let yaml = r#"name: p
+steps:
+  - name: items
+    for_each: { values: [ACME], key: ticker }
+    steps:
+      - name: pack_it
+        op: archive_create@1
+        with:
+          files: ["in.txt"]
+          dest: "build/{{ticker}}.zip"
+"#;
+        let manifest = Manifest::from_yaml_str(yaml).unwrap();
+        let inner = &manifest.top_level_steps()[0].steps.as_ref().unwrap()[0];
+        let mut vals = IndexMap::new();
+        vals.insert("ticker".to_string(), serde_json::json!("ACME"));
+        let item = crate::block::Item {
+            key: "ACME".to_string(),
+            values: vals,
+        };
+        let filled = crate::block::fill(inner, &item).unwrap();
+
+        let state = FailingRecordState(MockStateBackend::new());
+        let res = run_one_item_step(
+            &manifest,
+            dir.path(),
+            &filled,
+            &item,
+            &state,
+            &PackPlan::default(),
+        );
+        assert_eq!(res.entry.state, "failed");
+        assert!(res.error.is_some());
+        assert!(!res.files.is_empty());
+        assert!(
+            res.files.iter().any(|f| f.owned),
+            "files actually produced before record_step failed must stay marked owned"
+        );
+    }
 
     #[test]
     fn remaining_after_probe_subtracts_elapsed_and_fails_on_expiry() {
@@ -1902,5 +3815,64 @@ steps:
         let picked = needed_bigquery_connections(&manifest, Some(&needs));
         let keys: Vec<&str> = picked.keys().map(String::as_str).collect();
         assert_eq!(keys, vec!["bq_used"]);
+    }
+
+    #[test]
+    fn untyped_same_list_table_producer_alongside_typed_producer_stays_uncacheable() {
+        let dir = tempfile::tempdir().unwrap();
+        let yaml = r#"name: p
+steps:
+  - name: items
+    for_each: { values: [a], key: k }
+    steps:
+      - name: load
+        op: convert_charset@1
+        with:
+          input: raw
+          output: "t_{{k}}"
+          column: txt
+          from: utf-8
+          to: utf-8
+      - name: mutate
+        command: "true"
+        produces: ["t_{{k}}"]
+      - name: export
+        op: parquet_export@1
+        with:
+          input: "t_{{k}}"
+          dest: "build/{{k}}.parquet"
+        preconditions:
+          - command: "true"
+"#;
+        let manifest = Manifest::from_yaml_str(yaml).unwrap();
+        let graph = AssetGraph::build(&manifest, dir.path());
+        let state = MockStateBackend::new();
+        let scrubber = crate::secrets::SecretScrubber::new(Vec::new());
+        let mut vals = IndexMap::new();
+        vals.insert("k".to_string(), serde_json::json!("a"));
+        let item = crate::block::Item {
+            key: "a".to_string(),
+            values: vals,
+        };
+        let export_step = &manifest.top_level_steps()[0].steps.as_ref().unwrap()[2];
+        let filled_export = crate::block::fill(export_step, &item).unwrap();
+        let mut same_list_producers = HashMap::new();
+        same_list_producers.insert("t_a".to_string(), ("a".to_string(), "load".to_string()));
+
+        let (_, has_uncacheable) = collect_item_read_fingerprint(
+            &manifest,
+            &filled_export,
+            dir.path(),
+            &graph,
+            &state,
+            &scrubber,
+            &same_list_producers,
+        )
+        .unwrap();
+        assert!(
+            has_uncacheable,
+            "untyped same-list command declaring produces: [t_{{k}}] alongside a typed producer \
+             must mark the read uncacheable so edits to the command cannot be skipped"
+        );
     }
 }

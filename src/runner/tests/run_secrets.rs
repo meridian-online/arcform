@@ -341,3 +341,26 @@ fn config_hashes_change_when_declared_secret_names_change() {
         )
     );
 }
+
+#[cfg(feature = "http-fetch")]
+#[test]
+fn public_record_rejects_path_safe_encoded_secret_from_scrubber() {
+    let secret = "super-secret/token+998877";
+    let encoded = crate::block::path_safe(secret);
+    assert_eq!(encoded, "super-secret%2Ftoken+998877");
+    let scrubber = crate::secrets::SecretScrubber::new(vec![secret.to_string()]);
+    let dir = tempfile::tempdir().unwrap();
+    let leaked = serde_json::json!({
+        "run": { "note": format!("could not remove build/{encoded}.csv") }
+    });
+    assert!(
+        public_record(
+            leaked.to_string().as_bytes(),
+            dir.path(),
+            scrubber.values(),
+            false,
+        )
+        .is_err(),
+        "public_record must fail closed on unredacted path_safe-encoded secret"
+    );
+}

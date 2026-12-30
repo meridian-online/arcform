@@ -53,6 +53,7 @@ mod html_link_discover;
 mod http_fetch;
 mod image_embed;
 mod lake_descriptor;
+pub(crate) use lake_descriptor::is_url as is_lake_descriptor_url;
 mod model_store;
 pub(crate) mod mongodb_read;
 mod opendal_fetch;
@@ -231,6 +232,10 @@ pub struct OpContext<'a> {
     pub packs: HashMap<String, ResolvedPack>,
     /// Name of the executing step (used for error reporting and subflow workspace keying).
     pub step_name: &'a str,
+    /// Per-item workspace key when running inside a `for_each` block (secret-safe), used by
+    /// `run_protocol` to isolate each item's workspace and DuckDB file while keeping
+    /// `step_name` plain for diagnostics. `None` outside list blocks.
+    pub workspace_key: Option<&'a str>,
     /// Original source directory of the executing Protocol.
     pub source_dir: &'a Path,
     /// Whether `--force` was passed to the run.
@@ -456,6 +461,21 @@ pub trait Operator: Sync {
     /// [`Error::SourceAnswered`]. A list's `not_found` needs a step whose operator does.
     fn reports_answer(&self) -> bool {
         false
+    }
+
+    /// Whether the operator writes (or removes) a `<path>.arcmeta` sidecar beside its
+    /// primary file output. Used by list preflight and ownership checks so an implicit
+    /// sidecar cannot collide with another item's or outside step's declared file.
+    fn writes_sidecar(&self) -> bool {
+        false
+    }
+
+    /// Execute the operator and report whether it actually contacted its remote source
+    /// (`false` for local pin or cache hits that made no network request). Used by
+    /// `for_each` blocks to populate `asked_at`.
+    fn run_tracking_contact(&self, with: &Value, ctx: &OpContext) -> Result<(StepOutput, bool)> {
+        let out = self.run(with, ctx)?;
+        Ok((out, self.reports_answer()))
     }
 
     /// The cargo feature this build leaves out that the operator needs to run, or

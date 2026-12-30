@@ -128,6 +128,80 @@ pub fn default_kind_for_declared_name(raw: &str) -> AssetKind {
     }
 }
 
+/// Whether two single-component path segments (either of which may contain glob wildcards
+/// `*`, `?`, `[...]`) can match the same file name. Two patterns fail to meet when the fixed
+/// text before the first wildcard, or after the last wildcard, cannot fit both (so `*.csv`
+/// and `*.json`, or `foo*` and `bar*`, do not meet).
+pub(crate) fn component_patterns_meet(a: &str, b: &str) -> bool {
+    let wild = |s: &str| s.contains(['*', '?', '[']);
+    let wa = wild(a);
+    let wb = wild(b);
+    if !wa && !wb {
+        return a == b;
+    }
+    if !wa {
+        return crate::runner::component_matches(b, a);
+    }
+    if !wb {
+        return crate::runner::component_matches(a, b);
+    }
+    // Both carry wildcards. First check fixed prefixes before the first wildcard and
+    // fixed suffixes after the last wildcard.
+    fn prefix(s: &str) -> &str {
+        &s[..s.find(['*', '?', '[']).unwrap_or(s.len())]
+    }
+    let pa = prefix(a);
+    let pb = prefix(b);
+    if !pa.starts_with(pb) && !pb.starts_with(pa) {
+        return false;
+    }
+    fn suffix(s: &str) -> &str {
+        let last_open = s.rfind(['*', '?', '[']);
+        let last_close = s.rfind(']');
+        match (last_open, last_close) {
+            (Some(open), Some(close)) if close > open => &s[close + 1..],
+            (Some(open), _) if s.as_bytes()[open] == b'[' => "",
+            (Some(open), _) => &s[open + 1..],
+            (None, _) => s,
+        }
+    }
+    let sa = suffix(a);
+    let sb = suffix(b);
+    if !sa.ends_with(sb) && !sb.ends_with(sa) {
+        return false;
+    }
+    // When neither uses `?` or `[`, exact `*`-pattern intersection decides.
+    if !a.contains(['?', '[']) && !b.contains(['?', '[']) {
+        fn meet_stars(a: &[char], b: &[char]) -> bool {
+            match (a.first(), b.first()) {
+                (None, None) => true,
+                (Some('*'), _) => {
+                    meet_stars(&a[1..], b) || (!b.is_empty() && meet_stars(a, &b[1..]))
+                }
+                (_, Some('*')) => {
+                    meet_stars(a, &b[1..]) || (!a.is_empty() && meet_stars(&a[1..], b))
+                }
+                (Some(x), Some(y)) => x == y && meet_stars(&a[1..], &b[1..]),
+                _ => false,
+            }
+        }
+        let ca: Vec<char> = a.chars().collect();
+        let cb: Vec<char> = b.chars().collect();
+        return meet_stars(&ca, &cb);
+    }
+    true
+}
+
+/// Whether two paths, either of which may be a pattern, can name the same file or one a
+/// folder the other is in. A `**` meets everything beneath it; two patterns in one
+/// component meet only when [`component_patterns_meet`] allows it.
+pub(crate) fn paths_meet(a: &str, b: &str) -> bool {
+    a.split('/')
+        .zip(b.split('/'))
+        .take_while(|(a, b)| *a != "**" && *b != "**")
+        .all(|(a, b)| component_patterns_meet(a, b))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -217,5 +291,39 @@ mod tests {
             default_kind_for_declared_name("build/*/"),
             AssetKind::Pattern
         );
+    }
+
+    #[test]
+    fn paths_meet_rejects_disjoint_fixed_prefixes_and_suffixes() {
+        assert!(paths_meet(
+            "build/companies/*.csv",
+            "build/companies/acme.csv"
+        ));
+        assert!(paths_meet(
+            "build/companies/*.csv",
+            "build/companies/a*.csv"
+        ));
+        assert!(paths_meet("build/companies/*.csv", "build/companies"));
+        assert!(paths_meet("build/files/*/**", "build/files/acme/data.csv"));
+        assert!(!paths_meet(
+            "build/companies/*.csv",
+            "build/companies/*.json"
+        ));
+        assert!(!paths_meet(
+            "build/companies/foo*.csv",
+            "build/companies/bar*.csv"
+        ));
+        assert!(!paths_meet(
+            "build/companies/[a-z]*.json",
+            "build/companies/*.csv"
+        ));
+        assert!(!paths_meet(
+            "build/companies/a?.json",
+            "build/companies/b*.json"
+        ));
+        assert!(paths_meet(
+            "build/companies/[a-z]*.csv",
+            "build/companies/*.csv"
+        ));
     }
 }

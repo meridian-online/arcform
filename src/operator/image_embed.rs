@@ -355,6 +355,7 @@ mod embed {
                 cache: None,
                 packs: std::collections::HashMap::new(),
                 step_name: "photo_vectors",
+                workspace_key: None,
                 source_dir: dir.path(),
                 force: false,
                 publish: false,

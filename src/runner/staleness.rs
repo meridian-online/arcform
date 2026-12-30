@@ -103,6 +103,7 @@ pub(super) struct StalenessInputs<'a> {
     pub(super) env: Option<&'a HashMap<String, String>>,
     pub(super) strip_env: &'a std::collections::BTreeSet<String>,
     pub(super) secret_resolver: Option<&'a crate::secrets::SecretResolver>,
+    pub(super) scrubber: Option<&'a crate::secrets::SecretScrubber>,
     pub(super) resolved_params: &'a HashMap<String, String>,
     pub(super) packs: &'a PackPlan,
     /// Per-step needed connections (from SQL words, views, macros, or `All` when unread),
@@ -165,6 +166,7 @@ pub(super) fn compute_staleness(inputs: &mut StalenessInputs<'_>) -> Result<Stal
         env,
         strip_env,
         secret_resolver,
+        scrubber,
         resolved_params,
         packs,
         step_needs,
@@ -176,6 +178,7 @@ pub(super) fn compute_staleness(inputs: &mut StalenessInputs<'_>) -> Result<Stal
     let env = *env;
     let strip_env = *strip_env;
     let secret_resolver = *secret_resolver;
+    let scrubber = *scrubber;
     let resolved_params = *resolved_params;
     let packs = *packs;
     let step_needs = *step_needs;
@@ -438,6 +441,7 @@ pub(super) fn compute_staleness(inputs: &mut StalenessInputs<'_>) -> Result<Stal
                         &step.name,
                         prec_env,
                         strip_env,
+                        scrubber,
                     )?;
                     if let Some(cache) = external_cache.as_deref_mut() {
                         cache.preconditions.insert(step.name.clone(), fresh);
@@ -737,6 +741,7 @@ pub(super) fn would_run_with_plan(
             env: None,
             strip_env: &no_strip,
             secret_resolver: None,
+            scrubber: None,
             resolved_params: &available_params,
             packs,
             step_needs: Some(&planned.steps),
@@ -3072,6 +3077,9 @@ fn upstream_inputs_inner(
             // re-running whenever bytes change.
         } else if !self_produces
             && exact_producers.len() == 1
+            && !(read_kind == AssetKind::Table
+                && declared_kind_of(exact_producers[0].1, exact_producers[0].2)
+                    == AssetKind::Pattern)
             && is_hashable_kind(exact_producers[0].1, exact_producers[0].2)
         {
             let (producer_name, producer, prod_asset) = exact_producers[0];

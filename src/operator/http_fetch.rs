@@ -651,6 +651,10 @@ impl Operator for HttpFetch {
         true
     }
 
+    fn writes_sidecar(&self) -> bool {
+        true
+    }
+
     fn version(&self) -> semver::Version {
         semver::Version::new(1, 0, 0)
     }
@@ -685,8 +689,18 @@ impl Operator for HttpFetch {
         Err(transport_missing("http_fetch", "http_fetch", "http-fetch"))
     }
 
+    #[cfg(not(feature = "http-fetch"))]
+    fn run_tracking_contact(&self, _with: &Value, _ctx: &OpContext) -> Result<(StepOutput, bool)> {
+        Err(transport_missing("http_fetch", "http_fetch", "http-fetch"))
+    }
+
     #[cfg(feature = "http-fetch")]
     fn run(&self, with: &Value, ctx: &OpContext) -> Result<StepOutput> {
+        self.run_tracking_contact(with, ctx).map(|(out, _)| out)
+    }
+
+    #[cfg(feature = "http-fetch")]
+    fn run_tracking_contact(&self, with: &Value, ctx: &OpContext) -> Result<(StepOutput, bool)> {
         use crate::ingress_meta::{self, FetchMeta};
 
         // The step's time counts from here: hashing what is held already is part of it.
@@ -706,7 +720,8 @@ impl Operator for HttpFetch {
         }
 
         if cfg.method != HttpMethod::Get {
-            return send_request(&cfg, &secret_headers, pin.as_deref(), ctx, &out, deadline);
+            return send_request(&cfg, &secret_headers, pin.as_deref(), ctx, &out, deadline)
+                .map(|o| (o, true));
         }
 
         // The shared cache, unless this fetch carries a credential — see
@@ -731,7 +746,7 @@ impl Operator for HttpFetch {
         // it is the reason the default route can afford not to.
         if let Some(ref want) = pin {
             if on_disk_hash.as_deref() == Some(want.as_str()) {
-                return Ok(unchanged());
+                return Ok((unchanged(), false));
             }
             if let Some(c) = cache {
                 // The URL first, then the digest on its own: an object filed by
@@ -744,7 +759,7 @@ impl Operator for HttpFetch {
                     || c.pinned_object(want).is_some();
                 if hit {
                     let meta = pinned_meta(&cfg, want, entry.as_ref());
-                    return serve_from_cache(c, &cfg, &meta, &out);
+                    return serve_from_cache(c, &cfg, &meta, &out).map(|o| (o, false));
                 }
             }
         }
@@ -820,7 +835,8 @@ impl Operator for HttpFetch {
                         shared.as_ref(),
                         cache,
                         asked,
-                    );
+                    )
+                    .map(|o| (o, true));
                 }
                 Err(e) => {
                     let said = format!("http_fetch: GET {}: {}", cfg.url, e);
@@ -836,7 +852,8 @@ impl Operator for HttpFetch {
                     shared.as_ref(),
                     cache,
                     asked,
-                );
+                )
+                .map(|o| (o, true));
             }
 
             if hop == 0 {
@@ -874,7 +891,7 @@ impl Operator for HttpFetch {
                         refreshed.asked_unix = asked;
                         let _ = ingress_meta::write(&out, &refreshed);
                     }
-                    return Ok(step_out);
+                    return Ok((step_out, true));
                 }
             }
 
@@ -955,11 +972,14 @@ impl Operator for HttpFetch {
             let _ = c.store(&meta, &out);
         }
 
-        Ok(StepOutput {
-            stderr: String::new(),
-            stdout: None,
-            report: None,
-            child_run: None,
-        })
+        Ok((
+            StepOutput {
+                stderr: String::new(),
+                stdout: None,
+                report: None,
+                child_run: None,
+            },
+            true,
+        ))
     }
 }

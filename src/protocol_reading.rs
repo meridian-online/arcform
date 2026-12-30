@@ -445,6 +445,7 @@ pub fn read_protocol(dir: &Path, options: &ReadOptions) -> Result<ProtocolReadin
     crate::check::refuse_conditional_check_reads_outer(&manifest, dir, &graph)?;
     crate::block::refuse_conditional_outer_asset_writes(&manifest, &graph)?;
     crate::block::refuse_publishing_sql(&manifest, &graph)?;
+    crate::block::refuse_list_table_clashes(&manifest, &graph)?;
     graph.validate_no_input_writes(&manifest, dir, options.duckdb.as_deref())?;
     graph.validate_no_case_collisions()?;
     let in_order = manifest.in_run_order();

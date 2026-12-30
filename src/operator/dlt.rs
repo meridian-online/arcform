@@ -38,7 +38,7 @@ pub(super) const DLT_SCRIPT_FILE: &str = "rest_fetch.py";
 /// The script cache directory `materialize_frozen_script_as` builds for this
 /// operator. Test-only, for the same reason [`UMAP_PROJECT_CACHE_DIR`] is.
 #[cfg(test)]
-pub(super) const DLT_CACHE_DIR: &str = "arcform-op-dlt-1.1.0";
+pub(super) const DLT_CACHE_DIR: &str = "arcform-op-dlt-1.1.1";
 
 pub(super) struct Dlt;
 
@@ -453,7 +453,7 @@ impl Operator for Dlt {
     }
 
     fn version(&self) -> semver::Version {
-        semver::Version::new(1, 1, 0)
+        semver::Version::new(1, 1, 1)
     }
 
     fn assets(&self, with: &Value) -> Result<OpAssets> {
@@ -541,7 +541,7 @@ pub(super) fn dlt_invocation(
     auth_file: Option<&Path>,
 ) -> Result<Vec<String>> {
     let source = cfg.source_json()?;
-    let script = materialize_frozen_script_as("dlt", "1.1.0", DLT_SCRIPT_FILE, DLT_PY)?;
+    let script = materialize_frozen_script_as("dlt", "1.1.1", DLT_SCRIPT_FILE, DLT_PY)?;
     let mut extra = vec![
         "--source-json".to_string(),
         source,

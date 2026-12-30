@@ -2279,6 +2279,7 @@ pub(crate) fn run_with_request(
     crate::check::refuse_conditional_check_reads_outer(&manifest, dir, &base_asset_graph)?;
     crate::block::refuse_conditional_outer_asset_writes(&manifest, &base_asset_graph)?;
     crate::block::refuse_publishing_sql(&manifest, &base_asset_graph)?;
+    crate::block::refuse_list_table_clashes(&manifest, &base_asset_graph)?;
     base_asset_graph.validate_no_input_writes(&manifest, dir, None)?;
 
     // Resolve parameters: dotenv files → manifest defaults → CLI overrides.
@@ -2455,6 +2456,7 @@ pub(crate) fn run_with_request(
             env: Some(&env_map),
             strip_env: &all_declared_secret_vars,
             secret_resolver: Some(&secret_resolver),
+            scrubber: Some(&scrubber),
             resolved_params: &resolved_params,
             packs: &pack_plan,
             step_needs: Some(&planned_connections.steps),
@@ -2627,7 +2629,12 @@ pub(crate) fn run_with_request(
         run_history,
         run_written: Vec::new(),
         live_stale: std::collections::HashSet::new(),
+        forced_stale: std::collections::HashSet::new(),
         yes_blocks: Vec::new(),
+        list_active_files: Vec::new(),
+        list_active_unowned_dirs: Vec::new(),
+        list_active_tables: Vec::new(),
+        deferred_list_cleanups: Vec::new(),
         step_indirect_needs: HashMap::new(),
         sql_changed_from_graph: std::collections::HashSet::new(),
         executed: 0,
@@ -3185,6 +3192,10 @@ fn inject_failure_env(env: &mut HashMap<String, String>, err: &Error) {
         }
         Error::SourceAnswered { step, .. } | Error::BlockFailed { step, .. } => {
             env.insert("ARC_FAILED_STEP".to_string(), step.clone());
+            env.insert("ARC_EXIT_CODE".to_string(), "1".to_string());
+        }
+        Error::ItemsFailed { block, .. } => {
+            env.insert("ARC_FAILED_STEP".to_string(), block.clone());
             env.insert("ARC_EXIT_CODE".to_string(), "1".to_string());
         }
         Error::ChildRunFailed {

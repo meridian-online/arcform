@@ -404,6 +404,7 @@ fn a_credentialed_fetch_is_not_shared() {
                 cache: Some(&cache),
                 packs: HashMap::new(),
                 step_name: "fetch",
+                workspace_key: None,
                 source_dir: dir.path(),
                 force: false,
                 publish: false,

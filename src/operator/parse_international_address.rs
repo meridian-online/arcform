@@ -335,6 +335,7 @@ mod tests {
             cache: None,
             packs: std::collections::HashMap::new(),
             step_name: "split_places",
+            workspace_key: None,
             source_dir: dir.path(),
             force: false,
             publish: false,

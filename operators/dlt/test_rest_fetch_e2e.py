@@ -43,13 +43,14 @@ class Api:
     """One test's API: pages of records, a reported total, and failures to inject."""
 
     def __init__(self, pages, total=None, fail_page=None, fail_times=None, with_total=True,
-                 loop_to=None):
+                 loop_to=None, fail_status=500):
         self.pages = pages
         # "self": the last page's next link repeats its own request; "first": the first.
         self.loop_to = loop_to
         self.total = sum(len(p) for p in pages) if total is None else total
         self.fail_page = fail_page
         self.fail_times = fail_times  # None: fail every time
+        self.fail_status = fail_status
         self.with_total = with_total
         self.requests: list[tuple[float, str]] = []
         self.headers_seen: list[dict[str, str]] = []
@@ -70,7 +71,7 @@ class Api:
                 if self.fail_times is None or self.fail_times > 0:
                     if self.fail_times is not None:
                         self.fail_times -= 1
-                    return 500, None
+                    return self.fail_status, None
         nxt = None
         if index + 1 < len(self.pages):
             nxt = f"{self.base}/items?{NEXT_QUERIES[index]}"
@@ -256,6 +257,22 @@ class RestFetchE2E(unittest.TestCase):
         self.assertFalse(Path(str(self.out) + ".part").exists())
         self.assertEqual(self.out.read_bytes(), b'{"earlier":"run"}\n')
         self.assertEqual(len(api.requests), 2, "RUNTIME__REQUEST_MAX_ATTEMPTS=1 reached the session")
+
+    def test_a_later_page_404_prints_no_source_status(self) -> None:
+        # Page 0 succeeds, then page 1 returns 404: the resource exists, so no
+        # `arc-source-status: 404` line is printed (a list must not treat it as not_found).
+        api = self.three_pages(fail_page=1, fail_status=404)
+        r = self.run_op(self.source(api))
+        self.assertFailed(r, "404")
+        self.assertNotIn("arc-source-status:", r.stderr)
+
+        # Page 0 returning 404 still prints `arc-source-status: 404`.
+        api0 = self.three_pages(fail_page=0, fail_status=404)
+        r0 = self.run_op(self.source(api0))
+        self.assertEqual(r0.returncode, 1, r0.stderr)
+        lines0 = r0.stderr.strip().splitlines()
+        self.assertEqual(len(lines0), 2, r0.stderr)
+        self.assertEqual(lines0[1], "arc-source-status: 404")
 
     def test_a_page_that_fails_once_is_retried_when_the_runtime_allows(self) -> None:
         api = self.three_pages(fail_page=1, fail_times=1)

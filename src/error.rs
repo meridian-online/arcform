@@ -49,9 +49,20 @@ pub enum Error {
     ManifestValidation(String),
 
     /// A block failed because its condition gave no clear yes or no, or two conditional
-    /// blocks both said yes and made the same asset. Exits 1.
+    /// blocks both said yes and made the same asset, or a list could not be read or checked.
+    /// Exits 1.
     #[error("{reason}")]
     BlockFailed { step: String, reason: String },
+
+    /// One or more items of a `for_each` block failed while running. Exits 2, as a failed
+    /// step does.
+    #[error("block '{block}': {failed} of {total} items failed: {first}")]
+    ItemsFailed {
+        block: String,
+        failed: usize,
+        total: usize,
+        first: String,
+    },
 
     /// A bound report could not be parsed.
     #[error("report parse error at line {line}: {detail}")]
@@ -705,6 +716,7 @@ impl Error {
         match self {
             Error::StepFailed { .. }
             | Error::SourceAnswered { .. }
+            | Error::ItemsFailed { .. }
             | Error::ChildRunFailed { .. }
             | Error::CheckFailed { .. }
             | Error::ChecksWarned { .. }
@@ -765,6 +777,7 @@ impl Error {
                 Diagnostic::new("invalid manifest").with_cause(msg.clone())
             }
             Error::BlockFailed { reason, .. } => Diagnostic::new(reason.clone()),
+            Error::ItemsFailed { .. } => Diagnostic::new(self.to_string()),
             Error::ReportParse { line, detail } => {
                 Diagnostic::new(format!("report parse error at line {line}"))
                     .with_cause(detail.clone())
@@ -1618,6 +1631,7 @@ mod exit_code_tests {
                     sample: Vec::new(),
                     sample_columns: Vec::new(),
                     error: None,
+                    item: None,
                 }),
             },
             Error::StepFailed {
@@ -1629,6 +1643,12 @@ mod exit_code_tests {
                 step: "s".into(),
                 answer: Answer::Missing,
                 message: "no such object".into(),
+            },
+            Error::ItemsFailed {
+                block: "b".into(),
+                failed: 1,
+                total: 3,
+                first: "APEX (fetch: boom)".into(),
             },
             Error::ChildRunFailed {
                 step: "sub".into(),

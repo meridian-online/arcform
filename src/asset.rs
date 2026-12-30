@@ -197,6 +197,14 @@ impl StepAssets {
     }
 }
 
+/// The list step that makes a per-item table pattern, and the block and table its list
+/// is read from.
+struct ListTableProducer {
+    writer: String,
+    read_table: Option<String>,
+    block_name: String,
+}
+
 /// The asset graph together with the per-step SQL readings computed while building it.
 pub(crate) struct BuiltAssetGraph {
     pub(crate) graph: AssetGraph,
@@ -660,14 +668,16 @@ impl AssetGraph {
         // step declares is known.
         let mut unread_calls: Vec<(&str, String)> = Vec::new();
 
-        // The files a list's steps write, each as the pattern over every item, lowercased.
-        let mut list_made: BTreeMap<String, (usize, Option<String>)> = BTreeMap::new();
+        // The files and per-item tables a list's steps write, each as the pattern over
+        // every item, lowercased, paired with its producer metadata.
+        let mut list_made: BTreeMap<String, (String, Option<String>, String)> = BTreeMap::new();
+        let mut list_made_tables: BTreeMap<String, ListTableProducer> = BTreeMap::new();
 
         // Phase 1 & 2: Infer from SQL + merge declared fields. A block has a node of its
         // own, just before its steps', holding what its list and its condition read and
         // the items table a list makes; each step inside has a node holding what it reads
         // and makes, so each thing has one maker.
-        for (at, written) in manifest.in_run_order().into_iter().enumerate() {
+        for written in manifest.in_run_order() {
             let mut step_assets = StepAssets::default();
 
             if written.is_block() {
@@ -1111,17 +1121,81 @@ impl AssetGraph {
             }
 
             if in_list {
+                let block = manifest.block_of(&written.name);
+                let block_name = block.map(|b| b.name.clone()).unwrap_or_default();
+                let read_from = block
+                    .and_then(|block| block.for_each.as_ref())
+                    .and_then(|list| list.file.as_deref())
+                    .map(|file| crate::manifest::normalize_declared_path(file).to_lowercase());
+                let read_table = block
+                    .and_then(|block| block.for_each.as_ref())
+                    .and_then(|list| list.table.as_deref())
+                    .map(|table| {
+                        let lower = table.trim().to_lowercase();
+                        lower.strip_prefix("main.").unwrap_or(&lower).to_string()
+                    });
+                let is_carried = written
+                    .op
+                    .as_deref()
+                    .and_then(|op| op.split('@').next())
+                    .map(str::trim)
+                    .is_some_and(crate::operator::pinned_script::runs_a_carried_script);
+                let mut bare_untyped_patterns: BTreeSet<String> = BTreeSet::new();
+                let mut note_bare_pattern = |raw: &str| {
+                    let trimmed = raw.trim();
+                    if !trimmed.is_empty()
+                        && !trimmed.contains(['/', '\\'])
+                        && crate::block::holds_item_value(trimmed)
+                    {
+                        let pat = crate::block::as_pattern(trimmed, AssetKind::File).to_lowercase();
+                        if pat.contains('*') {
+                            bare_untyped_patterns.insert(pat);
+                        }
+                    }
+                };
+                for raw in &written.produces {
+                    note_bare_pattern(raw);
+                }
+                if is_carried
+                    && let Some(seq) = written
+                        .with
+                        .as_ref()
+                        .and_then(|v| v.as_mapping())
+                        .and_then(|m| m.get("produces"))
+                        .and_then(|v| v.as_sequence())
+                {
+                    for item in seq {
+                        if let Some(raw) = item.as_str() {
+                            note_bare_pattern(raw);
+                        }
+                    }
+                }
                 for name in &step_assets.produces {
-                    if step_assets.declared_kind.get(name) == Some(&AssetKind::Pattern) {
-                        // The file this list is read from, as `may_meet` compares names.
-                        let read_from = manifest
-                            .block_of(&written.name)
-                            .and_then(|block| block.for_each.as_ref())
-                            .and_then(|list| list.file.as_deref())
-                            .map(|file| {
-                                crate::manifest::normalize_declared_path(file).to_lowercase()
+                    match step_assets.declared_kind.get(name) {
+                        Some(AssetKind::Pattern) => {
+                            list_made.entry(name.clone()).or_insert_with(|| {
+                                (written.name.clone(), read_from.clone(), block_name.clone())
                             });
-                        list_made.entry(name.clone()).or_insert((at, read_from));
+                            if bare_untyped_patterns.contains(name) {
+                                list_made_tables.entry(name.clone()).or_insert_with(|| {
+                                    ListTableProducer {
+                                        writer: written.name.clone(),
+                                        read_table: read_table.clone(),
+                                        block_name: block_name.clone(),
+                                    }
+                                });
+                            }
+                        }
+                        Some(AssetKind::Table) if name.contains('*') => {
+                            list_made_tables.entry(name.clone()).or_insert_with(|| {
+                                ListTableProducer {
+                                    writer: written.name.clone(),
+                                    read_table: read_table.clone(),
+                                    block_name: block_name.clone(),
+                                }
+                            });
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -1151,6 +1225,8 @@ impl AssetGraph {
                 ));
             }
         }
+
+        graph.link_reads_to_lists(manifest, &list_made, &list_made_tables);
 
         // For `database_write`, a schema-qualified local table (`main.orders` or
         // `staging.orders`) keeps its schema when an earlier step produces that exact
@@ -1184,12 +1260,16 @@ impl AssetGraph {
                     if step_assets.declared_kind.get(key) != Some(&AssetKind::Table) {
                         return None;
                     }
-                    let (_, bare_lower) = key.split_once('.')?;
+                    let (schema_lower, bare_lower) = key.split_once('.')?;
                     let produced_before = step_produces[..idx].iter().any(|p| p.contains(key));
                     let produced_after = step_produces[idx + 1..].iter().any(|p| p.contains(key));
                     let bare_produced_before =
                         step_produces[..idx].iter().any(|p| p.contains(bare_lower));
-                    if produced_before || (produced_after && !bare_produced_before) {
+                    let bare_produced = step_produces.iter().any(|p| p.contains(bare_lower));
+                    if produced_before
+                        || (produced_after && !bare_produced_before)
+                        || (schema_lower != "main" && !bare_produced)
+                    {
                         return None;
                     }
                     let bare_case = step_assets
@@ -1231,81 +1311,6 @@ impl AssetGraph {
             }
         }
 
-        // A step that reads a file a list has made, by its own name, its folder's or another
-        // pattern, reads the list's pattern: the name the list's step makes it under, so
-        // each lookup by name finds the maker. Without this the file would be taken for
-        // one from outside the Protocol. Only a step after the one that writes the files
-        // is relinked, and never to the file the list itself is read from. It comes
-        // after the `assets:` section's reads, which are relinked as a step's own are.
-        if !list_made.is_empty() {
-            let made_by_name: BTreeSet<String> = graph
-                .steps
-                .values()
-                .flat_map(|assets| assets.produces.iter().cloned())
-                .collect();
-            let place: BTreeMap<&str, usize> = manifest
-                .in_run_order()
-                .into_iter()
-                .enumerate()
-                .map(|(at, step)| (step.name.as_str(), at))
-                .collect();
-            // The file a list is read from is not one that list writes, whoever reads it.
-            // Any other file is linked: an extra link costs a rerun, and a missed one
-            // hides what the reader depends on.
-            for (reader, assets) in graph.steps.iter_mut() {
-                let Some(at) = place.get(reader.as_str()).copied() else {
-                    continue;
-                };
-                let found: Vec<(String, Vec<String>)> = assets
-                    .reads
-                    .iter()
-                    .filter(|read| !made_by_name.contains(*read))
-                    // A path that leaves the folder is never one of a list's files, and
-                    // keeps its name so the checks on such paths still see it.
-                    .filter(|read| {
-                        let written = assets.declared_case.get(*read);
-                        !crate::record::leaves_the_folder(read)
-                            && !written.is_some_and(|raws| {
-                                raws.iter().any(|raw| crate::record::leaves_the_folder(raw))
-                            })
-                    })
-                    .filter_map(|read| {
-                        let folder = match assets.declared_kind.get(read) {
-                            Some(AssetKind::File | AssetKind::Pattern) => false,
-                            Some(AssetKind::Directory) => true,
-                            _ => return None,
-                        };
-                        let as_compared =
-                            crate::manifest::normalize_declared_path(read).to_lowercase();
-                        let patterns: Vec<String> = list_made
-                            .iter()
-                            .filter(|(made, (writer, read_from))| {
-                                *writer < at
-                                    && read_from.as_deref() != Some(as_compared.as_str())
-                                    && crate::block::may_meet(made, read, folder)
-                            })
-                            .map(|(made, _)| made.clone())
-                            .collect();
-                        (!patterns.is_empty()).then(|| (read.clone(), patterns))
-                    })
-                    .collect();
-                for (read, patterns) in found {
-                    assets.reads.remove(&read);
-                    assets.declared_case.remove(&read);
-                    assets.declared_kind.remove(&read);
-                    for pattern in patterns {
-                        StepAssets::record(
-                            &mut assets.reads,
-                            &mut assets.declared_case,
-                            &mut assets.declared_kind,
-                            &pattern,
-                            AssetKind::Pattern,
-                        );
-                    }
-                }
-            }
-        }
-
         // A table function called with a string or a quoted identifier records no input
         // (see `SqlAssets::unread_table_functions`), so arc cannot tell what the step
         // reads or writes. It asks for a declaration rather than inferring one: which
@@ -1334,6 +1339,307 @@ impl AssetGraph {
             graph,
             sql_steps,
             condition_sqls,
+        }
+    }
+
+    /// Link each read that no step makes by that name and that meets a pattern (file,
+    /// folder, or per-item table) an inner step of a `for_each` block makes.
+    ///
+    /// - A file read or table read is replaced by the list's pattern.
+    /// - A pattern read inside the same list block (for example `build/files/*/data.csv`
+    ///   where an earlier step of the list writes `build/files/*/**`) is replaced by the
+    ///   list's pattern.
+    /// - Any other folder or pattern read keeps its own name alongside the list's pattern,
+    ///   since it can hold files the list did not make.
+    /// - The file a list is read from is never linked to that list's own outputs, and paths
+    ///   leaving the Protocol folder keep their own name so containment checks still see them.
+    fn link_reads_to_lists(
+        &mut self,
+        manifest: &Manifest,
+        list_made: &BTreeMap<String, (String, Option<String>, String)>,
+        list_made_tables: &BTreeMap<String, ListTableProducer>,
+    ) {
+        if list_made.is_empty() && list_made_tables.is_empty() {
+            return;
+        }
+        let strip_main = |name: &str| {
+            let lower = name.to_lowercase();
+            lower.strip_prefix("main.").unwrap_or(&lower).to_string()
+        };
+        let mut untyped_reads: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut untyped_produces: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let record_untyped =
+            |map: &mut BTreeMap<String, BTreeSet<String>>, step: &str, raw: &str| {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() && !trimmed.contains(['/', '\\']) {
+                    map.entry(step.to_string())
+                        .or_default()
+                        .insert(trimmed.to_lowercase());
+                }
+            };
+        for step in manifest.leaves() {
+            for dep in &step.depends_on {
+                record_untyped(&mut untyped_reads, &step.name, dep);
+            }
+            for prod in &step.produces {
+                record_untyped(&mut untyped_produces, &step.name, prod);
+            }
+            let is_carried = step
+                .op
+                .as_deref()
+                .and_then(|op| op.split('@').next())
+                .map(str::trim)
+                .is_some_and(crate::operator::pinned_script::runs_a_carried_script);
+            if is_carried && let Some(with) = step.with.as_ref().and_then(|v| v.as_mapping()) {
+                for (field, target) in [
+                    ("reads", &mut untyped_reads),
+                    ("produces", &mut untyped_produces),
+                ] {
+                    if let Some(seq) = with.get(field).and_then(|v| v.as_sequence()) {
+                        for item in seq {
+                            if let Some(raw) = item.as_str() {
+                                record_untyped(target, &step.name, raw);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for (asset_name, entry) in &manifest.assets {
+            record_untyped(&mut untyped_produces, &entry.produced_by, asset_name);
+            for dep in &entry.depends_on {
+                record_untyped(&mut untyped_reads, &entry.produced_by, dep);
+            }
+        }
+        let made_by_name: BTreeSet<String> = self
+            .steps
+            .values()
+            .flat_map(|assets| assets.produces.iter())
+            .flat_map(|name| {
+                let norm = crate::manifest::normalize_declared_path(name).to_lowercase();
+                [name.clone(), norm]
+            })
+            .collect();
+        let made_tables_lower: BTreeSet<String> = self
+            .steps
+            .iter()
+            .flat_map(|(step_name, assets)| {
+                let step_untyped = untyped_produces.get(step_name);
+                assets
+                    .produces
+                    .iter()
+                    .filter(move |name| {
+                        assets.declared_kind.get(*name) == Some(&AssetKind::Table)
+                            || (assets.declared_kind.get(*name) == Some(&AssetKind::File)
+                                && step_untyped.is_some_and(|set| set.contains(*name)))
+                    })
+                    .map(|name| strip_main(name))
+            })
+            .collect();
+        let reader_blocks: BTreeMap<&str, &str> = manifest
+            .leaves()
+            .into_iter()
+            .filter_map(|step| {
+                manifest
+                    .block_of(&step.name)
+                    .map(|block| (step.name.as_str(), block.name.as_str()))
+            })
+            .collect();
+        let dw_steps: BTreeSet<&str> = manifest
+            .leaves()
+            .into_iter()
+            .filter(|step| {
+                step.op.as_deref().and_then(|op| op.split('@').next()) == Some("database_write")
+            })
+            .map(|step| step.name.as_str())
+            .collect();
+
+        let step_pos: BTreeMap<&str, usize> = self
+            .step_order
+            .iter()
+            .enumerate()
+            .map(|(idx, name)| (name.as_str(), idx))
+            .collect();
+        let mut earliest_bare_table_pos: BTreeMap<String, usize> = BTreeMap::new();
+        for (idx, step_name) in self.step_order.iter().enumerate() {
+            if let Some(sa) = self.steps.get(step_name) {
+                for p in &sa.produces {
+                    if sa.declared_kind.get(p) == Some(&AssetKind::Table) {
+                        let key = strip_main(p);
+                        if !key.contains('.') {
+                            earliest_bare_table_pos.entry(key).or_insert(idx);
+                        }
+                    }
+                }
+            }
+        }
+
+        struct LinkedRead {
+            read: String,
+            replace: bool,
+            patterns: Vec<(String, AssetKind)>,
+        }
+        for (reader, assets) in self.steps.iter_mut() {
+            let reader_block = reader_blocks.get(reader.as_str()).copied();
+            let reader_pos = step_pos.get(reader.as_str()).copied();
+            let is_dw = dw_steps.contains(reader.as_str());
+            let match_table_patterns = |read_key: &str| -> Vec<(String, AssetKind)> {
+                let dw_has_earlier_bare = is_dw
+                    && read_key.split_once('.').is_some_and(|(_, bare)| {
+                        earliest_bare_table_pos
+                            .get(bare)
+                            .zip(reader_pos)
+                            .is_some_and(|(&bare_pos, rp)| bare_pos < rp)
+                    });
+                list_made_tables
+                    .iter()
+                    .filter(|(made, producer)| {
+                        let made_key = strip_main(made);
+                        // Keep unqualified/main table patterns (no schema dot) from
+                        // matching non-main schema-qualified reads (e.g. `staging.foo`).
+                        let same_schema_scope = made_key.contains('.') || !read_key.contains('.');
+                        // Any table pattern whose table-name segment is solely `*`
+                        // (such as `*`, `**`, `staging.*`, or `*.*`) matches every
+                        // table in scope, so only link it to readers after the writer
+                        // rather than rejecting earlier reads of pre-existing tables.
+                        let unbounded_table = made_key
+                            .rsplit('.')
+                            .next()
+                            .is_some_and(|seg| seg.bytes().all(|b| b == b'*'));
+                        let writer_pos = step_pos.get(producer.writer.as_str()).copied();
+                        let allowed_order = !unbounded_table
+                            || reader_pos.zip(writer_pos).is_some_and(|(r, w)| r > w);
+                        // Preserve `database_write` bare-SQL fallback when an earlier
+                        // step already produces the bare table name: skip later patterns
+                        // and earlier unbounded patterns so normalization resolves to
+                        // the earlier SQL producer instead.
+                        let defer_to_earlier_bare = dw_has_earlier_bare
+                            && (unbounded_table
+                                || writer_pos.zip(reader_pos).is_some_and(|(w, r)| w > r));
+                        producer.writer != *reader
+                            && *reader != producer.block_name
+                            && producer.read_table.as_deref() != Some(read_key)
+                            && same_schema_scope
+                            && allowed_order
+                            && !defer_to_earlier_bare
+                            && crate::asset_kind::component_patterns_meet(&made_key, read_key)
+                    })
+                    .map(|(made, _)| (made.clone(), AssetKind::Table))
+                    .collect()
+            };
+            let found: Vec<LinkedRead> = assets
+                .reads
+                .iter()
+                .filter_map(|read| {
+                    let kind = assets.declared_kind.get(read).copied()?;
+                    if kind == AssetKind::Table {
+                        let read_key = strip_main(read);
+                        if made_tables_lower.contains(&read_key) {
+                            return None;
+                        }
+                        let matched = match_table_patterns(&read_key);
+                        if matched.is_empty() {
+                            return None;
+                        }
+                        return Some(LinkedRead {
+                            read: read.clone(),
+                            replace: true,
+                            patterns: matched,
+                        });
+                    }
+                    let norm = crate::manifest::normalize_declared_path(read).to_lowercase();
+                    if made_by_name.contains(read) || made_by_name.contains(&norm) {
+                        return None;
+                    }
+                    // Bare untyped human declarations (e.g. `command:` `depends_on: [clean_a]`
+                    // or carried-script `reads: [clean_a]`, never proven filesystem reads
+                    // like SQL `read_csv('staging.csv')` or typed file operators) can name a
+                    // per-item table; link them to matching `list_made_tables` patterns
+                    // before falling through to file-pattern linking.
+                    if kind == AssetKind::File
+                        && untyped_reads
+                            .get(reader)
+                            .is_some_and(|set| set.contains(read))
+                    {
+                        let read_key = strip_main(read);
+                        if !made_tables_lower.contains(&read_key) {
+                            let matched = match_table_patterns(&read_key);
+                            if !matched.is_empty() {
+                                return Some(LinkedRead {
+                                    read: read.clone(),
+                                    replace: true,
+                                    patterns: matched,
+                                });
+                            }
+                        }
+                    }
+                    // A path that leaves the folder is never one of a list's files, and
+                    // keeps its name so the checks on such paths still see it.
+                    let written = assets.declared_case.get(read);
+                    if crate::record::leaves_the_folder(read)
+                        || written.is_some_and(|raws| {
+                            raws.iter().any(|raw| crate::record::leaves_the_folder(raw))
+                        })
+                    {
+                        return None;
+                    }
+                    let folder = match kind {
+                        AssetKind::File | AssetKind::Pattern => false,
+                        AssetKind::Directory => true,
+                        _ => return None,
+                    };
+                    let matched: Vec<(&String, &String)> = list_made
+                        .iter()
+                        .filter(|(made, (writer, read_from, block_name))| {
+                            writer != reader
+                                && reader != block_name
+                                && read_from.as_deref() != Some(norm.as_str())
+                                && crate::block::may_meet(made, read, folder)
+                        })
+                        .map(|(made, (_, _, block_name))| (made, block_name))
+                        .collect();
+                    if matched.is_empty() {
+                        return None;
+                    }
+                    let same_list_pattern = kind == AssetKind::Pattern
+                        && reader_block.is_some_and(|rb| {
+                            matched
+                                .iter()
+                                .any(|(_, block_name)| block_name.as_str() == rb)
+                        });
+                    let replace = kind == AssetKind::File || same_list_pattern;
+                    let patterns: Vec<(String, AssetKind)> = matched
+                        .into_iter()
+                        .map(|(made, _)| (made.clone(), AssetKind::Pattern))
+                        .collect();
+                    Some(LinkedRead {
+                        read: read.clone(),
+                        replace,
+                        patterns,
+                    })
+                })
+                .collect();
+            for LinkedRead {
+                read,
+                replace,
+                patterns,
+            } in found
+            {
+                if replace {
+                    assets.reads.remove(&read);
+                    assets.declared_case.remove(&read);
+                    assets.declared_kind.remove(&read);
+                }
+                for (pattern, kind) in patterns {
+                    StepAssets::record(
+                        &mut assets.reads,
+                        &mut assets.declared_case,
+                        &mut assets.declared_kind,
+                        &pattern,
+                        kind,
+                    );
+                }
+            }
         }
     }
 
@@ -2086,7 +2392,10 @@ pub(crate) fn assets_match(a: &str, a_kind: AssetKind, b: &str, b_kind: AssetKin
     } else if a_kind == b_kind
         || matches!(
             (a_kind, b_kind),
-            (AssetKind::Table, AssetKind::File) | (AssetKind::File, AssetKind::Table)
+            (AssetKind::Table, AssetKind::File)
+                | (AssetKind::File, AssetKind::Table)
+                | (AssetKind::Table, AssetKind::Pattern)
+                | (AssetKind::Pattern, AssetKind::Table)
         )
     {
         a.to_lowercase() == b.to_lowercase()
@@ -2158,8 +2467,9 @@ impl StepAssets {
 
     /// Whether this step creates `read_asset` directly (normalising filesystem paths so
     /// `./build/out.csv` and `build/out.csv` match), creates a `Directory` asset containing
-    /// `read_asset`, or creates a `Pattern` asset matching a `File` read (excluding in-place
-    /// `changes`).
+    /// `read_asset`, creates a `Pattern` asset matching a `File` read, or creates a wildcard
+    /// `Table` pattern (from a `for_each` list block) matching a `Table` read (excluding
+    /// in-place `changes`).
     pub(crate) fn creates_or_contains(&self, read_asset: &str, read_kind: AssetKind) -> bool {
         if self.set_or_contains(&self.creates, read_asset, read_kind) {
             return true;
@@ -2167,13 +2477,41 @@ impl StepAssets {
         if read_kind == AssetKind::File {
             let read_norm = normalize_fs_key(read_asset);
             let read_parts: Vec<&str> = read_norm.split('/').collect();
-            return self.creates.iter().any(|made| {
+            if self.creates.iter().any(|made| {
                 if self.declared_kind.get(made).copied() != Some(AssetKind::Pattern) {
                     return false;
                 }
                 let made_norm = normalize_fs_key(made);
                 let pat_parts: Vec<&str> = made_norm.split('/').collect();
                 crate::runner::pattern_matches(&pat_parts, &read_parts)
+            }) {
+                return true;
+            }
+        }
+        let bare_table_like = read_kind == AssetKind::File
+            && !read_asset.contains(['/', '\\'])
+            && !read_asset.contains('.');
+        if read_kind == AssetKind::Table || bare_table_like {
+            let strip_main = |name: &str| {
+                let lower = name.to_lowercase();
+                lower.strip_prefix("main.").unwrap_or(&lower).to_string()
+            };
+            let read_key = strip_main(read_asset);
+            return self.creates.iter().any(|made| {
+                if !made.contains('*') {
+                    return false;
+                }
+                let made_kind = self.declared_kind.get(made).copied();
+                let is_table_pattern = made_kind == Some(AssetKind::Table)
+                    || (read_kind == AssetKind::Table
+                        && made_kind == Some(AssetKind::Pattern)
+                        && !made.contains(['/', '\\']));
+                if !is_table_pattern {
+                    return false;
+                }
+                let made_key = strip_main(made);
+                (made_key.contains('.') || !read_key.contains('.'))
+                    && crate::asset_kind::component_patterns_meet(&made_key, &read_key)
             });
         }
         false
@@ -4780,6 +5118,26 @@ steps:
         assert!(!sa.creates_or_contains("./tbl", AssetKind::File));
         assert!(!sa.creates_or_contains("build/other.csv", AssetKind::File));
         assert!(!sa.creates_or_contains("missing_tbl", AssetKind::Table));
+
+        // Wildcard table patterns created by `for_each` blocks match concrete tables in
+        // the same schema scope (and bare untyped `depends_on:` names) without matching
+        // other schemas or filesystem paths.
+        let mut tbl_pat = StepAssets::default();
+        tbl_pat.record_created("clean_*", AssetKind::Table);
+        tbl_pat.record_created("staging.part_*", AssetKind::Table);
+        tbl_pat.record_created("cmd_*", AssetKind::Pattern);
+        tbl_pat.record_created("build/cmd_*", AssetKind::Pattern);
+        assert!(tbl_pat.creates_or_contains("clean_a", AssetKind::Table));
+        assert!(tbl_pat.creates_or_contains("main.clean_a", AssetKind::Table));
+        assert!(tbl_pat.creates_or_contains("clean_a", AssetKind::File));
+        assert!(tbl_pat.creates_or_contains("cmd_a", AssetKind::Table));
+        assert!(!tbl_pat.creates_or_contains("build/cmd_a", AssetKind::Table));
+        assert!(!tbl_pat.creates_or_contains("staging.clean_a", AssetKind::Table));
+        assert!(!tbl_pat.creates_or_contains("other_a", AssetKind::Table));
+        assert!(!tbl_pat.creates_or_contains("./clean_a", AssetKind::File));
+        assert!(!tbl_pat.creates_or_contains("clean_a.csv", AssetKind::File));
+        assert!(tbl_pat.creates_or_contains("staging.part_x", AssetKind::Table));
+        assert!(!tbl_pat.creates_or_contains("part_x", AssetKind::Table));
     }
 
     #[test]
@@ -4929,6 +5287,637 @@ steps:
         assert!(dir_sa.produces_containing_directory("build/raw_dir", AssetKind::File));
         assert!(dir_sa.produces_containing_directory("build/raw_dir/*.csv", AssetKind::Pattern));
         assert!(!dir_sa.produces_containing_directory("build/raw_dir", AssetKind::Table));
+    }
+
+    #[test]
+    fn link_reads_to_lists_excludes_list_table_block_node_and_other_schemas() {
+        let build_graph = |yaml: &str, sql_files: &[(&str, &str)]| {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("arcform.yaml"), yaml).unwrap();
+            for (name, body) in sql_files {
+                std::fs::write(dir.path().join(name), body).unwrap();
+            }
+            let manifest = Manifest::load(dir.path()).unwrap();
+            AssetGraph::build(&manifest, dir.path())
+        };
+
+        // 1. Pre-existing `for_each.table` (read by both the block and an earlier step)
+        //    is not linked to the list's own per-item table pattern (`clean_*`).
+        let graph1 = build_graph(
+            r#"name: p
+steps:
+  - name: inspect_list
+    sql: inspect.sql
+  - name: clean_parts
+    for_each: { table: main.clean_list, key: part }
+    steps:
+      - name: clean
+        op: convert_charset@1
+        with:
+          input: raw
+          output: "clean_{{part}}"
+          column: txt
+  - name: after
+    sql: after.sql
+"#,
+            &[
+                (
+                    "inspect.sql",
+                    "CREATE OR REPLACE TABLE seen AS SELECT * FROM clean_list;",
+                ),
+                (
+                    "after.sql",
+                    "CREATE OR REPLACE TABLE combined AS SELECT * FROM clean_a;",
+                ),
+            ],
+        );
+        graph1
+            .validate_order(&graph1.step_order)
+            .expect("pre-existing for_each.table must not self-link");
+        assert!(
+            graph1
+                .downstream_steps(&["clean".to_string()])
+                .contains(&"after".to_string()),
+            "downstream reader of clean_a must still link to clean_*"
+        );
+
+        // 2. Bare `*` table pattern (`output: "{{tbl}}"`) does not match a pre-existing
+        //    `for_each.table`, an earlier pre-existing SQL read, or a non-main
+        //    schema-qualified read (`staging.bar`), while still linking later main reads.
+        let graph2 = build_graph(
+            r#"name: p
+steps:
+  - name: read_earlier
+    sql: earlier.sql
+  - name: run_listed
+    for_each: { table: listed, key: tbl }
+    steps:
+      - name: make
+        op: convert_charset@1
+        with:
+          input: raw
+          output: "{{tbl}}"
+          column: txt
+  - name: after_staging
+    op: convert_charset@1
+    with:
+      input: staging.bar
+      output: bar_copy
+      column: txt
+  - name: after_main
+    sql: after_main.sql
+"#,
+            &[
+                (
+                    "earlier.sql",
+                    "CREATE OR REPLACE TABLE out AS SELECT * FROM preexisting;",
+                ),
+                (
+                    "after_main.sql",
+                    "CREATE OR REPLACE TABLE final_out AS SELECT * FROM made_a;",
+                ),
+            ],
+        );
+        graph2
+            .validate_order(&graph2.step_order)
+            .expect("bare * must not match for_each.table or earlier pre-existing reads");
+        let after_make = graph2.downstream_steps(&["make".to_string()]);
+        assert!(
+            !after_make.contains(&"after_staging".to_string()),
+            "unqualified * must not link non-main schema read staging.bar: {after_make:?}"
+        );
+        assert!(
+            after_make.contains(&"after_main".to_string()),
+            "downstream main read must still link to bare *: {after_make:?}"
+        );
+
+        // 3. The block's own `only_if:` reading a pre-existing table matching `clean_*`
+        //    is not linked to its own inner step's table pattern.
+        let graph3 = build_graph(
+            r#"name: p
+steps:
+  - name: gated_list
+    only_if: "SELECT count(*) > 0 FROM clean_flag"
+    for_each: { values: [a], key: part }
+    steps:
+      - name: clean
+        op: convert_charset@1
+        with:
+          input: raw
+          output: "clean_{{part}}"
+          column: txt
+"#,
+            &[],
+        );
+        graph3
+            .validate_order(&graph3.step_order)
+            .expect("block's own only_if read must not link to its inner step");
+
+        // 4. Schema-qualified pattern (`staging.clean_*`) links to `staging.clean_a`.
+        let graph4 = build_graph(
+            r#"name: p
+steps:
+  - name: run_staging
+    for_each: { values: [a], key: part }
+    steps:
+      - name: clean
+        op: convert_charset@1
+        with:
+          input: raw
+          output: "staging.clean_{{part}}"
+          column: txt
+  - name: after
+    op: convert_charset@1
+    with:
+      input: staging.clean_a
+      output: final_clean
+      column: txt
+"#,
+            &[],
+        );
+        graph4.validate_order(&graph4.step_order).unwrap();
+        assert!(
+            graph4
+                .downstream_steps(&["clean".to_string()])
+                .contains(&"after".to_string()),
+            "schema-qualified pattern must still link matching schema reads"
+        );
+
+        // 5. Schema-qualified unbounded wildcard (`staging.{{tbl}}` -> `staging.*`)
+        //    does not reject an earlier read of `staging.preexisting`, while linking
+        //    downstream reads of `staging.made_a`.
+        let graph_schema_wild = build_graph(
+            r#"name: p
+steps:
+  - name: read_earlier_staging
+    op: convert_charset@1
+    with:
+      input: staging.preexisting
+      output: earlier_copy
+      column: txt
+  - name: run_staging_wild
+    for_each: { values: [made_a], key: tbl }
+    steps:
+      - name: make
+        op: convert_charset@1
+        with:
+          input: raw
+          output: "staging.{{tbl}}"
+          column: txt
+  - name: after_staging_wild
+    op: convert_charset@1
+    with:
+      input: staging.made_a
+      output: final_staging
+      column: txt
+"#,
+            &[],
+        );
+        graph_schema_wild
+            .validate_order(&graph_schema_wild.step_order)
+            .expect("staging.* must not reject earlier read of staging.preexisting");
+        assert!(
+            graph_schema_wild
+                .downstream_steps(&["make".to_string()])
+                .contains(&"after_staging_wild".to_string()),
+            "downstream reader of staging.made_a must link to staging.*"
+        );
+
+        // 6. The block's own `only_if:` reading a file matching its inner step's file
+        //    pattern (`build/clean_*.csv`) is not linked to its own inner step.
+        let graph_only_if_file = build_graph(
+            r#"name: p
+steps:
+  - name: gated_files
+    only_if: "SELECT count(*) > 0 FROM read_csv('build/clean_flag.csv')"
+    for_each: { values: [a], key: part }
+    steps:
+      - name: write_clean
+        command: 'echo "$ARC_ITEM_PART" > "build/clean_$ARC_ITEM_PART_FILE.csv"'
+        produces: ["build/clean_{{part}}.csv"]
+"#,
+            &[],
+        );
+        graph_only_if_file
+            .validate_order(&graph_only_if_file.step_order)
+            .expect("block's own only_if file read must not link to its inner step");
+
+        // 7. Out-of-order step BEFORE the block reading `clean_a` remains refused.
+        let graph5 = build_graph(
+            r#"name: p
+steps:
+  - name: too_early
+    sql: early.sql
+  - name: run_parts
+    for_each: { values: [a], key: part }
+    steps:
+      - name: clean
+        op: convert_charset@1
+        with:
+          input: raw
+          output: "clean_{{part}}"
+          column: txt
+"#,
+            &[(
+                "early.sql",
+                "CREATE OR REPLACE TABLE out AS SELECT * FROM clean_a;",
+            )],
+        );
+        let err = graph5.validate_order(&graph5.step_order).unwrap_err();
+        assert!(
+            matches!(err, crate::error::Error::DependencyOrder { .. }),
+            "expected DependencyOrder, got {err}"
+        );
+
+        // 8. `database_write` reading `staging.clean_a` links to a list producing
+        //    `staging.clean_{{part}}` (both downstream and out-of-order), and does NOT
+        //    link to a list producing unqualified `clean_{{part}}`.
+        let graph_dw_after = build_graph(
+            r#"name: p
+connections:
+  app_db:
+    type: duckdb
+    path: data/app.duckdb
+    read_only: false
+steps:
+  - name: run_staging
+    for_each: { values: [a], key: part }
+    steps:
+      - name: clean
+        op: convert_charset@1
+        with:
+          input: raw
+          output: "staging.clean_{{part}}"
+          column: txt
+  - name: send
+    op: database_write@1
+    with:
+      table: staging.clean_a
+      connection: app_db
+      into: clean_a
+      mode: replace
+"#,
+            &[],
+        );
+        graph_dw_after
+            .validate_order(&graph_dw_after.step_order)
+            .unwrap();
+        assert!(
+            graph_dw_after
+                .downstream_steps(&["clean".to_string()])
+                .contains(&"send".to_string()),
+            "database_write reading staging.clean_a must link downstream of staging.clean_*"
+        );
+
+        let graph_dw_before = build_graph(
+            r#"name: p
+connections:
+  app_db:
+    type: duckdb
+    path: data/app.duckdb
+    read_only: false
+steps:
+  - name: send
+    op: database_write@1
+    with:
+      table: staging.clean_a
+      connection: app_db
+      into: clean_a
+      mode: replace
+  - name: run_staging
+    for_each: { values: [a], key: part }
+    steps:
+      - name: clean
+        op: convert_charset@1
+        with:
+          input: raw
+          output: "staging.clean_{{part}}"
+          column: txt
+"#,
+            &[],
+        );
+        assert!(matches!(
+            graph_dw_before.validate_order(&graph_dw_before.step_order),
+            Err(crate::error::Error::DependencyOrder { .. })
+        ));
+
+        let graph_dw_other_schema = build_graph(
+            r#"name: p
+connections:
+  app_db:
+    type: duckdb
+    path: data/app.duckdb
+    read_only: false
+steps:
+  - name: run_main
+    for_each: { values: [a], key: part }
+    steps:
+      - name: clean
+        op: convert_charset@1
+        with:
+          input: raw
+          output: "clean_{{part}}"
+          column: txt
+  - name: send
+    op: database_write@1
+    with:
+      table: staging.clean_a
+      connection: app_db
+      into: clean_a
+      mode: replace
+"#,
+            &[],
+        );
+        assert!(
+            !graph_dw_other_schema
+                .downstream_steps(&["clean".to_string()])
+                .contains(&"send".to_string()),
+            "database_write reading staging.clean_a must not link to unqualified clean_*"
+        );
+
+        // 9. `database_write` bare-SQL fallback: when an earlier SQL step creates
+        //    `staging.customers` (recorded bare as `customers`), an earlier unbounded
+        //    `staging.{{tbl}}` list must not sever `send`'s link to `make_sql`, and a
+        //    later `staging.cust{{suffix}}` list must not falsely trigger DependencyOrder.
+        let graph_dw_earlier_unbounded = build_graph(
+            r#"name: p
+connections:
+  app_db:
+    type: duckdb
+    path: data/app.duckdb
+    read_only: false
+steps:
+  - name: make_sql
+    sql: make_sql.sql
+  - name: run_other
+    for_each: { values: [other], key: tbl }
+    steps:
+      - name: make_other
+        op: convert_charset@1
+        with:
+          input: raw
+          output: "staging.{{tbl}}"
+          column: txt
+  - name: send
+    op: database_write@1
+    with:
+      table: staging.customers
+      connection: app_db
+      into: customers
+      mode: replace
+"#,
+            &[(
+                "make_sql.sql",
+                "CREATE OR REPLACE TABLE staging.customers AS SELECT 'a' AS name;",
+            )],
+        );
+        graph_dw_earlier_unbounded
+            .validate_order(&graph_dw_earlier_unbounded.step_order)
+            .unwrap();
+        assert!(
+            graph_dw_earlier_unbounded
+                .downstream_steps(&["make_sql".to_string()])
+                .contains(&"send".to_string()),
+            "earlier unbounded staging.* list must not sever send from make_sql"
+        );
+
+        let graph_dw_later_bounded = build_graph(
+            r#"name: p
+connections:
+  app_db:
+    type: duckdb
+    path: data/app.duckdb
+    read_only: false
+steps:
+  - name: make_sql
+    sql: make_sql.sql
+  - name: send
+    op: database_write@1
+    with:
+      table: staging.customers
+      connection: app_db
+      into: customers
+      mode: replace
+  - name: run_later
+    for_each: { values: [omers], key: suffix }
+    steps:
+      - name: make_later
+        op: convert_charset@1
+        with:
+          input: raw
+          output: "staging.cust{{suffix}}"
+          column: txt
+"#,
+            &[(
+                "make_sql.sql",
+                "CREATE OR REPLACE TABLE staging.customers AS SELECT 'a' AS name;",
+            )],
+        );
+        graph_dw_later_bounded
+            .validate_order(&graph_dw_later_bounded.step_order)
+            .expect("earlier SQL producer must satisfy send despite later staging.cust* list");
+        assert!(
+            graph_dw_later_bounded.steps["send"]
+                .reads
+                .contains("customers")
+        );
+
+        // 10. Bare `command:` `depends_on:`/`produces:` integrate with `list_made_tables`:
+        //     - `depends_on: [clean_a]` links before (refused) and after (downstream),
+        //       while path-shaped `depends_on: ["./clean_a"]` stays a file read;
+        //     - earlier `command:` `produces: [clean_a]` prevents a later `clean_{{part}}`
+        //       list from hijacking an intermediate SQL read of `clean_a`.
+        let graph_cmd_before = build_graph(
+            r#"name: p
+steps:
+  - name: early_cmd
+    command: "true"
+    depends_on: [clean_a]
+  - name: run_parts
+    for_each: { values: [a], key: part }
+    steps:
+      - name: clean
+        op: convert_charset@1
+        with:
+          input: raw
+          output: "clean_{{part}}"
+          column: txt
+"#,
+            &[],
+        );
+        assert!(matches!(
+            graph_cmd_before.validate_order(&graph_cmd_before.step_order),
+            Err(crate::error::Error::DependencyOrder { .. })
+        ));
+
+        let graph_cmd_after_and_path = build_graph(
+            r#"name: p
+steps:
+  - name: early_file_cmd
+    command: "true"
+    depends_on: ["./clean_a"]
+  - name: run_parts
+    for_each: { values: [a], key: part }
+    steps:
+      - name: clean
+        op: convert_charset@1
+        with:
+          input: raw
+          output: "clean_{{part}}"
+          column: txt
+  - name: late_cmd
+    command: "true"
+    depends_on: [clean_a]
+"#,
+            &[],
+        );
+        graph_cmd_after_and_path
+            .validate_order(&graph_cmd_after_and_path.step_order)
+            .expect("path-shaped ./clean_a must not link to table pattern clean_*");
+        assert!(
+            graph_cmd_after_and_path
+                .downstream_steps(&["clean".to_string()])
+                .contains(&"late_cmd".to_string()),
+            "bare command depends_on:[clean_a] must link downstream of clean_*"
+        );
+
+        let graph_cmd_produces = build_graph(
+            r#"name: p
+steps:
+  - name: seed_cmd
+    command: "true"
+    produces: [clean_a]
+  - name: read_clean_a
+    sql: read_clean_a.sql
+  - name: run_parts
+    for_each: { values: [b], key: part }
+    steps:
+      - name: clean
+        op: convert_charset@1
+        with:
+          input: raw
+          output: "clean_{{part}}"
+          column: txt
+"#,
+            &[(
+                "read_clean_a.sql",
+                "CREATE OR REPLACE TABLE out AS SELECT * FROM clean_a;",
+            )],
+        );
+        graph_cmd_produces
+            .validate_order(&graph_cmd_produces.step_order)
+            .expect("earlier command produces:[clean_a] must protect SQL read from later list");
+
+        // 11. Proven filesystem reads (such as SQL `read_csv('staging.csv')`) stay
+        //     `AssetKind::File` and are never rewritten to `list_made_tables` patterns
+        //     even when a list writes `staging.{{tbl}}` or `staging.c{{suffix}}`.
+        let graph_sql_file_after = build_graph(
+            r#"name: p
+steps:
+  - name: run_staging
+    for_each: { values: [a], key: tbl }
+    steps:
+      - name: make
+        op: convert_charset@1
+        with:
+          input: raw
+          output: "staging.{{tbl}}"
+          column: txt
+  - name: load_csv
+    sql: load_csv.sql
+"#,
+            &[(
+                "load_csv.sql",
+                "CREATE OR REPLACE TABLE loaded AS SELECT * FROM read_csv('staging.csv');",
+            )],
+        );
+        assert!(
+            graph_sql_file_after.steps["load_csv"]
+                .reads
+                .contains("staging.csv"),
+            "SQL read_csv('staging.csv') must remain a file read"
+        );
+        assert_eq!(
+            graph_sql_file_after.steps["load_csv"]
+                .declared_kind
+                .get("staging.csv"),
+            Some(&AssetKind::File)
+        );
+
+        let graph_sql_file_before = build_graph(
+            r#"name: p
+steps:
+  - name: load_csv
+    sql: load_csv.sql
+  - name: run_staging
+    for_each: { values: [sv], key: suffix }
+    steps:
+      - name: make
+        op: convert_charset@1
+        with:
+          input: raw
+          output: "staging.c{{suffix}}"
+          column: txt
+"#,
+            &[(
+                "load_csv.sql",
+                "CREATE OR REPLACE TABLE loaded AS SELECT * FROM read_csv('staging.csv');",
+            )],
+        );
+        graph_sql_file_before
+            .validate_order(&graph_sql_file_before.step_order)
+            .expect("SQL read_csv('staging.csv') before staging.c* list must stay a file read");
+
+        // 12. Bare untyped `command:` `produces: ["clean_{{part}}"]` links to SQL reads
+        //     of `clean_a` both downstream and out-of-order.
+        let graph_cmd_pattern_after = build_graph(
+            r#"name: p
+steps:
+  - name: run_cmd
+    for_each: { values: [a], key: part }
+    steps:
+      - name: make_cmd
+        command: "true"
+        produces: ["clean_{{part}}"]
+  - name: read_clean
+    sql: read_clean.sql
+"#,
+            &[(
+                "read_clean.sql",
+                "CREATE OR REPLACE TABLE out AS SELECT * FROM clean_a;",
+            )],
+        );
+        graph_cmd_pattern_after
+            .validate_order(&graph_cmd_pattern_after.step_order)
+            .unwrap();
+        assert!(
+            graph_cmd_pattern_after
+                .downstream_steps(&["make_cmd".to_string()])
+                .contains(&"read_clean".to_string()),
+            "SQL reading clean_a must link downstream of command produces:[clean_{{{{part}}}}]"
+        );
+
+        let graph_cmd_pattern_before = build_graph(
+            r#"name: p
+steps:
+  - name: read_clean
+    sql: read_clean.sql
+  - name: run_cmd
+    for_each: { values: [a], key: part }
+    steps:
+      - name: make_cmd
+        command: "true"
+        produces: ["clean_{{part}}"]
+"#,
+            &[(
+                "read_clean.sql",
+                "CREATE OR REPLACE TABLE out AS SELECT * FROM clean_a;",
+            )],
+        );
+        assert!(matches!(
+            graph_cmd_pattern_before.validate_order(&graph_cmd_pattern_before.step_order),
+            Err(crate::error::Error::DependencyOrder { .. })
+        ));
     }
 
     #[test]

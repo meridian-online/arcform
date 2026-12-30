@@ -22,7 +22,6 @@ use crate::introspect::{StepSql, engine_is_duckdb};
 use crate::manifest::{Manifest, Severity, Step, normalize_declared_path};
 use crate::operator::RunProtocolConfig;
 use crate::operator::pinned_script::runs_a_carried_script;
-use crate::runner::component_matches;
 use crate::subflow::{MAX_SUBFLOW_DEPTH, ProtocolRef, parse_protocol_ref};
 
 use super::plan::{
@@ -457,20 +456,13 @@ fn makers_of(makers: &BTreeMap<String, Vec<usize>>, name: &str) -> BTreeSet<usiz
     makers
         .iter()
         .filter(|(made, _)| {
-            *made == name || (name.contains('/') && made.contains('/') && paths_meet(name, made))
+            *made == name
+                || (name.contains('/')
+                    && made.contains('/')
+                    && crate::asset_kind::paths_meet(name, made))
         })
         .flat_map(|(_, steps)| steps.iter().copied())
         .collect()
-}
-
-/// Whether two paths, either of which may be a pattern, can name the same file or one a
-/// folder the other is in. Two patterns in one component, or a `**`, are taken to meet.
-fn paths_meet(a: &str, b: &str) -> bool {
-    let wild = |part: &str| part.contains(['*', '?', '[']);
-    a.split('/')
-        .zip(b.split('/'))
-        .take_while(|(a, b)| *a != "**" && *b != "**")
-        .all(|(a, b)| (wild(a) && wild(b)) || component_matches(a, b) || component_matches(b, a))
 }
 
 /// Why `error` came of leaving steps out, when it says that a table or file one of them

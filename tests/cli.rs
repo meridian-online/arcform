@@ -22,6 +22,7 @@ mod assets_cli;
 mod assets_run;
 mod bare_produces_ordering_token;
 mod block_conditions;
+mod block_lists;
 mod blocks;
 mod brewtrend_trend;
 mod build_commit;

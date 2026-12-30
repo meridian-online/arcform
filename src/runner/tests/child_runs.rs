@@ -1006,6 +1006,7 @@ steps:
         sample: Vec::new(),
         sample_columns: Vec::new(),
         error: None,
+        item: None,
     };
     let child_info = contract::ChildRunInfo {
         protocol: "../child".to_string(),
@@ -1224,6 +1225,7 @@ steps:
         env: Some(&env),
         strip_env: &no_secrets,
         secret_resolver: None,
+        scrubber: None,
         resolved_params: &env,
         packs: &PackPlan::default(),
         step_needs: None,
@@ -1353,6 +1355,7 @@ steps:
         sample: Vec::new(),
         sample_columns: Vec::new(),
         error: None,
+        item: None,
     };
     let ok_info = contract::ChildRunInfo {
         protocol: "../child".to_string(),

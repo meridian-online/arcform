@@ -10,9 +10,13 @@
 //! an item's value goes, and [`stand_in`] puts a value the step's operator accepts in its
 //! place so the step can be checked and its files named.
 //!
-//! This version of arc runs `only_if:` blocks and reads and checks `for_each:`, block
-//! `retry:` and `wait:`: [`refuse_unbuilt`] stops a run that holds an unbuilt setting,
-//! naming the setting it can't run yet.
+//! This version of arc runs `only_if:` and `for_each:` blocks (for files, commands and
+//! operators; SQL inside a list is still refused), and reads and checks block `retry:` and
+//! `wait:`: [`refuse_unbuilt`] stops a run that holds an unbuilt setting, naming the
+//! setting it can't run yet.
+
+use std::collections::{BTreeSet, HashSet};
+use std::path::Path;
 
 use indexmap::IndexMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -21,6 +25,19 @@ use crate::asset_kind::AssetKind;
 use crate::error::{Error, Result};
 use crate::manifest::{Manifest, Step};
 use crate::precondition::Precondition;
+
+/// Column names reserved for a list block's `<block>_items` table. A list whose key or
+/// columns use any of these names (in any case) is refused.
+pub(crate) const RESERVED_ITEMS_COLUMNS: &[&str] =
+    &["outcome", "failed_step", "message", "attempts", "asked_at"];
+
+/// One item read from a `for_each` list: its identifying key and every column's value, in
+/// the order the source gave them.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Item {
+    pub(crate) key: String,
+    pub(crate) values: IndexMap<String, serde_json::Value>,
+}
 
 /// The list a block works through: `for_each:` on a block.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -287,50 +304,804 @@ pub(crate) fn as_pattern(path: &str, kind: AssetKind) -> String {
 /// Whether a file could be both one a list writes, by `made` (a path [`as_pattern`] gave),
 /// and one `read` names: a file's path, a folder's (`folder` set) or a pattern. Each is
 /// compared part by part between `/`, lower-cased as the asset graph holds names. A `*`
-/// stands for any run of characters in one part and a `**` for any parts that follow; a
-/// part with `?` or `[` is taken to meet anything, since saying two patterns can't meet
-/// would leave a reader unlinked from the list that writes its file.
+/// stands for any run of characters in one part and a `**` for any parts that follow; two
+/// patterns in one part meet only when [`crate::asset_kind::component_patterns_meet`]
+/// allows it.
 pub(crate) fn may_meet(made: &str, read: &str, folder: bool) -> bool {
-    fn parts(path: &str) -> Vec<Vec<char>> {
+    fn parts(path: &str) -> Vec<String> {
         crate::manifest::normalize_declared_path(path)
             .to_lowercase()
             .split('/')
             .filter(|part| !part.is_empty())
-            .map(|part| part.chars().collect())
+            .map(str::to_string)
             .collect()
     }
-    fn meet(a: &[char], b: &[char]) -> bool {
-        match (a.first(), b.first()) {
-            (None, None) => true,
-            (Some('*'), _) => meet(&a[1..], b) || (!b.is_empty() && meet(a, &b[1..])),
-            (_, Some('*')) => meet(a, &b[1..]) || (!a.is_empty() && meet(&a[1..], b)),
-            (Some(x), Some(y)) => x == y && meet(&a[1..], &b[1..]),
-            _ => false,
-        }
-    }
-    let any = |part: &[char]| *part == ['*', '*'];
-    let loose = |part: &[char]| part.iter().any(|c| matches!(c, '?' | '['));
     let made = parts(made);
     let mut read = parts(read);
     if folder {
-        read.push(vec!['*', '*']);
+        read.push("**".to_string());
     }
     let mut at = 0;
     loop {
         match (made.get(at), read.get(at)) {
             (None, None) => return true,
-            (Some(part), _) | (_, Some(part)) if any(part) => {
+            (Some(part), _) | (_, Some(part)) if part == "**" => {
                 // Everything from here on, as long as the other side has a part left.
                 return made.len() > at && read.len() > at;
             }
             (Some(a), Some(b)) => {
-                if !(loose(a) || loose(b) || meet(a, b)) {
+                if !crate::asset_kind::component_patterns_meet(a, b) {
                     return false;
                 }
             }
             _ => return false,
         }
         at += 1;
+    }
+}
+
+// ------------------------------------------------------------------ item values & filling
+
+/// Percent-encode characters of `value` that are unsafe in a file name or DuckDB path:
+/// `/`, `\`, `%`, a leading `.`, control characters, and glob metacharacters (`*`, `?`,
+/// `[`, `]`, `{`, `}`). Encoding `%` as `%25` keeps the mapping injective (no two inputs
+/// give one output) while leaving ordinary text (including non-ASCII letters) unchanged.
+pub(crate) fn path_safe(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for (idx, c) in value.char_indices() {
+        let encode = (idx == 0 && c == '.')
+            || matches!(c, '/' | '\\' | '%' | '*' | '?' | '[' | ']' | '{' | '}')
+            || c.is_control();
+        if encode {
+            let mut buf = [0u8; 4];
+            for byte in c.encode_utf8(&mut buf).as_bytes() {
+                out.push_str(&format!("%{byte:02X}"));
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Environment variables injected for a list item: `ARC_ITEM_<COLUMN>` holds the value as
+/// written, and `ARC_ITEM_<COLUMN>_FILE` holds the [`path_safe`] form.
+pub(crate) fn item_env(item: &Item) -> Vec<(String, String)> {
+    let mut env = Vec::with_capacity(item.values.len() * 2);
+    for (col, val) in &item.values {
+        let upper = col.to_ascii_uppercase();
+        let raw = crate::block_tables::json_value_as_string(val);
+        let safe = path_safe(&raw);
+        env.push((format!("ARC_ITEM_{upper}"), raw));
+        env.push((format!("ARC_ITEM_{upper}_FILE"), safe));
+    }
+    env
+}
+
+/// Validate raw list rows (from `values:`, `table:`, or `file:`) into [`Item`]s: refuse
+/// reserved column names, empty keys, and repeated keys, naming the row's values.
+pub(crate) fn items_from_rows(
+    block_name: &str,
+    key: &str,
+    rows: Vec<IndexMap<String, serde_json::Value>>,
+) -> Result<Vec<Item>> {
+    let fail = |msg: String| Error::BlockFailed {
+        step: block_name.to_string(),
+        reason: format!("block '{block_name}': {msg}"),
+    };
+    let key_lower = key.to_lowercase();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut env_owners: std::collections::HashMap<String, (String, String)> =
+        std::collections::HashMap::new();
+    let mut items = Vec::with_capacity(rows.len());
+    for (at, row) in rows.into_iter().enumerate() {
+        let row_num = at + 1;
+        let mut col_owners: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        let mut row_env_owners: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        for col in row.keys() {
+            if RESERVED_ITEMS_COLUMNS
+                .iter()
+                .any(|reserved| col.eq_ignore_ascii_case(reserved))
+            {
+                return Err(fail(format!(
+                    "list has a column named '{col}', which is reserved for the items table \
+                     (outcome, failed_step, message, attempts, asked_at)"
+                )));
+            }
+            let col_lower = col.to_lowercase();
+            let upper = col.to_ascii_uppercase();
+            for var in [
+                format!("ARC_ITEM_{upper}"),
+                format!("ARC_ITEM_{upper}_FILE"),
+            ] {
+                if let Some(prev) = row_env_owners.insert(var.clone(), col.clone()) {
+                    return Err(fail(format!(
+                        "columns '{prev}' and '{col}' both map to environment variable '{var}'"
+                    )));
+                }
+                if let Some((prev_lower, prev_display)) = env_owners.get(&var) {
+                    if *prev_lower != col_lower {
+                        return Err(fail(format!(
+                            "columns '{prev_display}' and '{col}' both map to environment \
+                             variable '{var}'"
+                        )));
+                    }
+                } else {
+                    env_owners.insert(var, (col_lower.clone(), col.clone()));
+                }
+            }
+            if let Some(prev) = col_owners.insert(col_lower, col.clone()) {
+                return Err(fail(format!(
+                    "columns '{prev}' and '{col}' differ only in case"
+                )));
+            }
+        }
+        let key_val = row
+            .get(key)
+            .or_else(|| {
+                row.iter()
+                    .find(|(col, _)| col.to_lowercase() == key_lower)
+                    .map(|(_, v)| v)
+            })
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+        let key_str = crate::block_tables::json_value_as_string(&key_val);
+        let summary = format_row_summary(&row);
+        if key_str.trim().is_empty() {
+            return Err(fail(format!(
+                "item {row_num} of the list has an empty key ({summary})"
+            )));
+        }
+        if !seen.insert(key_str.clone()) {
+            return Err(fail(format!(
+                "item {row_num} of the list repeats the key '{key_str}' ({summary})"
+            )));
+        }
+        items.push(Item {
+            key: key_str,
+            values: row,
+        });
+    }
+    Ok(items)
+}
+
+fn format_row_summary(row: &IndexMap<String, serde_json::Value>) -> String {
+    row.iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Convert a YAML value from `for_each.values` or a JSON value from a `.json` list file
+/// into one row mapping. Plain scalars become `{ key => scalar }`.
+fn json_item_to_row(
+    block_name: &str,
+    row_num: usize,
+    key: &str,
+    value: serde_json::Value,
+) -> Result<IndexMap<String, serde_json::Value>> {
+    match value {
+        serde_json::Value::Object(map) => Ok(map.into_iter().collect()),
+        serde_json::Value::Null
+        | serde_json::Value::Bool(_)
+        | serde_json::Value::Number(_)
+        | serde_json::Value::String(_) => {
+            let mut row = IndexMap::new();
+            row.insert(key.to_string(), value);
+            Ok(row)
+        }
+        _ => Err(Error::BlockFailed {
+            step: block_name.to_string(),
+            reason: format!(
+                "block '{block_name}': item {row_num} of the list is neither a plain value nor a set of fields"
+            ),
+        }),
+    }
+}
+
+/// Read the items of a `for_each` block from its `values:`, `table:`, or `file:` source.
+/// Typed values and files preserve the order written; table rows run in key order.
+/// Refuses an empty list, a missing key column, a reserved column name, an empty key, or
+/// a repeated key before any item starts.
+pub(crate) fn read_list(
+    block: &Step,
+    dir: &Path,
+    db: &Path,
+    inputs: &indexmap::IndexMap<String, crate::manifest::InputSpec>,
+) -> Result<Vec<Item>> {
+    let Some(list) = &block.for_each else {
+        return Err(Error::BlockFailed {
+            step: block.name.clone(),
+            reason: format!("block '{}': has no for_each list", block.name),
+        });
+    };
+    let fail = |msg: String| Error::BlockFailed {
+        step: block.name.clone(),
+        reason: format!("block '{}': {msg}", block.name),
+    };
+
+    let (items, empty_label) = if let Some(values) = &list.values {
+        let mut rows = Vec::with_capacity(values.len());
+        for (at, yaml_val) in values.iter().enumerate() {
+            let row = if let serde_yaml::Value::Mapping(map) = yaml_val {
+                let mut row = IndexMap::with_capacity(map.len());
+                for (k, v) in map {
+                    let key_str = k.as_str().ok_or_else(|| {
+                        fail(format!(
+                            "item {} of the list has a non-text field name",
+                            at + 1
+                        ))
+                    })?;
+                    let json_v = serde_json::to_value(v).map_err(|e| {
+                        fail(format!(
+                            "item {} of the list could not be read: {e}",
+                            at + 1
+                        ))
+                    })?;
+                    row.insert(key_str.to_string(), json_v);
+                }
+                row
+            } else {
+                let json_val: serde_json::Value = serde_json::to_value(yaml_val).map_err(|e| {
+                    fail(format!(
+                        "item {} of the list could not be read: {e}",
+                        at + 1
+                    ))
+                })?;
+                json_item_to_row(&block.name, at + 1, &list.key, json_val)?
+            };
+            rows.push(row);
+        }
+        (items_from_rows(&block.name, &list.key, rows)?, None)
+    } else if let Some(table) = &list.table {
+        let items = crate::block_tables::read_table_items(block, db, table, &list.key)?;
+        (items, Some(table.as_str()))
+    } else if let Some(file) = &list.file {
+        let raw_full = dir.join(file);
+        let norm_file = crate::manifest::normalize_declared_path(file);
+        let full = match crate::subflow::canonicalize_inside(dir, &raw_full) {
+            Ok(canon) => canon,
+            Err(_) => match crate::subflow::resolve_staged_input(dir, inputs, &norm_file) {
+                Ok(Some(staged)) => staged,
+                Ok(None) | Err(_) => {
+                    return Err(fail(format!(
+                        "list file '{file}' points outside the Protocol's folder"
+                    )));
+                }
+            },
+        };
+        if !full.exists() {
+            return Err(fail(format!("list file '{file}' was not found")));
+        }
+        let ext = Path::new(file)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        let items = match ext.as_str() {
+            "txt" => {
+                let text = std::fs::read_to_string(&full)
+                    .map_err(|e| fail(format!("could not read list file '{file}': {e}")))?;
+                let rows: Vec<IndexMap<String, serde_json::Value>> = text
+                    .lines()
+                    .map(|line| {
+                        let mut row = IndexMap::new();
+                        row.insert(
+                            list.key.clone(),
+                            serde_json::Value::String(line.to_string()),
+                        );
+                        row
+                    })
+                    .collect();
+                items_from_rows(&block.name, &list.key, rows)?
+            }
+            "json" | "jsonl" | "ndjson" => {
+                #[derive(serde::Deserialize)]
+                #[serde(untagged)]
+                enum OrderedJsonItem {
+                    Object(IndexMap<String, serde_json::Value>),
+                    Other(serde_json::Value),
+                }
+                let to_row = |at: usize,
+                              item: OrderedJsonItem|
+                 -> Result<IndexMap<String, serde_json::Value>> {
+                    match item {
+                        OrderedJsonItem::Object(map) => Ok(map),
+                        OrderedJsonItem::Other(val) => {
+                            json_item_to_row(&block.name, at, &list.key, val)
+                        }
+                    }
+                };
+                let text = std::fs::read_to_string(&full)
+                    .map_err(|e| fail(format!("could not read list file '{file}': {e}")))?;
+                let trimmed = text.trim();
+                let mut rows = Vec::new();
+                if trimmed.is_empty() {
+                    // Handled by the empty-list check below.
+                } else if ext == "json" && trimmed.starts_with('[') {
+                    let arr: Vec<OrderedJsonItem> = serde_json::from_str(trimmed)
+                        .map_err(|e| fail(format!("could not parse list file '{file}': {e}")))?;
+                    for (at, val) in arr.into_iter().enumerate() {
+                        rows.push(to_row(at + 1, val)?);
+                    }
+                } else {
+                    for (at, line) in text.lines().enumerate() {
+                        let line = line.trim();
+                        if line.is_empty() {
+                            continue;
+                        }
+                        let val: OrderedJsonItem = serde_json::from_str(line).map_err(|e| {
+                            fail(format!(
+                                "could not parse line {} of list file '{file}': {e}",
+                                at + 1
+                            ))
+                        })?;
+                        rows.push(to_row(at + 1, val)?);
+                    }
+                }
+                items_from_rows(&block.name, &list.key, rows)?
+            }
+            "csv" => crate::block_tables::read_csv_items(block, &full, file, &list.key)?,
+            "parquet" => crate::block_tables::read_parquet_items(block, &full, file, &list.key)?,
+            _ => {
+                return Err(fail(format!(
+                    "list file '{file}' has an unsupported extension (expected .csv, .json, \
+                     .parquet or .txt)"
+                )));
+            }
+        };
+        (items, Some(file.as_str()))
+    } else {
+        return Err(fail(
+            "for_each takes exactly one of values, table or file".to_string(),
+        ));
+    };
+
+    if items.is_empty() {
+        let msg = match empty_label {
+            Some(name) => format!("the list '{name}' is empty"),
+            None => "the list is empty".to_string(),
+        };
+        return Err(fail(msg));
+    }
+    Ok(items)
+}
+
+/// Look up `column` in `item.values` (exact match first, then case-insensitive), or return
+/// a refusal naming `step_name`, the unknown placeholder, and the columns the list holds.
+fn lookup_item_column<'a>(
+    step_name: &str,
+    column: &str,
+    item: &'a Item,
+) -> Result<&'a serde_json::Value> {
+    if let Some(val) = item.values.get(column) {
+        return Ok(val);
+    }
+    let col_lower = column.to_lowercase();
+    if let Some((_, val)) = item
+        .values
+        .iter()
+        .find(|(col, _)| col.to_lowercase() == col_lower)
+    {
+        return Ok(val);
+    }
+    let available: Vec<&str> = item.values.keys().map(String::as_str).collect();
+    Err(Error::BlockFailed {
+        step: step_name.to_string(),
+        reason: format!(
+            "step '{step_name}': {{{{{column}}}}} isn't a column of the list; it has {}",
+            available.join(", ")
+        ),
+    })
+}
+
+/// Substitute every `{{column}}` in `text` using `item`'s values. When `safe_path` is true,
+/// each substituted value is encoded with [`path_safe`].
+fn fill_string(step_name: &str, text: &str, item: &Item, safe_path: bool) -> Result<String> {
+    let found = placeholders(text);
+    if found.is_empty() {
+        return Ok(text.to_string());
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    for (range, column) in found {
+        out.push_str(&text[at..range.start]);
+        let val = lookup_item_column(step_name, column, item)?;
+        let raw = crate::block_tables::json_value_as_string(val);
+        if safe_path {
+            out.push_str(&path_safe(&raw));
+        } else {
+            out.push_str(&raw);
+        }
+        at = range.end;
+    }
+    out.push_str(&text[at..]);
+    Ok(out)
+}
+
+/// Whether `answer` matches an entry of a list block's `not_found:` list.
+pub(crate) fn is_not_found(not_found: &[NotFound], answer: &crate::error::Answer) -> bool {
+    match answer {
+        crate::error::Answer::Status { code, .. } => not_found.contains(&NotFound::Status(*code)),
+        crate::error::Answer::Missing => not_found.contains(&NotFound::Missing),
+    }
+}
+
+/// Fill `step`'s `with:`, `produces:`, `depends_on:`, and precondition paths with `item`'s
+/// values. Reads `step`'s operator assets through [`stand_in`] first: any `with:` leaf
+/// whose stand-in contributes to a reported local file, folder, or pattern asset (or a
+/// non-asset local path setting) gets [`path_safe`] values; any other string gets the value
+/// as written; a `with:` value that is only `{{column}}` and does not name a path keeps its
+/// JSON type (or parses a CSV string when the operator's schema explicitly asks for a
+/// number or boolean).
+pub(crate) fn fill(step: &Step, item: &Item) -> Result<Step> {
+    let op_schema = step
+        .op
+        .as_deref()
+        .map(|op_ref| {
+            let op_name = op_ref
+                .split_once('@')
+                .map_or(op_ref, |(name, _)| name)
+                .trim();
+            crate::operator::with_schema(op_name).unwrap_or(serde_json::Value::Null)
+        })
+        .unwrap_or(serde_json::Value::Null);
+    let stood_step = step.op.as_ref().and_then(|_| stand_in(step).ok());
+    let base_path_assets = match (&step.op, stood_step.as_ref()) {
+        (Some(op_ref), Some(stood)) => local_path_assets(op_ref, stood.with.as_ref()),
+        _ => BTreeSet::new(),
+    };
+
+    let mut filled = step.clone();
+    for name in filled
+        .produces
+        .iter_mut()
+        .chain(filled.depends_on.iter_mut())
+    {
+        let safe_path = !crate::asset_kind::is_remote(name);
+        *name = fill_string(&step.name, name, item, safe_path)?;
+    }
+    for precondition in &mut filled.preconditions {
+        match precondition {
+            Precondition::ModifiedAfter { modified_after } => {
+                let safe_path = !crate::asset_kind::is_remote(&modified_after.path);
+                modified_after.path =
+                    fill_string(&step.name, &modified_after.path, item, safe_path)?;
+            }
+            Precondition::Fresh { fresh } => {
+                let safe_path = !crate::asset_kind::is_remote(&fresh.path);
+                fresh.path = fill_string(&step.name, &fresh.path, item, safe_path)?;
+            }
+            Precondition::Tool { tool } => {
+                if let Some(path) = &mut tool.path {
+                    let safe_path = !crate::asset_kind::is_remote(path);
+                    *path = fill_string(&step.name, path, item, safe_path)?;
+                }
+            }
+            Precondition::Command { .. } => {}
+        }
+    }
+
+    if let Some(with) = &step.with {
+        let stood_with = stood_step.as_ref().and_then(|s| s.with.as_ref());
+        let probe = match (step.op.as_deref(), stood_with) {
+            (Some(op_ref), Some(sw)) => Some(PathProbe {
+                op_ref,
+                stood_with: sw,
+                base_assets: &base_path_assets,
+            }),
+            _ => None,
+        };
+        let ctx = op_name(step).map_or(WithPathCtx::Nested, WithPathCtx::Root);
+        let mut key_path = Vec::new();
+        filled.with = Some(fill_yaml_value(
+            &step.name,
+            with,
+            stood_with,
+            &op_schema,
+            item,
+            probe.as_ref(),
+            &mut key_path,
+            ctx,
+        )?);
+    }
+
+    Ok(filled)
+}
+
+fn local_path_assets(op_ref: &str, with: Option<&serde_yaml::Value>) -> BTreeSet<String> {
+    let mut path_assets = BTreeSet::new();
+    if let Ok(assets) = crate::operator::assets_for(op_ref, with) {
+        for name in assets.reads.iter().chain(&assets.produces) {
+            let kind = assets
+                .kinds
+                .get(name)
+                .copied()
+                .unwrap_or_else(|| crate::asset_kind::default_kind_for_declared_name(name));
+            if matches!(
+                kind,
+                AssetKind::File | AssetKind::Directory | AssetKind::Pattern
+            ) {
+                path_assets.insert(crate::manifest::normalize_declared_path(name).to_lowercase());
+            }
+        }
+    }
+    path_assets
+}
+
+enum YamlKey {
+    Map(serde_yaml::Value),
+    Seq(usize),
+}
+
+fn set_yaml_leaf(
+    root: &mut serde_yaml::Value,
+    path: &[YamlKey],
+    new_val: serde_yaml::Value,
+) -> bool {
+    let mut cur = root;
+    for step in path {
+        cur = match (cur, step) {
+            (serde_yaml::Value::Mapping(map), YamlKey::Map(k)) => match map.get_mut(k) {
+                Some(next) => next,
+                None => return false,
+            },
+            (serde_yaml::Value::Sequence(seq), YamlKey::Seq(i)) => match seq.get_mut(*i) {
+                Some(next) => next,
+                None => return false,
+            },
+            _ => return false,
+        };
+    }
+    *cur = new_val;
+    true
+}
+
+struct PathProbe<'a> {
+    op_ref: &'a str,
+    stood_with: &'a serde_yaml::Value,
+    base_assets: &'a BTreeSet<String>,
+}
+
+impl PathProbe<'_> {
+    /// Whether changing ONLY the stand-in leaf at `key_path` alters the operator's reported
+    /// local file, folder, or pattern assets. Decides path encoding per setting rather than
+    /// by string-prefix overlap with another key's asset.
+    fn leaf_affects_path_asset(
+        &self,
+        key_path: &[YamlKey],
+        stood_leaf: Option<&serde_yaml::Value>,
+    ) -> bool {
+        let Some(stood_str) = stood_leaf.and_then(serde_yaml::Value::as_str) else {
+            return false;
+        };
+        let probed = stood_str.replace(TOKEN_START, "arcprobe");
+        let mut cloned = self.stood_with.clone();
+        if !set_yaml_leaf(&mut cloned, key_path, serde_yaml::Value::String(probed)) {
+            return false;
+        }
+        local_path_assets(self.op_ref, Some(&cloned)) != *self.base_assets
+    }
+}
+
+#[derive(Clone, Copy)]
+enum WithPathCtx<'a> {
+    Root(&'a str),
+    Field(&'a str, &'a str),
+    Nested,
+}
+
+/// Top-level `with:` settings that resolve local filesystem paths outside `OpAssets`
+/// (child Protocols, carried scripts, DuckDB extensions, or local lake catalogues).
+fn is_non_asset_local_path_setting(op: &str, key: &str, template: &str) -> bool {
+    let is_whole = |s: &str| {
+        matches!(
+            placeholders(s).as_slice(),
+            [(range, _)] if *range == (0..s.len())
+        )
+    };
+    match (op, key) {
+        ("run_protocol", "protocol") => !is_whole(template),
+        ("uv" | "bun" | "uvr", "script")
+        | ("finetype_validate", "extension")
+        | ("archive_create", "relative_to") => true,
+        ("lake_descriptor", "catalog") => {
+            let bare = template.strip_prefix("ducklake:").unwrap_or(template);
+            !is_whole(bare) && !crate::operator::is_lake_descriptor_url(bare)
+        }
+        _ => false,
+    }
+}
+
+/// Return any filled non-asset local paths from `filled.with` whose unfilled template in
+/// `template.with` contained a `{{column}}` placeholder, paired with whether the setting
+/// resolves against `source_dir` (`true` for `run_protocol.protocol`) rather than the
+/// Protocol's working folder (`dir`, used by carried scripts, extensions, archive
+/// `relative_to` roots, and local lake catalogues). Static settings with no placeholders
+/// (such as `run_protocol` `protocol: ../child`) are left untouched so legitimate relative
+/// paths continue to work.
+pub(crate) fn filled_non_asset_local_paths(template: &Step, filled: &Step) -> Vec<(String, bool)> {
+    let Some(op) = op_name(filled) else {
+        return Vec::new();
+    };
+    let (key, from_source_dir) = match op {
+        "run_protocol" => ("protocol", true),
+        "uv" | "bun" | "uvr" => ("script", false),
+        "finetype_validate" => ("extension", false),
+        "archive_create" => ("relative_to", false),
+        "lake_descriptor" => ("catalog", false),
+        _ => return Vec::new(),
+    };
+    let Some(raw) = with_setting(template, key).and_then(serde_yaml::Value::as_str) else {
+        return Vec::new();
+    };
+    if placeholders(raw).is_empty() {
+        return Vec::new();
+    }
+    let Some(val) = with_setting(filled, key).and_then(serde_yaml::Value::as_str) else {
+        return Vec::new();
+    };
+    match op {
+        "run_protocol" => {
+            if matches!(
+                crate::subflow::parse_protocol_ref(val),
+                Ok(crate::subflow::ProtocolRef::Registry { .. })
+            ) {
+                return Vec::new();
+            }
+            vec![(val.to_string(), from_source_dir)]
+        }
+        "lake_descriptor" => {
+            let bare = val.strip_prefix("ducklake:").unwrap_or(val);
+            if crate::operator::is_lake_descriptor_url(bare) {
+                return Vec::new();
+            }
+            vec![(bare.to_string(), from_source_dir)]
+        }
+        _ => vec![(val.to_string(), from_source_dir)],
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fill_yaml_value(
+    step_name: &str,
+    value: &serde_yaml::Value,
+    stood: Option<&serde_yaml::Value>,
+    schema: &serde_json::Value,
+    item: &Item,
+    probe: Option<&PathProbe<'_>>,
+    key_path: &mut Vec<YamlKey>,
+    ctx: WithPathCtx<'_>,
+) -> Result<serde_yaml::Value> {
+    match value {
+        serde_yaml::Value::String(text) => {
+            let found = placeholders(text);
+            if found.is_empty() {
+                return Ok(value.clone());
+            }
+            let is_whole =
+                found.len() == 1 && found[0].0.start == 0 && found[0].0.end == text.len();
+            let is_extra_local_path = matches!(
+                ctx,
+                WithPathCtx::Field(op, key) if is_non_asset_local_path_setting(op, key, text)
+            );
+            let is_path = is_extra_local_path
+                || probe.is_some_and(|p| p.leaf_affects_path_asset(key_path, stood));
+            // A whole `{{column}}` that does not name a local path keeps its value's type
+            // (or coerces between string and number/boolean when the operator's schema
+            // explicitly asks for that type).
+            if !is_path && is_whole {
+                let col_val = lookup_item_column(step_name, found[0].1, item)?;
+                if let Some(coerced) = coerce_for_schema(col_val, schema) {
+                    return Ok(coerced);
+                }
+                return serde_yaml::to_value(col_val).map_err(|e| Error::BlockFailed {
+                    step: step_name.to_string(),
+                    reason: format!("step '{step_name}': could not convert column value: {e}"),
+                });
+            }
+            Ok(serde_yaml::Value::String(fill_string(
+                step_name, text, item, is_path,
+            )?))
+        }
+        serde_yaml::Value::Sequence(seq) => {
+            let stood_seq = stood.and_then(|v| v.as_sequence());
+            let mut out = Vec::with_capacity(seq.len());
+            for (i, v) in seq.iter().enumerate() {
+                key_path.push(YamlKey::Seq(i));
+                let res = fill_yaml_value(
+                    step_name,
+                    v,
+                    stood_seq.and_then(|s| s.get(i)),
+                    &schema["items"],
+                    item,
+                    probe,
+                    key_path,
+                    WithPathCtx::Nested,
+                );
+                key_path.pop();
+                out.push(res?);
+            }
+            Ok(serde_yaml::Value::Sequence(out))
+        }
+        serde_yaml::Value::Mapping(map) => {
+            let stood_map = stood.and_then(|v| v.as_mapping());
+            let mut out = serde_yaml::Mapping::new();
+            for (k, v) in map {
+                let child_schema = k
+                    .as_str()
+                    .map(|name| &schema["properties"][name])
+                    .filter(|found| !found.is_null())
+                    .unwrap_or(&schema["additionalProperties"]);
+                let child_ctx = match ctx {
+                    WithPathCtx::Root(op) => k
+                        .as_str()
+                        .map_or(WithPathCtx::Nested, |name| WithPathCtx::Field(op, name)),
+                    WithPathCtx::Field(_, _) | WithPathCtx::Nested => WithPathCtx::Nested,
+                };
+                key_path.push(YamlKey::Map(k.clone()));
+                let res = fill_yaml_value(
+                    step_name,
+                    v,
+                    stood_map.and_then(|m| m.get(k)),
+                    child_schema,
+                    item,
+                    probe,
+                    key_path,
+                    child_ctx,
+                );
+                key_path.pop();
+                out.insert(k.clone(), res?);
+            }
+            Ok(serde_yaml::Value::Mapping(out))
+        }
+        other => Ok(other.clone()),
+    }
+}
+
+/// Coerce a standalone `{{column}}` value when the operator's JSON schema explicitly asks
+/// for a specific primitive type:
+/// - string schema with a number or boolean -> its text form (`json_value_as_string`), so
+///   lists of integers/booleans can feed text settings like `run_protocol` `params:`;
+/// - integer/number/boolean schema with a CSV string (`all_varchar = true`) -> parsed only
+///   when the text is a valid value of that type.
+fn coerce_for_schema(
+    value: &serde_json::Value,
+    schema: &serde_json::Value,
+) -> Option<serde_yaml::Value> {
+    let kind = match schema.get("type") {
+        Some(serde_json::Value::String(kind)) => Some(kind.as_str()),
+        Some(serde_json::Value::Array(kinds)) => kinds
+            .iter()
+            .filter_map(|k| k.as_str())
+            .find(|k| *k != "null"),
+        _ => None,
+    };
+    match kind {
+        Some("string") if value.is_number() || value.is_boolean() => Some(
+            serde_yaml::Value::String(crate::block_tables::json_value_as_string(value)),
+        ),
+        Some("integer") => value
+            .as_str()?
+            .trim()
+            .parse::<i64>()
+            .ok()
+            .map(|n| serde_yaml::Value::Number(serde_yaml::Number::from(n))),
+        Some("number") => value
+            .as_str()?
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|n| n.is_finite())
+            .map(|n| serde_yaml::Value::Number(serde_yaml::Number::from(n))),
+        Some("boolean") => match value.as_str()?.trim() {
+            "true" => Some(serde_yaml::Value::Bool(true)),
+            "false" => Some(serde_yaml::Value::Bool(false)),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -667,7 +1438,7 @@ fn number_within(schema: &serde_json::Value, whole: bool) -> serde_yaml::Number 
 /// address, no climbing out), and with no `..` at all. A path padded with spaces, or
 /// with a `\`, a drive letter or a NUL, is not one either: trimmed, or read on another
 /// system, it could be a different path.
-fn leaves_the_folder(path: &str) -> bool {
+pub(crate) fn leaves_the_folder(path: &str) -> bool {
     path != path.trim()
         || path.contains(['\\', '\0'])
         || path.as_bytes().get(1) == Some(&b':')
@@ -826,6 +1597,16 @@ pub(crate) fn validate_block(block: &Step) -> Result<()> {
         if list.key.trim().is_empty() {
             return refuse("for_each needs key, the column that names each item".to_string());
         }
+        if RESERVED_ITEMS_COLUMNS
+            .iter()
+            .any(|reserved| list.key.eq_ignore_ascii_case(reserved))
+        {
+            return refuse(format!(
+                "for_each key '{}' is reserved for the items table (outcome, failed_step, \
+                 message, attempts, asked_at)",
+                list.key
+            ));
+        }
         if list.table.as_deref().is_some_and(|t| t.trim().is_empty()) {
             return refuse("for_each's table is empty".to_string());
         }
@@ -844,6 +1625,36 @@ pub(crate) fn validate_block(block: &Step) -> Result<()> {
             let mut seen = std::collections::HashSet::new();
             for (at, value) in values.iter().enumerate() {
                 let item = at + 1;
+                if let serde_yaml::Value::Mapping(fields) = value {
+                    let mut env_owners: std::collections::HashMap<String, String> =
+                        std::collections::HashMap::new();
+                    for field_key in fields.keys() {
+                        if let Some(col) = field_key.as_str() {
+                            if RESERVED_ITEMS_COLUMNS
+                                .iter()
+                                .any(|reserved| col.eq_ignore_ascii_case(reserved))
+                            {
+                                return refuse(format!(
+                                    "list column '{col}' is reserved for the items table \
+                                     (outcome, failed_step, message, attempts, asked_at)"
+                                ));
+                            }
+                            let upper = col.to_ascii_uppercase();
+                            for var in [
+                                format!("ARC_ITEM_{upper}"),
+                                format!("ARC_ITEM_{upper}_FILE"),
+                            ] {
+                                if let Some(prev) = env_owners.insert(var.clone(), col.to_string())
+                                {
+                                    return refuse(format!(
+                                        "columns '{prev}' and '{col}' both map to environment \
+                                         variable '{var}'"
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
                 let Some(key) = item_key(value, &list.key) else {
                     return refuse(format!(
                         "item {item} of the list is neither a plain value nor a set of fields"
@@ -857,10 +1668,12 @@ pub(crate) fn validate_block(block: &Step) -> Result<()> {
                 }
             }
         }
-        if list
-            .pause_sec
-            .is_some_and(|pause| !pause.is_finite() || pause < 0.0)
-        {
+        if list.pause_sec.is_some_and(|pause| {
+            std::time::Duration::try_from_secs_f64(pause)
+                .ok()
+                .and_then(|d| std::time::Instant::now().checked_add(d))
+                .is_none()
+        }) {
             return refuse("pause_sec is a number of seconds, 0 or more".to_string());
         }
         if !list.not_found.is_empty() && !steps.iter().any(reports_answer) {
@@ -873,6 +1686,36 @@ pub(crate) fn validate_block(block: &Step) -> Result<()> {
                 "can't hold the measure '{}': a measure is one number for the run, so put it after the block",
                 measure.name
             ));
+        }
+        for step in steps {
+            for p in &step.produces {
+                if crate::asset_kind::default_kind_for_declared_name(&with_tokens(p))
+                    == crate::asset_kind::AssetKind::Pattern
+                {
+                    return refuse(format!(
+                        "step '{}' declares a wildcard in produces: '{p}'; declare a folder (such as 'build/{{{{ticker}}}}/') instead",
+                        step.name
+                    ));
+                }
+            }
+            if let Some(op_ref) = &step.op
+                && let Ok(stood) = stand_in(step)
+                && let Ok(assets) = crate::operator::assets_for(op_ref, stood.with.as_ref())
+            {
+                for p in &assets.produces {
+                    let kind =
+                        assets.kinds.get(p).copied().unwrap_or_else(|| {
+                            crate::asset_kind::default_kind_for_declared_name(p)
+                        });
+                    if kind == crate::asset_kind::AssetKind::Pattern {
+                        let original = restore(p);
+                        return refuse(format!(
+                            "step '{}' declares a wildcard in produces: '{original}'; declare a folder (such as 'build/{{{{ticker}}}}/') instead",
+                            step.name
+                        ));
+                    }
+                }
+            }
         }
     }
 
@@ -988,11 +1831,10 @@ pub(crate) fn validate_wait(step: &Step) -> Result<()> {
     Ok(())
 }
 
-/// The query that reads a list's `table`, for the readers that ask which database it is
-/// on. Each part of the name between dots is quoted unless it already is, so a name SQL
-/// would need quoted (`load-prices_items`, `2024_items`, `order`) reads as the table it
-/// names. `None` for an empty name or one with an empty part (`a..b`).
-pub(crate) fn list_table_query(table: &str) -> Option<String> {
+/// Split a possibly dot-qualified, possibly double-quoted SQL table name into its raw
+/// parts (each preserving its quotes if present). Returns `None` for an empty name, an
+/// empty part (`a..b`), or unbalanced quotes.
+fn split_table_ident_parts(table: &str) -> Option<Vec<String>> {
     let mut parts: Vec<String> = Vec::new();
     let mut part = String::new();
     let mut quoted = false;
@@ -1010,6 +1852,45 @@ pub(crate) fn list_table_query(table: &str) -> Option<String> {
     if quoted || parts.iter().any(|part| part.is_empty()) {
         return None;
     }
+    Some(parts)
+}
+
+/// Strip outer SQL double quotes from one identifier component and unescape `""` -> `"`.
+fn unquote_ident_part(part: &str) -> String {
+    if part.len() >= 2 && part.starts_with('"') && part.ends_with('"') {
+        part[1..part.len() - 1].replace("\"\"", "\"")
+    } else {
+        part.to_string()
+    }
+}
+
+/// Parse a SQL table name into unquoted components, matching [`list_table_query`].
+pub(crate) fn parse_table_ident_parts(table: &str) -> Option<Vec<String>> {
+    split_table_ident_parts(table)
+        .map(|parts| parts.into_iter().map(|p| unquote_ident_part(&p)).collect())
+}
+
+/// Normalise a local DuckDB table identifier for collision checks: unquotes `"..."`
+/// components the same way [`list_table_query`] reads them, lowercases each component,
+/// and strips a leading `main.` schema qualifier when two components are present.
+pub(crate) fn normalize_local_table_ident(table: &str) -> String {
+    if let Some(parts) = parse_table_ident_parts(table) {
+        let lower: Vec<String> = parts.into_iter().map(|p| p.to_lowercase()).collect();
+        if lower.len() == 2 && lower[0] == "main" {
+            return lower[1].clone();
+        }
+        return lower.join(".");
+    }
+    let lower = table.trim().to_lowercase();
+    lower.strip_prefix("main.").unwrap_or(&lower).to_string()
+}
+
+/// The query that reads a list's `table`, for the readers that ask which database it is
+/// on. Each part of the name between dots is quoted unless it already is, so a name SQL
+/// would need quoted (`load-prices_items`, `2024_items`, `order`) reads as the table it
+/// names. `None` for an empty name or one with an empty part (`a..b`).
+pub(crate) fn list_table_query(table: &str) -> Option<String> {
+    let parts = split_table_ident_parts(table)?;
     let name: Vec<String> = parts
         .into_iter()
         .map(|part| {
@@ -1191,6 +2072,104 @@ pub(crate) fn refuse_conditional_outer_asset_writes(
     Ok(())
 }
 
+/// Refuse list-table and list-output clashes once the asset graph has been built:
+/// - any leaf step that creates/produces a `for_each` block's `<block>_items` table;
+/// - any inner step of a `for_each` block that reads its own block's `<block>_items` table
+///   (the table is written only after the list finishes); and
+/// - any inner step of a `for_each` block that writes a literal file or directory without
+///   an item column (catching SQL `COPY ... TO 'file'` and `assets:` overrides in addition
+///   to `validate_block`'s load-time check).
+pub(crate) fn refuse_list_table_clashes(
+    manifest: &Manifest,
+    graph: &crate::asset::AssetGraph,
+) -> Result<()> {
+    let list_blocks: Vec<(&Step, String)> = manifest
+        .blocks()
+        .filter(|b| b.for_each.is_some())
+        .map(|b| (b, items_table(&b.name).to_lowercase()))
+        .collect();
+    if list_blocks.is_empty() {
+        return Ok(());
+    }
+    for (block, reserved_table) in &list_blocks {
+        if let Some(src_table) = block.for_each.as_ref().and_then(|f| f.table.as_deref())
+            && normalize_local_table_ident(src_table) == *reserved_table
+        {
+            let display = items_table(&block.name);
+            return Err(Error::ManifestValidation(format!(
+                "block '{}' reads its list from '{src_table}', which clashes with its own \
+                 items table '{display}'",
+                block.name
+            )));
+        }
+    }
+    let strip_main = |name: &str| {
+        let lower = name.trim().to_lowercase();
+        lower.strip_prefix("main.").unwrap_or(&lower).to_string()
+    };
+    for leaf in manifest.leaves() {
+        let Some(sa) = graph.steps.get(&leaf.name) else {
+            continue;
+        };
+        for (block, reserved_table) in &list_blocks {
+            if sa.produces.iter().any(|p| {
+                strip_main(p) == *reserved_table
+                    && sa.declared_kind.get(p).copied().unwrap_or(AssetKind::Table)
+                        == AssetKind::Table
+            }) {
+                let display = items_table(&block.name);
+                return Err(Error::ManifestValidation(format!(
+                    "step '{}' makes '{display}', which is reserved for block '{}'s items table",
+                    leaf.name, block.name
+                )));
+            }
+        }
+        if let Some(block) = manifest
+            .block_of(&leaf.name)
+            .filter(|b| b.for_each.is_some())
+        {
+            let own_table = items_table(&block.name).to_lowercase();
+            if sa.reads.iter().any(|r| strip_main(r) == own_table) {
+                let display = items_table(&block.name);
+                return Err(Error::ManifestValidation(format!(
+                    "step '{}' reads '{display}', which block '{}' writes only after its items \
+                     finish: move it after the block",
+                    leaf.name, block.name
+                )));
+            }
+            let key = &block.for_each.as_ref().unwrap().key;
+            for created in &sa.creates {
+                let kind = sa
+                    .declared_kind
+                    .get(created)
+                    .copied()
+                    .unwrap_or(AssetKind::Table);
+                if matches!(kind, AssetKind::File | AssetKind::Directory) {
+                    let written = sa.as_written(created);
+                    return Err(Error::ManifestValidation(format!(
+                        "step '{}' writes {written} for each item: use a column in its path, \
+                         such as {{{{{key}}}}}",
+                        leaf.name
+                    )));
+                }
+                // An operator inside a list that writes a literal local table (with no
+                // `{{column}}`, which `over_items` turns into a `*` pattern on the table
+                // name) would overwrite the same table on every item and keep only the
+                // last item's rows.
+                if kind == AssetKind::Table && leaf.op.is_some() && !created.contains('*') {
+                    let written = sa.as_written(created);
+                    return Err(Error::ManifestValidation(format!(
+                        "step '{}' writes table '{written}' for each item: use a column in its \
+                         name, such as {{{{{key}}}}}",
+                        leaf.name
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Refuse to run a Protocol that holds a block setting or wait this version of arc reads
 /// and can't run yet. It is the last check before a run is started, so a Protocol another
 /// check refuses still gets that check's words.
@@ -1202,8 +2181,18 @@ pub(crate) fn refuse_unbuilt(manifest: &Manifest) -> Result<()> {
     };
     for step in manifest.in_run_order() {
         if step.is_block() {
-            if step.for_each.is_some() {
-                return unbuilt(format!("block '{}'", step.name), "for_each");
+            if step.for_each.is_some()
+                && step
+                    .steps
+                    .as_deref()
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|inner| inner.sql_file().is_some())
+            {
+                return Err(Error::ManifestValidation(format!(
+                    "block '{}': this version of arc can't run SQL inside a list yet",
+                    step.name
+                )));
             }
             if step.retry.is_some() {
                 return unbuilt(format!("block '{}'", step.name), "retry");
@@ -1450,6 +2439,10 @@ mod tests {
                 "block 'b': pause_sec is a number of seconds, 0 or more",
             ),
             (
+                "    for_each: { values: [a], key: k, pause_sec: 1.0e30 }\n",
+                "block 'b': pause_sec is a number of seconds, 0 or more",
+            ),
+            (
                 "    retry: { max_attempts: 0 }\n",
                 "block 'b': retry max_attempts must be >= 1, got 0",
             ),
@@ -1459,6 +2452,22 @@ mod tests {
                 format!("invalid manifest: {message}")
             );
         }
+        assert_eq!(
+            refusal(
+                "  - name: b\n    for_each: { values: [a], key: k }\n    steps:\n      - name: s\n        command: true\n        produces: [\"build/{{k}}/*.csv\"]\n"
+            ),
+            "invalid manifest: block 'b': step 's' declares a wildcard in produces: 'build/{{k}}/*.csv'; declare a folder (such as 'build/{{ticker}}/') instead"
+        );
+        assert_eq!(
+            refusal(
+                "  - name: b\n    for_each: { values: [a], key: k }\n    steps:\n      - name: s\n        op: uv@1\n        with:\n          script: run.py\n          sha256: \"0000000000000000000000000000000000000000000000000000000000000000\"\n          reads: [\"data/{{k}}.csv\"]\n          produces: [\"build/{{k}}/*.csv\"]\n"
+            ),
+            "invalid manifest: block 'b': step 's' declares a wildcard in produces: 'build/{{k}}/*.csv'; declare a folder (such as 'build/{{ticker}}/') instead"
+        );
+        Manifest::from_yaml_str(
+            "name: p\nsteps:\n  - name: b\n    for_each: { values: [a], key: k }\n    steps:\n      - name: s\n        op: uv@1\n        with:\n          script: run.py\n          sha256: \"0000000000000000000000000000000000000000000000000000000000000000\"\n          reads: [\"data/{{k}}/*.csv\"]\n          produces: [\"build/{{k}}/\"]\n",
+        )
+        .expect("folder produces and wildcard reads in script operator inside list should load");
         assert!(
             refusal(&format!(
                 "  - name: b\n    for_each: {{ values: [a], key: k, not_found: [200] }}\n{inner}"
@@ -2158,5 +3167,699 @@ mod tests {
         .unwrap();
         let same_block_graph = crate::asset::AssetGraph::build(&same_block_change, p);
         refuse_conditional_outer_asset_writes(&same_block_change, &same_block_graph).unwrap();
+    }
+
+    #[test]
+    fn path_safe_encodes_unsafe_characters_and_is_injective() {
+        let cases = [
+            ("ACME", "ACME"),
+            ("BRK/B", "BRK%2FB"),
+            ("../x", "%2E.%2Fx"),
+            ("A*B", "A%2AB"),
+            ("a?[1]{b}", "a%3F%5B1%5D%7Bb%7D"),
+            ("100%", "100%25"),
+            (".env", "%2Eenv"),
+            ("\t", "%09"),
+            ("Zürich", "Zürich"),
+            ("a\\b", "a%5Cb"),
+            ("a.b", "a.b"),
+            ("%2Eenv", "%252Eenv"),
+            ("BRK%2FB", "BRK%252FB"),
+        ];
+        let mut outputs = std::collections::HashSet::new();
+        for (input, expected) in cases {
+            let encoded = path_safe(input);
+            assert_eq!(encoded, expected, "input={input:?}");
+            assert!(
+                outputs.insert(encoded.clone()),
+                "collision: {input:?} -> {encoded:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn item_env_gives_raw_and_file_safe_values() {
+        let mut values = IndexMap::new();
+        values.insert("ticker".to_string(), serde_json::json!("BRK/B"));
+        values.insert("year".to_string(), serde_json::json!(2026));
+        let item = Item {
+            key: "BRK/B".to_string(),
+            values,
+        };
+        assert_eq!(
+            item_env(&item),
+            vec![
+                ("ARC_ITEM_TICKER".to_string(), "BRK/B".to_string()),
+                ("ARC_ITEM_TICKER_FILE".to_string(), "BRK%2FB".to_string()),
+                ("ARC_ITEM_YEAR".to_string(), "2026".to_string()),
+                ("ARC_ITEM_YEAR_FILE".to_string(), "2026".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn fill_encodes_paths_and_keeps_urls_and_types() {
+        let step = list_step(
+            r#"name: fetch
+op: http_fetch@1
+with:
+  url: "https://example.com/{{ticker}}.csv"
+  out: "build/companies/{{ticker}}.csv"
+  sha256: "{{sha}}"
+"#,
+        );
+        let sha = "a".repeat(64);
+        let mut values = IndexMap::new();
+        values.insert("ticker".to_string(), serde_json::json!("BRK/B"));
+        values.insert("sha".to_string(), serde_json::json!(sha));
+        let item = Item {
+            key: "BRK/B".to_string(),
+            values,
+        };
+        let filled = fill(&step, &item).unwrap();
+        let with = filled.with.as_ref().unwrap().as_mapping().unwrap();
+        assert_eq!(
+            with.get("url").and_then(|v| v.as_str()),
+            Some("https://example.com/BRK/B.csv")
+        );
+        assert_eq!(
+            with.get("out").and_then(|v| v.as_str()),
+            Some("build/companies/BRK%2FB.csv")
+        );
+        assert_eq!(
+            with.get("sha256").and_then(|v| v.as_str()),
+            Some(sha.as_str())
+        );
+
+        // Prefix folder of a reported asset (`archive_extract` with explicit `members`)
+        // and whole-value path ending (`archive_create` `out: "{{out}}"`) both get path_safe.
+        let extract = list_step(
+            r#"name: unpack
+op: archive_extract@1
+with:
+  archive: build/in.zip
+  members: [a.csv]
+  dest: "build/out/{{ticker}}"
+"#,
+        );
+        let filled_extract = fill(&extract, &item).unwrap();
+        assert_eq!(
+            filled_extract.with.as_ref().unwrap()["dest"].as_str(),
+            Some("build/out/BRK%2FB")
+        );
+
+        let pack = list_step(
+            r#"name: pack
+op: archive_create@1
+with:
+  files: [build/in.csv]
+  dest: "{{dest}}"
+"#,
+        );
+        let mut pack_vals = IndexMap::new();
+        pack_vals.insert("dest".to_string(), serde_json::json!("a/b.zip"));
+        let pack_item = Item {
+            key: "a/b.zip".to_string(),
+            values: pack_vals,
+        };
+        let filled_pack = fill(&pack, &pack_item).unwrap();
+        assert_eq!(
+            filled_pack.with.as_ref().unwrap()["dest"].as_str(),
+            Some("a%2Fb.zip")
+        );
+    }
+
+    #[test]
+    fn fill_keeps_non_path_setting_raw_and_typed_when_same_column_is_in_path() {
+        let pca = list_step(
+            r#"name: pca
+op: reduce_columns@1
+with:
+  input: build/features.parquet
+  columns: [a, b, c]
+  method: pca
+  components: "{{k}}"
+  out: "build/pca_{{k}}.parquet"
+"#,
+        );
+        let mut vals = IndexMap::new();
+        vals.insert("k".to_string(), serde_json::json!(2));
+        let item = Item {
+            key: "2".to_string(),
+            values: vals,
+        };
+        let filled_pca = fill(&pca, &item).unwrap();
+        let with = filled_pca.with.as_ref().unwrap();
+        assert_eq!(with["components"].as_u64(), Some(2));
+        assert_eq!(with["out"].as_str(), Some("build/pca_2.parquet"));
+
+        // Even when the path asset begins directly with `{{k}}/`, `components: "{{k}}"`
+        // is not a path setting and must remain the integer 2.
+        let pca_prefix = list_step(
+            r#"name: pca_prefix
+op: reduce_columns@1
+with:
+  input: build/features.parquet
+  columns: [a, b, c]
+  method: pca
+  components: "{{k}}"
+  out: "{{k}}/pca.parquet"
+"#,
+        );
+        let filled_pca_prefix = fill(&pca_prefix, &item).unwrap();
+        let with_prefix = filled_pca_prefix.with.as_ref().unwrap();
+        assert_eq!(with_prefix["components"].as_u64(), Some(2));
+        assert_eq!(with_prefix["out"].as_str(), Some("2/pca.parquet"));
+
+        let child = list_step(
+            r#"name: run_child
+op: run_protocol@1
+with:
+  protocol: ./child
+  params:
+    ticker: "{{ticker}}"
+    year: "{{year}}"
+  outputs:
+    report: "{{ticker}}/report.csv"
+produces: ["build/{{ticker}}.csv"]
+"#,
+        );
+        let mut child_vals = IndexMap::new();
+        child_vals.insert("ticker".to_string(), serde_json::json!("BRK/B"));
+        child_vals.insert("year".to_string(), serde_json::json!(2024));
+        let child_item = Item {
+            key: "BRK/B".to_string(),
+            values: child_vals,
+        };
+        let filled_child = fill(&child, &child_item).unwrap();
+        let child_with = filled_child.with.as_ref().unwrap();
+        let params = &child_with["params"];
+        assert_eq!(params["ticker"].as_str(), Some("BRK/B"));
+        assert_eq!(params["year"].as_str(), Some("2024"));
+        assert_eq!(
+            child_with["outputs"]["report"].as_str(),
+            Some("BRK%2FB/report.csv")
+        );
+        assert_eq!(filled_child.produces, vec!["build/BRK%2FB.csv".to_string()]);
+
+        // Real folder-prefix settings such as `archive_extract`'s `dest` with `members`
+        // must remain path-encoded even when `dest` is a bare `{{ticker}}`.
+        let extract = list_step(
+            r#"name: unpack
+op: archive_extract@1
+with:
+  archive: "build/{{ticker}}.zip"
+  dest: "{{ticker}}"
+  members: ["a.csv"]
+"#,
+        );
+        let filled_extract = fill(&extract, &child_item).unwrap();
+        let extract_with = filled_extract.with.as_ref().unwrap();
+        assert_eq!(extract_with["dest"].as_str(), Some("BRK%2FB"));
+        assert_eq!(extract_with["archive"].as_str(), Some("build/BRK%2FB.zip"));
+
+        // `archive_create`'s `relative_to` is a non-asset local folder path and must use
+        // `path_safe` encoding matching `files` and `dest`, and surface in preflight paths.
+        let archive = list_step(
+            r#"name: pack
+op: archive_create@1
+with:
+  files: ["build/{{ticker}}/report.csv"]
+  relative_to: "build/{{ticker}}"
+  dest: "build/{{ticker}}.zip"
+"#,
+        );
+        let filled_archive = fill(&archive, &child_item).unwrap();
+        let archive_with = filled_archive.with.as_ref().unwrap();
+        assert_eq!(archive_with["relative_to"].as_str(), Some("build/BRK%2FB"));
+        assert_eq!(archive_with["dest"].as_str(), Some("build/BRK%2FB.zip"));
+        assert_eq!(
+            archive_with["files"][0].as_str(),
+            Some("build/BRK%2FB/report.csv")
+        );
+        assert_eq!(
+            filled_non_asset_local_paths(&archive, &filled_archive),
+            vec![("build/BRK%2FB".to_string(), false)]
+        );
+    }
+
+    #[test]
+    fn items_from_rows_refuses_colliding_arc_item_env_vars() {
+        let mut row = IndexMap::new();
+        row.insert("ticker".to_string(), serde_json::json!("ACME"));
+        row.insert("ticker_file".to_string(), serde_json::json!("other"));
+        let err = items_from_rows("fetch", "ticker", vec![row]).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("ARC_ITEM_TICKER_FILE"), "{msg}");
+        assert!(msg.contains("ticker"), "{msg}");
+        assert!(msg.contains("ticker_file"), "{msg}");
+
+        let mut dup_case = IndexMap::new();
+        dup_case.insert("Ticker".to_string(), serde_json::json!("ACME"));
+        dup_case.insert("ticker".to_string(), serde_json::json!("APEX"));
+        let err = items_from_rows("fetch", "ticker", vec![dup_case]).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("ARC_ITEM_TICKER"), "{msg}");
+    }
+
+    #[test]
+    fn validate_block_refuses_reserved_items_column_in_values() {
+        let yaml = r#"name: p
+steps:
+  - name: fetch
+    for_each:
+      key: ticker
+      values:
+        - { ticker: ACME, outcome: bad }
+    steps:
+      - name: work
+        command: "true"
+"#;
+        let err = Manifest::from_yaml_str(yaml).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("outcome") && msg.contains("reserved"), "{msg}");
+    }
+
+    #[test]
+    fn fill_and_non_asset_local_paths_contain_traversal_in_operator_settings() {
+        let make_item = |key: &str, val: &str| {
+            let mut values = IndexMap::new();
+            values.insert(key.to_string(), serde_json::json!(val));
+            Item {
+                key: val.to_string(),
+                values,
+            }
+        };
+        let traversal = make_item("name", "../../outside");
+        let plain = make_item("name", "child");
+        let sha = "0".repeat(64);
+
+        // run_protocol: template in `protocol` gets path_safe, nested `params.protocol` does not.
+        let rp: Step = serde_yaml::from_str(
+            r#"name: sub
+op: run_protocol@1
+with:
+  protocol: "./children/{{name}}"
+  params:
+    protocol: "{{name}}"
+"#,
+        )
+        .unwrap();
+        let filled_rp = fill(&rp, &traversal).unwrap();
+        assert_eq!(
+            filled_rp.with.as_ref().unwrap()["protocol"].as_str(),
+            Some("./children/%2E.%2F..%2Foutside")
+        );
+        assert_eq!(
+            filled_rp.with.as_ref().unwrap()["params"]["protocol"].as_str(),
+            Some("../../outside")
+        );
+        assert_eq!(
+            filled_non_asset_local_paths(&rp, &filled_rp),
+            vec![("./children/%2E.%2F..%2Foutside".to_string(), true)]
+        );
+
+        // run_protocol: whole-value `{{name}}` preserves valid in-folder and registry refs
+        // while escaping paths are reported by filled_non_asset_local_paths and caught by
+        // leaves_the_folder.
+        let rp_whole: Step = serde_yaml::from_str(
+            r#"name: sub
+op: run_protocol@1
+with:
+  protocol: "{{name}}"
+"#,
+        )
+        .unwrap();
+        let in_folder_ref = make_item("name", "./children/child");
+        let filled_in_folder = fill(&rp_whole, &in_folder_ref).unwrap();
+        assert_eq!(
+            filled_in_folder.with.as_ref().unwrap()["protocol"].as_str(),
+            Some("./children/child")
+        );
+        assert_eq!(
+            filled_non_asset_local_paths(&rp_whole, &filled_in_folder),
+            vec![("./children/child".to_string(), true)]
+        );
+        assert!(!leaves_the_folder("./children/child"));
+
+        let filled_whole_escape = fill(&rp_whole, &traversal).unwrap();
+        assert_eq!(
+            filled_whole_escape.with.as_ref().unwrap()["protocol"].as_str(),
+            Some("../../outside")
+        );
+        assert_eq!(
+            filled_non_asset_local_paths(&rp_whole, &filled_whole_escape),
+            vec![("../../outside".to_string(), true)]
+        );
+        assert!(leaves_the_folder("../../outside"));
+
+        // run_protocol: static `../child` (no placeholder) is preserved; registry ref is skipped.
+        let rp_static: Step = serde_yaml::from_str(
+            r#"name: sub
+op: run_protocol@1
+with:
+  protocol: "../child"
+"#,
+        )
+        .unwrap();
+        let filled_static = fill(&rp_static, &plain).unwrap();
+        assert!(filled_non_asset_local_paths(&rp_static, &filled_static).is_empty());
+
+        let rp_reg: Step = serde_yaml::from_str(
+            r#"name: sub
+op: run_protocol@1
+with:
+  protocol: "myorg/{{name}}@1.0.0"
+"#,
+        )
+        .unwrap();
+        let filled_reg = fill(&rp_reg, &plain).unwrap();
+        assert_eq!(
+            filled_reg.with.as_ref().unwrap()["protocol"].as_str(),
+            Some("myorg/child@1.0.0")
+        );
+        assert!(filled_non_asset_local_paths(&rp_reg, &filled_reg).is_empty());
+
+        let rp_escape: Step = serde_yaml::from_str(
+            r#"name: sub
+op: run_protocol@1
+with:
+  protocol: "../{{name}}"
+"#,
+        )
+        .unwrap();
+        let filled_escape = fill(&rp_escape, &plain).unwrap();
+        assert_eq!(
+            filled_non_asset_local_paths(&rp_escape, &filled_escape),
+            vec![("../child".to_string(), true)]
+        );
+
+        // uv / bun / uvr: `script` gets path_safe and is reported by filled_non_asset_local_paths.
+        for op in ["uv@1", "bun@1", "uvr@1"] {
+            let step: Step = serde_yaml::from_str(&format!(
+                "name: run\nop: {op}\nwith:\n  script: \"scripts/{{{{name}}}}.py\"\n  sha256: \"{sha}\"\n"
+            ))
+            .unwrap();
+            let filled = fill(&step, &traversal).unwrap();
+            assert_eq!(
+                filled.with.as_ref().unwrap()["script"].as_str(),
+                Some("scripts/%2E.%2F..%2Foutside.py"),
+                "{op}"
+            );
+            assert_eq!(
+                filled_non_asset_local_paths(&step, &filled),
+                vec![("scripts/%2E.%2F..%2Foutside.py".to_string(), false)],
+                "{op}"
+            );
+        }
+
+        // finetype_validate: `extension` gets path_safe and is reported.
+        let ft: Step = serde_yaml::from_str(
+            r#"name: gate
+op: finetype_validate@1
+with:
+  parquet: "build/{{name}}.parquet"
+  schema: "build/schema.json"
+  extension: "ext/{{name}}.duckdb_extension"
+"#,
+        )
+        .unwrap();
+        let filled_ft = fill(&ft, &traversal).unwrap();
+        assert_eq!(
+            filled_ft.with.as_ref().unwrap()["extension"].as_str(),
+            Some("ext/%2E.%2F..%2Foutside.duckdb_extension")
+        );
+        assert_eq!(
+            filled_non_asset_local_paths(&ft, &filled_ft),
+            vec![(
+                "ext/%2E.%2F..%2Foutside.duckdb_extension".to_string(),
+                false
+            )]
+        );
+
+        // lake_descriptor: local catalog paths get path_safe; remote URLs stay unencoded and allowed.
+        let ld_local: Step = serde_yaml::from_str(
+            r#"name: desc
+op: lake_descriptor@1
+with:
+  catalog: "ducklake:lakes/{{name}}.ducklake"
+  all: "build/{{name}}.json"
+"#,
+        )
+        .unwrap();
+        let filled_ld_local = fill(&ld_local, &traversal).unwrap();
+        assert_eq!(
+            filled_ld_local.with.as_ref().unwrap()["catalog"].as_str(),
+            Some("ducklake:lakes/%2E.%2F..%2Foutside.ducklake")
+        );
+        assert_eq!(
+            filled_non_asset_local_paths(&ld_local, &filled_ld_local),
+            vec![("lakes/%2E.%2F..%2Foutside.ducklake".to_string(), false)]
+        );
+
+        let ld_url: Step = serde_yaml::from_str(
+            r#"name: desc
+op: lake_descriptor@1
+with:
+  catalog: "ducklake:https://example.com/{{name}}/c.ducklake"
+  all: "build/{{name}}.json"
+"#,
+        )
+        .unwrap();
+        let slash_item = make_item("name", "a/b");
+        let filled_ld_url = fill(&ld_url, &slash_item).unwrap();
+        assert_eq!(
+            filled_ld_url.with.as_ref().unwrap()["catalog"].as_str(),
+            Some("ducklake:https://example.com/a/b/c.ducklake")
+        );
+        assert!(filled_non_asset_local_paths(&ld_url, &filled_ld_url).is_empty());
+
+        let ld_http: Step = serde_yaml::from_str(
+            r#"name: desc
+op: lake_descriptor@1
+with:
+  catalog: "http://example.com/{{name}}/c.ducklake"
+  all: "build/{{name}}.json"
+"#,
+        )
+        .unwrap();
+        let filled_ld_http = fill(&ld_http, &slash_item).unwrap();
+        assert_eq!(
+            filled_ld_http.with.as_ref().unwrap()["catalog"].as_str(),
+            Some("http://example.com/a/b/c.ducklake")
+        );
+        assert!(filled_non_asset_local_paths(&ld_http, &filled_ld_http).is_empty());
+
+        // Non-HTTP schemes and uppercase HTTPS:// are resolved locally by lake_descriptor,
+        // so they must be path_safe-encoded in partial templates and checked in whole templates.
+        let ld_s3_partial: Step = serde_yaml::from_str(
+            r#"name: desc
+op: lake_descriptor@1
+with:
+  catalog: "s3://a/{{name}}"
+  all: "build/out.json"
+"#,
+        )
+        .unwrap();
+        let filled_ld_s3 = fill(&ld_s3_partial, &traversal).unwrap();
+        assert_eq!(
+            filled_ld_s3.with.as_ref().unwrap()["catalog"].as_str(),
+            Some("s3://a/%2E.%2F..%2Foutside")
+        );
+        assert_eq!(
+            filled_non_asset_local_paths(&ld_s3_partial, &filled_ld_s3),
+            vec![("s3://a/%2E.%2F..%2Foutside".to_string(), false)]
+        );
+
+        let ld_whole: Step = serde_yaml::from_str(
+            r#"name: desc
+op: lake_descriptor@1
+with:
+  catalog: "{{name}}"
+  all: "build/out.json"
+"#,
+        )
+        .unwrap();
+        let url_item = make_item("name", "https://example.com/c.ducklake");
+        let filled_ld_whole_url = fill(&ld_whole, &url_item).unwrap();
+        assert_eq!(
+            filled_ld_whole_url.with.as_ref().unwrap()["catalog"].as_str(),
+            Some("https://example.com/c.ducklake")
+        );
+        assert!(filled_non_asset_local_paths(&ld_whole, &filled_ld_whole_url).is_empty());
+
+        for non_http_escape in [
+            "../../outside",
+            "s3://a/../../outside.ducklake",
+            "HTTPS://a/../../outside.ducklake",
+        ] {
+            let item = make_item("name", non_http_escape);
+            let filled = fill(&ld_whole, &item).unwrap();
+            assert_eq!(
+                filled_non_asset_local_paths(&ld_whole, &filled),
+                vec![(non_http_escape.to_string(), false)],
+                "{non_http_escape}"
+            );
+            assert!(leaves_the_folder(non_http_escape), "{non_http_escape}");
+        }
+
+        // Non-path top-level string settings (such as `opendal_fetch.from`) must never be
+        // path_safe-encoded even when they are non-HTTP schemes and partial placeholders,
+        // while declared path assets (`opendal_fetch.to`) ARE path_safe-encoded.
+        let od: Step = serde_yaml::from_str(
+            r#"name: fetch
+op: opendal_fetch@1
+with:
+  from: "s3://bucket/{{name}}.csv"
+  to: "build/{{name}}.csv"
+"#,
+        )
+        .unwrap();
+        let filled_od = fill(&od, &slash_item).unwrap();
+        assert_eq!(
+            filled_od.with.as_ref().unwrap()["from"].as_str(),
+            Some("s3://bucket/a/b.csv")
+        );
+        assert_eq!(
+            filled_od.with.as_ref().unwrap()["to"].as_str(),
+            Some("build/a%2Fb.csv")
+        );
+        assert!(filled_non_asset_local_paths(&od, &filled_od).is_empty());
+
+        // Unrelated operators with a top-level `catalog` key return no entries from
+        // `filled_non_asset_local_paths`.
+        let other_catalog: Step = serde_yaml::from_str(
+            r#"name: other
+op: http_fetch@1
+with:
+  url: "https://example.com/{{name}}.csv"
+  out: "build/{{name}}.csv"
+  catalog: "../{{name}}"
+"#,
+        )
+        .unwrap();
+        let filled_other = fill(&other_catalog, &slash_item).unwrap();
+        assert!(filled_non_asset_local_paths(&other_catalog, &filled_other).is_empty());
+    }
+
+    #[test]
+    fn normalize_local_table_ident_unquotes_and_strips_main() {
+        assert_eq!(normalize_local_table_ident("listed"), "listed");
+        assert_eq!(normalize_local_table_ident("\"listed\""), "listed");
+        assert_eq!(normalize_local_table_ident("main.\"Listed\""), "listed");
+        assert_eq!(normalize_local_table_ident("\"main\".\"listed\""), "listed");
+        assert_eq!(normalize_local_table_ident("\"a\"\"b\""), "a\"b");
+        assert_eq!(
+            normalize_local_table_ident("analytics.\"My.Table\""),
+            "analytics.my.table"
+        );
+    }
+
+    #[test]
+    fn items_from_rows_refuses_unicode_case_colliding_columns() {
+        let mut row = IndexMap::new();
+        row.insert("id".to_string(), serde_json::json!("1"));
+        row.insert("Étiquette".to_string(), serde_json::json!("a"));
+        row.insert("étiquette".to_string(), serde_json::json!("b"));
+        let err = items_from_rows("items", "id", vec![row]).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("differ only in case"),
+            "Unicode case-colliding columns must be refused: {msg}"
+        );
+
+        let mut single = IndexMap::new();
+        single.insert("Étiquette".to_string(), serde_json::json!("valeur"));
+        let item = Item {
+            key: "1".to_string(),
+            values: single,
+        };
+        assert_eq!(
+            lookup_item_column("s", "étiquette", &item).unwrap(),
+            &serde_json::json!("valeur")
+        );
+    }
+
+    #[test]
+    fn items_from_rows_refuses_cross_row_env_var_collision_and_allows_same_logical_column() {
+        let mut r1 = IndexMap::new();
+        r1.insert("id".to_string(), serde_json::json!("A"));
+        r1.insert("slug".to_string(), serde_json::json!("a/b"));
+        let mut r2 = IndexMap::new();
+        r2.insert("id".to_string(), serde_json::json!("B"));
+        r2.insert("slug_file".to_string(), serde_json::json!("b/c"));
+        let err = items_from_rows("items", "id", vec![r1, r2]).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("ARC_ITEM_SLUG_FILE") && msg.contains("slug") && msg.contains("slug_file"),
+            "sparse cross-row env collision must be refused: {msg}"
+        );
+
+        let mut c1 = IndexMap::new();
+        c1.insert("id".to_string(), serde_json::json!("A"));
+        c1.insert("slug".to_string(), serde_json::json!("a/b"));
+        let mut c2 = IndexMap::new();
+        c2.insert("id".to_string(), serde_json::json!("B"));
+        c2.insert("SLUG".to_string(), serde_json::json!("b/c"));
+        let items = items_from_rows("items", "id", vec![c1, c2]).unwrap();
+        assert_eq!(items.len(), 2);
+    }
+
+    #[test]
+    fn refuse_list_table_clashes_rejects_self_reading_items_table_but_allows_qualified_and_earlier()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        for src in ["orders_items", "\"orders_items\"", "main.orders_items"] {
+            let yaml = format!(
+                r#"name: p
+steps:
+  - name: orders
+    for_each:
+      table: '{src}'
+      key: id
+    steps:
+      - name: s
+        command: "true"
+"#
+            );
+            let manifest = Manifest::from_yaml_str(&yaml).unwrap();
+            let graph = crate::asset::AssetGraph::build(&manifest, dir.path());
+            let err = refuse_list_table_clashes(&manifest, &graph).unwrap_err();
+            let msg = err.to_string();
+            assert!(
+                msg.contains("orders_items") && msg.contains("orders"),
+                "for_each.table '{src}' must be refused as self-overwrite: {msg}"
+            );
+        }
+
+        // Connection-qualified table of the same name and an earlier block's items table
+        // remain allowed.
+        let allowed_yaml = r#"name: p
+steps:
+  - name: first
+    for_each:
+      values: [A]
+      key: id
+    steps:
+      - name: s1
+        command: "true"
+  - name: second
+    for_each:
+      table: first_items
+      key: id
+    steps:
+      - name: s2
+        command: "true"
+  - name: orders
+    for_each:
+      table: warehouse.orders_items
+      key: id
+    steps:
+      - name: s3
+        command: "true"
+"#;
+        let allowed = Manifest::from_yaml_str(allowed_yaml).unwrap();
+        let graph = crate::asset::AssetGraph::build(&allowed, dir.path());
+        refuse_list_table_clashes(&allowed, &graph).unwrap();
     }
 }

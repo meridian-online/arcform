@@ -1679,40 +1679,65 @@ const MAX_STREAM_LINE_BYTES: usize = 64 * 1024;
 /// `build/.arcform/runs/<run_id>.json`, CLI error diagnostics, and `public_record`.
 #[derive(Clone, Default)]
 pub(crate) struct SecretScrubber {
-    /// Sensitive values of length `>= MIN_SECRET_LEN`, sorted longest-first and deduplicated.
+    /// Original sensitive values of length `>= MIN_SECRET_LEN`, sorted longest-first and
+    /// deduplicated. Kept separate from derived encodings so [`Self::merged_with`] never
+    /// double-encodes `%` sequences.
+    raw_values: Vec<String>,
+    /// Sensitive values plus their [`crate::block::path_safe`] percent-encoded forms
+    /// (sorted longest-first and deduplicated), used for fail-closed verification such as
+    /// `public_record`.
     values: Vec<String>,
     /// Free-text patterns: `values` plus trimmed non-empty lines (`>= MIN_SECRET_LEN`) of
-    /// multiline secrets, sorted longest-first and deduplicated.
+    /// multiline secrets and their `path_safe` forms, sorted longest-first and
+    /// deduplicated.
     forms: Vec<String>,
 }
 
 impl std::fmt::Debug for SecretScrubber {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SecretScrubber")
-            .field("count", &self.values.len())
+            .field("count", &self.raw_values.len())
             .finish()
     }
 }
 
+/// Append the [`crate::block::path_safe`] encodings of `s` (both at start-of-value, where
+/// a leading `.` becomes `%2E`, and embedded after a prefix, where `.` stays literal while
+/// `/`, `\`, `%`, etc. are still encoded).
+fn push_path_safe_variants(out: &mut Vec<String>, s: &str) {
+    out.push(crate::block::path_safe(s));
+    let prefixed = crate::block::path_safe(&format!("x{s}"));
+    out.push(prefixed[1..].to_string());
+}
+
 impl SecretScrubber {
     /// Build a scrubber from sensitive values. Values shorter than [`MIN_SECRET_LEN`] or
-    /// blank are excluded from substring scrubbing; remaining values are sorted longest-first
-    /// and deduplicated so overlapping secrets are replaced whole.
+    /// blank are excluded from substring scrubbing; remaining values and their
+    /// [`crate::block::path_safe`] forms are sorted longest-first and deduplicated so
+    /// overlapping secrets are replaced whole.
     pub(crate) fn new(sensitive_values: Vec<String>) -> Self {
-        let mut values: Vec<String> = sensitive_values
+        let mut raw_values: Vec<String> = sensitive_values
             .into_iter()
             .filter(|v| !v.trim().is_empty() && v.len() >= MIN_SECRET_LEN)
             .collect();
+        raw_values.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        raw_values.dedup();
+
+        let mut values = raw_values.clone();
+        for value in &raw_values {
+            push_path_safe_variants(&mut values, value);
+        }
         values.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
         values.dedup();
 
         let mut forms = values.clone();
-        for value in &values {
+        for value in &raw_values {
             if value.contains('\n') {
                 for line in value.lines() {
                     let trimmed = line.trim();
                     if trimmed.len() >= MIN_SECRET_LEN {
                         forms.push(trimmed.to_string());
+                        push_path_safe_variants(&mut forms, trimmed);
                     }
                 }
             }
@@ -1720,7 +1745,17 @@ impl SecretScrubber {
         forms.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
         forms.dedup();
 
-        Self { values, forms }
+        Self {
+            raw_values,
+            values,
+            forms,
+        }
+    }
+
+    /// Whether `path` contains any sensitive secret form, either verbatim or after
+    /// [`crate::block::path_safe`] percent-encoding.
+    pub(crate) fn path_contains_secret(&self, path: &str) -> bool {
+        self.forms.iter().any(|form| path.contains(form.as_str()))
     }
 
     /// Build the central scrubber for one run by collecting:
@@ -1818,7 +1853,7 @@ impl SecretScrubber {
 
     /// Build a new scrubber combining this scrubber's values with additional sensitive values.
     pub(crate) fn merged_with(&self, extra: &[String]) -> Self {
-        let mut combined = self.values.clone();
+        let mut combined = self.raw_values.clone();
         combined.extend(extra.iter().cloned());
         Self::new(combined)
     }
@@ -1951,6 +1986,11 @@ impl SecretScrubber {
                         if let Some(ref mut check) = item_step.check {
                             self.scrub_check_section(check);
                         }
+                        if let Some(ref mut cr) = item_step.child_run {
+                            for check in &mut cr.flagged_checks {
+                                self.scrub_check_section(check);
+                            }
+                        }
                     }
                 }
                 for try_entry in &mut block_info.tries {
@@ -1972,6 +2012,9 @@ impl SecretScrubber {
         check.risk = self.scrub(&check.risk);
         if let Some(ref mut err) = check.error {
             *err = self.scrub(err);
+        }
+        if let Some(ref mut item) = check.item {
+            *item = self.scrub(item);
         }
         for row in &mut check.sample {
             for cell in row.iter_mut().flatten() {
@@ -2003,6 +2046,17 @@ impl SecretScrubber {
             Error::BlockFailed { step, reason } => Error::BlockFailed {
                 step,
                 reason: self.scrub(&reason),
+            },
+            Error::ItemsFailed {
+                block,
+                failed,
+                total,
+                first,
+            } => Error::ItemsFailed {
+                block,
+                failed,
+                total,
+                first: self.scrub(&first),
             },
             Error::SourceAnswered {
                 step,
@@ -4057,6 +4111,51 @@ secrets:
         assert_eq!(step, "get");
         assert_eq!(message, scrubber.scrub(&format!("no {secret} here")));
         assert!(!message.contains(secret), "{message}");
+    }
+
+    #[test]
+    fn secret_scrubber_scrubs_and_rejects_path_safe_encoded_forms() {
+        let slash = "super-secret/token+998877";
+        let slash_encoded = crate::block::path_safe(slash);
+        assert_eq!(slash_encoded, "super-secret%2Ftoken+998877");
+
+        let dotted = ".hidden/secret+112233";
+        let dotted_leading = crate::block::path_safe(dotted);
+        let dotted_embedded =
+            &crate::block::path_safe(&format!("prefix-{dotted}"))["prefix-".len()..];
+        assert_eq!(dotted_leading, "%2Ehidden%2Fsecret+112233");
+        assert_eq!(dotted_embedded, ".hidden%2Fsecret+112233");
+
+        let scrubber = SecretScrubber::new(vec![slash.to_string(), dotted.to_string()]);
+        assert!(scrubber.path_contains_secret(&format!("build/{slash_encoded}.csv")));
+        assert!(scrubber.path_contains_secret(&format!("build/{dotted_leading}.csv")));
+        assert!(scrubber.path_contains_secret(&format!("build/prefix-{dotted_embedded}.csv")));
+
+        let err = scrubber.scrub_error(Error::BlockFailed {
+            step: "fetch".to_string(),
+            reason: format!(
+                "block 'fetch': could not remove 'build/{slash_encoded}.csv' or 'build/prefix-{dotted_embedded}.csv'"
+            ),
+        });
+        let Error::BlockFailed { reason, .. } = err else {
+            panic!("expected BlockFailed");
+        };
+        assert!(!reason.contains(&slash_encoded), "{reason}");
+        assert!(!reason.contains(dotted_embedded), "{reason}");
+        assert!(reason.contains("***REDACTED***"), "{reason}");
+
+        // `values()` includes the `path_safe` forms so `public_record` rejects them too.
+        assert!(scrubber.values().iter().any(|v| v == &slash_encoded));
+        assert!(scrubber.values().iter().any(|v| v == &dotted_leading));
+        assert!(scrubber.values().iter().any(|v| v == dotted_embedded));
+
+        // `merged_with` must not double-encode `%` in previously derived forms.
+        let merged = scrubber.merged_with(&["extra-secret-value-55".to_string()]);
+        assert!(
+            !merged.values().iter().any(|v| v.contains("%252F")),
+            "merged_with must not double-encode path_safe forms: {:?}",
+            merged.values()
+        );
     }
 
     #[test]

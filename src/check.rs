@@ -500,6 +500,7 @@ pub(crate) fn run_check(
             .collect(),
         sample_columns: answer.columns,
         error: None,
+        item: None,
     })
 }
 
@@ -739,6 +740,7 @@ pub(crate) fn not_run(step: &Step, why: &Error) -> CheckSection {
         sample: Vec::new(),
         sample_columns: Vec::new(),
         error: Some(why.to_string()),
+        item: None,
     }
 }
 

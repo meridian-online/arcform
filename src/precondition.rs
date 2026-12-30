@@ -164,7 +164,7 @@ impl Precondition {
         step_name: &str,
         env: &HashMap<String, String>,
     ) -> Result<bool> {
-        self.evaluate_isolated(manifest_dir, step_name, env, &BTreeSet::new(), &[])
+        self.evaluate_isolated(manifest_dir, step_name, env, &BTreeSet::new(), &[], None)
     }
 
     pub(crate) fn evaluate_isolated(
@@ -174,6 +174,7 @@ impl Precondition {
         env: &HashMap<String, String>,
         strip_env: &BTreeSet<String>,
         readonly_vars: &[String],
+        scrubber: Option<&crate::secrets::SecretScrubber>,
     ) -> Result<bool> {
         match self {
             Precondition::ModifiedAfter { modified_after } => {
@@ -304,8 +305,12 @@ impl Precondition {
                 // Observe first: an unidentifiable tool is an error whatever is on
                 // record, so a stamped step cannot outlive the thing it was stamped
                 // against.
-                let observed = tool.observe(manifest_dir, step_name, env, strip_env)?;
-                let recorded = recorded_identity(manifest_dir, step_name, &tool.stamp_key());
+                let observed = hash_if_secret(
+                    tool.observe(manifest_dir, step_name, env, strip_env)?,
+                    scrubber,
+                );
+                let recorded =
+                    recorded_identity(manifest_dir, step_name, &tool.stamp_key(scrubber));
                 Ok(recorded.as_deref() == Some(observed.as_str()))
             }
         }
@@ -424,14 +429,16 @@ impl ToolConfig {
     /// The key this declaration's identity is recorded under, within its step. It
     /// carries the identity mode as well as the tool, so editing the manifest from a
     /// reported version to a content hash — or repointing the tool — leaves no prior
-    /// identity to match and the step runs.
-    fn stamp_key(&self) -> String {
+    /// identity to match and the step runs. When the declaration carries a declared
+    /// secret (for example a filled list item path), it is hashed so the secret never
+    /// reaches `tools.json`.
+    fn stamp_key(&self, scrubber: Option<&crate::secrets::SecretScrubber>) -> String {
         let identity = if self.contents {
             "contents".to_string()
         } else {
             format!("version:{}", non_empty(&self.version).unwrap_or_default())
         };
-        format!("{}|{}", self.declared(), identity)
+        hash_if_secret(format!("{}|{}", self.declared(), identity), scrubber)
     }
 
     /// Resolve the declaration to the file it names. `Err` carries the detail for the
@@ -671,12 +678,13 @@ pub(crate) fn record_all(
     {
         let step_stamps = stamps.entry(step_name.to_string()).or_default();
         for tool in tools {
+            let key = tool.stamp_key(scrubber);
             match tool.observe(manifest_dir, step_name, env, strip_env) {
                 Ok(identity) => {
-                    step_stamps.insert(tool.stamp_key(), identity);
+                    step_stamps.insert(key, hash_if_secret(identity, scrubber));
                 }
                 Err(e) => {
-                    step_stamps.remove(&tool.stamp_key());
+                    step_stamps.remove(&key);
                     let msg = format!(
                         "{e} — the step ran, but its tool identity was not recorded, so it \
                          will run again"
@@ -705,6 +713,33 @@ pub(crate) fn record_all(
             path.display()
         ));
     }
+}
+
+/// Remove any recorded `tool` precondition identities for `step_names` from
+/// `build/.arcform/tools.json`, failing closed on read/parse errors and skipping the
+/// rewrite when `step_names` is empty or matches no stored entry.
+pub(crate) fn clear_tool_stamps(manifest_dir: &Path, step_names: &[String]) -> std::io::Result<()> {
+    if step_names.is_empty() {
+        return Ok(());
+    }
+    let path = stamp_store_path(manifest_dir);
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    let mut stamps: ToolStamps = serde_json::from_str(&raw).map_err(std::io::Error::other)?;
+    let mut removed = false;
+    for name in step_names {
+        if stamps.remove(name).is_some() {
+            removed = true;
+        }
+    }
+    if !removed {
+        return Ok(());
+    }
+    let json = serde_json::to_string_pretty(&stamps).map_err(std::io::Error::other)?;
+    std::fs::write(&path, json + "\n")
 }
 
 /// Check a fetched artifact's bytes against the `sha256` its `<path>.arcmeta` sidecar
@@ -789,6 +824,17 @@ impl ToolConfig {
     }
 }
 
+/// Replace a stamp key or observed identity with a deterministic SHA-256 digest when it
+/// contains a declared secret (raw or `path_safe`-encoded), so `tools.json` never writes
+/// secret material to disk while keeping identical skip matching across runs.
+fn hash_if_secret(raw: String, scrubber: Option<&crate::secrets::SecretScrubber>) -> String {
+    if scrubber.is_some_and(|s| s.path_contains_secret(&raw) || s.scrub(&raw) != raw) {
+        format!("hashed:{}", crate::state::content_hash(raw.as_bytes()))
+    } else {
+        raw
+    }
+}
+
 /// Evaluate all preconditions for a step. Returns Ok(true) if ALL pass (step is fresh).
 /// Returns Ok(false) if any precondition says stale.
 /// Returns Err if a command precondition fails to execute.
@@ -798,10 +844,18 @@ pub(crate) fn evaluate_all(
     step_name: &str,
     env: &HashMap<String, String>,
     strip_env: &BTreeSet<String>,
+    scrubber: Option<&crate::secrets::SecretScrubber>,
 ) -> Result<bool> {
     let readonly_vars = ToolConfig::env_vars_for(preconditions);
     for p in preconditions {
-        if !p.evaluate_isolated(manifest_dir, step_name, env, strip_env, &readonly_vars)? {
+        if !p.evaluate_isolated(
+            manifest_dir,
+            step_name,
+            env,
+            strip_env,
+            &readonly_vars,
+            scrubber,
+        )? {
             return Ok(false);
         }
     }
@@ -972,7 +1026,8 @@ mod tests {
                 dir.path(),
                 "test-step",
                 &empty_env(),
-                &no_strip
+                &no_strip,
+                None,
             )
             .unwrap()
         );
@@ -992,7 +1047,8 @@ mod tests {
                 dir.path(),
                 "test-step",
                 &empty_env(),
-                &no_strip
+                &no_strip,
+                None,
             )
             .unwrap()
         );
@@ -1301,6 +1357,7 @@ mod tests {
                     cache,
                     packs: HashMap::new(),
                     step_name: "fetch",
+                    workspace_key: None,
                     source_dir: dir,
                     force: false,
                     publish: false,
@@ -2009,11 +2066,13 @@ mod tests {
 
         let no_strip = BTreeSet::new();
         record_all(&both, dir.path(), "describe", &empty_env(), &no_strip, None);
-        assert!(evaluate_all(&both, dir.path(), "describe", &empty_env(), &no_strip).unwrap());
+        assert!(
+            evaluate_all(&both, dir.path(), "describe", &empty_env(), &no_strip, None).unwrap()
+        );
 
         write_tool(&dir.path().join("bin/beta"), &banner("2.0.1"));
         assert!(
-            !evaluate_all(&both, dir.path(), "describe", &empty_env(), &no_strip).unwrap(),
+            !evaluate_all(&both, dir.path(), "describe", &empty_env(), &no_strip, None).unwrap(),
             "one moved tool is enough to make the step stale"
         );
         assert!(
@@ -2074,5 +2133,123 @@ mod tests {
         let yaml = serde_yaml::to_string(&vec![fresh("build/x.parquet")]).unwrap();
         let parsed: Vec<Precondition> = serde_yaml::from_str(&yaml).unwrap();
         assert!(matches!(parsed[0], Precondition::Fresh { .. }));
+    }
+
+    #[test]
+    fn clear_tool_stamps_fails_closed_skips_noop_writes_and_removes_only_named_steps() {
+        let dir = tempfile::tempdir().unwrap();
+        clear_tool_stamps(dir.path(), &["prep:A".to_string()]).unwrap();
+        assert!(
+            !stamp_store_path(dir.path()).exists(),
+            "missing tools.json must not be created"
+        );
+
+        let store = stamp_store_path(dir.path());
+        std::fs::create_dir_all(store.parent().unwrap()).unwrap();
+        std::fs::write(&store, "{not valid json").unwrap();
+        // Empty `step_names` is a no-op and must not read or overwrite tools.json.
+        clear_tool_stamps(dir.path(), &[]).unwrap();
+        // Non-empty `step_names` must fail closed on corrupt JSON and leave file untouched.
+        assert!(clear_tool_stamps(dir.path(), &["prep:A".to_string()]).is_err());
+        assert_eq!(std::fs::read_to_string(&store).unwrap(), "{not valid json");
+
+        // Unmatched key must skip rewriting tools.json (keep exact bytes intact).
+        let raw_valid = r#"{"prep:A":{"sh":"v1"},"prep:B":{"sh":"v1"}}"#;
+        std::fs::write(&store, raw_valid).unwrap();
+        clear_tool_stamps(dir.path(), &["prep:Z".to_string()]).unwrap();
+        assert_eq!(std::fs::read_to_string(&store).unwrap(), raw_valid);
+
+        // Matching key removes only `prep:A` and preserves `prep:B`.
+        clear_tool_stamps(dir.path(), &["prep:A".to_string()]).unwrap();
+        let after = read_stamps(dir.path());
+        assert!(!after.contains_key("prep:A"));
+        assert_eq!(
+            after
+                .get("prep:B")
+                .and_then(|m| m.get("sh"))
+                .map(String::as_str),
+            Some("v1")
+        );
+
+        // Non-NotFound read error (e.g. tools.json is a directory) must fail closed.
+        let dir2 = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(stamp_store_path(dir2.path())).unwrap();
+        assert!(clear_tool_stamps(dir2.path(), &["prep:A".to_string()]).is_err());
+    }
+
+    #[test]
+    fn tool_precondition_hashes_secret_stamp_key_and_identity_and_skips_on_repeat() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret = "tok/sec-991";
+        let encoded = crate::block::path_safe(secret);
+        let rel_path = format!("bin/{encoded}/faketool");
+        write_tool(&dir.path().join(&rel_path), &banner("1.0.0"));
+        let scrubber = crate::secrets::SecretScrubber::new(vec![secret.to_string()]);
+        let prec = vec![Precondition::Tool {
+            tool: ToolConfig {
+                name: None,
+                path: Some(rel_path.clone()),
+                env: None,
+                version: Some("\"$ARC_TOOL\" --version".to_string()),
+                contents: false,
+            },
+        }];
+        let no_strip = BTreeSet::new();
+
+        assert!(
+            !evaluate_all(
+                &prec,
+                dir.path(),
+                "s:item",
+                &empty_env(),
+                &no_strip,
+                Some(&scrubber),
+            )
+            .unwrap()
+        );
+        record_all(
+            &prec,
+            dir.path(),
+            "s:item",
+            &empty_env(),
+            &no_strip,
+            Some(&scrubber),
+        );
+
+        let raw_json = std::fs::read_to_string(stamp_store_path(dir.path())).unwrap();
+        assert!(
+            !raw_json.contains(secret) && !raw_json.contains(&encoded),
+            "tools.json must not leak raw or path-safe secret: {raw_json}"
+        );
+        assert!(
+            raw_json.contains("hashed:"),
+            "secret-bearing stamp key must be hashed: {raw_json}"
+        );
+        assert!(
+            evaluate_all(
+                &prec,
+                dir.path(),
+                "s:item",
+                &empty_env(),
+                &no_strip,
+                Some(&scrubber),
+            )
+            .unwrap(),
+            "unchanged secret-path tool must match hashed stamp and evaluate fresh"
+        );
+
+        write_tool(&dir.path().join(&rel_path), &banner("2.0.0"));
+        assert!(
+            !evaluate_all(
+                &prec,
+                dir.path(),
+                "s:item",
+                &empty_env(),
+                &no_strip,
+                Some(&scrubber),
+            )
+            .unwrap(),
+            "updated tool must become stale"
+        );
     }
 }

@@ -382,6 +382,7 @@ pub(super) fn public_record(
     let scrub_check = |check: &mut serde_json::Map<String, serde_json::Value>| {
         if !check_samples {
             check.insert("sample".to_string(), serde_json::json!([]));
+            check.remove("item");
         }
         if check.get("error").is_some_and(|e| !e.is_null()) {
             check.insert(
@@ -451,6 +452,17 @@ pub(super) fn public_record(
                                         item_step.get_mut("check").and_then(|c| c.as_object_mut())
                                     {
                                         scrub_check(check);
+                                    }
+                                    if let Some(flagged) = item_step
+                                        .get_mut("child_run")
+                                        .and_then(|cr| cr.get_mut("flagged_checks"))
+                                        .and_then(|fc| fc.as_array_mut())
+                                    {
+                                        for check in flagged {
+                                            if let Some(check) = check.as_object_mut() {
+                                                scrub_check(check);
+                                            }
+                                        }
                                     }
                                 }
                             }

@@ -191,6 +191,7 @@ fn run_process_capture_and_inherit_scrub_secrets() {
         cache: None,
         packs: HashMap::new(),
         step_name: "t",
+        workspace_key: None,
         source_dir: &dir,
         force: false,
         publish: false,

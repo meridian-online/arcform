@@ -701,6 +701,7 @@ mod tests {
                     vec!["col".to_string()]
                 },
                 error: None,
+                item: None,
             };
         let make_step = |name: &str,
                          kind: StepKind,

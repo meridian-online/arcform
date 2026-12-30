@@ -3156,6 +3156,7 @@ mod tests {
             cache: None,
             packs: std::collections::HashMap::new(),
             step_name: "send",
+            workspace_key: None,
             source_dir: dir,
             force: false,
             publish: false,

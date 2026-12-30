@@ -108,6 +108,10 @@ impl Operator for OpendalFetch {
         true
     }
 
+    fn writes_sidecar(&self) -> bool {
+        true
+    }
+
     fn version(&self) -> semver::Version {
         semver::Version::new(1, 0, 0)
     }
