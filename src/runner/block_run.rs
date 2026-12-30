@@ -1030,6 +1030,20 @@ fn read_table_list_items(
     let step_timeout = run
         .pipeline_timeout
         .map(|pt| pt.saturating_sub(run.pipeline_start.elapsed()));
+    let map_pipeline_timeout = |e: Error| -> Error {
+        if matches!(e, Error::StepTimeout { .. })
+            && run
+                .pipeline_timeout
+                .is_some_and(|pt| run.pipeline_start.elapsed() >= pt)
+        {
+            Error::PipelineTimeout {
+                step: block.name.clone(),
+                elapsed_sec: run.pipeline_start.elapsed().as_secs_f64(),
+            }
+        } else {
+            e
+        }
+    };
     let probe_start = Instant::now();
     if let Some(rewritten) = super::step_run::rewrite_bigquery_views_in_sql(
         &super::step_run::BqViewRewriteContext {
@@ -1044,25 +1058,14 @@ fn read_table_list_items(
         step_session.needs.as_ref(),
         &query,
         block_notes,
-    )? {
+    )
+    .map_err(&map_pipeline_timeout)?
+    {
         query = rewritten;
     }
     let remaining_timeout =
         super::step_run::remaining_after_probe(step_timeout, probe_start.elapsed(), &block.name)
-            .map_err(|e| {
-                if matches!(e, Error::StepTimeout { .. })
-                    && run
-                        .pipeline_timeout
-                        .is_some_and(|pt| run.pipeline_start.elapsed() >= pt)
-                {
-                    Error::PipelineTimeout {
-                        step: block.name.clone(),
-                        elapsed_sec: run.pipeline_start.elapsed().as_secs_f64(),
-                    }
-                } else {
-                    e
-                }
-            })?;
+            .map_err(&map_pipeline_timeout)?;
     let tmp = crate::engine::AnswerDir::new().ok_or_else(|| Error::BlockFailed {
         step: block.name.clone(),
         reason: format!(
@@ -1095,15 +1098,9 @@ fn read_table_list_items(
         .map_err(|e| {
             let e = crate::engine::scrub_error(e, extra.secrets_to_scrub);
             let e = run.scrubber.scrub_error(e);
-            if matches!(e, Error::StepTimeout { .. })
-                && run
-                    .pipeline_timeout
-                    .is_some_and(|pt| run.pipeline_start.elapsed() >= pt)
-            {
-                return Error::PipelineTimeout {
-                    step: block.name.clone(),
-                    elapsed_sec: run.pipeline_start.elapsed().as_secs_f64(),
-                };
+            let e = map_pipeline_timeout(e);
+            if matches!(e, Error::PipelineTimeout { .. }) {
+                return e;
             }
             Error::BlockFailed {
                 step: block.name.clone(),
@@ -1218,25 +1215,43 @@ fn run_list_block(
     // file-path collision between two items stops the block before any fetch runs.
     let inner_steps = block.steps.as_deref().unwrap_or_default();
     let mut filled_all: Vec<Vec<crate::manifest::Step>> = Vec::with_capacity(total);
-    let mut written_paths: HashMap<String, (String, String)> = HashMap::new();
+    // norm_lower -> (item_key, step_name, write_kind)
+    let mut written_paths: HashMap<String, (String, String, AssetKind)> = HashMap::new();
+    // strict ancestor dir norm_lower -> (item_key, step_name, child_path)
+    let mut written_ancestors: HashMap<String, (String, String, String)> = HashMap::new();
     let mut written_tables: HashMap<String, (String, String)> = HashMap::new();
     let mut steps_writing_tables: std::collections::HashSet<String> =
         std::collections::HashSet::new();
-    let strip_main_lower = |name: &str| {
-        let lower = name.trim().to_lowercase();
-        lower.strip_prefix("main.").unwrap_or(&lower).to_string()
-    };
+    let own_items_table =
+        crate::block::normalize_local_table_ident(&format!("{}_items", block.name));
     let all_items_tables: Vec<(String, String)> = run
         .manifest
         .blocks()
         .filter(|b| b.for_each.is_some())
-        .map(|b| (b.name.clone(), format!("{}_items", b.name).to_lowercase()))
+        .map(|b| {
+            (
+                b.name.clone(),
+                crate::block::normalize_local_table_ident(&format!("{}_items", b.name)),
+            )
+        })
         .collect();
     let list_source_file: Option<String> = list
         .file
         .as_deref()
         .map(crate::manifest::normalize_declared_path);
-    let list_source_table: Option<String> = list.table.as_deref().map(strip_main_lower);
+    let list_source_table: Option<String> = list
+        .table
+        .as_deref()
+        .map(crate::block::normalize_local_table_ident);
+    let step_writes_sidecar = |step_name: &str| {
+        run.manifest
+            .leaves()
+            .into_iter()
+            .find(|s| s.name == step_name)
+            .and_then(|s| s.op.as_deref())
+            .and_then(|op| crate::operator::resolve(op).ok())
+            .is_some_and(|op| op.writes_sidecar())
+    };
     let mut outside_file_producers: Vec<(String, String, AssetKind)> = Vec::new();
     let mut outside_table_producers: Vec<(String, String)> = Vec::new();
     for (step_name, sa) in &run.asset_graph.steps {
@@ -1264,6 +1279,7 @@ fn run_list_block(
         {
             continue;
         }
+        let other_writes_sidecar = step_writes_sidecar(step_name);
         for p in &sa.produces {
             let kind = sa
                 .declared_kind
@@ -1271,13 +1287,20 @@ fn run_list_block(
                 .copied()
                 .unwrap_or_else(|| crate::asset_kind::default_kind_for_declared_name(p));
             if matches!(kind, AssetKind::File | AssetKind::Directory) {
-                outside_file_producers.push((
-                    step_name.clone(),
-                    crate::manifest::normalize_declared_path(sa.as_written(p)),
-                    kind,
-                ));
+                let norm = crate::manifest::normalize_declared_path(sa.as_written(p));
+                outside_file_producers.push((step_name.clone(), norm.clone(), kind));
+                if other_writes_sidecar && kind == AssetKind::File {
+                    outside_file_producers.push((
+                        step_name.clone(),
+                        format!("{norm}.arcmeta"),
+                        AssetKind::File,
+                    ));
+                }
             } else if kind == AssetKind::Table {
-                outside_table_producers.push((step_name.clone(), strip_main_lower(p)));
+                outside_table_producers.push((
+                    step_name.clone(),
+                    crate::block::normalize_local_table_ident(p),
+                ));
             }
         }
     }
@@ -1294,9 +1317,11 @@ fn run_list_block(
         .collect();
 
     let mut filled_writes: Vec<Vec<(String, AssetKind)>> = Vec::with_capacity(total);
+    let mut filled_tables: Vec<Vec<String>> = Vec::with_capacity(total);
     for item in &items {
         let mut item_steps = Vec::with_capacity(inner_steps.len());
         let mut item_declared_writes: Vec<(String, AssetKind)> = Vec::new();
+        let mut item_declared_tables: Vec<String> = Vec::new();
         for inner in inner_steps {
             let filled = match crate::block::fill(inner, item) {
                 Ok(filled) => filled,
@@ -1310,11 +1335,21 @@ fn run_list_block(
                     ));
                 }
             };
-            let mut step_writes: Vec<(String, AssetKind)> = Vec::new();
+            // (path, kind, is_implicit_sidecar)
+            let mut step_writes: Vec<(String, AssetKind, bool)> = Vec::new();
             let mut step_tables: Vec<String> = Vec::new();
+            let mut step_table_reads: Vec<String> = Vec::new();
             // (path, is_read, from_source_dir, is_pattern)
             let mut step_local_paths: Vec<(String, bool, bool, bool)> = Vec::new();
+            let is_carried_script = filled
+                .op
+                .as_deref()
+                .and_then(|op| op.split('@').next())
+                .map(str::trim)
+                .is_some_and(crate::operator::pinned_script::runs_a_carried_script);
             if let Some(op_ref) = &filled.op {
+                let op_impl = crate::operator::resolve(op_ref).ok();
+                let op_writes_sidecar = op_impl.is_some_and(|op| op.writes_sidecar());
                 let assets = match crate::operator::assets_for(op_ref, filled.with.as_ref()) {
                     Ok(assets) => assets,
                     Err(e) => {
@@ -1339,6 +1374,13 @@ fn run_list_block(
                         assets.kinds.get(path).copied().unwrap_or_else(|| {
                             crate::asset_kind::default_kind_for_declared_name(path)
                         });
+                    if kind == AssetKind::Table
+                        || (is_carried_script
+                            && kind == AssetKind::File
+                            && !path.contains(['/', '\\']))
+                    {
+                        step_table_reads.push(path.clone());
+                    }
                     if matches!(
                         kind,
                         AssetKind::File | AssetKind::Directory | AssetKind::Pattern
@@ -1367,7 +1409,13 @@ fn run_list_block(
                         ));
                     }
                     if matches!(kind, AssetKind::File | AssetKind::Directory) {
-                        step_writes.push((path, kind));
+                        let sidecar_path = (op_writes_sidecar && kind == AssetKind::File)
+                            .then(|| format!("{path}.arcmeta"));
+                        step_writes.push((path, kind, false));
+                        if let Some(sidecar) = sidecar_path {
+                            step_local_paths.push((sidecar.clone(), false, false, false));
+                            step_writes.push((sidecar, AssetKind::File, true));
+                        }
                     } else if kind == AssetKind::Table {
                         step_tables.push(path);
                     }
@@ -1375,6 +1423,11 @@ fn run_list_block(
             }
             for path in &filled.depends_on {
                 let kind = crate::asset_kind::default_kind_for_declared_name(path);
+                if kind == AssetKind::Table
+                    || (kind == AssetKind::File && !path.contains(['/', '\\']))
+                {
+                    step_table_reads.push(path.clone());
+                }
                 if matches!(
                     kind,
                     AssetKind::File | AssetKind::Directory | AssetKind::Pattern
@@ -1391,17 +1444,62 @@ fn run_list_block(
                     step_local_paths.push((path.clone(), false, false, kind == AssetKind::Pattern));
                 }
                 if matches!(kind, AssetKind::File | AssetKind::Directory)
-                    && !step_writes.iter().any(|(existing, _)| existing == path)
+                    && !step_writes
+                        .iter()
+                        .any(|(existing, _, is_sc)| !is_sc && existing == path)
                 {
-                    step_writes.push((path.clone(), kind));
+                    step_writes.push((path.clone(), kind, false));
+                    if !path.contains(['/', '\\'])
+                        && !crate::asset_kind::is_remote(path)
+                        && !item_declared_tables.iter().any(|t| t == path)
+                    {
+                        item_declared_tables.push(path.clone());
+                    }
                 } else if kind == AssetKind::Table
                     && !step_tables.iter().any(|existing| existing == path)
                 {
                     step_tables.push(path.clone());
                 }
             }
+            for pre in &filled.preconditions {
+                match pre {
+                    crate::precondition::Precondition::ModifiedAfter { modified_after } => {
+                        step_local_paths.push((modified_after.path.clone(), true, false, false));
+                    }
+                    crate::precondition::Precondition::Fresh { fresh } => {
+                        step_local_paths.push((fresh.path.clone(), true, false, false));
+                        step_local_paths.push((
+                            format!("{}.arcmeta", fresh.path),
+                            false,
+                            false,
+                            false,
+                        ));
+                    }
+                    crate::precondition::Precondition::Command { .. }
+                    | crate::precondition::Precondition::Tool { .. } => {}
+                }
+            }
             for (path, from_source) in crate::block::filled_non_asset_local_paths(inner, &filled) {
                 step_local_paths.push((path, true, from_source, false));
+            }
+            for tbl_read in &step_table_reads {
+                if crate::block::normalize_local_table_ident(tbl_read) == own_items_table {
+                    let err = Error::BlockFailed {
+                        step: block.name.clone(),
+                        reason: format!(
+                            "block '{}': item '{}': step '{}' reads '{tbl_read}', which is \
+                             this block's own items table '{}_items'",
+                            block.name, item.key, filled.name, block.name
+                        ),
+                    };
+                    return Err(fail_early(
+                        run,
+                        progress,
+                        err,
+                        Some(list_info),
+                        condition_info,
+                    ));
+                }
             }
             // Defense-in-depth: refuse any filled local read or write path that escapes
             // the Protocol (or source) folder, either lexically or via a symlinked
@@ -1464,20 +1562,68 @@ fn run_list_block(
                     ));
                 }
             }
-            for (path, write_kind) in &step_writes {
+            for (path, write_kind, is_implicit_sidecar) in &step_writes {
                 let norm = crate::manifest::normalize_declared_path(path);
                 let norm_lower = norm.to_lowercase();
-                if let Some((prev_key, prev_step)) = written_paths.get(&norm_lower)
-                    && prev_key != &item.key
+                let clash_with = |prev_key: &str, prev_step: &str| {
+                    if prev_key == item.key {
+                        Error::BlockFailed {
+                            step: block.name.clone(),
+                            reason: format!(
+                                "block '{}': item '{}': steps '{prev_step}' and '{}' both \
+                                 write '{path}'",
+                                block.name, item.key, filled.name
+                            ),
+                        }
+                    } else {
+                        Error::BlockFailed {
+                            step: block.name.clone(),
+                            reason: format!(
+                                "block '{}': items '{prev_key}' and '{}' both write '{path}' \
+                                 (steps '{prev_step}' and '{}')",
+                                block.name, item.key, filled.name
+                            ),
+                        }
+                    }
+                };
+                if let Some((prev_key, prev_step, _)) = written_paths.get(&norm_lower)
+                    && (prev_key != &item.key || prev_step != &filled.name)
                 {
-                    let err = Error::BlockFailed {
-                        step: block.name.clone(),
-                        reason: format!(
-                            "block '{}': items '{prev_key}' and '{}' both write '{path}' \
-                             (steps '{prev_step}' and '{}')",
-                            block.name, item.key, filled.name
-                        ),
-                    };
+                    let err = clash_with(prev_key, prev_step);
+                    return Err(fail_early(
+                        run,
+                        progress,
+                        err,
+                        Some(list_info),
+                        condition_info,
+                    ));
+                }
+                // Check strict ancestors: a `File` cannot sit at a strict ancestor of
+                // another step/item's write, and a `File` write cannot sit at a strict
+                // ancestor of an earlier write. Writing a `File` inside another step's
+                // `Directory` stays allowed.
+                let mut cur_prefix = norm_lower.as_str();
+                while let Some(slash) = cur_prefix.rfind('/') {
+                    let parent = &cur_prefix[..slash];
+                    if let Some((prev_key, prev_step, AssetKind::File)) = written_paths.get(parent)
+                        && (prev_key != &item.key || prev_step != &filled.name)
+                    {
+                        let err = clash_with(prev_key, prev_step);
+                        return Err(fail_early(
+                            run,
+                            progress,
+                            err,
+                            Some(list_info),
+                            condition_info,
+                        ));
+                    }
+                    cur_prefix = parent;
+                }
+                if *write_kind == AssetKind::File
+                    && let Some((prev_key, prev_step, _)) = written_ancestors.get(&norm_lower)
+                    && (prev_key != &item.key || prev_step != &filled.name)
+                {
+                    let err = clash_with(prev_key, prev_step);
                     return Err(fail_early(
                         run,
                         progress,
@@ -1597,12 +1743,28 @@ fn run_list_block(
                         ));
                     }
                 }
-                written_paths.insert(norm_lower, (item.key.clone(), filled.name.clone()));
-                item_declared_writes.push((norm, *write_kind));
+                let mut anc = norm_lower.as_str();
+                while let Some(slash) = anc.rfind('/') {
+                    let parent = &anc[..slash];
+                    written_ancestors
+                        .entry(parent.to_string())
+                        .or_insert_with(|| (item.key.clone(), filled.name.clone(), norm.clone()));
+                    anc = parent;
+                }
+                written_paths.insert(
+                    norm_lower,
+                    (item.key.clone(), filled.name.clone(), *write_kind),
+                );
+                if !*is_implicit_sidecar {
+                    item_declared_writes.push((norm, *write_kind));
+                }
             }
             for table in &step_tables {
                 steps_writing_tables.insert(filled.name.clone());
-                let norm_lower = strip_main_lower(table);
+                if !item_declared_tables.iter().any(|t| t == table) {
+                    item_declared_tables.push(table.clone());
+                }
+                let norm_lower = crate::block::normalize_local_table_ident(table);
                 if let Some((owner_block, _)) =
                     all_items_tables.iter().find(|(_, t)| *t == norm_lower)
                 {
@@ -1681,15 +1843,26 @@ fn run_list_block(
                     ));
                 }
                 if let Some((prev_key, prev_step)) = written_tables.get(&norm_lower)
-                    && prev_key != &item.key
+                    && (prev_key != &item.key || prev_step != &filled.name)
                 {
-                    let err = Error::BlockFailed {
-                        step: block.name.clone(),
-                        reason: format!(
-                            "block '{}': items '{prev_key}' and '{}' both write table '{table}' \
-                             (steps '{prev_step}' and '{}')",
-                            block.name, item.key, filled.name
-                        ),
+                    let err = if prev_key == &item.key {
+                        Error::BlockFailed {
+                            step: block.name.clone(),
+                            reason: format!(
+                                "block '{}': item '{}': steps '{prev_step}' and '{}' both \
+                                 write table '{table}'",
+                                block.name, item.key, filled.name
+                            ),
+                        }
+                    } else {
+                        Error::BlockFailed {
+                            step: block.name.clone(),
+                            reason: format!(
+                                "block '{}': items '{prev_key}' and '{}' both write table '{table}' \
+                                 (steps '{prev_step}' and '{}')",
+                                block.name, item.key, filled.name
+                            ),
+                        }
                     };
                     return Err(fail_early(
                         run,
@@ -1705,6 +1878,7 @@ fn run_list_block(
         }
         filled_all.push(item_steps);
         filled_writes.push(item_declared_writes);
+        filled_tables.push(item_declared_tables);
     }
 
     // Record concrete filled writes on `progress.yes_blocks` when this list block is
@@ -1773,7 +1947,7 @@ fn run_list_block(
     // Load prior recorded outputs per item fail-closed so items that become `not_found`,
     // move their output path, or leave the list have their earlier files (and `.arcmeta`
     // sidecars) and per-item state rows removed cleanly, inside the Protocol folder only.
-    let outputs_state_key = format!("list_outputs:{}", block.name);
+    let outputs_state_key = list_outputs_state_key(&block.name);
     let mut prior_outputs = match load_recorded_outputs(run.state, &block.name) {
         Ok(parsed) => parsed,
         Err(err) => {
@@ -1791,26 +1965,37 @@ fn run_list_block(
     let mut active_run_files: Vec<String> = Vec::new();
     let mut pending_not_found_cleanups: Vec<(String, Vec<RecordedOutput>, Vec<String>)> =
         Vec::new();
+    let mut pending_not_found_hashes: Vec<(String, RecordedHashedOutput)> = Vec::new();
     let mut pending_moved_files: Vec<(String, RecordedOutput)> = Vec::new();
     let mut pending_moved_hashes: Vec<(String, RecordedHashedOutput)> = Vec::new();
     let mut removed_any_output = false;
-    // Snapshots taken before each item starts so an all-`not_found` fault can restore
-    // earlier inner steps' overwritten files/folders and per-item state rows untouched.
-    let mut all_nf_saved_files: Vec<(String, Vec<u8>)> = Vec::new();
+    // Snapshots taken before each item starts ONLY when `not_found:` is configured and
+    // rollback is still possible (`counts.done == 0 && counts.failed == 0`). Uses bounded-
+    // memory on-disk copies inside a private temporary folder and releases everything as
+    // soon as an item succeeds or fails normally.
+    let mut all_nf_saved_files: Vec<(String, std::path::PathBuf)> = Vec::new();
     let mut all_nf_saved_dirs: Vec<(String, std::path::PathBuf)> = Vec::new();
+    // (schema, exact_table_name, backup_table_name)
+    let mut all_nf_saved_tables: Vec<(String, String, String)> = Vec::new();
+    let mut all_nf_absent_tables: Vec<(String, String)> = Vec::new();
+    let mut all_nf_seen_tables: std::collections::BTreeSet<(String, String)> =
+        std::collections::BTreeSet::new();
     let mut all_nf_backup_root: Option<crate::engine::AnswerDir> = None;
     let mut all_nf_absent_files: std::collections::BTreeSet<String> =
         std::collections::BTreeSet::new();
     let mut all_nf_created_outputs: Vec<RecordedOutput> = Vec::new();
     let mut all_nf_saved_states: Vec<(String, Option<crate::state::StepState>)> = Vec::new();
+    let mut all_nf_touched_states: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
     let mut all_nf_seen_files: std::collections::BTreeSet<String> =
         std::collections::BTreeSet::new();
     let static_roots = static_output_roots(inner_steps);
 
-    for (idx, ((item, filled_steps), declared_writes)) in items
+    for (idx, (((item, filled_steps), declared_writes), declared_tables)) in items
         .iter()
         .zip(filled_all.iter())
         .zip(filled_writes.iter())
+        .zip(filled_tables.iter())
         .enumerate()
     {
         let rec_key = super::step_run::item_state_key(&block.name, &item.key, run.scrubber);
@@ -1869,9 +2054,41 @@ fn run_list_block(
             continue;
         }
 
-        // Snapshot pre-existing files/folders and per-item state rows before this item
-        // starts while all items so far could still end in `all_not_found`.
-        if counts.done == 0 && counts.failed == 0 {
+        // Snapshot pre-existing files, folders, local DuckDB tables, and per-item state
+        // rows before this item starts ONLY when `not_found:` is non-empty and all items so
+        // far could still end in `all_not_found`.
+        if !list.not_found.is_empty() && counts.done == 0 && counts.failed == 0 {
+            let ensure_backup_dir =
+                |root: &mut Option<crate::engine::AnswerDir>| -> Result<std::path::PathBuf> {
+                    if let Some(d) = root.as_ref() {
+                        return Ok(d.path().to_path_buf());
+                    }
+                    let Some(d) = crate::engine::AnswerDir::new() else {
+                        return Err(Error::BlockFailed {
+                            step: block.name.clone(),
+                            reason: format!(
+                                "block '{}': could not create private backup folder",
+                                block.name
+                            ),
+                        });
+                    };
+                    #[cfg(unix)]
+                    if let Err(e) = std::fs::set_permissions(
+                        d.path(),
+                        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+                    ) {
+                        return Err(Error::BlockFailed {
+                            step: block.name.clone(),
+                            reason: format!(
+                                "block '{}': could not tighten backup folder permissions: {e}",
+                                block.name
+                            ),
+                        });
+                    }
+                    let p = d.path().to_path_buf();
+                    *root = Some(d);
+                    Ok(p)
+                };
             for sk in &item_step_keys {
                 match run.state.get_step_state(sk) {
                     Ok(prev) => all_nf_saved_states.push((sk.clone(), prev)),
@@ -1893,9 +2110,21 @@ fn run_list_block(
                     }
                     let full = run.dir.join(&cand);
                     match std::fs::symlink_metadata(&full) {
-                        Ok(m) if m.is_file() => match std::fs::read(&full) {
-                            Ok(bytes) => all_nf_saved_files.push((cand, bytes)),
-                            Err(e) => {
+                        Ok(m) if m.is_file() => {
+                            let backup_dir = match ensure_backup_dir(&mut all_nf_backup_root) {
+                                Ok(p) => p,
+                                Err(err) => {
+                                    return Err(fail_early(
+                                        run,
+                                        progress,
+                                        err,
+                                        Some(list_info),
+                                        condition_info,
+                                    ));
+                                }
+                            };
+                            let dst = backup_dir.join(format!("file_{}", all_nf_saved_files.len()));
+                            if let Err(e) = std::fs::copy(&full, &dst) {
                                 let err = Error::BlockFailed {
                                     step: block.name.clone(),
                                     reason: format!(
@@ -1911,53 +2140,20 @@ fn run_list_block(
                                     condition_info,
                                 ));
                             }
-                        },
+                            all_nf_saved_files.push((cand, dst));
+                        }
                         Ok(m) if m.is_dir() => {
-                            let backup_dir = match all_nf_backup_root.as_ref() {
-                                Some(d) => d.path().to_path_buf(),
-                                None => match crate::engine::AnswerDir::new() {
-                                    Some(d) => {
-                                        #[cfg(unix)]
-                                        if let Err(e) = std::fs::set_permissions(
-                                            d.path(),
-                                            std::os::unix::fs::PermissionsExt::from_mode(0o700),
-                                        ) {
-                                            let err = Error::BlockFailed {
-                                                step: block.name.clone(),
-                                                reason: format!(
-                                                    "block '{}': could not tighten backup folder permissions: {e}",
-                                                    block.name
-                                                ),
-                                            };
-                                            return Err(fail_early(
-                                                run,
-                                                progress,
-                                                err,
-                                                Some(list_info),
-                                                condition_info,
-                                            ));
-                                        }
-                                        let p = d.path().to_path_buf();
-                                        all_nf_backup_root = Some(d);
-                                        p
-                                    }
-                                    None => {
-                                        let err = Error::BlockFailed {
-                                            step: block.name.clone(),
-                                            reason: format!(
-                                                "block '{}': could not create private backup folder",
-                                                block.name
-                                            ),
-                                        };
-                                        return Err(fail_early(
-                                            run,
-                                            progress,
-                                            err,
-                                            Some(list_info),
-                                            condition_info,
-                                        ));
-                                    }
-                                },
+                            let backup_dir = match ensure_backup_dir(&mut all_nf_backup_root) {
+                                Ok(p) => p,
+                                Err(err) => {
+                                    return Err(fail_early(
+                                        run,
+                                        progress,
+                                        err,
+                                        Some(list_info),
+                                        condition_info,
+                                    ));
+                                }
                             };
                             let dst = backup_dir.join(format!("dir_{}", all_nf_saved_dirs.len()));
                             if let Err(e) = copy_dir_tree(&full, &dst) {
@@ -2001,40 +2197,130 @@ fn run_list_block(
                     }
                 }
             }
+            for tbl in declared_tables {
+                let (schema, name) = split_local_table_schema_and_name(tbl);
+                if !all_nf_seen_tables.insert((schema.to_lowercase(), name.to_lowercase())) {
+                    continue;
+                }
+                if let Err(err) = snapshot_local_table_for_rollback(
+                    &block.name,
+                    run.db_path,
+                    &schema,
+                    &name,
+                    &mut all_nf_backup_root,
+                    &ensure_backup_dir,
+                    &mut all_nf_saved_tables,
+                    &mut all_nf_absent_tables,
+                ) {
+                    return Err(fail_early(
+                        run,
+                        progress,
+                        err,
+                        Some(list_info),
+                        condition_info,
+                    ));
+                }
+            }
         }
 
-        // Track any previously recorded directory output for this item that already
+        // Track any previously recorded directory or file output for this item that already
         // differs on disk before this run touches it (for example a user placed a file
-        // inside it between runs), so re-running a step inside that folder never adopts
-        // pre-existing user changes as arc-owned and eligible for deletion.
+        // inside a folder or replaced an output file between runs), plus the set of paths
+        // this item already owned from earlier runs.
         let mut prior_dirty_dirs: std::collections::BTreeSet<String> =
             std::collections::BTreeSet::new();
+        let mut prior_dirty_files: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
+        let mut item_prior_owned: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
         if let Some(prev) = prior_outputs.get(&rec_key) {
             for rec in &prev.files {
-                if matches!(rec.kind, RecordedKind::Dir) {
-                    let full = run.dir.join(&rec.path);
-                    if std::fs::symlink_metadata(&full).is_ok()
-                        && hash_dir_for_cleanup(&full).as_deref() != Some(rec.hash.as_str())
-                    {
-                        prior_dirty_dirs.insert(rec.path.clone());
+                item_prior_owned.insert(rec.path.clone());
+                let full = run.dir.join(&rec.path);
+                match rec.kind {
+                    RecordedKind::Dir => {
+                        if std::fs::symlink_metadata(&full).is_ok()
+                            && crate::state::hash_dir_for_cleanup(&full).as_deref()
+                                != Some(rec.hash.as_str())
+                        {
+                            prior_dirty_dirs.insert(rec.path.clone());
+                        }
+                    }
+                    RecordedKind::File => {
+                        if !rec.hash.is_empty()
+                            && std::fs::symlink_metadata(&full).is_ok_and(|m| m.is_file())
+                            && std::fs::read(&full)
+                                .ok()
+                                .map(|b| crate::state::content_hash(&b))
+                                .as_deref()
+                                != Some(rec.hash.as_str())
+                        {
+                            prior_dirty_files.insert(rec.path.clone());
+                        }
                     }
                 }
             }
             if !prev.file_hashes.is_empty() {
                 for (rel, _) in declared_writes {
-                    let norm = crate::manifest::normalize_declared_path(rel);
-                    let marker = crate::state::content_hash(norm.as_bytes());
-                    if let Some(h) = prev.file_hashes.iter().find(|e| e.path_hash == marker)
-                        && matches!(h.kind, RecordedKind::Dir)
-                    {
-                        let full = run.dir.join(&norm);
-                        if std::fs::symlink_metadata(&full).is_ok()
-                            && hash_dir_for_cleanup(&full).as_deref() != Some(h.hash.as_str())
-                        {
-                            prior_dirty_dirs.insert(norm);
+                    for cand in [rel.clone(), format!("{rel}.arcmeta")] {
+                        let norm = crate::manifest::normalize_declared_path(&cand);
+                        let marker = crate::state::content_hash(norm.as_bytes());
+                        if let Some(h) = prev.file_hashes.iter().find(|e| e.path_hash == marker) {
+                            item_prior_owned.insert(norm.clone());
+                            let full = run.dir.join(&norm);
+                            match h.kind {
+                                RecordedKind::Dir => {
+                                    if std::fs::symlink_metadata(&full).is_ok()
+                                        && crate::state::hash_dir_for_cleanup(&full).as_deref()
+                                            != Some(h.hash.as_str())
+                                    {
+                                        prior_dirty_dirs.insert(norm);
+                                    }
+                                }
+                                RecordedKind::File => {
+                                    if !h.hash.is_empty()
+                                        && std::fs::symlink_metadata(&full)
+                                            .is_ok_and(|m| m.is_file())
+                                        && std::fs::read(&full)
+                                            .ok()
+                                            .map(|b| crate::state::content_hash(&b))
+                                            .as_deref()
+                                            != Some(h.hash.as_str())
+                                    {
+                                        prior_dirty_files.insert(norm);
+                                    }
+                                }
+                            }
                         }
                     }
                 }
+            }
+        }
+
+        // Snapshot any declared output directory that already exists on disk before this
+        // item runs and is not owned by this item from a prior run, so pre-existing user
+        // directories (and any unrelated files already inside them) are never adopted as
+        // arc-owned and recursively deleted when the item leaves, while directories newly
+        // created by an earlier inner step of this same item ARE recognised as arc-owned.
+        let mut item_preexisting_unowned_dirs: HashMap<String, std::collections::HashSet<String>> =
+            HashMap::new();
+        for (rel, kind) in declared_writes {
+            if *kind != AssetKind::Directory {
+                continue;
+            }
+            let norm = crate::manifest::normalize_declared_path(rel);
+            let already_owned = item_prior_owned.contains(&norm)
+                || item_prior_owned.iter().any(|p| {
+                    p.eq_ignore_ascii_case(&norm)
+                        && same_file_on_disk(&run.dir.join(p), &run.dir.join(&norm))
+                });
+            if already_owned {
+                continue;
+            }
+            let full = run.dir.join(&norm);
+            if std::fs::symlink_metadata(&full).is_ok_and(|m| m.is_dir()) {
+                item_preexisting_unowned_dirs
+                    .insert(norm, super::step_run::collect_dir_relative_entries(&full));
             }
         }
 
@@ -2056,7 +2342,17 @@ fn run_list_block(
         let mut item_ran_a_step = false;
 
         for (step_idx, filled) in filled_steps.iter().enumerate() {
-            let mut step_res = run.run_item_step(filled, item, &list.not_found, progress);
+            let mut step_res = run.run_item_step(
+                filled,
+                item,
+                &list.not_found,
+                &item_prior_owned,
+                &item_preexisting_unowned_dirs,
+                progress,
+            );
+            if step_res.state_touched {
+                all_nf_touched_states.insert(item_step_keys[step_idx].clone());
+            }
             if step_res.entry.attempts > 0 {
                 item_ran_a_step = true;
             }
@@ -2065,7 +2361,6 @@ fn run_list_block(
             }
             let non_sidecar_hashes: Vec<(String, String)> = step_res
                 .files
-                .as_slice()
                 .iter()
                 .filter(|f| !f.is_sidecar)
                 .map(|f| (f.path.clone(), f.hash.clone()))
@@ -2080,10 +2375,12 @@ fn run_list_block(
                 step_res.entry.child_run = Some(cr.clone());
             }
             if let Some(agg) = inner_aggs.get_mut(&filled.name) {
+                let step_has_unhashed_output =
+                    step_has_unhashed_declared_output(filled, &non_sidecar_hashes);
                 if step_res.entry.attempts > 0 {
                     agg.ran += 1;
                     agg.attempts = agg.attempts.saturating_add(step_res.entry.attempts);
-                    if non_sidecar_hashes.is_empty() {
+                    if non_sidecar_hashes.is_empty() || step_has_unhashed_output {
                         agg.has_non_file_outputs = true;
                     }
                     if step_res.entry.state == "success" {
@@ -2095,7 +2392,7 @@ fn run_list_block(
                     }
                 } else if step_res.entry.state == "skipped" {
                     agg.skipped += 1;
-                    if non_sidecar_hashes.is_empty() {
+                    if non_sidecar_hashes.is_empty() || step_has_unhashed_output {
                         agg.has_non_file_outputs = true;
                     }
                     this_item_skipped_keys.push((
@@ -2159,16 +2456,28 @@ fn run_list_block(
             }
             let step_ran = step_res.entry.attempts > 0;
             let step_succeeded = step_res.error.is_none();
-            owned_item_files.extend(step_res.files.owned_slice().iter().cloned());
-            item_files.extend(step_res.files.into_vec());
+            for f in &step_res.files {
+                if f.owned {
+                    item_prior_owned.insert(crate::manifest::normalize_declared_path(&f.path));
+                    if let Some(existing) = owned_item_files
+                        .iter_mut()
+                        .find(|e| e.path == f.path && e.is_dir == f.is_dir)
+                    {
+                        existing.hash = f.hash.clone();
+                        existing.rewritten |= f.rewritten;
+                    } else {
+                        owned_item_files.push(f.clone());
+                    }
+                }
+            }
+            item_files.extend(step_res.files);
             this_item_steps.push(step_res.entry);
 
-            // Checkpoint in-flight directory outputs between inner steps when an
-            // all-`not_found` rollback is already impossible, so a kill during a later
-            // inner step (such as a stalled fetch) never leaves a rewritten folder
-            // looking user-edited on the next run. Also re-hash clean prior recorded
-            // folders that an earlier inner step just wrote inside (before a later step
-            // declares that outer folder).
+            // Checkpoint in-flight outputs between inner steps when an all-`not_found`
+            // rollback is already impossible, so a kill during a later inner step (such as
+            // a stalled fetch) never leaves a rewritten file or folder looking user-edited
+            // on the next run. Also re-hash clean prior recorded folders that an earlier
+            // inner step just wrote inside (before a later step declares that outer folder).
             if step_ran
                 && step_succeeded
                 && step_idx + 1 < filled_steps.len()
@@ -2187,21 +2496,20 @@ fn run_list_block(
                         )
                     })
                     .unwrap_or_default();
-                if owned_item_files.iter().any(|f| f.is_dir) || !overlapped_prior_dirs.is_empty() {
-                    let same_path = |a: &str, b: &str| {
-                        a == b
-                            || (a.eq_ignore_ascii_case(b)
-                                && same_file_on_disk(&run.dir.join(a), &run.dir.join(b)))
-                    };
-                    let mut in_flight_recs: Vec<RecordedOutput> = owned_item_files
-                        .iter()
-                        .map(|f| {
-                            let hash = if f.is_dir {
-                                hash_dir_for_cleanup(&run.dir.join(&f.path))
-                                    .unwrap_or_else(|| f.hash.clone())
-                            } else {
-                                String::new()
-                            };
+                let mut in_flight_recs: Vec<(RecordedOutput, bool)> = owned_item_files
+                    .iter()
+                    .map(|f| {
+                        let full = run.dir.join(&f.path);
+                        let hash = if f.is_dir {
+                            crate::state::hash_dir_for_cleanup(&full)
+                                .unwrap_or_else(|| f.hash.clone())
+                        } else {
+                            std::fs::read(&full)
+                                .ok()
+                                .map(|b| crate::state::content_hash(&b))
+                                .unwrap_or_else(|| f.hash.clone())
+                        };
+                        (
                             RecordedOutput {
                                 path: crate::manifest::normalize_declared_path(&f.path),
                                 kind: if f.is_dir {
@@ -2210,32 +2518,38 @@ fn run_list_block(
                                     RecordedKind::File
                                 },
                                 hash,
-                            }
-                        })
-                        .collect();
-                    for rec in overlapped_prior_dirs {
-                        if !in_flight_recs.iter().any(|e| same_path(&e.path, &rec.path)) {
-                            in_flight_recs.push(rec);
-                        }
+                            },
+                            f.rewritten,
+                        )
+                    })
+                    .collect();
+                for rec in overlapped_prior_dirs {
+                    if !in_flight_recs
+                        .iter()
+                        .any(|(e, _)| same_recorded_path(run.dir, &e.path, &rec.path))
+                    {
+                        in_flight_recs.push((rec, true));
                     }
-                    persist_list_outputs_checkpoint(
-                        run.state,
-                        &outputs_state_key,
-                        &next_outputs,
-                        &prior_outputs,
-                        &pending_not_found_cleanups,
-                        &pending_moved_files,
-                        &pending_moved_hashes,
-                        Some(InFlightCheckpoint {
-                            item_key: &rec_key,
-                            recs: &in_flight_recs,
-                            step_keys: &item_step_keys,
-                            prior_dirty_dirs: &prior_dirty_dirs,
-                            dir: run.dir,
-                        }),
-                        run.scrubber,
-                    );
                 }
+                persist_list_outputs_checkpoint(
+                    run.state,
+                    &outputs_state_key,
+                    &next_outputs,
+                    &prior_outputs,
+                    &pending_not_found_cleanups,
+                    &pending_not_found_hashes,
+                    &pending_moved_files,
+                    &pending_moved_hashes,
+                    Some(InFlightCheckpoint {
+                        item_key: &rec_key,
+                        recs: &in_flight_recs,
+                        step_keys: &item_step_keys,
+                        prior_dirty_dirs: &prior_dirty_dirs,
+                        prior_dirty_files: &prior_dirty_files,
+                        dir: run.dir,
+                    }),
+                    run.scrubber,
+                );
             }
 
             if let Some(err) = step_res.error {
@@ -2260,14 +2574,19 @@ fn run_list_block(
         progress.env_map = saved_env;
         progress.captured_hashes = saved_captured;
 
-        // Re-hash any owned directory outputs now that all inner steps of this item have
-        // finished, so files written into that folder by a later step of the same item are
-        // covered by the recorded folder hash (including `.arcmeta` sidecars and symlinks).
+        // Re-hash every owned directory and regular file now that all inner steps of this
+        // item have finished, so modifications by a later step of the same item are covered
+        // by the recorded hash (including `.arcmeta` sidecars and symlinks in folders).
         for f in &mut owned_item_files {
-            if f.is_dir
-                && let Some(fresh) = hash_dir_for_cleanup(&run.dir.join(&f.path))
+            let full = run.dir.join(&f.path);
+            if f.is_dir {
+                if let Some(fresh) = crate::state::hash_dir_for_cleanup(&full) {
+                    f.hash = fresh;
+                }
+            } else if std::fs::symlink_metadata(&full).is_ok_and(|m| m.is_file())
+                && let Ok(bytes) = std::fs::read(&full)
             {
-                f.hash = fresh;
+                f.hash = crate::state::content_hash(&bytes);
             }
         }
 
@@ -2290,28 +2609,29 @@ fn run_list_block(
             } else {
                 RecordedKind::File
             },
-            hash: if f.is_dir {
-                f.hash.clone()
-            } else {
-                String::new()
-            },
-        };
-        let same_recorded_path = |a: &str, b: &str| {
-            a == b
-                || (a.eq_ignore_ascii_case(b)
-                    && same_file_on_disk(&run.dir.join(a), &run.dir.join(b)))
+            hash: f.hash.clone(),
         };
         let is_prior_dirty_dir = |path: &str| {
             prior_dirty_dirs.contains(path)
-                || prior_dirty_dirs.iter().any(|d| same_recorded_path(d, path))
+                || prior_dirty_dirs
+                    .iter()
+                    .any(|d| same_recorded_path(run.dir, d, path))
+        };
+        let is_prior_dirty_file = |path: &str| {
+            prior_dirty_files.contains(path)
+                || prior_dirty_files
+                    .iter()
+                    .any(|d| same_recorded_path(run.dir, d, path))
         };
         let merge_recorded = |target: &mut RecordedItemOutputs,
                               files: &[super::step_run::ProducedFile],
                               step_keys: &[String]| {
             for f in files {
                 let rec = to_recorded(f);
-                let is_dirty_dir =
-                    matches!(rec.kind, RecordedKind::Dir) && is_prior_dirty_dir(&rec.path);
+                let preserve_prior_hash = match rec.kind {
+                    RecordedKind::Dir => is_prior_dirty_dir(&rec.path),
+                    RecordedKind::File => !f.rewritten && is_prior_dirty_file(&rec.path),
+                };
                 // Never persist a path containing a declared secret (raw or
                 // `path_safe`-encoded) into `_arcform_state`; record a hash marker
                 // instead so `not_found`, moves, and removals can verify ownership.
@@ -2321,27 +2641,28 @@ fn run_list_block(
                         path_hash: marker,
                         kind: rec.kind,
                         hash: rec.hash,
+                        root: non_secret_parent_root(&rec.path, run.scrubber),
                     };
                     if let Some(existing) = target
                         .file_hashes
                         .iter_mut()
                         .find(|e| e.path_hash == entry.path_hash)
                     {
-                        if !is_dirty_dir {
+                        if !preserve_prior_hash {
                             *existing = entry;
                         }
-                    } else if !is_dirty_dir {
+                    } else if !preserve_prior_hash {
                         target.file_hashes.push(entry);
                     }
                 } else if let Some(existing) = target
                     .files
                     .iter_mut()
-                    .find(|e| same_recorded_path(&e.path, &rec.path))
+                    .find(|e| same_recorded_path(run.dir, &e.path, &rec.path))
                 {
-                    if !is_dirty_dir {
+                    if !preserve_prior_hash {
                         *existing = rec;
                     }
-                } else if !is_dirty_dir {
+                } else if !preserve_prior_hash {
                     target.files.push(rec);
                 }
             }
@@ -2366,7 +2687,7 @@ fn run_list_block(
                     } else if let Some(existing) = target
                         .files
                         .iter_mut()
-                        .find(|e| same_recorded_path(&e.path, &rec.path))
+                        .find(|e| same_recorded_path(run.dir, &e.path, &rec.path))
                     {
                         existing.hash = rec.hash.clone();
                     }
@@ -2424,19 +2745,32 @@ fn run_list_block(
                 files_to_clean.extend(prev.files);
                 keys_to_clear.extend(prev.step_keys);
                 if !prev.file_hashes.is_empty() {
+                    let mut matched_markers: std::collections::HashSet<String> =
+                        std::collections::HashSet::new();
                     for (rel, _) in declared_writes {
                         for cand in [rel.clone(), format!("{rel}.arcmeta")] {
                             let norm = crate::manifest::normalize_declared_path(&cand);
                             let marker = crate::state::content_hash(norm.as_bytes());
                             if let Some(h) = prev.file_hashes.iter().find(|e| e.path_hash == marker)
-                                && !files_to_clean.iter().any(|e| e.path == norm)
                             {
-                                files_to_clean.push(RecordedOutput {
-                                    path: norm,
-                                    kind: h.kind,
-                                    hash: h.hash.clone(),
-                                });
+                                matched_markers.insert(marker);
+                                if !files_to_clean.iter().any(|e| e.path == norm) {
+                                    files_to_clean.push(RecordedOutput {
+                                        path: norm,
+                                        kind: h.kind,
+                                        hash: h.hash.clone(),
+                                    });
+                                }
                             }
+                        }
+                    }
+                    // Queue any unmatched prior secret-path markers (e.g. when a secret
+                    // output moved path and the item simultaneously returned `not_found`)
+                    // through the unified hash-resolution pass so old secret files are
+                    // still cleaned up or retained on error.
+                    for h in prev.file_hashes {
+                        if !matched_markers.contains(&h.path_hash) {
+                            pending_not_found_hashes.push((rec_key.clone(), h));
                         }
                     }
                 }
@@ -2444,7 +2778,7 @@ fn run_list_block(
             for rec in refreshed_prior_dirs {
                 if let Some(existing) = files_to_clean
                     .iter_mut()
-                    .find(|e| same_recorded_path(&e.path, &rec.path))
+                    .find(|e| same_recorded_path(run.dir, &e.path, &rec.path))
                 {
                     existing.hash = rec.hash;
                 }
@@ -2456,16 +2790,18 @@ fn run_list_block(
                 {
                     all_nf_created_outputs.push(rec.clone());
                 }
-                let is_dirty_dir =
-                    matches!(rec.kind, RecordedKind::Dir) && is_prior_dirty_dir(&rec.path);
+                let preserve_prior_hash = match rec.kind {
+                    RecordedKind::Dir => is_prior_dirty_dir(&rec.path),
+                    RecordedKind::File => !f.rewritten && is_prior_dirty_file(&rec.path),
+                };
                 if let Some(existing) = files_to_clean
                     .iter_mut()
-                    .find(|e| same_recorded_path(&e.path, &rec.path))
+                    .find(|e| same_recorded_path(run.dir, &e.path, &rec.path))
                 {
-                    if !is_dirty_dir {
+                    if !preserve_prior_hash {
                         *existing = rec;
                     }
-                } else if !is_dirty_dir {
+                } else if !preserve_prior_hash {
                     files_to_clean.push(rec);
                 }
             }
@@ -2520,42 +2856,55 @@ fn run_list_block(
             let mut rec = RecordedItemOutputs::default();
             let prev_opt = prior_outputs.remove(&rec_key);
             if let Some(ref prev) = prev_opt
-                && !prior_dirty_dirs.is_empty()
+                && (!prior_dirty_dirs.is_empty() || !prior_dirty_files.is_empty())
             {
-                // Carry forward the earlier recorded hash only for dirty directories that
-                // this item still produces as a directory in `owned_item_files`, so
-                // succeeding never adopts pre-existing user files while moved or kind-swapped
-                // dirty folders still go through `pending_moved_*` and surface refusals.
-                let matching_owned_dir = |old_path: &str| -> Option<String> {
+                // Carry forward the earlier recorded hash for dirty directories that this
+                // item still produces as a directory, and for dirty files that this item
+                // still owns without rewriting them in this run, so succeeding never adopts
+                // pre-existing user edits while moved or kind-swapped dirty outputs still
+                // go through `pending_moved_*` and surface refusals.
+                let matching_owned = |old_path: &str, want_dir: bool| -> Option<(String, bool)> {
                     owned_item_files.iter().find_map(|f| {
-                        if !f.is_dir {
+                        if f.is_dir != want_dir {
                             return None;
                         }
                         let cur = crate::manifest::normalize_declared_path(&f.path);
                         let same = cur == old_path
                             || (cur.eq_ignore_ascii_case(old_path)
                                 && same_file_on_disk(&run.dir.join(&cur), &run.dir.join(old_path)));
-                        same.then_some(cur)
+                        same.then_some((cur, f.rewritten))
                     })
                 };
                 for old in &prev.files {
-                    if matches!(old.kind, RecordedKind::Dir)
-                        && prior_dirty_dirs.contains(&old.path)
-                        && let Some(cur_path) = matching_owned_dir(&old.path)
-                    {
+                    let carry = match old.kind {
+                        RecordedKind::Dir => prior_dirty_dirs
+                            .contains(&old.path)
+                            .then(|| matching_owned(&old.path, true).map(|(cur, _)| cur))
+                            .flatten(),
+                        RecordedKind::File => prior_dirty_files
+                            .contains(&old.path)
+                            .then(|| {
+                                matching_owned(&old.path, false)
+                                    .filter(|(_, rewritten)| !*rewritten)
+                                    .map(|(cur, _)| cur)
+                            })
+                            .flatten(),
+                    };
+                    if let Some(cur_path) = carry {
                         if run.scrubber.path_contains_secret(&cur_path) {
                             let marker = crate::state::content_hash(cur_path.as_bytes());
                             if !rec.file_hashes.iter().any(|e| e.path_hash == marker) {
                                 rec.file_hashes.push(RecordedHashedOutput {
                                     path_hash: marker,
-                                    kind: RecordedKind::Dir,
+                                    kind: old.kind,
                                     hash: old.hash.clone(),
+                                    root: non_secret_parent_root(&cur_path, run.scrubber),
                                 });
                             }
                         } else if !rec.files.iter().any(|e| e.path == cur_path) {
                             rec.files.push(RecordedOutput {
                                 path: cur_path,
-                                kind: RecordedKind::Dir,
+                                kind: old.kind,
                                 hash: old.hash.clone(),
                             });
                         }
@@ -2567,7 +2916,7 @@ fn run_list_block(
                         .file_hashes
                         .iter()
                         .find(|h| h.path_hash == marker && matches!(h.kind, RecordedKind::Dir))
-                        && let Some(cur_path) = matching_owned_dir(dirty_path)
+                        && let Some((cur_path, _)) = matching_owned(dirty_path, true)
                     {
                         let cur_marker = crate::state::content_hash(cur_path.as_bytes());
                         if !rec.file_hashes.iter().any(|e| e.path_hash == cur_marker) {
@@ -2575,6 +2924,26 @@ fn run_list_block(
                                 path_hash: cur_marker,
                                 kind: RecordedKind::Dir,
                                 hash: old_h.hash.clone(),
+                                root: non_secret_parent_root(&cur_path, run.scrubber),
+                            });
+                        }
+                    }
+                }
+                for dirty_path in &prior_dirty_files {
+                    let marker = crate::state::content_hash(dirty_path.as_bytes());
+                    if let Some(old_h) = prev
+                        .file_hashes
+                        .iter()
+                        .find(|h| h.path_hash == marker && matches!(h.kind, RecordedKind::File))
+                        && let Some((cur_path, false)) = matching_owned(dirty_path, false)
+                    {
+                        let cur_marker = crate::state::content_hash(cur_path.as_bytes());
+                        if !rec.file_hashes.iter().any(|e| e.path_hash == cur_marker) {
+                            rec.file_hashes.push(RecordedHashedOutput {
+                                path_hash: cur_marker,
+                                kind: RecordedKind::File,
+                                hash: old_h.hash.clone(),
+                                root: non_secret_parent_root(&cur_path, run.scrubber),
                             });
                         }
                     }
@@ -2615,6 +2984,23 @@ fn run_list_block(
             ("done", max_step_attempts)
         };
 
+        // Once an item has succeeded or failed normally, `all_not_found` rollback is
+        // impossible: release all temporary backup files, folders, tables, and saved state
+        // snapshots immediately rather than holding them for the rest of the loop.
+        if counts.done > 0 || counts.failed > 0 {
+            all_nf_saved_files.clear();
+            all_nf_saved_dirs.clear();
+            all_nf_saved_tables.clear();
+            all_nf_absent_tables.clear();
+            all_nf_seen_tables.clear();
+            all_nf_absent_files.clear();
+            all_nf_created_outputs.clear();
+            all_nf_saved_states.clear();
+            all_nf_touched_states.clear();
+            all_nf_seen_files.clear();
+            all_nf_backup_root = None;
+        }
+
         let item_state_files: Vec<(String, String)> = item_files
             .into_iter()
             .filter(|f| !f.is_sidecar)
@@ -2643,10 +3029,10 @@ fn run_list_block(
                 .item(&block.name, &scrubbed_key, outcome, idx + 1, total);
         }
 
-        // Persist a checkpoint of `list_outputs:<block>` after each item once an
+        // Persist a checkpoint of `:list_outputs:<block>` after each item once an
         // all-`not_found` fault is no longer possible, so a crash or Ctrl-C part-way
-        // through the list never leaves folders arc already rewrote looking like
-        // user-edited folders on the next run. Untouched items and uncleaned moved or
+        // through the list never leaves files or folders arc already rewrote looking like
+        // user-edited outputs on the next run. Untouched items and uncleaned moved or
         // `not_found` outputs stay in the checkpoint until end-of-block cleanup removes them.
         if (counts.done > 0 || counts.failed > 0 || list.not_found.is_empty())
             && item_ran_a_step
@@ -2658,6 +3044,7 @@ fn run_list_block(
                 &next_outputs,
                 &prior_outputs,
                 &pending_not_found_cleanups,
+                &pending_not_found_hashes,
                 &pending_moved_files,
                 &pending_moved_hashes,
                 None,
@@ -2698,11 +3085,11 @@ fn run_list_block(
     let mut inner_state_err: Option<Error> = None;
     let mut all_nf_restore_errors: Vec<String> = Vec::new();
     if all_not_found {
-        // Attempt every restoration action independently (files, folders, newly created
-        // output removals, and prior per-item state rows) so one failure never leaves
-        // remaining outputs or state rows unrestored, and surface all accumulated errors
-        // on the `all_not_found` block error.
-        for (rel, bytes) in all_nf_saved_files {
+        // Attempt every restoration action independently (files, folders, local DuckDB
+        // tables, newly created output removals, and modified per-item state rows) so one
+        // failure never leaves remaining outputs or state rows unrestored, and surface all
+        // accumulated errors on the `all_not_found` block error.
+        for (rel, backup_src) in all_nf_saved_files {
             if let Some(parent_rel) = Path::new(&rel)
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
@@ -2724,7 +3111,7 @@ fn run_list_block(
             }
             let full = run.dir.join(&rel);
             if std::fs::symlink_metadata(&full).is_ok_and(|m| m.is_file())
-                && std::fs::read(&full).is_ok_and(|cur| cur == bytes)
+                && files_equal(&full, &backup_src)
             {
                 continue;
             }
@@ -2749,7 +3136,7 @@ fn run_list_block(
                     continue;
                 }
             }
-            if let Err(e) = std::fs::write(&full, bytes) {
+            if let Err(e) = std::fs::copy(&backup_src, &full) {
                 all_nf_restore_errors.push(format!("could not restore '{rel}': {e}"));
             }
         }
@@ -2810,6 +3197,13 @@ fn run_list_block(
                 all_nf_restore_errors.push(format!("could not restore folder '{rel}': {e}"));
             }
         }
+        restore_local_tables_for_rollback(
+            run.db_path,
+            all_nf_backup_root.as_ref().map(|d| d.path()),
+            &all_nf_saved_tables,
+            &all_nf_absent_tables,
+            &mut all_nf_restore_errors,
+        );
         let mut created_sorted = all_nf_created_outputs;
         created_sorted.sort_by_key(|r| {
             let norm = crate::manifest::normalize_declared_path(&r.path);
@@ -2827,19 +3221,11 @@ fn run_list_block(
             }
         }
         for (sk, prev) in all_nf_saved_states {
+            if !all_nf_touched_states.contains(&sk) {
+                continue;
+            }
             let res = match prev {
-                Some(row) => run.state.record_step(
-                    &sk,
-                    RanWith {
-                        sql_hash: &row.sql_hash,
-                        artifact_hash: &row.artifact_hash,
-                        pack_hash: &row.pack_hash,
-                        param_hash: &row.param_hash,
-                        remote_state: &row.remote_state,
-                        input_hash: &row.input_hash,
-                    },
-                    row.status,
-                ),
+                Some(row) => run.state.restore_step_state(&sk, &row),
                 None => run.state.clear_step_state(&sk).map(|_| ()),
             };
             if let Err(e) = res {
@@ -2848,13 +3234,32 @@ fn run_list_block(
         }
     } else {
         // Protect every path owned by a surviving item in this run, a declared `inputs:`
-        // entry, or a step outside this block before deleting any recorded path.
+        // entry, this block's or another active list block's `for_each.file` source, or a
+        // step outside this block before deleting any recorded path.
         // Outside steps keep their declared case and `AssetKind` so files a list wrote
         // inside an outside step's declared `Directory` are still cleaned up when their
         // item leaves, while an outside step's exact file or directory (including uppercase
         // names on case-sensitive volumes) is preserved.
         let mut protected_overlap: Vec<String> =
             normalized_inputs.iter().map(|(_, p)| p.clone()).collect();
+        if let Some(ref src_file) = list_source_file {
+            protected_overlap.push(src_file.clone());
+        }
+        for other_block in run.manifest.blocks() {
+            if other_block.name == block.name {
+                continue;
+            }
+            if contract::is_condition_skipped(&progress.step_outcomes, &other_block.name) {
+                continue;
+            }
+            if let Some(other_file) = other_block
+                .for_each
+                .as_ref()
+                .and_then(|f| f.file.as_deref())
+            {
+                protected_overlap.push(crate::manifest::normalize_declared_path(other_file));
+            }
+        }
         let mut protected_outside: Vec<(String, AssetKind)> = Vec::new();
         for (step_name, sa) in &run.asset_graph.steps {
             if run.manifest.block_of(step_name).map(|b| b.name.as_str())
@@ -2862,6 +3267,7 @@ fn run_list_block(
             {
                 continue;
             }
+            let other_writes_sidecar = step_writes_sidecar(step_name);
             for p in &sa.produces {
                 let kind = sa
                     .declared_kind
@@ -2873,14 +3279,19 @@ fn run_list_block(
                         && !spellings.is_empty()
                     {
                         for raw in spellings {
-                            protected_outside
-                                .push((crate::manifest::normalize_declared_path(raw), kind));
+                            let norm = crate::manifest::normalize_declared_path(raw);
+                            protected_outside.push((norm.clone(), kind));
+                            if other_writes_sidecar && kind == AssetKind::File {
+                                protected_outside
+                                    .push((format!("{norm}.arcmeta"), AssetKind::File));
+                            }
                         }
                     } else {
-                        protected_outside.push((
-                            crate::manifest::normalize_declared_path(sa.as_written(p)),
-                            kind,
-                        ));
+                        let norm = crate::manifest::normalize_declared_path(sa.as_written(p));
+                        protected_outside.push((norm.clone(), kind));
+                        if other_writes_sidecar && kind == AssetKind::File {
+                            protected_outside.push((format!("{norm}.arcmeta"), AssetKind::File));
+                        }
                     }
                 }
             }
@@ -2997,6 +3408,7 @@ fn run_list_block(
             for (moved_key, old) in &pending_moved_files {
                 candidates.push((moved_key.clone(), old.clone(), None));
             }
+            pending_hashed.extend(pending_not_found_hashes.iter().cloned());
             pending_hashed.extend(pending_moved_hashes.iter().cloned());
             if pipeline_timed_out.is_none() && counts.failed == 0 {
                 for (old_key, old) in prior_outputs {
@@ -3015,15 +3427,52 @@ fn run_list_block(
                     next_outputs.entry(old_key).or_insert(old);
                 }
             }
+            let mut first_cleanup_err: Option<Error> = None;
             if !pending_hashed.is_empty() {
                 let all_markers: Vec<RecordedHashedOutput> =
                     pending_hashed.iter().map(|(_, h)| h.clone()).collect();
-                let resolved = resolve_hashed_outputs(run.dir, &static_roots, &all_markers);
+                let mut walk_roots = static_roots.clone();
+                for m in &all_markers {
+                    if !m.root.is_empty() && !walk_roots.contains(&m.root) {
+                        walk_roots.push(m.root.clone());
+                    }
+                }
+                let (resolved, walk_errors) =
+                    resolve_hashed_outputs(run.dir, &walk_roots, &all_markers);
+                let mut resolved_hashes: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
                 for rec in resolved {
                     let marker = crate::state::content_hash(rec.path.as_bytes());
+                    resolved_hashes.insert(marker.clone());
                     for (owner_key, old_h) in &pending_hashed {
                         if old_h.path_hash == marker {
                             candidates.push((owner_key.clone(), rec.clone(), Some(old_h.clone())));
+                        }
+                    }
+                }
+                if let Some(first_walk_err) = walk_errors.into_iter().next() {
+                    if first_cleanup_err.is_none() {
+                        first_cleanup_err = Some(Error::BlockFailed {
+                            step: block.name.clone(),
+                            reason: format!(
+                                "block '{}': could not inspect output folder during cleanup: \
+                                 {first_walk_err}",
+                                block.name
+                            ),
+                        });
+                    }
+                    for (owner_key, old_h) in &pending_hashed {
+                        if !resolved_hashes.contains(&old_h.path_hash)
+                            && !protected_hashes.contains(&old_h.path_hash)
+                        {
+                            let entry = next_outputs.entry(owner_key.clone()).or_default();
+                            if !entry
+                                .file_hashes
+                                .iter()
+                                .any(|e| e.path_hash == old_h.path_hash)
+                            {
+                                entry.file_hashes.push(old_h.clone());
+                            }
                         }
                     }
                 }
@@ -3055,7 +3504,6 @@ fn run_list_block(
                 )
             });
 
-            let mut first_cleanup_err: Option<Error> = None;
             let mut refused_dirs: Vec<String> = Vec::new();
             for (owner_key, rec, hashed) in &candidates {
                 if is_protected(&rec.path, rec.kind) {
@@ -3557,15 +4005,17 @@ fn run_list_block(
     }
 
     // Record the block's state row (for every list block, conditional or plain) using a
-    // content hash over `<block>_items` including `attempts` (excluding only wall-clock
-    // `asked_at`, which is handled separately for downstream readers that select it).
+    // content hash over `<block>_items` including ordered column names/values and
+    // `attempts` (excluding only wall-clock `asked_at`, which is handled separately for
+    // downstream readers that select it).
     let items_hash = {
         let snapshot: Vec<_> = item_states
             .iter()
             .map(|it| {
+                let ordered_values: Vec<(&String, &serde_json::Value)> = it.values.iter().collect();
                 serde_json::json!({
                     "key": &it.key,
-                    "values": &it.values,
+                    "values": ordered_values,
                     "outcome": &it.outcome,
                     "failed_step": &it.failed_step,
                     "message": &it.message,
@@ -3661,7 +4111,7 @@ fn run_list_block(
     // `<block>_items` that selects `asked_at` or `*` (or is non-SQL) must rebuild when
     // `asked_at` was refreshed in this run.
     if block_prior_same && item_states.iter().any(|it| it.asked_at.is_some()) {
-        let items_tbl = format!("{}_items", block.name).to_lowercase();
+        let items_tbl = crate::block::normalize_local_table_ident(&format!("{}_items", block.name));
         let mut stale_readers: Vec<String> = Vec::new();
         for leaf in &leaves {
             if run.manifest.block_of(&leaf.name).map(|b| b.name.as_str())
@@ -3670,11 +4120,9 @@ fn run_list_block(
                 continue;
             }
             let reads_items = run.asset_graph.steps.get(&leaf.name).is_some_and(|sa| {
-                sa.reads.iter().any(|r| {
-                    let lower = r.trim().to_lowercase();
-                    let bare = lower.strip_prefix("main.").unwrap_or(&lower);
-                    bare == items_tbl
-                })
+                sa.reads
+                    .iter()
+                    .any(|r| crate::block::normalize_local_table_ident(r) == items_tbl)
             });
             if !reads_items {
                 continue;
@@ -3750,7 +4198,8 @@ enum RecordedKind {
 struct RecordedOutput {
     path: String,
     kind: RecordedKind,
-    /// For `Dir`: `hash_dir_for_cleanup` when arc wrote the directory. Empty for `File`.
+    /// For `Dir`: `hash_dir_for_cleanup` when arc wrote the directory. For `File`:
+    /// SHA-256 hex digest of the file's bytes when arc wrote it.
     hash: String,
 }
 
@@ -3760,11 +4209,46 @@ struct RecordedHashedOutput {
     path_hash: String,
     kind: RecordedKind,
     hash: String,
+    /// Longest non-secret parent directory prefix under the Protocol folder where this
+    /// output lived, so moving a secret output to a different folder in a later run still
+    /// locates and removes the old file without ever storing any secret component.
+    #[serde(default)]
+    root: String,
+}
+
+/// Longest non-secret parent folder prefix of `rel` (or `"."` if the first component
+/// already carries a secret or `rel` has no parent folder).
+fn non_secret_parent_root(rel: &str, scrubber: &crate::secrets::SecretScrubber) -> String {
+    let norm = crate::manifest::normalize_declared_path(rel);
+    let mut parts: Vec<&str> = norm.split('/').filter(|p| !p.is_empty()).collect();
+    if parts.len() <= 1 {
+        return ".".to_string();
+    }
+    parts.pop();
+    let mut prefix: Vec<&str> = Vec::new();
+    for comp in parts {
+        let candidate = if prefix.is_empty() {
+            comp.to_string()
+        } else {
+            format!("{}/{comp}", prefix.join("/"))
+        };
+        if scrubber.path_contains_secret(&candidate) {
+            break;
+        }
+        prefix.push(comp);
+    }
+    if prefix.is_empty() {
+        ".".to_string()
+    } else {
+        prefix.join("/")
+    }
 }
 
 /// Files and per-item state keys arc recorded for one item of a `for_each` block, kept
-/// in `_arcform_state` under `list_outputs:<block>` so a subsequent `not_found` answer or
-/// item removal deletes only outputs arc itself wrote inside the Protocol folder.
+/// in `_arcform_state` under `:list_outputs:<block>` (disjoint from step names and
+/// `<step>:<item>` per-item state keys, since step names cannot be empty or contain `:`)
+/// so a subsequent `not_found` answer or item removal deletes only outputs arc itself
+/// wrote inside the Protocol folder.
 #[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
 struct RecordedItemOutputs {
     files: Vec<RecordedOutput>,
@@ -3773,6 +4257,251 @@ struct RecordedItemOutputs {
     /// ownership before deleting).
     file_hashes: Vec<RecordedHashedOutput>,
     step_keys: Vec<String>,
+}
+
+/// `_arcform_state` key for a list block's recorded item outputs. Opening with `:` makes
+/// the namespace disjoint from both plain step names (which cannot contain `:`) and
+/// per-item step state keys `<step>:<item>` (whose `<step>` prefix is always non-empty
+/// and contains no `:`).
+fn list_outputs_state_key(block_name: &str) -> String {
+    format!(":list_outputs:{block_name}")
+}
+
+/// Whether a filled inner step declares any output that is not represented in
+/// `non_sidecar_hashes` (for example a `command:` or carried script declaring both a bare
+/// DuckDB table `clean_{{part}}` and a real file `build/{{part}}.done`, or an operator
+/// declaring a `Table` or `Remote` output).
+fn step_has_unhashed_declared_output(
+    step: &crate::manifest::Step,
+    non_sidecar_hashes: &[(String, String)],
+) -> bool {
+    let has_hashed = |norm: &str| {
+        non_sidecar_hashes
+            .iter()
+            .any(|(p, _)| crate::manifest::normalize_declared_path(p) == norm)
+    };
+    if let Some(op_ref) = &step.op
+        && let Ok(assets) = crate::operator::assets_for(op_ref, step.with.as_ref())
+    {
+        for p in &assets.produces {
+            let kind = assets
+                .kinds
+                .get(p)
+                .copied()
+                .unwrap_or_else(|| crate::asset_kind::default_kind_for_declared_name(p));
+            match kind {
+                AssetKind::Table | AssetKind::Remote => return true,
+                AssetKind::File | AssetKind::Directory => {
+                    let norm = crate::manifest::normalize_declared_path(p);
+                    if !has_hashed(&norm) {
+                        return true;
+                    }
+                }
+                AssetKind::Pattern => return true,
+            }
+        }
+    }
+    for p in &step.produces {
+        let kind = crate::asset_kind::default_kind_for_declared_name(p);
+        match kind {
+            AssetKind::Table | AssetKind::Remote | AssetKind::Pattern => return true,
+            AssetKind::File | AssetKind::Directory => {
+                let norm = crate::manifest::normalize_declared_path(p);
+                if !has_hashed(&norm) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Split a local table name into `(schema, name)` with unquoted components (defaulting
+/// schema to `"main"`).
+fn split_local_table_schema_and_name(table: &str) -> (String, String) {
+    if let Some(parts) = crate::block::parse_table_ident_parts(table) {
+        if parts.len() >= 2 {
+            return (
+                parts[parts.len() - 2].clone(),
+                parts[parts.len() - 1].clone(),
+            );
+        }
+        if let Some(name) = parts.into_iter().next() {
+            return ("main".to_string(), name);
+        }
+    }
+    ("main".to_string(), table.trim().to_string())
+}
+
+fn quote_sql_ident(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+/// Snapshot a local DuckDB table before an item runs (while `all_not_found` rollback is
+/// still possible) into a private temporary DuckDB file inside `backup_root`, or record
+/// it as absent so an `all_not_found` fault can drop any newly created table.
+#[allow(clippy::too_many_arguments)]
+fn snapshot_local_table_for_rollback<F>(
+    block_name: &str,
+    db_path: &Path,
+    schema: &str,
+    name: &str,
+    backup_root: &mut Option<crate::engine::AnswerDir>,
+    ensure_backup_dir: &F,
+    saved_tables: &mut Vec<(String, String, String)>,
+    absent_tables: &mut Vec<(String, String)>,
+) -> Result<()>
+where
+    F: Fn(&mut Option<crate::engine::AnswerDir>) -> Result<std::path::PathBuf>,
+{
+    if !db_path.is_file() {
+        absent_tables.push((schema.to_string(), name.to_string()));
+        return Ok(());
+    }
+    let conn = crate::scratch_duckdb::open(db_path).map_err(|e| Error::BlockFailed {
+        step: block_name.to_string(),
+        reason: format!(
+            "block '{block_name}': could not open database {} to back up table '{name}': {e}",
+            db_path.display()
+        ),
+    })?;
+    let found: Option<(String, String, String)> = match conn.query_row(
+        "SELECT table_schema, table_name, table_type FROM information_schema.tables \
+         WHERE lower(table_schema) = lower(?1) AND lower(table_name) = lower(?2) \
+         LIMIT 1",
+        duckdb::params![schema, name],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    ) {
+        Ok(triple) => Some(triple),
+        Err(duckdb::Error::QueryReturnedNoRows) => None,
+        Err(e) => {
+            return Err(Error::BlockFailed {
+                step: block_name.to_string(),
+                reason: format!(
+                    "block '{block_name}': could not inspect table '{name}' before running: {e}"
+                ),
+            });
+        }
+    };
+    let Some((exact_schema, exact_name, table_type)) = found else {
+        absent_tables.push((schema.to_string(), name.to_string()));
+        return Ok(());
+    };
+    if !table_type.eq_ignore_ascii_case("BASE TABLE") {
+        return Ok(());
+    }
+    let backup_dir = ensure_backup_dir(backup_root)?;
+    let backup_db = backup_dir.join("tables_backup.duckdb");
+    let escaped_db = backup_db.display().to_string().replace('\'', "''");
+    let bak_name = format!("bak_{}", saved_tables.len());
+    let sql = format!(
+        "ATTACH '{escaped_db}' AS _arc_nf_bak;\n\
+         CREATE OR REPLACE TABLE _arc_nf_bak.{} AS SELECT * FROM {}.{};\n\
+         DETACH _arc_nf_bak;",
+        quote_sql_ident(&bak_name),
+        quote_sql_ident(&exact_schema),
+        quote_sql_ident(&exact_name),
+    );
+    conn.execute_batch(&sql).map_err(|e| Error::BlockFailed {
+        step: block_name.to_string(),
+        reason: format!(
+            "block '{block_name}': could not back up table '{exact_name}' before running: {e}"
+        ),
+    })?;
+    saved_tables.push((exact_schema, exact_name, bak_name));
+    Ok(())
+}
+
+/// Restore backed-up local DuckDB tables and drop newly created tables during an
+/// `all_not_found` rollback.
+fn restore_local_tables_for_rollback(
+    db_path: &Path,
+    backup_root: Option<&Path>,
+    saved_tables: &[(String, String, String)],
+    absent_tables: &[(String, String)],
+    errors: &mut Vec<String>,
+) {
+    if (saved_tables.is_empty() && absent_tables.is_empty()) || !db_path.is_file() {
+        return;
+    }
+    let conn = match crate::scratch_duckdb::open(db_path) {
+        Ok(c) => c,
+        Err(e) => {
+            errors.push(format!(
+                "could not open database {} to restore tables: {e}",
+                db_path.display()
+            ));
+            return;
+        }
+    };
+    if !saved_tables.is_empty()
+        && let Some(root) = backup_root
+    {
+        let backup_db = root.join("tables_backup.duckdb");
+        let escaped_db = backup_db.display().to_string().replace('\'', "''");
+        if let Err(e) = conn.execute_batch(&format!(
+            "ATTACH '{escaped_db}' AS _arc_nf_bak (READ_ONLY);"
+        )) {
+            errors.push(format!("could not attach backup database: {e}"));
+        } else {
+            for (schema, name, bak_name) in saved_tables {
+                let sql = format!(
+                    "CREATE OR REPLACE TABLE {}.{} AS SELECT * FROM _arc_nf_bak.{};",
+                    quote_sql_ident(schema),
+                    quote_sql_ident(name),
+                    quote_sql_ident(bak_name),
+                );
+                if let Err(e) = conn.execute_batch(&sql) {
+                    errors.push(format!("could not restore table '{name}': {e}"));
+                }
+            }
+            let _ = conn.execute_batch("DETACH _arc_nf_bak;");
+        }
+    }
+    for (schema, name) in absent_tables {
+        let sql = format!(
+            "DROP TABLE IF EXISTS {}.{};",
+            quote_sql_ident(schema),
+            quote_sql_ident(name),
+        );
+        if let Err(e) = conn.execute_batch(&sql) {
+            errors.push(format!("could not drop table '{name}': {e}"));
+        }
+    }
+}
+
+/// Compare two regular files in bounded-memory chunks without loading either file into RAM.
+fn files_equal(a: &Path, b: &Path) -> bool {
+    use std::io::Read;
+    let (Ok(ma), Ok(mb)) = (std::fs::symlink_metadata(a), std::fs::symlink_metadata(b)) else {
+        return false;
+    };
+    if !ma.is_file() || !mb.is_file() || ma.len() != mb.len() {
+        return false;
+    }
+    let (Ok(mut fa), Ok(mut fb)) = (std::fs::File::open(a), std::fs::File::open(b)) else {
+        return false;
+    };
+    let mut ba = [0u8; 65_536];
+    let mut bb = [0u8; 65_536];
+    loop {
+        let Ok(na) = fa.read(&mut ba) else {
+            return false;
+        };
+        if na == 0 {
+            return true;
+        }
+        let mut read_b = 0;
+        while read_b < na {
+            match fb.read(&mut bb[read_b..na]) {
+                Ok(0) | Err(_) => return false,
+                Ok(n) => read_b += n,
+            }
+        }
+        if ba[..na] != bb[..na] {
+            return false;
+        }
+    }
 }
 
 /// Re-hash any previously recorded `Dir` output of this item (plain `files` or
@@ -3786,14 +4515,11 @@ fn rehashed_overlapped_prior_dirs(
     declared_writes: &[(String, AssetKind)],
     prior_dirty_dirs: &std::collections::BTreeSet<String>,
 ) -> Vec<RecordedOutput> {
-    if owned_item_files.is_empty() {
-        return Vec::new();
-    }
-    let same_path = |a: &str, b: &str| {
-        a == b || (a.eq_ignore_ascii_case(b) && same_file_on_disk(&dir.join(a), &dir.join(b)))
-    };
     let is_dirty_dir = |path: &str| {
-        prior_dirty_dirs.contains(path) || prior_dirty_dirs.iter().any(|d| same_path(d, path))
+        prior_dirty_dirs.contains(path)
+            || prior_dirty_dirs
+                .iter()
+                .any(|d| same_recorded_path(dir, d, path))
     };
     let owned_norms: Vec<String> = owned_item_files
         .iter()
@@ -3803,14 +4529,16 @@ fn rehashed_overlapped_prior_dirs(
     let mut maybe_add = |dir_path: &str| {
         let norm = crate::manifest::normalize_declared_path(dir_path);
         if is_dirty_dir(&norm)
-            || refreshed.iter().any(|e| same_path(&e.path, &norm))
+            || refreshed
+                .iter()
+                .any(|e| same_recorded_path(dir, &e.path, &norm))
             || !owned_norms
                 .iter()
                 .any(|o| paths_refer_to_same_or_overlap(dir, &norm, o))
         {
             return;
         }
-        if let Some(fresh) = hash_dir_for_cleanup(&dir.join(&norm)) {
+        if let Some(fresh) = crate::state::hash_dir_for_cleanup(&dir.join(&norm)) {
             refreshed.push(RecordedOutput {
                 path: norm,
                 kind: RecordedKind::Dir,
@@ -3839,18 +4567,19 @@ fn rehashed_overlapped_prior_dirs(
     refreshed
 }
 
-/// In-flight item outputs merged into a mid-item `list_outputs:<block>` checkpoint.
+/// In-flight item outputs merged into a mid-item `:list_outputs:<block>` checkpoint.
 struct InFlightCheckpoint<'a> {
     item_key: &'a str,
-    recs: &'a [RecordedOutput],
+    recs: &'a [(RecordedOutput, bool)],
     step_keys: &'a [String],
     prior_dirty_dirs: &'a std::collections::BTreeSet<String>,
+    prior_dirty_files: &'a std::collections::BTreeSet<String>,
     dir: &'a Path,
 }
 
-/// Persist a `list_outputs:<block>` checkpoint combining finished items, untouched prior
+/// Persist a `:list_outputs:<block>` checkpoint combining finished items, untouched prior
 /// items, pending uncleaned outputs, and (optionally) the current in-flight item's
-/// freshly hashed outputs while keeping pre-existing `prior_dirty_dirs` hashes intact.
+/// freshly hashed outputs while keeping pre-existing dirty hashes intact.
 #[allow(clippy::too_many_arguments)]
 fn persist_list_outputs_checkpoint(
     state: &dyn crate::state::StateBackend,
@@ -3858,6 +4587,7 @@ fn persist_list_outputs_checkpoint(
     next_outputs: &std::collections::BTreeMap<String, RecordedItemOutputs>,
     prior_outputs: &std::collections::BTreeMap<String, RecordedItemOutputs>,
     pending_not_found_cleanups: &[(String, Vec<RecordedOutput>, Vec<String>)],
+    pending_not_found_hashes: &[(String, RecordedHashedOutput)],
     pending_moved_files: &[(String, RecordedOutput)],
     pending_moved_hashes: &[(String, RecordedHashedOutput)],
     in_flight: Option<InFlightCheckpoint<'_>>,
@@ -3874,45 +4604,56 @@ fn persist_list_outputs_checkpoint(
         recs,
         step_keys,
         prior_dirty_dirs,
+        prior_dirty_files,
         dir,
     }) = in_flight
     {
-        let same_path = |a: &str, b: &str| {
-            a == b || (a.eq_ignore_ascii_case(b) && same_file_on_disk(&dir.join(a), &dir.join(b)))
+        let is_dirty_dir = |path: &str| {
+            prior_dirty_dirs.contains(path)
+                || prior_dirty_dirs
+                    .iter()
+                    .any(|d| same_recorded_path(dir, d, path))
         };
-        let is_dirty = |path: &str| {
-            prior_dirty_dirs.contains(path) || prior_dirty_dirs.iter().any(|d| same_path(d, path))
+        let is_dirty_file = |path: &str| {
+            prior_dirty_files.contains(path)
+                || prior_dirty_files
+                    .iter()
+                    .any(|d| same_recorded_path(dir, d, path))
         };
         let entry = checkpoint.entry(item_key.to_string()).or_default();
-        for rec in recs {
-            let dirty_dir = matches!(rec.kind, RecordedKind::Dir) && is_dirty(&rec.path);
+        for (rec, rewritten) in recs {
+            let preserve_prior = match rec.kind {
+                RecordedKind::Dir => is_dirty_dir(&rec.path),
+                RecordedKind::File => !*rewritten && is_dirty_file(&rec.path),
+            };
             if scrubber.path_contains_secret(&rec.path) {
                 let marker = crate::state::content_hash(rec.path.as_bytes());
                 let h = RecordedHashedOutput {
                     path_hash: marker,
                     kind: rec.kind,
                     hash: rec.hash.clone(),
+                    root: non_secret_parent_root(&rec.path, scrubber),
                 };
                 if let Some(existing) = entry
                     .file_hashes
                     .iter_mut()
                     .find(|e| e.path_hash == h.path_hash)
                 {
-                    if !dirty_dir {
+                    if !preserve_prior {
                         *existing = h;
                     }
-                } else if !dirty_dir {
+                } else if !preserve_prior {
                     entry.file_hashes.push(h);
                 }
             } else if let Some(existing) = entry
                 .files
                 .iter_mut()
-                .find(|e| same_path(&e.path, &rec.path))
+                .find(|e| same_recorded_path(dir, &e.path, &rec.path))
             {
-                if !dirty_dir {
+                if !preserve_prior {
                     *existing = rec.clone();
                 }
-            } else if !dirty_dir {
+            } else if !preserve_prior {
                 entry.files.push(rec.clone());
             }
         }
@@ -3931,6 +4672,16 @@ fn persist_list_outputs_checkpoint(
             if !entry.step_keys.contains(sk) {
                 entry.step_keys.push(sk.clone());
             }
+        }
+    }
+    for (nf_key, old_h) in pending_not_found_hashes {
+        let entry = checkpoint.entry(nf_key.clone()).or_default();
+        if !entry
+            .file_hashes
+            .iter()
+            .any(|e| e.path_hash == old_h.path_hash)
+        {
+            entry.file_hashes.push(old_h.clone());
         }
     }
     for (moved_key, old) in pending_moved_files {
@@ -3974,6 +4725,7 @@ fn retain_recorded_output(
                 path_hash: marker,
                 kind: rec.kind,
                 hash: rec.hash,
+                root: non_secret_parent_root(&rec.path, scrubber),
             });
         }
     } else if !target.files.iter().any(|e| e.path == rec.path) {
@@ -4285,6 +5037,15 @@ fn same_file_on_disk(a: &Path, b: &Path) -> bool {
     }
 }
 
+/// Whether two normalised relative paths name the same recorded entry: exact string match,
+/// or a case-only alias pointing to the same underlying file on disk.
+fn same_recorded_path(dir: &Path, a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    a.eq_ignore_ascii_case(b) && same_file_on_disk(&dir.join(a), &dir.join(b))
+}
+
 /// Whether normalised paths `a` and `b` overlap exactly, or differ only in case while
 /// pointing to the same underlying file on disk.
 fn paths_refer_to_same_or_overlap(dir: &Path, a: &str, b: &str) -> bool {
@@ -4351,17 +5112,18 @@ fn static_output_roots(inner_steps: &[crate::manifest::Step]) -> Vec<String> {
 
 /// Walk `roots` inside `dir` (without following symlinks) to resolve any secret-path hash
 /// markers in `markers` back to their concrete relative paths on disk for removal.
+/// Distinguishes confirmed-missing folders (`NotFound`) from permission or I/O errors and
+/// returns any traversal errors alongside resolved entries so callers retain unresolved
+/// markers for a later retry.
 fn resolve_hashed_outputs(
     dir: &Path,
     roots: &[String],
     markers: &[RecordedHashedOutput],
-) -> Vec<RecordedOutput> {
-    if markers.is_empty() {
-        return Vec::new();
-    }
+) -> (Vec<RecordedOutput>, Vec<String>) {
     let marker_map: HashMap<&str, &RecordedHashedOutput> =
         markers.iter().map(|m| (m.path_hash.as_str(), m)).collect();
     let mut found: Vec<RecordedOutput> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
     let mut stack: Vec<std::path::PathBuf> = roots
         .iter()
         .map(|r| {
@@ -4373,13 +5135,33 @@ fn resolve_hashed_outputs(
         })
         .collect();
     while let Some(folder) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&folder) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+        let entries = match std::fs::read_dir(&folder) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                errors.push(format!("could not read '{}': {e}", folder.display()));
                 continue;
+            }
+        };
+        for entry_res in entries {
+            let entry = match entry_res {
+                Ok(entry) => entry,
+                Err(e) => {
+                    errors.push(format!(
+                        "could not read entry in '{}': {e}",
+                        folder.display()
+                    ));
+                    continue;
+                }
+            };
+            let path = entry.path();
+            let meta = match std::fs::symlink_metadata(&path) {
+                Ok(meta) => meta,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    errors.push(format!("could not inspect '{}': {e}", path.display()));
+                    continue;
+                }
             };
             if meta.file_type().is_symlink() {
                 continue;
@@ -4402,16 +5184,16 @@ fn resolve_hashed_outputs(
             }
         }
     }
-    found
+    (found, errors)
 }
 
-/// Load a list block's `list_outputs:<block>` record from `_arcform_state`, failing closed
+/// Load a list block's `:list_outputs:<block>` record from `_arcform_state`, failing closed
 /// on backend or deserialisation errors.
 fn load_recorded_outputs(
     state: &dyn crate::state::StateBackend,
     block_name: &str,
 ) -> Result<std::collections::BTreeMap<String, RecordedItemOutputs>> {
-    let key = format!("list_outputs:{block_name}");
+    let key = list_outputs_state_key(block_name);
     match state.get_step_state(&key)? {
         Some(row) => serde_json::from_str(&row.artifact_hash).map_err(|e| {
             Error::StateBackend(format!(
@@ -4422,60 +5204,11 @@ fn load_recorded_outputs(
     }
 }
 
-/// Hash every entry inside `dir` (regular files including `.arcmeta`, symlinks by their
-/// raw link target without following, subdirectories, and any other entry) so stale-folder
-/// cleanup refuses to delete a directory if anything (even a `.arcmeta` file or symlink)
-/// was added or modified after arc wrote it.
-fn hash_dir_for_cleanup(dir: &Path) -> Option<String> {
-    let mut entries: Vec<(char, String, String)> = Vec::new();
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(current) = stack.pop() {
-        let read_dir = std::fs::read_dir(&current).ok()?;
-        for entry in read_dir {
-            let entry = entry.ok()?;
-            let path = entry.path();
-            let rel = path
-                .strip_prefix(dir)
-                .unwrap_or(&path)
-                .to_string_lossy()
-                .replace(std::path::MAIN_SEPARATOR, "/");
-            let file_type = entry.file_type().ok()?;
-            if file_type.is_symlink() {
-                let target = std::fs::read_link(&path).ok()?;
-                entries.push((
-                    'L',
-                    rel,
-                    crate::state::content_hash(target.to_string_lossy().as_bytes()),
-                ));
-            } else if file_type.is_dir() {
-                entries.push(('D', rel, String::new()));
-                stack.push(path);
-            } else if file_type.is_file() {
-                let bytes = std::fs::read(&path).ok()?;
-                entries.push(('F', rel, crate::state::content_hash(&bytes)));
-            } else {
-                entries.push(('O', rel, String::new()));
-            }
-        }
-    }
-    entries.sort();
-    let mut buf = String::new();
-    for (kind, rel, hash) in &entries {
-        buf.push(*kind);
-        buf.push('\0');
-        buf.push_str(rel);
-        buf.push('\0');
-        buf.push_str(hash);
-        buf.push('\n');
-    }
-    Some(crate::state::content_hash(buf.as_bytes()))
-}
-
-/// Remove a single recorded item output strictly inside `dir`, verifying kind and (for
-/// directories) matching `expected_hash` so user-added files or kind swaps are preserved
-/// and reported rather than recursively deleted. Never follows symlinks or deletes outside
-/// `dir`. Sidecars (`.arcmeta`) are tracked and passed in as their own `RecordedKind::File`
-/// entries rather than deleted implicitly.
+/// Remove a single recorded item output strictly inside `dir`, verifying kind and matching
+/// `expected_hash` (for both regular files and directories) so user-edited files, user-
+/// added directory entries, or kind swaps are preserved and reported rather than deleted.
+/// Never follows symlinks or deletes outside `dir`. Sidecars (`.arcmeta`) are tracked and
+/// passed in as their own `RecordedKind::File` entries rather than deleted implicitly.
 fn remove_recorded_output(
     dir: &Path,
     block_name: &str,
@@ -4537,6 +5270,18 @@ fn remove_recorded_output(
             if !meta.is_file() {
                 return Ok(false);
             }
+            if !expected_hash.is_empty() {
+                let bytes = std::fs::read(&target).map_err(|e| {
+                    fail(format!(
+                        "could not read stale output '{norm}' before removal: {e}"
+                    ))
+                })?;
+                if crate::state::content_hash(&bytes) != expected_hash {
+                    return Err(fail(format!(
+                        "stale output '{norm}' has changed since arc wrote it; refusing to remove"
+                    )));
+                }
+            }
             std::fs::remove_file(&target)
         }
         RecordedKind::Dir => {
@@ -4555,7 +5300,7 @@ fn remove_recorded_output(
             if !canon_target.starts_with(&canon_dir) || canon_target == canon_dir {
                 return Ok(false);
             }
-            let current_hash = hash_dir_for_cleanup(&canon_target);
+            let current_hash = crate::state::hash_dir_for_cleanup(&canon_target);
             if current_hash.as_deref() != Some(expected_hash) {
                 return Err(fail(format!(
                     "stale folder '{norm}' has changed since arc wrote it; refusing to remove"
@@ -4696,7 +5441,7 @@ mod tests {
         let d = dir.path().join("build/item_dir");
         std::fs::create_dir_all(&d).unwrap();
         std::fs::write(d.join("arc.csv"), "a\n").unwrap();
-        let orig_hash = hash_dir_for_cleanup(&d).unwrap();
+        let orig_hash = crate::state::hash_dir_for_cleanup(&d).unwrap();
         std::fs::write(d.join("user_extra.txt"), "do not delete").unwrap();
         let err = remove_recorded_output(
             dir.path(),
@@ -4758,7 +5503,7 @@ mod tests {
         );
         state
             .record_step(
-                "list_outputs:fetch_all",
+                &list_outputs_state_key("fetch_all"),
                 RanWith {
                     sql_hash: "list:outputs",
                     artifact_hash: "{not valid json",
@@ -4775,7 +5520,7 @@ mod tests {
     }
 
     #[test]
-    fn list_table_query_over_bigquery_view_rewrites_and_records_note() {
+    fn read_table_list_items_records_bigquery_note_and_maps_pipeline_timeout() {
         let manifest: Manifest = serde_yaml::from_str(
             r#"
 name: bq_list_demo
@@ -4793,49 +5538,209 @@ steps:
 "#,
         )
         .unwrap();
-        let query = crate::block::list_table_query("bq.analytics.tickers_view").unwrap();
-        let bq_conns: std::collections::BTreeMap<String, &crate::connection::Connection> =
-            std::collections::BTreeMap::from([("bq".to_string(), &manifest.connections["bq"])]);
-        let catalogue = std::collections::BTreeMap::from([(
-            ("bq".to_string(), "analytics".to_string()),
-            vec![("tickers_view".to_string(), "VIEW".to_string())],
-        )]);
-        let (rewritten, notes) =
-            crate::database::rewrite_bigquery_views(&query, &bq_conns, &catalogue);
-        assert!(
-            rewritten.contains("bigquery_query('bq'"),
-            "quoted list_table_query over BigQuery view must rewrite: {rewritten}"
-        );
-        assert_eq!(notes.len(), 1, "rewrite must emit a note: {notes:?}");
-
-        // Offline probe via `rewrite_bigquery_views_in_sql` records a note on `block_notes`.
+        let block = &manifest.top_level_steps()[0];
         let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("p.duckdb");
+        let graph = crate::asset::AssetGraph::build(&manifest, dir.path());
+        let state = crate::state::mock::MockStateBackend::new();
         let resolver = crate::secrets::SecretResolver::new(None, HashMap::new());
-        let scrubber = crate::secrets::SecretScrubber::new(Vec::new());
-        let needs =
-            crate::connection::Needs::Only(std::collections::BTreeSet::from(["bq".to_string()]));
+        let mut scrubber = crate::secrets::SecretScrubber::new(Vec::new());
+        let forwarded_secrets = std::sync::Mutex::new(Vec::new());
+        let mut synced_forwarded_len = 0;
+        let dotenv_vars = HashMap::new();
+        let resolved_params = HashMap::new();
+        let all_produced = std::collections::HashSet::new();
+        let all_declared_secret_vars = std::collections::BTreeSet::new();
+        let pack_plan = crate::local_assets::run_plan::PackPlan::default();
+        let mut stream = contract::RunStream::create(dir.path(), "test-run");
+        let staleness = super::staleness::Staleness {
+            stale: std::collections::HashSet::new(),
+            skip_reasons: HashMap::new(),
+            stale_reasons: HashMap::new(),
+            undecided: std::collections::HashSet::new(),
+            propagated: HashMap::new(),
+            op_config_hashes: std::collections::BTreeMap::new(),
+        };
+        let descriptors = Vec::new();
+        let step_needs = HashMap::new();
+        let overrides = RunOverrides::default();
+        let assets = crate::local_assets::run_plan::AssetRunOptions {
+            offline: true,
+            ..Default::default()
+        };
+        let mut session =
+            super::ConnectionSession::new(&manifest, dir.path(), &db_path, &resolver, None);
+        let mut extensions = crate::runner::ExtensionRecheck::default();
+
+        // Case 1: calling `read_table_list_items` directly with `MockEngine` + `offline: true`
+        // records the BigQuery view-probe note into `block_notes` before SQL execution.
+        let engine = crate::engine::mock::MockEngine::new();
+        engine.set_failure(1, "mock bq execution stopped");
+        let mut run = StepRun {
+            manifest: &manifest,
+            dir: dir.path(),
+            effective_source_dir: dir.path(),
+            db_path: &db_path,
+            local_catalog: "p",
+            engine: &engine,
+            state: &state,
+            asset_graph: &graph,
+            staleness: &staleness,
+            descriptors: &descriptors,
+            step_needs: &step_needs,
+            all_produced: &all_produced,
+            force: false,
+            publish: false,
+            overrides: &overrides,
+            resolved_params: &resolved_params,
+            dotenv_vars: &dotenv_vars,
+            secret_resolver: &resolver,
+            all_declared_secret_vars: &all_declared_secret_vars,
+            scrubber: &mut scrubber,
+            forwarded_secrets: &forwarded_secrets,
+            synced_forwarded_len: &mut synced_forwarded_len,
+            fetch_cache: None,
+            assets,
+            pack_plan: &pack_plan,
+            session: &mut session,
+            extensions: &mut extensions,
+            pipeline_start: Instant::now(),
+            pipeline_timeout: None,
+            stdout_style: crate::terminal::Style::plain(),
+            stream: &mut stream,
+        };
+        let progress = Progress {
+            env_map: HashMap::new(),
+            captured_hashes: HashMap::new(),
+            step_outcomes: HashMap::new(),
+            run_measures: IndexMap::new(),
+            run_history: Vec::new(),
+            run_written: Vec::new(),
+            live_stale: std::collections::HashSet::new(),
+            forced_stale: std::collections::HashSet::new(),
+            yes_blocks: Vec::new(),
+            list_active_files: Vec::new(),
+            list_active_tables: Vec::new(),
+            step_indirect_needs: HashMap::new(),
+            sql_changed_from_graph: std::collections::HashSet::new(),
+            executed: 0,
+            succeeded: 0,
+            skipped: 0,
+            total_retries: 0,
+        };
         let mut block_notes = Vec::new();
-        let res = super::super::step_run::rewrite_bigquery_views_in_sql(
-            &super::super::step_run::BqViewRewriteContext {
-                manifest: &manifest,
-                dir: dir.path(),
-                secret_resolver: &resolver,
-                scrubber: &scrubber,
-                step_name: "items",
-                timeout: None,
-                offline: true,
-            },
-            Some(&needs),
-            &query,
+        let err = read_table_list_items(
+            &mut run,
+            block,
+            "bq.analytics.tickers_view",
+            "ticker",
+            &progress,
             &mut block_notes,
         )
-        .unwrap();
-        assert!(res.is_none());
+        .unwrap_err();
+        assert!(
+            matches!(err, Error::BlockFailed { .. }),
+            "mock SQL error should wrap as BlockFailed: {err:?}"
+        );
         assert_eq!(
             block_notes.len(),
             1,
-            "offline probe must record note: {block_notes:?}"
+            "read_table_list_items must record the BigQuery offline probe note: {block_notes:?}"
         );
         assert!(block_notes[0].contains("bq"), "{block_notes:?}");
+
+        // Case 2: expired `pipeline_timeout` during `rewrite_bigquery_views_in_sql` maps
+        // `Error::StepTimeout` to `Error::PipelineTimeout` (not escaping as `StepTimeout`).
+        run.pipeline_timeout = Some(Duration::ZERO);
+        let mut timeout_notes = Vec::new();
+        let timeout_err = read_table_list_items(
+            &mut run,
+            block,
+            "bq.analytics.tickers_view",
+            "ticker",
+            &progress,
+            &mut timeout_notes,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(timeout_err, Error::PipelineTimeout { ref step, .. } if step == "items"),
+            "expired pipeline_timeout in read_table_list_items must return PipelineTimeout: {timeout_err:?}"
+        );
+    }
+
+    #[test]
+    fn resolve_hashed_outputs_reports_io_errors_distinct_from_missing_roots() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = RecordedHashedOutput {
+            path_hash: crate::state::content_hash(b"build/secret.csv"),
+            kind: RecordedKind::File,
+            hash: "abc".to_string(),
+            root: "build".to_string(),
+        };
+
+        // Missing root folder is confirmed absent (no error).
+        let (found, errors) = resolve_hashed_outputs(
+            dir.path(),
+            &["build".to_string()],
+            std::slice::from_ref(&marker),
+        );
+        assert!(found.is_empty());
+        assert!(
+            errors.is_empty(),
+            "missing root should not error: {errors:?}"
+        );
+
+        // A regular file where a root directory is expected causes a read_dir error
+        // (NotADirectory), which must be surfaced rather than treated as confirmed absent.
+        std::fs::write(dir.path().join("build"), b"not a directory").unwrap();
+        let (found, errors) = resolve_hashed_outputs(dir.path(), &["build".to_string()], &[marker]);
+        assert!(found.is_empty());
+        assert!(
+            !errors.is_empty(),
+            "non-NotFound read_dir error must be surfaced to caller"
+        );
+    }
+
+    #[test]
+    fn same_recorded_path_matches_exact_absent_and_rejects_mismatched_case() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(same_recorded_path(dir.path(), "build/a.csv", "build/a.csv"));
+        assert!(!same_recorded_path(
+            dir.path(),
+            "build/A.csv",
+            "build/a.csv"
+        ));
+        assert!(!same_recorded_path(
+            dir.path(),
+            "build/a.csv",
+            "build/b.csv"
+        ));
+    }
+
+    #[test]
+    fn restore_local_tables_for_rollback_skips_open_when_empty_or_db_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let corrupt = dir.path().join("corrupt.duckdb");
+        std::fs::write(&corrupt, b"not a duckdb database").unwrap();
+        let mut errors = Vec::new();
+        restore_local_tables_for_rollback(&corrupt, None, &[], &[], &mut errors);
+        assert!(
+            errors.is_empty(),
+            "empty table rollback must not open db: {errors:?}"
+        );
+
+        let missing = dir.path().join("missing.duckdb");
+        restore_local_tables_for_rollback(
+            &missing,
+            None,
+            &[],
+            &[("main".to_string(), "t".to_string())],
+            &mut errors,
+        );
+        assert!(errors.is_empty());
+        assert!(
+            !missing.exists(),
+            "missing db must not be created during rollback"
+        );
     }
 }

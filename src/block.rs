@@ -389,10 +389,13 @@ pub(crate) fn items_from_rows(
         step: block_name.to_string(),
         reason: format!("block '{block_name}': {msg}"),
     };
+    let key_lower = key.to_lowercase();
     let mut seen: HashSet<String> = HashSet::new();
     let mut items = Vec::with_capacity(rows.len());
     for (at, row) in rows.into_iter().enumerate() {
         let row_num = at + 1;
+        let mut col_owners: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
         let mut env_owners: std::collections::HashMap<String, String> =
             std::collections::HashMap::new();
         for col in row.keys() {
@@ -416,12 +419,17 @@ pub(crate) fn items_from_rows(
                     )));
                 }
             }
+            if let Some(prev) = col_owners.insert(col.to_lowercase(), col.clone()) {
+                return Err(fail(format!(
+                    "columns '{prev}' and '{col}' differ only in case"
+                )));
+            }
         }
         let key_val = row
             .get(key)
             .or_else(|| {
                 row.iter()
-                    .find(|(col, _)| col.eq_ignore_ascii_case(key))
+                    .find(|(col, _)| col.to_lowercase() == key_lower)
                     .map(|(_, v)| v)
             })
             .cloned()
@@ -1745,11 +1753,10 @@ pub(crate) fn validate_wait(step: &Step) -> Result<()> {
     Ok(())
 }
 
-/// The query that reads a list's `table`, for the readers that ask which database it is
-/// on. Each part of the name between dots is quoted unless it already is, so a name SQL
-/// would need quoted (`load-prices_items`, `2024_items`, `order`) reads as the table it
-/// names. `None` for an empty name or one with an empty part (`a..b`).
-pub(crate) fn list_table_query(table: &str) -> Option<String> {
+/// Split a possibly dot-qualified, possibly double-quoted SQL table name into its raw
+/// parts (each preserving its quotes if present). Returns `None` for an empty name, an
+/// empty part (`a..b`), or unbalanced quotes.
+fn split_table_ident_parts(table: &str) -> Option<Vec<String>> {
     let mut parts: Vec<String> = Vec::new();
     let mut part = String::new();
     let mut quoted = false;
@@ -1767,6 +1774,45 @@ pub(crate) fn list_table_query(table: &str) -> Option<String> {
     if quoted || parts.iter().any(|part| part.is_empty()) {
         return None;
     }
+    Some(parts)
+}
+
+/// Strip outer SQL double quotes from one identifier component and unescape `""` -> `"`.
+fn unquote_ident_part(part: &str) -> String {
+    if part.len() >= 2 && part.starts_with('"') && part.ends_with('"') {
+        part[1..part.len() - 1].replace("\"\"", "\"")
+    } else {
+        part.to_string()
+    }
+}
+
+/// Parse a SQL table name into unquoted components, matching [`list_table_query`].
+pub(crate) fn parse_table_ident_parts(table: &str) -> Option<Vec<String>> {
+    split_table_ident_parts(table)
+        .map(|parts| parts.into_iter().map(|p| unquote_ident_part(&p)).collect())
+}
+
+/// Normalise a local DuckDB table identifier for collision checks: unquotes `"..."`
+/// components the same way [`list_table_query`] reads them, lowercases each component,
+/// and strips a leading `main.` schema qualifier when two components are present.
+pub(crate) fn normalize_local_table_ident(table: &str) -> String {
+    if let Some(parts) = parse_table_ident_parts(table) {
+        let lower: Vec<String> = parts.into_iter().map(|p| p.to_lowercase()).collect();
+        if lower.len() == 2 && lower[0] == "main" {
+            return lower[1].clone();
+        }
+        return lower.join(".");
+    }
+    let lower = table.trim().to_lowercase();
+    lower.strip_prefix("main.").unwrap_or(&lower).to_string()
+}
+
+/// The query that reads a list's `table`, for the readers that ask which database it is
+/// on. Each part of the name between dots is quoted unless it already is, so a name SQL
+/// would need quoted (`load-prices_items`, `2024_items`, `order`) reads as the table it
+/// names. `None` for an empty name or one with an empty part (`a..b`).
+pub(crate) fn list_table_query(table: &str) -> Option<String> {
+    let parts = split_table_ident_parts(table)?;
     let name: Vec<String> = parts
         .into_iter()
         .map(|part| {
@@ -3539,5 +3585,32 @@ with:
         .unwrap();
         let filled_other = fill(&other_catalog, &slash_item).unwrap();
         assert!(filled_non_asset_local_paths(&other_catalog, &filled_other).is_empty());
+    }
+
+    #[test]
+    fn normalize_local_table_ident_unquotes_and_strips_main() {
+        assert_eq!(normalize_local_table_ident("listed"), "listed");
+        assert_eq!(normalize_local_table_ident("\"listed\""), "listed");
+        assert_eq!(normalize_local_table_ident("main.\"Listed\""), "listed");
+        assert_eq!(normalize_local_table_ident("\"main\".\"listed\""), "listed");
+        assert_eq!(normalize_local_table_ident("\"a\"\"b\""), "a\"b");
+        assert_eq!(
+            normalize_local_table_ident("analytics.\"My.Table\""),
+            "analytics.my.table"
+        );
+    }
+
+    #[test]
+    fn items_from_rows_refuses_unicode_case_colliding_columns() {
+        let mut row = IndexMap::new();
+        row.insert("id".to_string(), serde_json::json!("1"));
+        row.insert("Étiquette".to_string(), serde_json::json!("a"));
+        row.insert("étiquette".to_string(), serde_json::json!("b"));
+        let err = items_from_rows("items", "id", vec![row]).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("differ only in case"),
+            "Unicode case-colliding columns must be refused: {msg}"
+        );
     }
 }

@@ -167,6 +167,51 @@ pub(crate) fn hash_every_file(dir: &Path) -> Option<String> {
     hash_tree(dir, |_| true)
 }
 
+/// Hash every entry inside `dir` (regular files including `.arcmeta`, symlinks by their
+/// raw link target without following, subdirectories, and any other entry) so list
+/// ownership and cleanup checks detect any change, including `.arcmeta` files, symlinks,
+/// or empty subdirectories.
+pub(crate) fn hash_dir_for_cleanup(dir: &Path) -> Option<String> {
+    let mut entries: Vec<(char, String, String)> = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        let read_dir = std::fs::read_dir(&current).ok()?;
+        for entry in read_dir {
+            let entry = entry.ok()?;
+            let path = entry.path();
+            let rel = path
+                .strip_prefix(dir)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace(std::path::MAIN_SEPARATOR, "/");
+            let file_type = entry.file_type().ok()?;
+            if file_type.is_symlink() {
+                let target = std::fs::read_link(&path).ok()?;
+                entries.push(('L', rel, content_hash(target.to_string_lossy().as_bytes())));
+            } else if file_type.is_dir() {
+                entries.push(('D', rel, String::new()));
+                stack.push(path);
+            } else if file_type.is_file() {
+                let bytes = std::fs::read(&path).ok()?;
+                entries.push(('F', rel, content_hash(&bytes)));
+            } else {
+                entries.push(('O', rel, String::new()));
+            }
+        }
+    }
+    entries.sort();
+    let mut buf = String::new();
+    for (kind, rel, hash) in &entries {
+        buf.push(*kind);
+        buf.push('\0');
+        buf.push_str(rel);
+        buf.push('\0');
+        buf.push_str(hash);
+        buf.push('\n');
+    }
+    Some(content_hash(buf.as_bytes()))
+}
+
 fn hash_tree(dir: &Path, counts: impl Fn(&Path) -> bool) -> Option<String> {
     let mut entries: Vec<(String, String)> = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
@@ -295,6 +340,13 @@ pub trait StateBackend {
         _artifact_hash: &str,
         _input_hash: Option<&str>,
     ) -> Result<()> {
+        Ok(())
+    }
+
+    /// Restore a previously saved [`StepState`] verbatim (preserving `last_run_at`,
+    /// `last_success_sql_hash`, and any recorded `made_table`). Used when an all-`not_found`
+    /// list fault rolls back per-item state rows.
+    fn restore_step_state(&self, _step_name: &str, _state: &StepState) -> Result<()> {
         Ok(())
     }
 }
@@ -634,6 +686,31 @@ impl StateBackend for DuckDbStateBackend {
         }
         Ok(())
     }
+
+    fn restore_step_state(&self, step_name: &str, state: &StepState) -> Result<()> {
+        let conn = self.open()?;
+        conn.execute(
+            "INSERT OR REPLACE INTO _arcform_state \
+             (step_name, sql_hash, artifact_hash, pack_hash, param_hash, remote_state, \
+              input_hash, last_success_sql_hash, last_run_at, status, made_table) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, CAST(?9 AS TIMESTAMP), ?10, \
+             coalesce((SELECT made_table FROM _arcform_state WHERE step_name = ?1), ''))",
+            duckdb::params![
+                step_name,
+                &state.sql_hash,
+                &state.artifact_hash,
+                &state.pack_hash,
+                &state.param_hash,
+                &state.remote_state,
+                &state.input_hash,
+                &state.last_success_sql_hash,
+                &state.last_run_at,
+                state.status.as_str(),
+            ],
+        )
+        .map_err(|e| Error::StateBackend(e.to_string()))?;
+        Ok(())
+    }
 }
 
 impl DuckDbStateBackend {
@@ -901,6 +978,13 @@ pub mod mock {
                     state.input_hash = input_hash.to_string();
                 }
             }
+            Ok(())
+        }
+
+        fn restore_step_state(&self, step_name: &str, state: &StepState) -> Result<()> {
+            self.states
+                .borrow_mut()
+                .insert(step_name.to_string(), state.clone());
             Ok(())
         }
 
@@ -1676,5 +1760,63 @@ mod tests {
         // Default trait implementation on read-only snapshot returns Ok(false).
         let snap = backend.snapshot().unwrap();
         assert!(!snap.clear_step_state("anything").unwrap());
+    }
+
+    #[test]
+    fn restore_step_state_preserves_timestamps_last_success_and_made_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("state.duckdb");
+        let backend = DuckDbStateBackend::new(&db);
+        backend.init().unwrap();
+
+        let made = MadeTable {
+            address: "duckdb:///tmp/w.duckdb".to_string(),
+            table: "acme_prices".to_string(),
+            columns: vec![("v".to_string(), "INTEGER".to_string())],
+        };
+        backend.record_made_table("prep:ACME", &made).unwrap();
+        backend
+            .record_step(
+                "prep:ACME",
+                RanWith {
+                    sql_hash: "sql-v1",
+                    artifact_hash: "art-v1",
+                    pack_hash: "pack-v1",
+                    param_hash: "param-v1",
+                    remote_state: "rem-v1",
+                    input_hash: "in-v1",
+                },
+                StepStatus::Success,
+            )
+            .unwrap();
+        let saved = backend.get_step_state("prep:ACME").unwrap().unwrap();
+
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        backend
+            .record_step(
+                "prep:ACME",
+                RanWith {
+                    sql_hash: "sql-v2",
+                    artifact_hash: "art-v2",
+                    ..RanWith::default()
+                },
+                StepStatus::Failed,
+            )
+            .unwrap();
+        let mutated = backend.get_step_state("prep:ACME").unwrap().unwrap();
+        assert_ne!(mutated.last_run_at, saved.last_run_at);
+
+        backend.restore_step_state("prep:ACME", &saved).unwrap();
+        let restored = backend.get_step_state("prep:ACME").unwrap().unwrap();
+        assert_eq!(restored.sql_hash, saved.sql_hash);
+        assert_eq!(restored.artifact_hash, saved.artifact_hash);
+        assert_eq!(restored.pack_hash, saved.pack_hash);
+        assert_eq!(restored.param_hash, saved.param_hash);
+        assert_eq!(restored.remote_state, saved.remote_state);
+        assert_eq!(restored.input_hash, saved.input_hash);
+        assert_eq!(restored.last_success_sql_hash, saved.last_success_sql_hash);
+        assert_eq!(restored.last_run_at, saved.last_run_at);
+        assert_eq!(restored.status, saved.status);
+        assert_eq!(backend.made_table("prep:ACME").unwrap(), Some(made));
     }
 }

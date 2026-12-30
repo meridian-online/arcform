@@ -1474,6 +1474,24 @@ impl StepRun<'_> {
         workspace_key: Option<&str>,
         progress: &Progress,
     ) -> Result<StepOutput> {
+        self.execute_op_once_tracking_contact(
+            step,
+            step_timeout,
+            attempt_start,
+            workspace_key,
+            progress,
+        )
+        .map(|(out, _)| out)
+    }
+
+    fn execute_op_once_tracking_contact(
+        &mut self,
+        step: &crate::manifest::Step,
+        step_timeout: Option<Duration>,
+        attempt_start: Instant,
+        workspace_key: Option<&str>,
+        progress: &Progress,
+    ) -> Result<(StepOutput, bool)> {
         let op_ref = step.op.as_deref().expect("execute_op_once requires op");
         operator::resolve(op_ref)
             .and_then(|op| Ok((op, self.pack_plan.resolved_for_step(&step.name)?)))
@@ -1572,7 +1590,7 @@ impl StepRun<'_> {
                     parent_inputs: &self.manifest.inputs,
                     connection,
                 };
-                let ran = op.run(&with, &ctx);
+                let ran = op.run_tracking_contact(&with, &ctx);
                 let made = ctx.connection.as_ref().and_then(|handed| {
                     handed
                         .made_now
@@ -1638,15 +1656,12 @@ impl StepRun<'_> {
         step: &crate::manifest::Step,
         item: &crate::block::Item,
         not_found: &[crate::block::NotFound],
+        prior_owned_paths: &std::collections::HashSet<String>,
+        preexisting_unowned_dirs: &HashMap<String, std::collections::HashSet<String>>,
         progress: &mut Progress,
     ) -> ItemStepRun {
         let item_key = item.key.as_str();
         let state_key = item_state_key(&step.name, item_key, self.scrubber);
-        let asked = step
-            .op
-            .as_deref()
-            .and_then(|op| operator::resolve(op).ok())
-            .is_some_and(|op| op.reports_answer());
 
         if let Some(pt) = self.pipeline_timeout {
             let elapsed = self.pipeline_start.elapsed();
@@ -1665,9 +1680,10 @@ impl StepRun<'_> {
                         check: None,
                         child_run: None,
                     },
-                    files: ItemFiles::None,
+                    files: Vec::new(),
                     asked: false,
                     not_found: false,
+                    state_touched: false,
                     packs: Vec::new(),
                     child_run: None,
                     error: Some(err),
@@ -1687,8 +1703,20 @@ impl StepRun<'_> {
             &progress.captured_hashes,
         );
 
-        // Evaluate filled preconditions before executing this item step.
-        if !step.preconditions.is_empty() && !self.force {
+        let is_prior_owned = |norm: &str| {
+            prior_owned_paths.contains(norm)
+                || prior_owned_paths.iter().any(|p| {
+                    p.eq_ignore_ascii_case(norm)
+                        && same_disk_entry(&self.dir.join(p), &self.dir.join(norm))
+                })
+        };
+
+        // Evaluate filled preconditions before executing this item step unless `--force`
+        // or an upstream `asked_at` refresh marked this step forced stale.
+        if !step.preconditions.is_empty()
+            && !self.force
+            && !progress.forced_stale.contains(&step.name)
+        {
             let eval_env_owned = step_uses_env_secrets(step).then(|| {
                 env_with_step_secrets(&progress.env_map, &step.secrets, self.secret_resolver)
             });
@@ -1724,9 +1752,10 @@ impl StepRun<'_> {
                                     check: None,
                                     child_run: None,
                                 },
-                                files: ItemFiles::None,
+                                files: Vec::new(),
                                 asked: false,
                                 not_found: false,
+                                state_touched: false,
                                 packs: Vec::new(),
                                 child_run: None,
                                 error: Some(err),
@@ -1748,9 +1777,10 @@ impl StepRun<'_> {
                                     check: None,
                                     child_run: None,
                                 },
-                                files: ItemFiles::None,
+                                files: Vec::new(),
                                 asked: false,
                                 not_found: false,
+                                state_touched: false,
                                 packs: Vec::new(),
                                 child_run: None,
                                 error: Some(err),
@@ -1797,6 +1827,14 @@ impl StepRun<'_> {
                         }
                     };
                     if can_skip {
+                        let files: Vec<ProducedFile> = current_files
+                            .into_iter()
+                            .map(|mut f| {
+                                f.owned = prior.is_some() && is_prior_owned(&f.path);
+                                f.rewritten = false;
+                                f
+                            })
+                            .collect();
                         return ItemStepRun {
                             entry: contract::ItemStep {
                                 step: step.name.clone(),
@@ -1807,13 +1845,10 @@ impl StepRun<'_> {
                                 check: None,
                                 child_run: None,
                             },
-                            files: if prior.is_some() {
-                                ItemFiles::Owned(current_files)
-                            } else {
-                                ItemFiles::Observed(current_files)
-                            },
+                            files,
                             asked: false,
                             not_found: false,
+                            state_touched: false,
                             packs: Vec::new(),
                             child_run: None,
                             error: None,
@@ -1834,9 +1869,10 @@ impl StepRun<'_> {
                             check: None,
                             child_run: None,
                         },
-                        files: ItemFiles::None,
+                        files: Vec::new(),
                         asked: false,
                         not_found: false,
+                        state_touched: true,
                         packs: Vec::new(),
                         child_run: None,
                         error: Some(err),
@@ -1845,23 +1881,80 @@ impl StepRun<'_> {
             }
         }
 
-        // Snapshot pre-existing declared outputs before execution so any newly created or
-        // modified partial output from a failed/timed-out attempt can be tracked for cleanup
-        // without claiming untouched pre-existing files.
-        let before_files: HashMap<String, String> = collect_item_produced_files(step, self.dir)
-            .into_iter()
-            .map(|f| (f.path, f.hash))
-            .collect();
-        let dirty_outputs = || -> ItemFiles {
-            let changed: Vec<ProducedFile> = collect_item_produced_files(step, self.dir)
-                .into_iter()
-                .filter(|f| before_files.get(&f.path).is_none_or(|prev| prev != &f.hash))
-                .collect();
-            if changed.is_empty() {
-                ItemFiles::None
-            } else {
-                ItemFiles::Owned(changed)
-            }
+        // Snapshot pre-existing declared outputs before execution so both successful and
+        // failed/timed-out attempts distinguish newly written or previously owned outputs
+        // from untouched hand-placed files and unrelated files inside pre-existing folders.
+        let before_snapshot = snapshot_item_declared_outputs(step, self.dir);
+        let classify_outputs =
+            |all_after: Vec<ProducedFile>, include_unchanged_prior: bool| -> Vec<ProducedFile> {
+                let mut out: Vec<ProducedFile> = Vec::with_capacity(all_after.len());
+                for mut f in all_after {
+                    if f.is_dir {
+                        if let Some(pre_entries) = preexisting_unowned_dirs.get(&f.path) {
+                            // Directory already existed on disk before this item started
+                            // and was not owned by this item: never adopt the directory
+                            // itself for recursive deletion, and track only newly created
+                            // child files for cleanup.
+                            f.owned = false;
+                            f.rewritten = false;
+                            let dir_rel = f.path.clone();
+                            if include_unchanged_prior {
+                                out.push(f);
+                            }
+                            out.extend(newly_created_dir_files(self.dir, &dir_rel, pre_entries));
+                        } else {
+                            let full = self.dir.join(&f.path);
+                            let after_cleanup = crate::state::hash_dir_for_cleanup(&full);
+                            match before_snapshot.dirs.get(&f.path) {
+                                None => {
+                                    // Newly created directory by this step.
+                                    f.owned = true;
+                                    f.rewritten = true;
+                                    out.push(f);
+                                }
+                                Some(prev_dir) => {
+                                    // Either already owned by this item from an earlier
+                                    // run or created by an earlier inner step of this item.
+                                    let changed = prev_dir.cleanup_hash != after_cleanup;
+                                    let newly_made_this_item = !is_prior_owned(&f.path);
+                                    f.owned =
+                                        include_unchanged_prior || changed || newly_made_this_item;
+                                    f.rewritten = changed || newly_made_this_item;
+                                    if f.owned {
+                                        out.push(f);
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        match before_snapshot.files.get(&f.path) {
+                            None => {
+                                // Newly created file or sidecar.
+                                f.owned = true;
+                                f.rewritten = true;
+                                out.push(f);
+                            }
+                            Some(prev_file) => {
+                                let after_meta = file_identity(&self.dir.join(&f.path));
+                                let modified = prev_file.hash != f.hash
+                                    || after_meta.as_ref() != Some(&prev_file.identity);
+                                if modified {
+                                    f.owned = true;
+                                    f.rewritten = true;
+                                    out.push(f);
+                                } else if include_unchanged_prior {
+                                    f.owned = is_prior_owned(&f.path);
+                                    f.rewritten = false;
+                                    out.push(f);
+                                }
+                            }
+                        }
+                    }
+                }
+                out
+            };
+        let dirty_outputs = || -> Vec<ProducedFile> {
+            classify_outputs(collect_item_produced_files(step, self.dir), false)
         };
 
         let capture_stdout = step.output.is_some();
@@ -1924,8 +2017,8 @@ impl StepRun<'_> {
                 }
             };
 
-            let result = if step.op.is_some() {
-                self.execute_op_once(
+            let result: Result<(StepOutput, bool)> = if step.op.is_some() {
+                self.execute_op_once_tracking_contact(
                     step,
                     step_timeout,
                     attempt_start,
@@ -1934,6 +2027,7 @@ impl StepRun<'_> {
                 )
             } else if step.command.is_some() {
                 self.execute_command_once(step, capture_stdout, step_timeout, progress)
+                    .map(|out| (out, false))
             } else {
                 Err(Error::ManifestValidation(format!(
                     "step '{}': SQL steps inside a list are not supported yet",
@@ -1956,14 +2050,15 @@ impl StepRun<'_> {
             }
 
             match result {
-                Ok(mut output) => {
+                Ok((mut output, contacted)) => {
                     if let Some(ref mut cr) = output.child_run {
                         for check in &mut cr.flagged_checks {
                             self.scrubber.scrub_check_section(check);
                         }
                     }
                     write_held_stderr(&self.scrubber.scrub(&output.stderr));
-                    let files = collect_item_produced_files(step, self.dir);
+                    let raw_files = collect_item_produced_files(step, self.dir);
+                    let files = classify_outputs(raw_files.clone(), true);
                     let (reads, _) = match collect_item_read_fingerprint(
                         self.manifest,
                         step,
@@ -1987,16 +2082,17 @@ impl StepRun<'_> {
                                     check: None,
                                     child_run: None,
                                 },
-                                files: ItemFiles::Owned(files),
-                                asked,
+                                files,
+                                asked: contacted,
                                 not_found: false,
+                                state_touched: false,
                                 packs: Vec::new(),
                                 child_run: output.child_run,
                                 error: Some(err),
                             };
                         }
                     };
-                    let artifact_hash = hash_item_state(&reads, &files);
+                    let artifact_hash = hash_item_state(&reads, &raw_files);
                     let (pack_usages, pack_hash) = self.pack_plan.usage_for_step(&step.name);
                     if step.output.is_some() {
                         let value = output.stdout.as_deref().unwrap_or_default();
@@ -2036,9 +2132,10 @@ impl StepRun<'_> {
                                 check: None,
                                 child_run: None,
                             },
-                            files: ItemFiles::Owned(files),
-                            asked,
+                            files,
+                            asked: contacted,
                             not_found: false,
+                            state_touched: true,
                             packs: pack_usages,
                             child_run: output.child_run,
                             error: Some(err),
@@ -2076,9 +2173,10 @@ impl StepRun<'_> {
                             check: None,
                             child_run: None,
                         },
-                        files: ItemFiles::Owned(files),
-                        asked,
+                        files,
+                        asked: contacted,
                         not_found: false,
+                        state_touched: true,
                         packs: pack_usages,
                         child_run: output.child_run,
                         error: None,
@@ -2118,8 +2216,9 @@ impl StepRun<'_> {
                                 child_run: None,
                             },
                             files: dirty_outputs(),
-                            asked,
+                            asked: true,
                             not_found: true,
+                            state_touched: false,
                             packs: Vec::new(),
                             child_run: None,
                             error: Some(err),
@@ -2175,8 +2274,9 @@ impl StepRun<'_> {
                                 child_run: None,
                             },
                             files: dirty_outputs(),
-                            asked,
+                            asked: false,
                             not_found: false,
+                            state_touched: true,
                             packs: Vec::new(),
                             child_run: None,
                             error: Some(Error::PipelineTimeout {
@@ -2208,8 +2308,9 @@ impl StepRun<'_> {
                             child_run: None,
                         },
                         files: dirty_outputs(),
-                        asked,
+                        asked: false,
                         not_found: false,
+                        state_touched: true,
                         packs: Vec::new(),
                         child_run: None,
                         error: Some(e),
@@ -2219,6 +2320,7 @@ impl StepRun<'_> {
         }
 
         let err = last_error.expect("retry loop ended without Ok or error");
+        let asked_on_err = matches!(err, Error::SourceAnswered { .. });
         let child_run = match &err {
             Error::ChildRunFailed { child_run, .. } => child_run.as_deref().cloned(),
             _ => None,
@@ -2236,8 +2338,9 @@ impl StepRun<'_> {
                 child_run: None,
             },
             files: dirty_outputs(),
-            asked,
+            asked: asked_on_err,
             not_found: false,
+            state_touched: true,
             packs: Vec::new(),
             child_run,
             error: Some(err),
@@ -2251,61 +2354,191 @@ pub(super) struct ProducedFile {
     pub(super) path: String,
     pub(super) hash: String,
     pub(super) is_dir: bool,
-    /// `true` for operator-written `.arcmeta` sidecars tracked independently for cleanup
-    /// (not hashed into the step's own summary artifact hash).
+    /// `true` for operator-written `.arcmeta` sidecars or newly created child files inside
+    /// a pre-existing unowned directory tracked independently for cleanup (not hashed into
+    /// the step's own summary artifact hash).
     pub(super) is_sidecar: bool,
-}
-
-/// Files reported by one filled step of a `for_each` block, distinguishing files arc
-/// wrote (or verified against a prior `Success` state row) from pre-existing files that
-/// made a first-run precondition-gated `command:` step skip.
-#[derive(Default)]
-pub(super) enum ItemFiles {
-    /// No files produced by this step.
-    #[default]
-    None,
-    /// Files observed on disk during a first-run precondition skip with no prior state
-    /// row: counted toward summary staleness hashes and active-run protection, but not
-    /// recorded in `list_outputs` or removed on `not_found` / item removal.
-    Observed(Vec<ProducedFile>),
-    /// Files written by arc (this step ran, or skipped against a prior `Success` row):
-    /// recorded in `list_outputs` and eligible for cleanup on `not_found`, move, or
-    /// item removal.
-    Owned(Vec<ProducedFile>),
-}
-
-impl ItemFiles {
-    pub(super) fn as_slice(&self) -> &[ProducedFile] {
-        match self {
-            Self::None => &[],
-            Self::Observed(f) | Self::Owned(f) => f,
-        }
-    }
-
-    pub(super) fn owned_slice(&self) -> &[ProducedFile] {
-        match self {
-            Self::Owned(f) => f,
-            Self::None | Self::Observed(_) => &[],
-        }
-    }
-
-    pub(super) fn into_vec(self) -> Vec<ProducedFile> {
-        match self {
-            Self::None => Vec::new(),
-            Self::Observed(f) | Self::Owned(f) => f,
-        }
-    }
+    /// `true` when arc owns this path (newly written, modified by this step, or already
+    /// owned by this item from a prior run); `false` for untouched pre-existing files or
+    /// pre-existing unowned directories.
+    pub(super) owned: bool,
+    /// `true` when this step created or modified the path on disk during this run.
+    pub(super) rewritten: bool,
 }
 
 /// Result of running one filled step for a single item of a `for_each` block.
 pub(super) struct ItemStepRun {
     pub(super) entry: contract::ItemStep,
-    pub(super) files: ItemFiles,
+    pub(super) files: Vec<ProducedFile>,
     pub(super) asked: bool,
     pub(super) not_found: bool,
+    /// Whether this step wrote or modified its `_arcform_state` row during this attempt.
+    pub(super) state_touched: bool,
     pub(super) packs: Vec<contract::PackUsage>,
     pub(super) child_run: Option<contract::ChildRunInfo>,
     pub(super) error: Option<Error>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileIdentity {
+    modified: Option<std::time::SystemTime>,
+    len: u64,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+struct PreFileState {
+    hash: String,
+    identity: FileIdentity,
+}
+
+struct PreDirState {
+    cleanup_hash: Option<String>,
+}
+
+struct PreStepSnapshot {
+    files: HashMap<String, PreFileState>,
+    dirs: HashMap<String, PreDirState>,
+}
+
+fn file_identity(path: &Path) -> Option<FileIdentity> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(FileIdentity {
+            modified: meta.modified().ok(),
+            len: meta.len(),
+            dev: meta.dev(),
+            ino: meta.ino(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        Some(FileIdentity {
+            modified: meta.modified().ok(),
+            len: meta.len(),
+        })
+    }
+}
+
+fn same_disk_entry(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(ma), Ok(mb)) = (std::fs::symlink_metadata(a), std::fs::symlink_metadata(b)) {
+            return ma.dev() == mb.dev() && ma.ino() == mb.ino();
+        }
+        false
+    }
+    #[cfg(not(unix))]
+    {
+        if let (Ok(ca), Ok(cb)) = (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+            return ca == cb;
+        }
+        false
+    }
+}
+
+pub(super) fn collect_dir_relative_entries(dir: &Path) -> std::collections::HashSet<String> {
+    let mut entries = std::collections::HashSet::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let Ok(read_dir) = std::fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in read_dir.flatten() {
+            let path = entry.path();
+            if let Ok(rel) = path.strip_prefix(dir) {
+                let norm = rel
+                    .to_string_lossy()
+                    .replace(std::path::MAIN_SEPARATOR, "/");
+                entries.insert(norm);
+            }
+            if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+                stack.push(path);
+            }
+        }
+    }
+    entries
+}
+
+fn snapshot_item_declared_outputs(step: &crate::manifest::Step, dir: &Path) -> PreStepSnapshot {
+    let mut files = HashMap::new();
+    let mut dirs = HashMap::new();
+    for f in collect_item_produced_files(step, dir) {
+        let full = dir.join(&f.path);
+        if f.is_dir {
+            dirs.insert(
+                f.path,
+                PreDirState {
+                    cleanup_hash: crate::state::hash_dir_for_cleanup(&full),
+                },
+            );
+        } else if let Some(identity) = file_identity(&full) {
+            files.insert(
+                f.path,
+                PreFileState {
+                    hash: f.hash,
+                    identity,
+                },
+            );
+        }
+    }
+    PreStepSnapshot { files, dirs }
+}
+
+fn newly_created_dir_files(
+    root: &Path,
+    dir_rel: &str,
+    existing_entries: &std::collections::HashSet<String>,
+) -> Vec<ProducedFile> {
+    let base = root.join(dir_rel);
+    let mut created = Vec::new();
+    let mut stack = vec![base.clone()];
+    while let Some(cur) = stack.pop() {
+        let Ok(read_dir) = std::fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in read_dir.flatten() {
+            let path = entry.path();
+            let Ok(rel) = path.strip_prefix(&base) else {
+                continue;
+            };
+            let rel_str = rel
+                .to_string_lossy()
+                .replace(std::path::MAIN_SEPARATOR, "/");
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                stack.push(path);
+            } else if ft.is_file()
+                && !existing_entries.contains(&rel_str)
+                && let Ok(bytes) = std::fs::read(&path)
+            {
+                let full_rel =
+                    crate::manifest::normalize_declared_path(&format!("{dir_rel}/{rel_str}"));
+                created.push(ProducedFile {
+                    path: full_rel,
+                    hash: crate::state::content_hash(&bytes),
+                    is_dir: false,
+                    is_sidecar: true,
+                    owned: true,
+                    rewritten: true,
+                });
+            }
+        }
+    }
+    created
 }
 
 /// Collect each file, directory, and operator-owned `.arcmeta` sidecar that a filled item
@@ -2336,6 +2569,11 @@ fn collect_item_produced_files(step: &crate::manifest::Step, dir: &Path) -> Vec<
             paths.push((path.clone(), kind));
         }
     }
+    let writes_sidecar = step
+        .op
+        .as_deref()
+        .and_then(|op| operator::resolve(op).ok())
+        .is_some_and(|op| op.writes_sidecar());
     let mut recorded = Vec::new();
     for (path, kind) in paths {
         let full = dir.join(&path);
@@ -2350,6 +2588,8 @@ fn collect_item_produced_files(step: &crate::manifest::Step, dir: &Path) -> Vec<
                         hash,
                         is_dir: true,
                         is_sidecar: false,
+                        owned: false,
+                        rewritten: false,
                     });
                 }
             }
@@ -2362,10 +2602,13 @@ fn collect_item_produced_files(step: &crate::manifest::Step, dir: &Path) -> Vec<
                         hash: crate::state::content_hash(&bytes),
                         is_dir: false,
                         is_sidecar: false,
+                        owned: false,
+                        rewritten: false,
                     });
                     // Track operator-written `.arcmeta` sidecars explicitly as regular files
-                    // (never for `command:` steps, never directories or symlinks).
-                    if step.op.is_some() {
+                    // only for operators that actually write sidecars (`http_fetch`,
+                    // `opendal_fetch`), never for `command:` or non-sidecar operators.
+                    if writes_sidecar {
                         let sidecar_rel = format!("{norm}.arcmeta");
                         let sidecar_full = dir.join(&sidecar_rel);
                         if std::fs::symlink_metadata(&sidecar_full).is_ok_and(|m| m.is_file())
@@ -2376,6 +2619,8 @@ fn collect_item_produced_files(step: &crate::manifest::Step, dir: &Path) -> Vec<
                                 hash: crate::state::content_hash(&sb),
                                 is_dir: false,
                                 is_sidecar: true,
+                                owned: false,
+                                rewritten: false,
                             });
                         }
                     }
@@ -2538,6 +2783,27 @@ fn collect_item_read_fingerprint(
         lower.strip_prefix("main.").unwrap_or(&lower).to_string()
     };
 
+    let declared_input_kinds: HashMap<String, AssetKind> = manifest
+        .inputs
+        .values()
+        .map(|spec| {
+            let key = crate::manifest::normalize_declared_path(&spec.path).to_lowercase();
+            let kind = match spec.kind {
+                crate::manifest::InputKind::File => AssetKind::File,
+                crate::manifest::InputKind::Directory => AssetKind::Directory,
+            };
+            (key, kind)
+        })
+        .collect();
+    let resolve_read_kind = |raw: &str, base_kind: AssetKind| -> AssetKind {
+        if base_kind == AssetKind::File {
+            let key = crate::manifest::normalize_declared_path(raw).to_lowercase();
+            declared_input_kinds.get(&key).copied().unwrap_or(base_kind)
+        } else {
+            base_kind
+        }
+    };
+
     let mut reads: std::collections::BTreeMap<String, (AssetKind, bool)> =
         std::collections::BTreeMap::new();
     let is_carried_script = step
@@ -2550,11 +2816,12 @@ fn collect_item_read_fingerprint(
         && let Ok(assets) = operator::assets_for(op_ref, step.with.as_ref())
     {
         for path in assets.reads {
-            let kind = assets
+            let base_kind = assets
                 .kinds
                 .get(&path)
                 .copied()
                 .unwrap_or_else(|| default_kind_for_declared_name(&path));
+            let kind = resolve_read_kind(&path, base_kind);
             let may_be_table = is_carried_script && !path.contains(['/', '\\']);
             let key = match kind {
                 AssetKind::File | AssetKind::Directory | AssetKind::Pattern => {
@@ -2569,8 +2836,8 @@ fn collect_item_read_fingerprint(
         }
     }
     for path in &step.depends_on {
-        let kind = default_kind_for_declared_name(path);
-        let may_be_table = !path.contains(['/', '\\']);
+        let kind = resolve_read_kind(path, default_kind_for_declared_name(path));
+        let may_be_table = kind == AssetKind::File && !path.contains(['/', '\\']);
         let key = match kind {
             AssetKind::File | AssetKind::Directory | AssetKind::Pattern => {
                 crate::manifest::normalize_declared_path(path)
@@ -3078,7 +3345,24 @@ mod tests {
             skipped: 0,
             total_retries: 0,
         };
-        step_run.run_item_step(filled, item, &[], &mut progress)
+        let state_key = item_state_key(&filled.name, &item.key, step_run.scrubber);
+        let prior_owned: std::collections::HashSet<String> =
+            if state.get_step_state(&state_key).ok().flatten().is_some() {
+                collect_item_produced_files(filled, dir)
+                    .into_iter()
+                    .map(|f| f.path)
+                    .collect()
+            } else {
+                std::collections::HashSet::new()
+            };
+        step_run.run_item_step(
+            filled,
+            item,
+            &[],
+            &prior_owned,
+            &HashMap::new(),
+            &mut progress,
+        )
     }
 
     #[test]
@@ -3170,7 +3454,7 @@ steps:
         let skipped = run_one_item_step(&manifest, dir.path(), &filled_a, &item_a, &state, &packs);
         assert_eq!(skipped.entry.state, "skipped");
         assert_eq!(skipped.entry.attempts, 0);
-        assert!(!skipped.files.owned_slice().is_empty());
+        assert!(skipped.files.iter().any(|f| f.owned));
 
         // Changing only `url` (read via `ARC_ITEM_URL`) prevents skipping and attempts to run.
         let rerun = run_one_item_step(&manifest, dir.path(), &filled_b, &item_b, &state, &packs);
@@ -3219,13 +3503,13 @@ steps:
         let r2 = run_one_item_step(&manifest, dir.path(), &filled, &item, &state, &pack_v1);
         assert_eq!(r2.entry.state, "skipped", "{:?}", r2.error);
         assert_eq!(r2.entry.attempts, 0);
-        assert!(!r2.files.owned_slice().is_empty());
+        assert!(r2.files.iter().any(|f| f.owned));
 
         // Run 3: updated pack digest -> pack staleness invalidates skip and step re-runs.
         let r3 = run_one_item_step(&manifest, dir.path(), &filled, &item, &state, &pack_v2);
         assert_eq!(r3.entry.state, "success", "{:?}", r3.error);
         assert_eq!(r3.entry.attempts, 1);
-        assert!(!r3.files.owned_slice().is_empty());
+        assert!(r3.files.iter().any(|f| f.owned));
         assert_eq!(
             state
                 .get_step_state("pack_it:ACME")
@@ -3310,9 +3594,9 @@ steps:
         );
         assert_eq!(res.entry.state, "failed");
         assert!(res.error.is_some());
-        assert!(!res.files.as_slice().is_empty());
+        assert!(!res.files.is_empty());
         assert!(
-            !res.files.owned_slice().is_empty(),
+            res.files.iter().any(|f| f.owned),
             "files actually produced before record_step failed must stay marked owned"
         );
     }

@@ -72,7 +72,8 @@ pub(crate) fn write_items_table(db: &Path, block: &Step, items: &[ItemState]) ->
             }
         }
     }
-    if seen_lower.insert(list_key.to_lowercase()) {
+    let list_key_lower = list_key.to_lowercase();
+    if seen_lower.insert(list_key_lower.clone()) {
         columns.insert(0, list_key.to_string());
     }
 
@@ -197,7 +198,7 @@ pub(crate) fn write_items_table(db: &Path, block: &Step, items: &[ItemState]) ->
             for (col, ty) in columns.iter().zip(&col_types) {
                 let val = lookup_column_ci(&item.values, col);
                 let cell = match (val, ty) {
-                    (None, _) if col.eq_ignore_ascii_case(list_key) => {
+                    (None, _) if col.to_lowercase() == list_key_lower => {
                         duckdb::types::Value::Text(item.key.clone())
                     }
                     (None, _) | (Some(Value::Null), _) => duckdb::types::Value::Null,
@@ -376,13 +377,14 @@ fn read_query_items(
         }
     }
 
+    let key_lower = key.to_lowercase();
     let key_col = columns
         .iter()
         .find(|(name, _)| name == key)
         .or_else(|| {
             columns
                 .iter()
-                .find(|(name, _)| name.eq_ignore_ascii_case(key))
+                .find(|(name, _)| name.to_lowercase() == key_lower)
         })
         .map(|(name, _)| name.clone())
         .ok_or_else(|| {
@@ -503,10 +505,11 @@ pub(crate) fn json_value_as_string(value: &Value) -> String {
 /// so rows that spell the same column in different case (`Note` vs `note`) still populate
 /// the deduplicated items-table column.
 fn lookup_column_ci<'a>(values: &'a IndexMap<String, Value>, col: &str) -> Option<&'a Value> {
+    let col_lower = col.to_lowercase();
     values.get(col).or_else(|| {
         values
             .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(col))
+            .find(|(k, _)| k.to_lowercase() == col_lower)
             .map(|(_, v)| v)
     })
 }
@@ -671,6 +674,74 @@ steps:
             vec![
                 (a.to_string(), "-1".to_string(), "-1".to_string()),
                 (b.to_string(), b.to_string(), u64::MAX.to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn write_items_table_matches_unicode_mixed_case_columns_across_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("t.duckdb");
+        let block = crate::manifest::Manifest::from_yaml_str(
+            r#"name: p
+steps:
+  - name: items
+    for_each: { values: [A, B], key: ticker }
+    steps:
+      - name: s
+        command: "true"
+"#,
+        )
+        .unwrap()
+        .top_level_steps()[0]
+            .clone();
+
+        let mut v1 = IndexMap::new();
+        v1.insert("ticker".to_string(), Value::String("A".into()));
+        v1.insert("Étiquette".to_string(), Value::String("first".into()));
+        let mut v2 = IndexMap::new();
+        v2.insert("ticker".to_string(), Value::String("B".into()));
+        v2.insert("étiquette".to_string(), Value::String("second".into()));
+
+        let states = vec![
+            ItemState {
+                key: "A".into(),
+                values: v1,
+                outcome: "done".into(),
+                failed_step: None,
+                message: None,
+                attempts: 1,
+                asked_at: None,
+                files: Vec::new(),
+            },
+            ItemState {
+                key: "B".into(),
+                values: v2,
+                outcome: "done".into(),
+                failed_step: None,
+                message: None,
+                attempts: 1,
+                asked_at: None,
+                files: Vec::new(),
+            },
+        ];
+
+        write_items_table(&db, &block, &states).unwrap();
+
+        let conn = duckdb::Connection::open(&db).unwrap();
+        let mut stmt = conn
+            .prepare("SELECT ticker, \"Étiquette\" FROM items_items ORDER BY ticker")
+            .unwrap();
+        let got: Vec<(String, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("A".to_string(), "first".to_string()),
+                ("B".to_string(), "second".to_string()),
             ]
         );
     }

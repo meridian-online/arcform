@@ -463,6 +463,21 @@ pub trait Operator: Sync {
         false
     }
 
+    /// Whether the operator writes (or removes) a `<path>.arcmeta` sidecar beside its
+    /// primary file output. Used by list preflight and ownership checks so an implicit
+    /// sidecar cannot collide with another item's or outside step's declared file.
+    fn writes_sidecar(&self) -> bool {
+        false
+    }
+
+    /// Execute the operator and report whether it actually contacted its remote source
+    /// (`false` for local pin or cache hits that made no network request). Used by
+    /// `for_each` blocks to populate `asked_at`.
+    fn run_tracking_contact(&self, with: &Value, ctx: &OpContext) -> Result<(StepOutput, bool)> {
+        let out = self.run(with, ctx)?;
+        Ok((out, self.reports_answer()))
+    }
+
     /// The cargo feature this build leaves out that the operator needs to run, or
     /// `None` when this build can run it. An operator is in the [`catalog`] in every
     /// build, so its step validates and is described either way; only `run` needs
