@@ -10515,17 +10515,25 @@ fn primary_list_not_found_preserves_later_active_backup_list_output() {
     let site = companies_site();
     site.pages(
         "/primary/X.csv",
-        &[(200, "k,v\nX,1\n"), (200, "k,v\nX,2\n")],
+        &[(200, "k,v\nX,1\n"), (304, ""), (304, "")],
     );
-    site.pages("/primary/Y.csv", &[(404, "gone"), (404, "gone")]);
+    site.pages(
+        "/primary/Y.csv",
+        &[(404, "gone"), (404, "gone"), (404, "gone")],
+    );
     site.pages(
         "/backup/Y.csv",
-        &[(200, "k,v\nY,backup_v1\n"), (500, "boom")],
+        &[(200, "k,v\nY,backup_v1\n"), (304, ""), (500, "boom")],
     );
-    let dir = folder(&[(
-        "arcform.yaml",
-        &format!(
-            r#"name: p
+    let dir = folder(&[
+        (
+            "summary.sql",
+            "CREATE OR REPLACE TABLE summary AS SELECT k FROM read_csv_auto('build/shared/*.csv') ORDER BY k;",
+        ),
+        (
+            "arcform.yaml",
+            &format!(
+                r#"name: p
 db: build/p.duckdb
 steps:
   - name: primary_list
@@ -10544,10 +10552,13 @@ steps:
         with:
           url: "{site}/backup/{{{{bk}}}}.csv"
           out: "build/shared/{{{{bk}}}}.csv"
+  - name: summary
+    sql: summary.sql
 "#,
-            site = site.url
+                site = site.url
+            ),
         ),
-    )]);
+    ]);
     let y_path = dir.path().join("build/shared/Y.csv");
 
     // Run 1: Y is 404 in primary_list; backup_list fetches and owns build/shared/Y.csv.
@@ -10557,15 +10568,208 @@ steps:
         std::fs::read_to_string(&y_path).unwrap(),
         "k,v\nY,backup_v1\n"
     );
+    assert_eq!(rows(dir.path(), "SELECT k FROM summary"), [["X"], ["Y"]]);
 
-    // Run 2: Y is still 404 in primary_list, and backup_list's fetch fails with 500.
+    // Run 2: nothing changed (304s + same 404) -> primary_list must NOT spuriously advance
+    // its summary row just because it seeded backup_list's Y.csv, so `summary` skips.
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "run 2: stdout:\n{stdout}\nstderr:\n{stderr}");
+    let log2 = log(dir.path());
+    assert_eq!(
+        entry(&log2, "summary")["status"]["state"],
+        "skipped",
+        "unchanged primary/backup run must not advance summary or rebuild downstream SQL"
+    );
+
+    // Run 3: Y is still 404 in primary_list, and backup_list's fetch fails with 500.
     // primary_list must NOT delete Y.csv owned by the active later backup_list, so
     // backup_list's last good output from run 1 survives its 500 failure.
     let (code, _stdout, _stderr) = run(dir.path());
-    assert_ne!(code, Some(0), "run 2 should fail on backup_list 500");
+    assert_ne!(code, Some(0), "run 3 should fail on backup_list 500");
     assert_eq!(
         std::fs::read_to_string(&y_path).unwrap(),
         "k,v\nY,backup_v1\n",
         "active later backup_list's good file must survive primary_list's not_found"
+    );
+}
+
+#[test]
+fn opposite_conditional_lists_switching_back_across_failed_run_rebuilds_downstream_sql() {
+    let manifest_for = |mode: &str, fail_z: bool| {
+        let fail_clause = if fail_z {
+            r#"if [ "$ARC_ITEM_FULL_K" = "Z" ]; then exit 1; fi; "#
+        } else {
+            ""
+        };
+        format!(
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: full
+    only_if: "SELECT '{mode}' = 'full'"
+    for_each: {{ values: [X, Z], key: full_k }}
+    steps:
+      - name: write_full
+        command: '{fail_clause}mkdir -p build/shared && printf "k,src\n%s,full\n" "$ARC_ITEM_FULL_K" > "build/shared/$ARC_ITEM_FULL_K_FILE.csv"'
+        produces: ["build/shared/{{{{full_k}}}}.csv"]
+  - name: incr
+    only_if: "SELECT '{mode}' = 'incr'"
+    for_each: {{ values: [X, Z], key: incr_k }}
+    steps:
+      - name: write_incr
+        command: 'mkdir -p build/shared && printf "k,src\n%s,incr\n" "$ARC_ITEM_INCR_K" > "build/shared/$ARC_ITEM_INCR_K_FILE.csv"'
+        produces: ["build/shared/{{{{incr_k}}}}.csv"]
+  - name: summary
+    sql: summary.sql
+"#
+        )
+    };
+    let dir = folder(&[
+        (
+            "summary.sql",
+            "CREATE OR REPLACE TABLE summary AS SELECT k, src FROM read_csv_auto('build/shared/*.csv') ORDER BY k;",
+        ),
+        ("arcform.yaml", &manifest_for("full", false)),
+    ]);
+
+    // Step 1: full writes X and Z ("full").
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(
+        code,
+        Some(0),
+        "step 1: stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert_eq!(
+        rows(dir.path(), "SELECT k, src FROM summary"),
+        [["X", "full"], ["Z", "full"]]
+    );
+
+    // Step 2: incr writes X and Z ("incr").
+    std::fs::write(dir.path().join("arcform.yaml"), manifest_for("incr", false)).unwrap();
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(
+        code,
+        Some(0),
+        "step 2: stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert_eq!(
+        rows(dir.path(), "SELECT k, src FROM summary"),
+        [["X", "incr"], ["Z", "incr"]]
+    );
+
+    // Step 3: switch back to full, X succeeds and Z fails (pruning incr's records).
+    std::fs::write(dir.path().join("arcform.yaml"), manifest_for("full", true)).unwrap();
+    let (code, _stdout, _stderr) = run(dir.path());
+    assert_ne!(code, Some(0), "step 3 must fail on item Z");
+
+    // Step 4: retry full and both items succeed with the same v1 bytes as step 1.
+    // Even though nothing remained to seed from incr, overwritten_since from saved state
+    // must advance write_full's summary row and rebuild summary to "full" for both items.
+    std::fs::write(dir.path().join("arcform.yaml"), manifest_for("full", false)).unwrap();
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(
+        code,
+        Some(0),
+        "step 4: stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert_eq!(
+        rows(dir.path(), "SELECT k, src FROM summary"),
+        [["X", "full"], ["Z", "full"]],
+        "switching back to full across a failed intermediate run must rebuild downstream SQL"
+    );
+}
+
+#[test]
+fn opposite_conditional_lists_full_before_incr_defers_and_cleans_not_found_output() {
+    let site = companies_site();
+    site.pages(
+        "/X.csv",
+        &[
+            (200, "k,v\nX,1\n"),
+            (200, "k,v\nX,2\n"),
+            (200, "k,v\nX,3\n"),
+        ],
+    );
+    site.pages("/Y.csv", &[(200, "k,v\nY,1\n"), (404, "gone")]);
+    let manifest_for = |mode: &str, vals: &[&str]| {
+        let joined = vals
+            .iter()
+            .map(|v| format!("\"{v}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: full
+    only_if: "SELECT '{mode}' = 'full'"
+    for_each: {{ values: [{joined}], key: full_k, not_found: [404] }}
+    steps:
+      - name: fetch_full
+        op: http_fetch@1
+        with:
+          url: "{site}/{{{{full_k}}}}.csv"
+          out: "build/shared/{{{{full_k}}}}.csv"
+  - name: incr
+    only_if: "SELECT '{mode}' = 'incr'"
+    for_each: {{ values: [{joined}], key: incr_k, not_found: [404] }}
+    steps:
+      - name: fetch_incr
+        op: http_fetch@1
+        with:
+          url: "{site}/{{{{incr_k}}}}.csv"
+          out: "build/shared/{{{{incr_k}}}}.csv"
+  - name: summary
+    sql: summary.sql
+"#,
+            site = site.url
+        )
+    };
+    let dir = folder(&[
+        (
+            "summary.sql",
+            "CREATE OR REPLACE TABLE summary AS SELECT k FROM read_csv_auto('build/shared/*.csv') ORDER BY k;",
+        ),
+        ("arcform.yaml", &manifest_for("incr", &["X", "Y"])),
+    ]);
+    let y_path = dir.path().join("build/shared/Y.csv");
+
+    // Step 1: `incr` (declared AFTER `full`) fetches X and Y.
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(
+        code,
+        Some(0),
+        "step 1: stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(y_path.is_file());
+    assert_eq!(rows(dir.path(), "SELECT k FROM summary"), [["X"], ["Y"]]);
+
+    // Step 2: `full` runs FIRST with X=200 and Y=404 (defers cleanup while `incr` is
+    // unevaluated), then `incr` answers `condition_no` -> deferred cleanup deletes Y.csv,
+    // prunes `:list_outputs:incr`, and `summary` rebuilds with only X!
+    std::fs::write(
+        dir.path().join("arcform.yaml"),
+        manifest_for("full", &["X", "Y"]),
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(
+        code,
+        Some(0),
+        "step 2: stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        !y_path.exists(),
+        "Y.csv must be deleted once later conditional list incr is skipped"
+    );
+    assert_eq!(rows(dir.path(), "SELECT k FROM summary"), [["X"]]);
+    let incr_record = rows(
+        dir.path(),
+        "SELECT artifact_hash FROM _arcform_state WHERE step_name = ':list_outputs:incr'",
+    );
+    assert!(
+        !incr_record[0][0].contains("Y.csv"),
+        "deferred cleanup must prune Y.csv from :list_outputs:incr: {:?}",
+        incr_record
     );
 }

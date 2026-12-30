@@ -82,6 +82,10 @@ pub(super) struct Progress {
     /// `(block_name, table_lower)` pairs written by earlier `for_each` blocks in this run,
     /// so a later list block filling the same concrete table name is refused before item 1.
     pub(super) list_active_tables: Vec<(String, String)>,
+    /// Seeded `not_found` cleanup candidates held until later unevaluated conditional list
+    /// blocks are decided: deleted and pruned if those blocks are skipped, dropped if any
+    /// answers yes.
+    pub(super) deferred_list_cleanups: Vec<super::block_run::DeferredListCleanup>,
     /// Indirect connection needs captured against the live Protocol `Definitions` active
     /// when each step was reached in this run, so a later `DROP VIEW` / `CREATE OR REPLACE`
     /// cannot erase an earlier step's indirect reach before re-baselining checks run.
@@ -3497,6 +3501,7 @@ mod tests {
             list_active_files: Vec::new(),
             list_active_unowned_dirs: Vec::new(),
             list_active_tables: Vec::new(),
+            deferred_list_cleanups: Vec::new(),
             step_indirect_needs: HashMap::new(),
             sql_changed_from_graph: std::collections::HashSet::new(),
             executed: 0,

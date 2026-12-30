@@ -496,6 +496,7 @@ pub(super) fn run_block(
         for inner in block.steps.as_deref().unwrap_or_default() {
             skip_leaf(run, inner, SkipReason::UpstreamSkipped, progress);
         }
+        resolve_deferred_list_cleanups_on_skip(run, &block.name, progress)?;
         return Ok(());
     }
 
@@ -738,8 +739,15 @@ pub(super) fn run_block(
             for inner in block.steps.as_deref().unwrap_or_default() {
                 skip_leaf(run, inner, SkipReason::ConditionNo, progress);
             }
+            resolve_deferred_list_cleanups_on_skip(run, &block.name, progress)?;
             return Ok(());
         }
+
+        // This conditional block answered yes, so any earlier list block's deferred
+        // cleanup waiting on this block is cancelled (this block still owns those outputs).
+        progress
+            .deferred_list_cleanups
+            .retain(|d| !d.waiting_on_blocks.iter().any(|b| b == &block.name));
 
         // Two blocks with conditions may make the same table or file, and if both say yes in
         // one run, the second fails before its steps start, naming both blocks and what they
@@ -2540,10 +2548,10 @@ fn run_list_block(
                 if step_res.entry.attempts > 0 {
                     agg.ran += 1;
                     agg.attempts = agg.attempts.saturating_add(step_res.entry.attempts);
-                    if non_sidecar_hashes.is_empty() || step_has_unhashed_output {
-                        agg.has_non_file_outputs = true;
-                    }
                     if step_res.entry.state == "success" {
+                        if non_sidecar_hashes.is_empty() || step_has_unhashed_output {
+                            agg.has_non_file_outputs = true;
+                        }
                         let missing = super::step_run::missing_item_declared_produces(
                             filled,
                             run.dir,
@@ -3586,29 +3594,58 @@ fn run_list_block(
         let cleanup_res = (|| -> Result<()> {
             let mut cleanup_resolver = PathResolver::new(run.dir);
             // Protect concrete paths (and secret-path hash markers) recorded by other
-            // list blocks that THIS block did not take over via seeding, so moving an item
-            // into another list block preserves its output while paths this block actively
-            // took over (and then saw `not_found`) still clean up cleanly.
+            // list blocks:
+            // - Earlier condition-skipped list blocks do NOT protect paths this block
+            //   actively took over via seeding (so `not_found` cleans up the stale file).
+            // - Later unevaluated conditional list blocks hold seeded paths in
+            //   `deferred_protectors` so cleanup runs once those blocks are skipped and is
+            //   cancelled if any answers yes.
+            // - Active / unconditional list blocks always protect their recorded paths.
+            let mut deferred_file_protectors: Vec<(String, ResolvedPathIndex)> = Vec::new();
+            let mut deferred_hash_protectors: Vec<(String, std::collections::HashSet<String>)> =
+                Vec::new();
             for other_block in run.manifest.blocks() {
                 if other_block.name == block.name {
                     continue;
                 }
                 let other_skipped =
                     contract::is_condition_skipped(&progress.step_outcomes, &other_block.name);
+                let other_pending_conditional = other_block.only_if.is_some()
+                    && !progress.step_outcomes.contains_key(&other_block.name);
+                let mut def_paths = ResolvedPathIndex::default();
+                let mut def_hashes = std::collections::HashSet::new();
+                let mut has_deferred = false;
                 for rec in load_recorded_outputs(run.state, &other_block.name)?.values() {
                     for f in &rec.files {
                         let norm = crate::manifest::normalize_declared_path(&f.path);
-                        if !(other_skipped
-                            && seeded_other_paths.contains_same(&mut cleanup_resolver, &norm))
-                        {
+                        let is_seeded =
+                            seeded_other_paths.contains_same(&mut cleanup_resolver, &norm);
+                        if other_skipped && is_seeded {
+                            continue;
+                        }
+                        if other_pending_conditional && is_seeded {
+                            def_paths.insert(&mut cleanup_resolver, &norm);
+                            has_deferred = true;
+                        } else {
                             protected_overlap.push(norm);
                         }
                     }
                     for h in &rec.file_hashes {
-                        if !(other_skipped && seeded_other_hashes.contains(&h.path_hash)) {
+                        let is_seeded = seeded_other_hashes.contains(&h.path_hash);
+                        if other_skipped && is_seeded {
+                            continue;
+                        }
+                        if other_pending_conditional && is_seeded {
+                            def_hashes.insert(h.path_hash.clone());
+                            has_deferred = true;
+                        } else {
                             protected_hashes.insert(h.path_hash.clone());
                         }
                     }
+                }
+                if has_deferred {
+                    deferred_file_protectors.push((other_block.name.clone(), def_paths));
+                    deferred_hash_protectors.push((other_block.name.clone(), def_hashes));
                 }
             }
             let mut protected_overlap_index = ResolvedPathIndex::default();
@@ -3619,34 +3656,35 @@ fn run_list_block(
                 .iter()
                 .map(|(owned, kind)| (cleanup_resolver.resolve(owned), *kind))
                 .collect();
-            let mut is_protected = |rel: &str, rec_kind: RecordedKind| {
-                let norm = crate::manifest::normalize_declared_path(rel);
-                if protected_overlap_index
-                    .overlapping_path(&mut cleanup_resolver, &norm)
-                    .is_some()
-                    || protected_hashes.contains(&crate::state::content_hash(norm.as_bytes()))
-                {
-                    return true;
-                }
-                let resolved_norm = cleanup_resolver.resolve(&norm);
-                protected_outside_resolved
-                    .iter()
-                    .any(|(owned, owned_kind)| match rec_kind {
-                        RecordedKind::File => resolved_writes_clash(
-                            run.dir,
-                            &resolved_norm,
-                            AssetKind::File,
-                            owned,
-                            *owned_kind,
-                        ),
-                        RecordedKind::Dir => {
-                            let child_of_outside_dir = *owned_kind == AssetKind::Directory
-                                && resolved_is_strict_parent(run.dir, owned, &resolved_norm);
-                            resolved_paths_overlap(run.dir, &resolved_norm, owned)
-                                && !child_of_outside_dir
-                        }
-                    })
-            };
+            let is_protected =
+                |resolver: &mut PathResolver<'_>, rel: &str, rec_kind: RecordedKind| {
+                    let norm = crate::manifest::normalize_declared_path(rel);
+                    if protected_overlap_index
+                        .overlapping_path(resolver, &norm)
+                        .is_some()
+                        || protected_hashes.contains(&crate::state::content_hash(norm.as_bytes()))
+                    {
+                        return true;
+                    }
+                    let resolved_norm = resolver.resolve(&norm);
+                    protected_outside_resolved
+                        .iter()
+                        .any(|(owned, owned_kind)| match rec_kind {
+                            RecordedKind::File => resolved_writes_clash(
+                                run.dir,
+                                &resolved_norm,
+                                AssetKind::File,
+                                owned,
+                                *owned_kind,
+                            ),
+                            RecordedKind::Dir => {
+                                let child_of_outside_dir = *owned_kind == AssetKind::Directory
+                                    && resolved_is_strict_parent(run.dir, owned, &resolved_norm);
+                                resolved_paths_overlap(run.dir, &resolved_norm, owned)
+                                    && !child_of_outside_dir
+                            }
+                        })
+                };
             let retain_output = |target: &mut RecordedItemOutputs, rec: RecordedOutput| {
                 retain_recorded_output(target, rec, run.scrubber);
             };
@@ -3778,8 +3816,38 @@ fn run_list_block(
             let mut cleaned_paths: Vec<String> = Vec::new();
             let mut cleaned_hashes: std::collections::HashSet<String> =
                 std::collections::HashSet::new();
+            let inner_step_names: Vec<String> =
+                inner_steps.iter().map(|s| s.name.clone()).collect();
             for (owner_key, rec, hashed) in &candidates {
-                if is_protected(&rec.path, rec.kind) {
+                if is_protected(&mut cleanup_resolver, &rec.path, rec.kind) {
+                    continue;
+                }
+                let norm_cand = crate::manifest::normalize_declared_path(&rec.path);
+                let cand_hash = hashed.as_ref().map_or_else(
+                    || crate::state::content_hash(norm_cand.as_bytes()),
+                    |h| h.path_hash.clone(),
+                );
+                let mut waiting_on: Vec<String> = Vec::new();
+                for (other_name, idx) in &deferred_file_protectors {
+                    if idx.contains_same(&mut cleanup_resolver, &norm_cand)
+                        && !waiting_on.contains(other_name)
+                    {
+                        waiting_on.push(other_name.clone());
+                    }
+                }
+                for (other_name, hashes) in &deferred_hash_protectors {
+                    if hashes.contains(&cand_hash) && !waiting_on.contains(other_name) {
+                        waiting_on.push(other_name.clone());
+                    }
+                }
+                if !waiting_on.is_empty() {
+                    progress.deferred_list_cleanups.push(DeferredListCleanup {
+                        block_name: block.name.clone(),
+                        waiting_on_blocks: waiting_on,
+                        rec: rec.clone(),
+                        hashed: hashed.clone(),
+                        inner_steps: inner_step_names.clone(),
+                    });
                     continue;
                 }
                 if is_inside_refused_dir(&rec.path, &refused_dirs) {
@@ -3979,12 +4047,63 @@ fn run_list_block(
                 summary_buf.push('\n');
             }
             let summary_hash = crate::state::content_hash(summary_buf.as_bytes());
-            let took_over_from_other_list = !seeded_other_hashes.is_empty();
             let persist_res = (|| -> Result<bool> {
                 let prior_state = run.state.get_step_state(&inner.name)?;
+                // When another conditional block making the same asset has run more
+                // recently than this step's summary row (for example `full` -> `incr` ->
+                // `full`, even across a failed middle run), advance this step's summary
+                // row so downstream multi-producer readers rebuild against this block's
+                // files rather than keeping the other block's data.
+                let overwritten_since = block.only_if.is_some() && {
+                    let my_last_run = prior_state.as_ref().map(|p| p.last_run_at.as_str());
+                    let mut found = false;
+                    if let Some(sa) = run.asset_graph.steps.get(&inner.name) {
+                        'check_overwritten: for asset in &sa.creates {
+                            let kind = sa
+                                .declared_kind
+                                .get(asset)
+                                .copied()
+                                .unwrap_or(AssetKind::Table);
+                            for other in &leaves {
+                                if other.name == inner.name {
+                                    continue;
+                                }
+                                if !run
+                                    .manifest
+                                    .block_of(&other.name)
+                                    .is_some_and(|ob| ob.name != block.name && ob.only_if.is_some())
+                                {
+                                    continue;
+                                }
+                                let other_creates =
+                                    run.asset_graph.steps.get(&other.name).is_some_and(|osa| {
+                                        osa.creates_matching(asset, kind)
+                                            || (kind == AssetKind::Pattern
+                                                && osa.creates.iter().any(|oa| {
+                                                    osa.declared_kind.get(oa)
+                                                        == Some(&AssetKind::Pattern)
+                                                        && crate::block::may_meet(oa, asset, false)
+                                                }))
+                                    });
+                                if other_creates
+                                    && let Some(other_state) =
+                                        run.state.get_step_state(&other.name)?
+                                    && my_last_run.is_none_or(|mine| {
+                                        pad_utc_timestamp(&other_state.last_run_at)
+                                            > pad_utc_timestamp(mine)
+                                    })
+                                {
+                                    found = true;
+                                    break 'check_overwritten;
+                                }
+                            }
+                        }
+                    }
+                    found
+                };
                 let prior_same = !agg.has_non_file_outputs
                     && !agg.item_file_hashes.is_empty()
-                    && !took_over_from_other_list
+                    && !overwritten_since
                     && prior_state.as_ref().is_some_and(|prev| {
                         prev.status == StepStatus::Success && prev.artifact_hash == summary_hash
                     });
@@ -3995,7 +4114,7 @@ fn run_list_block(
                     let summary_ts = prior_state
                         .filter(|s| s.status == StepStatus::Success)
                         .map(|s| s.last_run_at);
-                    let mut behind = removed_any_output || took_over_from_other_list;
+                    let mut behind = removed_any_output || overwritten_since;
                     for key in &agg.skipped_state_keys {
                         if let Some(prev) = run.state.get_step_state(key)?
                             && prev.status == StepStatus::Success
@@ -4570,38 +4689,152 @@ fn run_list_block(
 
 /// Whether a recorded list output is a regular file or a directory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-enum RecordedKind {
+pub(super) enum RecordedKind {
     File,
     Dir,
 }
 
 /// One plain (non-secret) output path recorded for an item of a `for_each` block.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-struct RecordedOutput {
-    path: String,
-    kind: RecordedKind,
+pub(super) struct RecordedOutput {
+    pub(super) path: String,
+    pub(super) kind: RecordedKind,
     /// For `Dir`: `hash_dir_for_cleanup` when arc wrote the directory. For `File`:
     /// SHA-256 hex digest of the file's bytes when arc wrote it.
-    hash: String,
+    pub(super) hash: String,
     /// `true` for child files tracked inside a pre-existing unowned directory output.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    from_dir: bool,
+    pub(super) from_dir: bool,
 }
 
 /// One secret-bearing output recorded only by the SHA-256 digest of its normalised path.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-struct RecordedHashedOutput {
-    path_hash: String,
-    kind: RecordedKind,
-    hash: String,
+pub(super) struct RecordedHashedOutput {
+    pub(super) path_hash: String,
+    pub(super) kind: RecordedKind,
+    pub(super) hash: String,
     /// Longest non-secret parent directory prefix under the Protocol folder where this
     /// output lived, so moving a secret output to a different folder in a later run still
     /// locates and removes the old file without ever storing any secret component.
     #[serde(default)]
-    root: String,
+    pub(super) root: String,
     /// `true` for child files tracked inside a pre-existing unowned directory output.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    from_dir: bool,
+    pub(super) from_dir: bool,
+}
+
+/// A seeded cleanup candidate deferred while later conditional list blocks that also
+/// recorded the path have not yet evaluated their `only_if:` condition.
+pub(super) struct DeferredListCleanup {
+    pub(super) block_name: String,
+    pub(super) waiting_on_blocks: Vec<String>,
+    pub(super) rec: RecordedOutput,
+    pub(super) hashed: Option<RecordedHashedOutput>,
+    pub(super) inner_steps: Vec<String>,
+}
+
+/// Resolve any deferred list cleanups that were waiting on `skipped_block`: once every
+/// waiting conditional block has been skipped (and before any downstream step reads the
+/// files), verify and delete the file, prune it from other list blocks' `:list_outputs`
+/// records, and advance the originating list's inner step summary rows.
+fn resolve_deferred_list_cleanups_on_skip(
+    run: &mut StepRun<'_>,
+    skipped_block: &str,
+    progress: &mut Progress,
+) -> Result<()> {
+    let mut remaining = Vec::new();
+    let mut ready = Vec::new();
+    for mut item in std::mem::take(&mut progress.deferred_list_cleanups) {
+        item.waiting_on_blocks.retain(|b| b != skipped_block);
+        if item.waiting_on_blocks.is_empty() {
+            ready.push(item);
+        } else {
+            remaining.push(item);
+        }
+    }
+    progress.deferred_list_cleanups = remaining;
+    ready.sort_by_key(|d| {
+        let norm = crate::manifest::normalize_declared_path(&d.rec.path);
+        (
+            matches!(d.rec.kind, RecordedKind::File),
+            norm.split('/').count(),
+            norm.len(),
+        )
+    });
+    let mut resolver = PathResolver::new(run.dir);
+    let leaves = run.manifest.leaves();
+    let empty_claimed = std::collections::BTreeMap::new();
+    let mut first_err: Option<Error> = None;
+    let mut steps_to_bump: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for item in ready {
+        match remove_recorded_output(
+            run.dir,
+            &item.block_name,
+            &item.rec.path,
+            item.rec.kind,
+            &item.rec.hash,
+        ) {
+            Ok(removed) => {
+                let norm = crate::manifest::normalize_declared_path(&item.rec.path);
+                let path_hash = item.hashed.as_ref().map_or_else(
+                    || crate::state::content_hash(norm.as_bytes()),
+                    |h| h.path_hash.clone(),
+                );
+                let cleaned_paths = vec![norm];
+                let mut cleaned_hashes = std::collections::HashSet::new();
+                cleaned_hashes.insert(path_hash);
+                if let Err(err) = prune_claimed_outputs_from_other_lists(
+                    run.state,
+                    run.manifest,
+                    &item.block_name,
+                    &empty_claimed,
+                    &cleaned_paths,
+                    &cleaned_hashes,
+                    &mut resolver,
+                ) && first_err.is_none()
+                {
+                    first_err = Some(run.scrubber.scrub_error(err));
+                }
+                if removed {
+                    steps_to_bump.extend(item.inner_steps);
+                }
+            }
+            Err(err) => {
+                if first_err.is_none() {
+                    first_err = Some(run.scrubber.scrub_error(err));
+                }
+            }
+        }
+    }
+    for step_name in steps_to_bump {
+        if let Ok(Some(prev)) = run.state.get_step_state(&step_name)
+            && let Err(err) = run.state.record_step(
+                &step_name,
+                RanWith {
+                    sql_hash: &prev.sql_hash,
+                    artifact_hash: &prev.artifact_hash,
+                    param_hash: &prev.param_hash,
+                    remote_state: &prev.remote_state,
+                    pack_hash: &prev.pack_hash,
+                    ..RanWith::default()
+                },
+                prev.status,
+            )
+            && first_err.is_none()
+        {
+            first_err = Some(run.scrubber.scrub_error(err));
+        }
+        progress.live_stale.extend(downstream_for_step(
+            &step_name,
+            &leaves,
+            run.dir,
+            run.asset_graph,
+        ));
+    }
+    if let Some(err) = first_err {
+        return Err(err);
+    }
+    Ok(())
 }
 
 /// Transfer recorded outputs (and secret-path hash markers) between item keys of the same
@@ -6842,6 +7075,7 @@ steps:
             list_active_files: Vec::new(),
             list_active_unowned_dirs: Vec::new(),
             list_active_tables: Vec::new(),
+            deferred_list_cleanups: Vec::new(),
             step_indirect_needs: HashMap::new(),
             sql_changed_from_graph: std::collections::HashSet::new(),
             executed: 0,
