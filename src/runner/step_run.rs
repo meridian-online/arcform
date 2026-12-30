@@ -1656,6 +1656,7 @@ impl StepRun<'_> {
     /// never exposes a declared secret, captures `output:` into `progress.env_map` (which
     /// the caller resets after the item), and returns the item-step record alongside any
     /// child run and pack usage without emitting top-level stream lines or stdout verbs.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn run_item_step(
         &mut self,
         step: &crate::manifest::Step,
@@ -1663,6 +1664,7 @@ impl StepRun<'_> {
         not_found: &[crate::block::NotFound],
         prior_owned_paths: &std::collections::HashSet<(String, bool)>,
         preexisting_unowned_dirs: &HashMap<String, HashMap<String, PreFileState>>,
+        same_list_table_producers: &HashMap<String, (String, String)>,
         progress: &mut Progress,
     ) -> ItemStepRun {
         let item_key = item.key.as_str();
@@ -1711,9 +1713,7 @@ impl StepRun<'_> {
         let is_prior_owned = |norm: &str, is_dir: bool| {
             prior_owned_paths.contains(&(norm.to_string(), is_dir))
                 || prior_owned_paths.iter().any(|(p, d)| {
-                    *d == is_dir
-                        && p.eq_ignore_ascii_case(norm)
-                        && same_disk_entry(&self.dir.join(p), &self.dir.join(norm))
+                    *d == is_dir && super::block_run::same_recorded_path(self.dir, p, norm)
                 })
         };
         let is_prior_owned_file = |norm: &str| is_prior_owned(norm, false);
@@ -1734,17 +1734,18 @@ impl StepRun<'_> {
                 &state_key,
                 eval_env,
                 self.all_declared_secret_vars,
+                Some(&*self.scrubber),
             ) {
                 Ok(true) => {
                     let current_files = collect_item_produced_files(step, self.dir);
                     let (current_reads, has_uncacheable_read) = match collect_item_read_fingerprint(
                         self.manifest,
                         step,
-                        item_key,
                         self.dir,
                         self.asset_graph,
                         self.state,
                         self.scrubber,
+                        same_list_table_producers,
                     ) {
                         Ok(res) => res,
                         Err(err) => {
@@ -1814,6 +1815,7 @@ impl StepRun<'_> {
                         || op_stale_for_inputs
                         || has_uncacheable_read
                         || step_has_remote_produces(step)
+                        || !missing_item_declared_produces(step, self.dir).is_empty()
                     {
                         false
                     } else {
@@ -1830,10 +1832,7 @@ impl StepRun<'_> {
                                         .staleness_reason(&step.name, &prev.pack_hash)
                                         .is_none()
                             }
-                            None => {
-                                step.command.is_some()
-                                    && missing_item_declared_produces(step, self.dir).is_empty()
-                            }
+                            None => step.command.is_some(),
                         }
                     };
                     if can_skip {
@@ -2089,11 +2088,11 @@ impl StepRun<'_> {
                     let (reads, _) = match collect_item_read_fingerprint(
                         self.manifest,
                         step,
-                        item_key,
                         self.dir,
                         self.asset_graph,
                         self.state,
                         self.scrubber,
+                        same_list_table_producers,
                     ) {
                         Ok(res) => res,
                         Err(err) => {
@@ -2454,24 +2453,6 @@ fn file_identity(path: &Path) -> Option<FileIdentity> {
             modified: meta.modified().ok(),
             len: meta.len(),
         })
-    }
-}
-
-fn same_disk_entry(a: &Path, b: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if let (Ok(ma), Ok(mb)) = (std::fs::symlink_metadata(a), std::fs::symlink_metadata(b)) {
-            return ma.dev() == mb.dev() && ma.ino() == mb.ino();
-        }
-        false
-    }
-    #[cfg(not(unix))]
-    {
-        if let (Ok(ca), Ok(cb)) = (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-            return ca == cb;
-        }
-        false
     }
 }
 
@@ -2901,11 +2882,11 @@ fn item_step_config_hash(
 fn collect_item_read_fingerprint(
     manifest: &Manifest,
     step: &crate::manifest::Step,
-    item_key: &str,
     dir: &Path,
     asset_graph: &AssetGraph,
     state: &dyn StateBackend,
     scrubber: &crate::secrets::SecretScrubber,
+    same_list_table_producers: &HashMap<String, (String, String)>,
 ) -> Result<(Vec<(String, String)>, bool)> {
     use crate::asset_kind::{AssetKind, default_kind_for_declared_name};
 
@@ -3042,19 +3023,27 @@ fn collect_item_read_fingerprint(
             }
             // A per-item table producer in the SAME list writes its per-item state row
             // immediately as each item runs (its plain summary row is written only after
-            // the whole list finishes), so read its per-item stamp. A per-item table
-            // producer in an EARLIER list has already written its plain summary row (and
-            // may use completely different item keys), so read its plain summary stamp.
+            // the whole list finishes), so look up the exact item key that produces this
+            // concrete table (even when one item reads a table produced by an earlier item).
+            // A per-item table producer in an EARLIER list has already written its plain
+            // summary row (and may use completely different item keys), so read its plain
+            // summary stamp.
             let same_block = manifest.block_of(producer).map(|b| b.name.as_str())
                 == manifest.block_of(&step.name).map(|b| b.name.as_str());
             let lookup_key = if matched_pattern && !matched_exact && same_block {
-                item_state_key(producer, item_key, scrubber)
+                let table_id = crate::block::normalize_local_table_ident(table_name);
+                match same_list_table_producers.get(&table_id) {
+                    Some((prod_item_key, prod_step)) if prod_step == producer => {
+                        item_state_key(producer, prod_item_key, scrubber)
+                    }
+                    _ => return Ok(None),
+                }
             } else {
                 producer.clone()
             };
             let ts = state
                 .get_step_state(&lookup_key)?
-                .map(|s| s.last_run_at)
+                .map(|s| format!("{}|{}|{}", s.last_run_at, s.remote_state, s.param_hash))
                 .unwrap_or_else(|| "<none>".to_string());
             stamps.push(format!("{lookup_key}@{ts}"));
         }
@@ -3493,6 +3482,7 @@ mod tests {
             &[],
             &prior_owned,
             &HashMap::new(),
+            &HashMap::new(),
             &mut progress,
         )
     }
@@ -3561,11 +3551,11 @@ steps:
         let (reads, _) = collect_item_read_fingerprint(
             &manifest,
             &filled_a,
-            "ACME",
             dir.path(),
             &graph,
             &state,
             &scrubber,
+            &HashMap::new(),
         )
         .unwrap();
         let artifact_hash = hash_item_state(&reads, &files);

@@ -1260,12 +1260,16 @@ impl AssetGraph {
                     if step_assets.declared_kind.get(key) != Some(&AssetKind::Table) {
                         return None;
                     }
-                    let (_, bare_lower) = key.split_once('.')?;
+                    let (schema_lower, bare_lower) = key.split_once('.')?;
                     let produced_before = step_produces[..idx].iter().any(|p| p.contains(key));
                     let produced_after = step_produces[idx + 1..].iter().any(|p| p.contains(key));
                     let bare_produced_before =
                         step_produces[..idx].iter().any(|p| p.contains(bare_lower));
-                    if produced_before || (produced_after && !bare_produced_before) {
+                    let bare_produced = step_produces.iter().any(|p| p.contains(bare_lower));
+                    if produced_before
+                        || (produced_after && !bare_produced_before)
+                        || (schema_lower != "main" && !bare_produced)
+                    {
                         return None;
                     }
                     let bare_case = step_assets
@@ -2463,8 +2467,9 @@ impl StepAssets {
 
     /// Whether this step creates `read_asset` directly (normalising filesystem paths so
     /// `./build/out.csv` and `build/out.csv` match), creates a `Directory` asset containing
-    /// `read_asset`, or creates a `Pattern` asset matching a `File` read (excluding in-place
-    /// `changes`).
+    /// `read_asset`, creates a `Pattern` asset matching a `File` read, or creates a wildcard
+    /// `Table` pattern (from a `for_each` list block) matching a `Table` read (excluding
+    /// in-place `changes`).
     pub(crate) fn creates_or_contains(&self, read_asset: &str, read_kind: AssetKind) -> bool {
         if self.set_or_contains(&self.creates, read_asset, read_kind) {
             return true;
@@ -2472,13 +2477,41 @@ impl StepAssets {
         if read_kind == AssetKind::File {
             let read_norm = normalize_fs_key(read_asset);
             let read_parts: Vec<&str> = read_norm.split('/').collect();
-            return self.creates.iter().any(|made| {
+            if self.creates.iter().any(|made| {
                 if self.declared_kind.get(made).copied() != Some(AssetKind::Pattern) {
                     return false;
                 }
                 let made_norm = normalize_fs_key(made);
                 let pat_parts: Vec<&str> = made_norm.split('/').collect();
                 crate::runner::pattern_matches(&pat_parts, &read_parts)
+            }) {
+                return true;
+            }
+        }
+        let bare_table_like = read_kind == AssetKind::File
+            && !read_asset.contains(['/', '\\'])
+            && !read_asset.contains('.');
+        if read_kind == AssetKind::Table || bare_table_like {
+            let strip_main = |name: &str| {
+                let lower = name.to_lowercase();
+                lower.strip_prefix("main.").unwrap_or(&lower).to_string()
+            };
+            let read_key = strip_main(read_asset);
+            return self.creates.iter().any(|made| {
+                if !made.contains('*') {
+                    return false;
+                }
+                let made_kind = self.declared_kind.get(made).copied();
+                let is_table_pattern = made_kind == Some(AssetKind::Table)
+                    || (read_kind == AssetKind::Table
+                        && made_kind == Some(AssetKind::Pattern)
+                        && !made.contains(['/', '\\']));
+                if !is_table_pattern {
+                    return false;
+                }
+                let made_key = strip_main(made);
+                (made_key.contains('.') || !read_key.contains('.'))
+                    && crate::asset_kind::component_patterns_meet(&made_key, &read_key)
             });
         }
         false
@@ -5085,6 +5118,26 @@ steps:
         assert!(!sa.creates_or_contains("./tbl", AssetKind::File));
         assert!(!sa.creates_or_contains("build/other.csv", AssetKind::File));
         assert!(!sa.creates_or_contains("missing_tbl", AssetKind::Table));
+
+        // Wildcard table patterns created by `for_each` blocks match concrete tables in
+        // the same schema scope (and bare untyped `depends_on:` names) without matching
+        // other schemas or filesystem paths.
+        let mut tbl_pat = StepAssets::default();
+        tbl_pat.record_created("clean_*", AssetKind::Table);
+        tbl_pat.record_created("staging.part_*", AssetKind::Table);
+        tbl_pat.record_created("cmd_*", AssetKind::Pattern);
+        tbl_pat.record_created("build/cmd_*", AssetKind::Pattern);
+        assert!(tbl_pat.creates_or_contains("clean_a", AssetKind::Table));
+        assert!(tbl_pat.creates_or_contains("main.clean_a", AssetKind::Table));
+        assert!(tbl_pat.creates_or_contains("clean_a", AssetKind::File));
+        assert!(tbl_pat.creates_or_contains("cmd_a", AssetKind::Table));
+        assert!(!tbl_pat.creates_or_contains("build/cmd_a", AssetKind::Table));
+        assert!(!tbl_pat.creates_or_contains("staging.clean_a", AssetKind::Table));
+        assert!(!tbl_pat.creates_or_contains("other_a", AssetKind::Table));
+        assert!(!tbl_pat.creates_or_contains("./clean_a", AssetKind::File));
+        assert!(!tbl_pat.creates_or_contains("clean_a.csv", AssetKind::File));
+        assert!(tbl_pat.creates_or_contains("staging.part_x", AssetKind::Table));
+        assert!(!tbl_pat.creates_or_contains("part_x", AssetKind::Table));
     }
 
     #[test]

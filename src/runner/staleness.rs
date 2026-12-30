@@ -438,6 +438,7 @@ pub(super) fn compute_staleness(inputs: &mut StalenessInputs<'_>) -> Result<Stal
                         &step.name,
                         prec_env,
                         strip_env,
+                        None,
                     )?;
                     if let Some(cache) = external_cache.as_deref_mut() {
                         cache.preconditions.insert(step.name.clone(), fresh);

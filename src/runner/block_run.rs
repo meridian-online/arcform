@@ -1573,7 +1573,7 @@ fn run_list_block(
             }
             for (path, write_kind, is_implicit_sidecar) in &step_writes {
                 let norm = crate::manifest::normalize_declared_path(path);
-                let norm_lower = norm.to_lowercase();
+                let resolved_lower = resolve_in_root_path(run.dir, &norm).to_lowercase();
                 let clash_with = |prev_key: &str, prev_step: &str| {
                     if prev_key == item.key {
                         Error::BlockFailed {
@@ -1595,7 +1595,7 @@ fn run_list_block(
                         }
                     }
                 };
-                if let Some((prev_key, prev_step, _)) = written_paths.get(&norm_lower)
+                if let Some((prev_key, prev_step, _)) = written_paths.get(&resolved_lower)
                     && (prev_key != &item.key || prev_step != &filled.name)
                 {
                     let err = clash_with(prev_key, prev_step);
@@ -1614,7 +1614,7 @@ fn run_list_block(
                 // - Within the SAME item, a `File` cannot sit at a strict ancestor of
                 //   another step's write, while writing a `File` inside another step's
                 //   `Directory` of the same item stays allowed.
-                let mut cur_prefix = norm_lower.as_str();
+                let mut cur_prefix = resolved_lower.as_str();
                 while let Some(slash) = cur_prefix.rfind('/') {
                     let parent = &cur_prefix[..slash];
                     if let Some((prev_key, prev_step, prev_kind)) = written_paths.get(parent)
@@ -1632,7 +1632,7 @@ fn run_list_block(
                     }
                     cur_prefix = parent;
                 }
-                if let Some((prev_key, prev_step, _)) = written_ancestors.get(&norm_lower)
+                if let Some((prev_key, prev_step, _)) = written_ancestors.get(&resolved_lower)
                     && (prev_key != &item.key
                         || (*write_kind == AssetKind::File && prev_step != &filled.name))
                 {
@@ -1646,7 +1646,7 @@ fn run_list_block(
                     ));
                 }
                 for (slot, input_norm) in &normalized_inputs {
-                    if crate::manifest::normalized_paths_overlap(&norm, input_norm) {
+                    if paths_refer_to_same_or_overlap(run.dir, &norm, input_norm) {
                         let err = Error::BlockFailed {
                             step: block.name.clone(),
                             reason: format!(
@@ -1760,7 +1760,7 @@ fn run_list_block(
                         ));
                     }
                 }
-                let mut anc = norm_lower.as_str();
+                let mut anc = resolved_lower.as_str();
                 while let Some(slash) = anc.rfind('/') {
                     let parent = &anc[..slash];
                     written_ancestors
@@ -1769,7 +1769,7 @@ fn run_list_block(
                     anc = parent;
                 }
                 written_paths.insert(
-                    norm_lower,
+                    resolved_lower,
                     (item.key.clone(), filled.name.clone(), *write_kind),
                 );
                 if !*is_implicit_sidecar {
@@ -1994,6 +1994,37 @@ fn run_list_block(
         &mut prior_outputs,
         run.scrubber,
     );
+    // Also seed prior ownership from OTHER list blocks' recorded outputs when an item
+    // moves from a later list block into this block (so a precondition-gated skip in this
+    // block preserves arc ownership and original recorded hashes instead of dropping the
+    // output into an unowned state after the other list block releases it).
+    let mut other_list_records: Vec<RecordedItemOutputs> = Vec::new();
+    for other_block in run.manifest.blocks() {
+        if other_block.name == block.name || other_block.for_each.is_none() {
+            continue;
+        }
+        match load_recorded_outputs(run.state, &other_block.name) {
+            Ok(parsed) => other_list_records.extend(parsed.into_values()),
+            Err(err) => {
+                return Err(fail_early(
+                    run,
+                    progress,
+                    err,
+                    Some(list_info),
+                    condition_info,
+                ));
+            }
+        }
+    }
+    seed_prior_outputs_from_other_lists(
+        run.dir,
+        &block.name,
+        &items,
+        &filled_writes,
+        &other_list_records,
+        &mut prior_outputs,
+        run.scrubber,
+    );
     // Snapshot what was recorded BEFORE this run so cleanup only marks `removed_any_output`
     // (advancing inner step summary rows) when removing an output or state row that existed
     // before this run, not temporary outputs/rows created and deleted in this same run for a
@@ -2024,6 +2055,7 @@ fn run_list_block(
     let mut all_nf_saved_files: Vec<(String, std::path::PathBuf, Option<std::time::SystemTime>)> =
         Vec::new();
     let mut all_nf_saved_dirs: Vec<(String, std::path::PathBuf)> = Vec::new();
+    let mut all_nf_saved_symlinks: Vec<(String, std::path::PathBuf)> = Vec::new();
     let mut all_nf_saved_tables: Vec<SavedTableRollback> = Vec::new();
     let mut all_nf_absent_tables: Vec<(String, String)> = Vec::new();
     let mut all_nf_seen_tables: std::collections::BTreeSet<(String, String)> =
@@ -2153,36 +2185,20 @@ fn run_list_block(
                     }
                 }
             }
-            for (rel, _) in declared_writes {
-                for cand in [rel.clone(), format!("{rel}.arcmeta")] {
-                    if !all_nf_seen_files.insert(cand.clone()) {
-                        continue;
-                    }
-                    let full = run.dir.join(&cand);
-                    match std::fs::symlink_metadata(&full) {
-                        Ok(m) if m.is_file() => {
-                            let backup_dir = match ensure_backup_dir(&mut all_nf_backup_root) {
-                                Ok(p) => p,
-                                Err(err) => {
-                                    return Err(fail_early(
-                                        run,
-                                        progress,
-                                        err,
-                                        Some(list_info),
-                                        condition_info,
-                                    ));
-                                }
-                            };
-                            let dst = backup_dir.join(format!("file_{}", all_nf_saved_files.len()));
-                            let orig_mtime = m.modified().ok();
-                            if let Err(e) = std::fs::copy(&full, &dst) {
-                                let err = Error::BlockFailed {
-                                    step: block.name.clone(),
-                                    reason: format!(
-                                        "block '{}': could not back up '{}' before running: {e}",
-                                        block.name, cand
-                                    ),
-                                };
+            let mut backup_queue: std::collections::VecDeque<String> = declared_writes
+                .iter()
+                .flat_map(|(rel, _)| [rel.clone(), format!("{rel}.arcmeta")])
+                .collect();
+            while let Some(cand) = backup_queue.pop_front() {
+                if !all_nf_seen_files.insert(cand.clone()) {
+                    continue;
+                }
+                let full = run.dir.join(&cand);
+                match std::fs::symlink_metadata(&full) {
+                    Ok(m) if m.is_file() => {
+                        let backup_dir = match ensure_backup_dir(&mut all_nf_backup_root) {
+                            Ok(p) => p,
+                            Err(err) => {
                                 return Err(fail_early(
                                     run,
                                     progress,
@@ -2191,49 +2207,14 @@ fn run_list_block(
                                     condition_info,
                                 ));
                             }
-                            all_nf_saved_files.push((cand, dst, orig_mtime));
-                        }
-                        Ok(m) if m.is_dir() => {
-                            let backup_dir = match ensure_backup_dir(&mut all_nf_backup_root) {
-                                Ok(p) => p,
-                                Err(err) => {
-                                    return Err(fail_early(
-                                        run,
-                                        progress,
-                                        err,
-                                        Some(list_info),
-                                        condition_info,
-                                    ));
-                                }
-                            };
-                            let dst = backup_dir.join(format!("dir_{}", all_nf_saved_dirs.len()));
-                            if let Err(e) = copy_dir_tree(&full, &dst) {
-                                let err = Error::BlockFailed {
-                                    step: block.name.clone(),
-                                    reason: format!(
-                                        "block '{}': could not back up folder '{}' before running: {e}",
-                                        block.name, cand
-                                    ),
-                                };
-                                return Err(fail_early(
-                                    run,
-                                    progress,
-                                    err,
-                                    Some(list_info),
-                                    condition_info,
-                                ));
-                            }
-                            all_nf_saved_dirs.push((cand, dst));
-                        }
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                            all_nf_absent_files.insert(cand);
-                        }
-                        Ok(_) => {}
-                        Err(e) => {
+                        };
+                        let dst = backup_dir.join(format!("file_{}", all_nf_saved_files.len()));
+                        let orig_mtime = m.modified().ok();
+                        if let Err(e) = std::fs::copy(&full, &dst) {
                             let err = Error::BlockFailed {
                                 step: block.name.clone(),
                                 reason: format!(
-                                    "block '{}': could not inspect '{}' before running: {e}",
+                                    "block '{}': could not back up '{}' before running: {e}",
                                     block.name, cand
                                 ),
                             };
@@ -2245,6 +2226,95 @@ fn run_list_block(
                                 condition_info,
                             ));
                         }
+                        all_nf_saved_files.push((cand, dst, orig_mtime));
+                    }
+                    Ok(m) if m.is_dir() => {
+                        let backup_dir = match ensure_backup_dir(&mut all_nf_backup_root) {
+                            Ok(p) => p,
+                            Err(err) => {
+                                return Err(fail_early(
+                                    run,
+                                    progress,
+                                    err,
+                                    Some(list_info),
+                                    condition_info,
+                                ));
+                            }
+                        };
+                        let dst = backup_dir.join(format!("dir_{}", all_nf_saved_dirs.len()));
+                        if let Err(e) = copy_dir_tree(&full, &dst) {
+                            let err = Error::BlockFailed {
+                                step: block.name.clone(),
+                                reason: format!(
+                                    "block '{}': could not back up folder '{}' before running: {e}",
+                                    block.name, cand
+                                ),
+                            };
+                            return Err(fail_early(
+                                run,
+                                progress,
+                                err,
+                                Some(list_info),
+                                condition_info,
+                            ));
+                        }
+                        all_nf_saved_dirs.push((cand, dst));
+                    }
+                    Ok(m) if m.file_type().is_symlink() => {
+                        let link_target = match std::fs::read_link(&full) {
+                            Ok(t) => t,
+                            Err(e) => {
+                                let err = Error::BlockFailed {
+                                    step: block.name.clone(),
+                                    reason: format!(
+                                        "block '{}': could not inspect symlink '{}' before running: {e}",
+                                        block.name, cand
+                                    ),
+                                };
+                                return Err(fail_early(
+                                    run,
+                                    progress,
+                                    err,
+                                    Some(list_info),
+                                    condition_info,
+                                ));
+                            }
+                        };
+                        all_nf_saved_symlinks.push((cand.clone(), link_target));
+                        // If the symlink resolves to an existing file or folder inside the
+                        // Protocol's folder, enqueue that resolved target so writes through
+                        // the symlink roll back cleanly on `all_not_found`.
+                        if let (Ok(canon_dir), Ok(canon_target)) =
+                            (std::fs::canonicalize(run.dir), std::fs::canonicalize(&full))
+                            && let Ok(rel_target) = canon_target.strip_prefix(&canon_dir)
+                        {
+                            let target_rel = crate::manifest::normalize_declared_path(
+                                &rel_target.to_string_lossy().replace('\\', "/"),
+                            );
+                            if !target_rel.is_empty() {
+                                backup_queue.push_back(target_rel);
+                            }
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        all_nf_absent_files.insert(cand);
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        let err = Error::BlockFailed {
+                            step: block.name.clone(),
+                            reason: format!(
+                                "block '{}': could not inspect '{}' before running: {e}",
+                                block.name, cand
+                            ),
+                        };
+                        return Err(fail_early(
+                            run,
+                            progress,
+                            err,
+                            Some(list_info),
+                            condition_info,
+                        ));
                     }
                 }
             }
@@ -2370,11 +2440,9 @@ fn run_list_block(
             }
             let norm = crate::manifest::normalize_declared_path(rel);
             let already_owned = item_prior_owned.contains(&(norm.clone(), true))
-                || item_prior_owned.iter().any(|(p, is_dir)| {
-                    *is_dir
-                        && p.eq_ignore_ascii_case(&norm)
-                        && same_file_on_disk(&run.dir.join(p), &run.dir.join(&norm))
-                });
+                || item_prior_owned
+                    .iter()
+                    .any(|(p, is_dir)| *is_dir && same_recorded_path(run.dir, p, &norm));
             if already_owned {
                 continue;
             }
@@ -2430,6 +2498,7 @@ fn run_list_block(
                 &list.not_found,
                 &item_prior_owned,
                 &item_preexisting_unowned_dirs,
+                &written_tables,
                 progress,
             );
             if step_res.state_touched {
@@ -2975,9 +3044,7 @@ fn run_list_block(
                             return None;
                         }
                         let cur = crate::manifest::normalize_declared_path(&f.path);
-                        let same = cur == old_path
-                            || (cur.eq_ignore_ascii_case(old_path)
-                                && same_file_on_disk(&run.dir.join(&cur), &run.dir.join(old_path)));
+                        let same = same_recorded_path(run.dir, &cur, old_path);
                         same.then_some((cur, f.rewritten))
                     })
                 };
@@ -3319,6 +3386,66 @@ fn run_list_block(
                 all_nf_restore_errors.push(format!("could not restore folder '{rel}': {e}"));
             }
         }
+        for (rel, link_target) in all_nf_saved_symlinks {
+            if let Some(parent_rel) = Path::new(&rel)
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+            {
+                match escapes_root_via_symlink(run.dir, &parent_rel.to_string_lossy(), false) {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        all_nf_restore_errors.push(format!(
+                            "refusing to restore symlink '{rel}': parent escapes the Protocol's folder"
+                        ));
+                        continue;
+                    }
+                    Err(e) => {
+                        all_nf_restore_errors
+                            .push(format!("could not verify parent of symlink '{rel}': {e}"));
+                        continue;
+                    }
+                }
+            }
+            let full = run.dir.join(&rel);
+            if std::fs::symlink_metadata(&full).is_ok_and(|m| m.file_type().is_symlink())
+                && std::fs::read_link(&full).ok().as_ref() == Some(&link_target)
+            {
+                continue;
+            }
+            if let Some(parent) = full.parent()
+                && let Err(e) = std::fs::create_dir_all(parent)
+            {
+                all_nf_restore_errors
+                    .push(format!("could not restore parent of symlink '{rel}': {e}"));
+                continue;
+            }
+            match std::fs::symlink_metadata(&full) {
+                Ok(meta) if meta.is_dir() => {
+                    if let Err(e) = std::fs::remove_dir_all(&full) {
+                        all_nf_restore_errors.push(format!(
+                            "could not replace directory at symlink '{rel}': {e}"
+                        ));
+                        continue;
+                    }
+                }
+                Ok(_) => {
+                    if let Err(e) = std::fs::remove_file(&full) {
+                        all_nf_restore_errors
+                            .push(format!("could not replace entry at symlink '{rel}': {e}"));
+                        continue;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    all_nf_restore_errors
+                        .push(format!("could not inspect entry at symlink '{rel}': {e}"));
+                    continue;
+                }
+            }
+            if let Err(e) = create_restored_symlink(&link_target, &full) {
+                all_nf_restore_errors.push(format!("could not restore symlink '{rel}': {e}"));
+            }
+        }
         restore_local_tables_for_rollback(
             run.db_path,
             all_nf_backup_root.as_ref().map(|d| d.path()),
@@ -3474,11 +3601,6 @@ fn run_list_block(
                 {
                     return true;
                 }
-                let is_strict_parent = |parent: &str, child: &str| {
-                    child.len() > parent.len()
-                        && child.starts_with(parent)
-                        && child.as_bytes()[parent.len()] == b'/'
-                };
                 protected_outside
                     .iter()
                     .any(|(owned, owned_kind)| match rec_kind {
@@ -3491,14 +3613,7 @@ fn run_list_block(
                         ),
                         RecordedKind::Dir => {
                             let child_of_outside_dir = *owned_kind == AssetKind::Directory
-                                && (is_strict_parent(owned, &norm)
-                                    || (norm.len() > owned.len()
-                                        && norm.as_bytes()[owned.len()] == b'/'
-                                        && norm[..owned.len()].eq_ignore_ascii_case(owned)
-                                        && same_file_on_disk(
-                                            &run.dir.join(&norm[..owned.len()]),
-                                            &run.dir.join(owned),
-                                        )));
+                                && is_strict_parent_path(run.dir, owned, &norm);
                             paths_refer_to_same_or_overlap(run.dir, &norm, owned)
                                 && !child_of_outside_dir
                         }
@@ -3614,17 +3729,9 @@ fn run_list_block(
             }
 
             let is_inside_refused_dir = |rel: &str, refused_dirs: &[String]| {
-                let norm = crate::manifest::normalize_declared_path(rel);
-                refused_dirs.iter().any(|dir_rel| {
-                    norm.len() > dir_rel.len()
-                        && norm.as_bytes()[dir_rel.len()] == b'/'
-                        && (norm.starts_with(dir_rel.as_str())
-                            || (norm[..dir_rel.len()].eq_ignore_ascii_case(dir_rel)
-                                && same_file_on_disk(
-                                    &run.dir.join(&norm[..dir_rel.len()]),
-                                    &run.dir.join(dir_rel),
-                                )))
-                })
+                refused_dirs
+                    .iter()
+                    .any(|dir_rel| is_strict_parent_path(run.dir, dir_rel, rel))
             };
 
             // Remove folders before files, and outer folders before nested inner folders,
@@ -4506,14 +4613,8 @@ fn transfer_prior_outputs_between_keys(
         })
         .collect();
 
-    let is_strict_child_of_dir = |path: &str, dir_rel: &str| {
-        let norm = crate::manifest::normalize_declared_path(path);
-        norm.len() > dir_rel.len()
-            && norm.as_bytes()[dir_rel.len()] == b'/'
-            && (norm.starts_with(dir_rel)
-                || (norm[..dir_rel.len()].eq_ignore_ascii_case(dir_rel)
-                    && same_file_on_disk(&dir.join(&norm[..dir_rel.len()]), &dir.join(dir_rel))))
-    };
+    let is_strict_child_of_dir =
+        |path: &str, dir_rel: &str| is_strict_parent_path(dir, dir_rel, path);
 
     let mut dir_child_markers: HashMap<String, std::collections::HashSet<String>> = HashMap::new();
     let mut dir_contains_hash = |dir_rel: &str, path_hash: &str| -> bool {
@@ -4638,6 +4739,85 @@ fn transfer_prior_outputs_between_keys(
         let entry = prior_outputs.entry(target_key).or_default();
         entry.files.extend(moved.files);
         entry.file_hashes.extend(moved.file_hashes);
+    }
+}
+
+/// Seed `prior_outputs` with matching records from OTHER list blocks' `:list_outputs` when
+/// an item moves from another list block into `block_name`, preserving arc ownership and
+/// original recorded hashes across precondition-gated skips without adopting hand-placed
+/// files that no list block ever wrote.
+fn seed_prior_outputs_from_other_lists(
+    dir: &Path,
+    block_name: &str,
+    items: &[crate::block::Item],
+    filled_writes: &[Vec<(String, AssetKind)>],
+    other_records: &[RecordedItemOutputs],
+    prior_outputs: &mut std::collections::BTreeMap<String, RecordedItemOutputs>,
+    scrubber: &crate::secrets::SecretScrubber,
+) {
+    for (item, writes) in items.iter().zip(filled_writes.iter()) {
+        let rec_key = super::step_run::item_state_key(block_name, &item.key, scrubber);
+        let mut files = Vec::new();
+        let mut dirs = Vec::new();
+        for (rel, kind) in writes {
+            let norm = crate::manifest::normalize_declared_path(rel);
+            match kind {
+                AssetKind::Directory => dirs.push(norm),
+                AssetKind::File => {
+                    files.push(format!("{norm}.arcmeta"));
+                    files.push(norm);
+                }
+                _ => {}
+            }
+        }
+        let file_markers: std::collections::HashSet<String> = files
+            .iter()
+            .map(|p| crate::state::content_hash(p.as_bytes()))
+            .collect();
+        let dir_markers: std::collections::HashSet<String> = dirs
+            .iter()
+            .map(|p| crate::state::content_hash(p.as_bytes()))
+            .collect();
+        for other in other_records {
+            for rec in &other.files {
+                let claimed = match rec.kind {
+                    RecordedKind::Dir => dirs.iter().any(|d| same_recorded_path(dir, &rec.path, d)),
+                    RecordedKind::File => {
+                        files.iter().any(|f| same_recorded_path(dir, &rec.path, f))
+                            || (rec.from_dir
+                                && dirs
+                                    .iter()
+                                    .any(|d| is_strict_parent_path(dir, d, &rec.path)))
+                    }
+                };
+                if claimed {
+                    let entry = prior_outputs.entry(rec_key.clone()).or_default();
+                    if !entry
+                        .files
+                        .iter()
+                        .any(|e| e.kind == rec.kind && same_recorded_path(dir, &e.path, &rec.path))
+                    {
+                        entry.files.push(rec.clone());
+                    }
+                }
+            }
+            for h in &other.file_hashes {
+                let claimed = match h.kind {
+                    RecordedKind::Dir => dir_markers.contains(&h.path_hash),
+                    RecordedKind::File => file_markers.contains(&h.path_hash),
+                };
+                if claimed {
+                    let entry = prior_outputs.entry(rec_key.clone()).or_default();
+                    if !entry
+                        .file_hashes
+                        .iter()
+                        .any(|e| e.path_hash == h.path_hash && e.kind == h.kind)
+                    {
+                        entry.file_hashes.push(h.clone());
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -5428,9 +5608,10 @@ fn dir_trees_equal(a: &Path, b: &Path) -> bool {
     true
 }
 
-/// Whether two concrete filesystem writes clash: same path (or case-alias pointing to the
-/// same file on disk), or a `File` at a strict ancestor of the other path. Allows writing
-/// a file inside a `Directory` declared by another step, matching ordinary top-level rules.
+/// Whether two concrete filesystem writes clash: same path (or case/symlink alias pointing
+/// to the same entry inside `dir`), or a `File` at a strict ancestor of the other path.
+/// Allows writing a file inside a `Directory` declared by another step, matching ordinary
+/// top-level rules.
 fn filesystem_writes_clash(
     dir: &Path,
     a: &str,
@@ -5438,20 +5619,11 @@ fn filesystem_writes_clash(
     b: &str,
     b_kind: AssetKind,
 ) -> bool {
-    let same =
-        a == b || (a.eq_ignore_ascii_case(b) && same_file_on_disk(&dir.join(a), &dir.join(b)));
-    if same {
+    if same_recorded_path(dir, a, b) {
         return true;
     }
-    let is_strict_parent = |parent: &str, child: &str| {
-        child.len() > parent.len()
-            && child.as_bytes()[parent.len()] == b'/'
-            && (child.starts_with(parent)
-                || (child[..parent.len()].eq_ignore_ascii_case(parent)
-                    && same_file_on_disk(&dir.join(&child[..parent.len()]), &dir.join(parent))))
-    };
-    (a_kind == AssetKind::File && is_strict_parent(a, b))
-        || (b_kind == AssetKind::File && is_strict_parent(b, a))
+    (a_kind == AssetKind::File && is_strict_parent_path(dir, a, b))
+        || (b_kind == AssetKind::File && is_strict_parent_path(dir, b, a))
 }
 
 /// Decide from DuckDB's own `json_serialize_sql` parse whether a SQL file can expose the
@@ -5644,22 +5816,88 @@ fn same_file_on_disk(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// Whether two normalised relative paths name the same recorded entry: exact string match,
-/// or a case-only alias pointing to the same underlying file on disk.
-fn same_recorded_path(dir: &Path, a: &str, b: &str) -> bool {
-    if a == b {
-        return true;
+/// Recreate a symlink at `link` pointing to `target` during `all_not_found` rollback.
+fn create_restored_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link)
     }
-    a.eq_ignore_ascii_case(b) && same_file_on_disk(&dir.join(a), &dir.join(b))
+    #[cfg(windows)]
+    {
+        let resolved = link
+            .parent()
+            .map(|p| p.join(target))
+            .unwrap_or_else(|| target.to_path_buf());
+        if resolved.is_dir() {
+            std::os::windows::fs::symlink_dir(target, link)
+        } else {
+            std::os::windows::fs::symlink_file(target, link)
+        }
+    }
 }
 
-/// Whether normalised paths `a` and `b` overlap exactly, or differ only in case while
-/// pointing to the same underlying file on disk.
-fn paths_refer_to_same_or_overlap(dir: &Path, a: &str, b: &str) -> bool {
-    if crate::manifest::normalized_paths_overlap(a, b) {
+/// Resolve `rel` relative to `dir` through any existing in-root symlinks (resolving the
+/// deepest existing prefix whose canonical target stays within canonical `dir`), returning
+/// a normalised forward-slash relative path. Leaves dangling symlinks or paths outside
+/// `dir` unresolved past their deepest valid in-root ancestor.
+fn resolve_in_root_path(dir: &Path, rel: &str) -> String {
+    let norm = crate::manifest::normalize_declared_path(rel);
+    let Ok(canon_root) = std::fs::canonicalize(dir) else {
+        return norm;
+    };
+    let comps: Vec<&str> = norm.split('/').filter(|c| !c.is_empty()).collect();
+    for len in (1..=comps.len()).rev() {
+        let prefix_path = dir.join(comps[..len].join("/"));
+        if std::fs::symlink_metadata(&prefix_path).is_ok()
+            && let Ok(canon) = std::fs::canonicalize(&prefix_path)
+            && let Ok(stripped) = canon.strip_prefix(&canon_root)
+        {
+            let mut out: Vec<String> = stripped
+                .components()
+                .filter_map(|c| {
+                    let s = c.as_os_str().to_string_lossy();
+                    (!s.is_empty()).then(|| s.into_owned())
+                })
+                .collect();
+            out.extend(comps[len..].iter().map(|s| (*s).to_string()));
+            return crate::manifest::normalize_declared_path(&out.join("/"));
+        }
+    }
+    norm
+}
+
+/// Whether `parent` is a strict ancestor folder of `child` under `dir`, resolving in-root
+/// symlinks and case-only aliases on case-insensitive volumes.
+fn is_strict_parent_path(dir: &Path, parent: &str, child: &str) -> bool {
+    let rp = resolve_in_root_path(dir, parent);
+    let rc = resolve_in_root_path(dir, child);
+    rc.len() > rp.len()
+        && rc.as_bytes()[rp.len()] == b'/'
+        && (rc.starts_with(rp.as_str())
+            || (rc[..rp.len()].eq_ignore_ascii_case(&rp)
+                && same_file_on_disk(&dir.join(&rc[..rp.len()]), &dir.join(&rp))))
+}
+
+/// Whether two normalised relative paths name the same recorded entry: exact match after
+/// resolving in-root symlinks, or a case-only alias pointing to the same underlying entry.
+pub(super) fn same_recorded_path(dir: &Path, a: &str, b: &str) -> bool {
+    let ra = resolve_in_root_path(dir, a);
+    let rb = resolve_in_root_path(dir, b);
+    if ra == rb {
         return true;
     }
-    a.eq_ignore_ascii_case(b) && same_file_on_disk(&dir.join(a), &dir.join(b))
+    ra.eq_ignore_ascii_case(&rb) && same_file_on_disk(&dir.join(&ra), &dir.join(&rb))
+}
+
+/// Whether normalised paths `a` and `b` overlap after resolving in-root symlinks, or differ
+/// only in case while pointing to the same underlying entry on disk.
+fn paths_refer_to_same_or_overlap(dir: &Path, a: &str, b: &str) -> bool {
+    let ra = resolve_in_root_path(dir, a);
+    let rb = resolve_in_root_path(dir, b);
+    if crate::manifest::normalized_paths_overlap(&ra, &rb) {
+        return true;
+    }
+    ra.eq_ignore_ascii_case(&rb) && same_file_on_disk(&dir.join(&ra), &dir.join(&rb))
 }
 
 /// Static non-templated parent folders under which `inner_steps` may write files or
@@ -6584,5 +6822,101 @@ steps:
         // Touching ONLY the copied file's mtime must also make `dir_trees_equal` return false.
         set_path_mtime(&dst.join("a.txt"), std::time::SystemTime::now()).unwrap();
         assert!(!dir_trees_equal(&src, &dst));
+    }
+
+    #[test]
+    fn seed_prior_outputs_from_other_lists_claims_files_dirs_children_and_hashes() {
+        let dir = tempfile::tempdir().unwrap();
+        let scrubber = crate::secrets::SecretScrubber::new(Vec::new());
+        let mut vals = IndexMap::new();
+        vals.insert("id".to_string(), serde_json::json!("A"));
+        let items = vec![crate::block::Item {
+            key: "A".to_string(),
+            values: vals,
+        }];
+        let filled_writes = vec![vec![
+            ("build/a.csv".to_string(), AssetKind::File),
+            ("build/dir_a".to_string(), AssetKind::Directory),
+            ("build/sec_file.csv".to_string(), AssetKind::File),
+            ("build/sec_dir".to_string(), AssetKind::Directory),
+        ]];
+        let other = vec![RecordedItemOutputs {
+            files: vec![
+                RecordedOutput {
+                    path: "build/a.csv".to_string(),
+                    kind: RecordedKind::File,
+                    hash: "h_file".to_string(),
+                    from_dir: false,
+                },
+                RecordedOutput {
+                    path: "build/dir_a".to_string(),
+                    kind: RecordedKind::Dir,
+                    hash: "h_dir".to_string(),
+                    from_dir: false,
+                },
+                RecordedOutput {
+                    path: "build/dir_a/child.txt".to_string(),
+                    kind: RecordedKind::File,
+                    hash: "h_child".to_string(),
+                    from_dir: true,
+                },
+                RecordedOutput {
+                    path: "build/other.csv".to_string(),
+                    kind: RecordedKind::File,
+                    hash: "h_other".to_string(),
+                    from_dir: false,
+                },
+            ],
+            file_hashes: vec![
+                RecordedHashedOutput {
+                    path_hash: crate::state::content_hash(b"build/sec_file.csv"),
+                    kind: RecordedKind::File,
+                    hash: "h_sf".to_string(),
+                    root: "build".to_string(),
+                    from_dir: false,
+                },
+                RecordedHashedOutput {
+                    path_hash: crate::state::content_hash(b"build/sec_dir"),
+                    kind: RecordedKind::Dir,
+                    hash: "h_sd".to_string(),
+                    root: "build".to_string(),
+                    from_dir: false,
+                },
+                RecordedHashedOutput {
+                    path_hash: crate::state::content_hash(b"build/unrelated"),
+                    kind: RecordedKind::File,
+                    hash: "h_u".to_string(),
+                    root: "build".to_string(),
+                    from_dir: false,
+                },
+            ],
+            step_keys: Vec::new(),
+        }];
+        let mut prior = std::collections::BTreeMap::new();
+        seed_prior_outputs_from_other_lists(
+            dir.path(),
+            "us",
+            &items,
+            &filled_writes,
+            &other,
+            &mut prior,
+            &scrubber,
+        );
+        // Calling a second time must not duplicate records.
+        seed_prior_outputs_from_other_lists(
+            dir.path(),
+            "us",
+            &items,
+            &filled_writes,
+            &other,
+            &mut prior,
+            &scrubber,
+        );
+        let rec = prior.get("us:A").expect("seeded entry for us:A");
+        assert_eq!(rec.files.len(), 3);
+        assert!(rec.files.iter().any(|f| f.path == "build/a.csv"));
+        assert!(rec.files.iter().any(|f| f.path == "build/dir_a"));
+        assert!(rec.files.iter().any(|f| f.path == "build/dir_a/child.txt"));
+        assert_eq!(rec.file_hashes.len(), 2);
     }
 }

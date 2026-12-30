@@ -391,12 +391,14 @@ pub(crate) fn items_from_rows(
     };
     let key_lower = key.to_lowercase();
     let mut seen: HashSet<String> = HashSet::new();
+    let mut env_owners: std::collections::HashMap<String, (String, String)> =
+        std::collections::HashMap::new();
     let mut items = Vec::with_capacity(rows.len());
     for (at, row) in rows.into_iter().enumerate() {
         let row_num = at + 1;
         let mut col_owners: std::collections::HashMap<String, String> =
             std::collections::HashMap::new();
-        let mut env_owners: std::collections::HashMap<String, String> =
+        let mut row_env_owners: std::collections::HashMap<String, String> =
             std::collections::HashMap::new();
         for col in row.keys() {
             if RESERVED_ITEMS_COLUMNS
@@ -408,18 +410,29 @@ pub(crate) fn items_from_rows(
                      (outcome, failed_step, message, attempts, asked_at)"
                 )));
             }
+            let col_lower = col.to_lowercase();
             let upper = col.to_ascii_uppercase();
             for var in [
                 format!("ARC_ITEM_{upper}"),
                 format!("ARC_ITEM_{upper}_FILE"),
             ] {
-                if let Some(prev) = env_owners.insert(var.clone(), col.clone()) {
+                if let Some(prev) = row_env_owners.insert(var.clone(), col.clone()) {
                     return Err(fail(format!(
                         "columns '{prev}' and '{col}' both map to environment variable '{var}'"
                     )));
                 }
+                if let Some((prev_lower, prev_display)) = env_owners.get(&var) {
+                    if *prev_lower != col_lower {
+                        return Err(fail(format!(
+                            "columns '{prev_display}' and '{col}' both map to environment \
+                             variable '{var}'"
+                        )));
+                    }
+                } else {
+                    env_owners.insert(var, (col_lower.clone(), col.clone()));
+                }
             }
-            if let Some(prev) = col_owners.insert(col.to_lowercase(), col.clone()) {
+            if let Some(prev) = col_owners.insert(col_lower, col.clone()) {
                 return Err(fail(format!(
                     "columns '{prev}' and '{col}' differ only in case"
                 )));
@@ -2077,6 +2090,18 @@ pub(crate) fn refuse_list_table_clashes(
         .collect();
     if list_blocks.is_empty() {
         return Ok(());
+    }
+    for (block, reserved_table) in &list_blocks {
+        if let Some(src_table) = block.for_each.as_ref().and_then(|f| f.table.as_deref())
+            && normalize_local_table_ident(src_table) == *reserved_table
+        {
+            let display = items_table(&block.name);
+            return Err(Error::ManifestValidation(format!(
+                "block '{}' reads its list from '{src_table}', which clashes with its own \
+                 items table '{display}'",
+                block.name
+            )));
+        }
     }
     let strip_main = |name: &str| {
         let lower = name.trim().to_lowercase();
@@ -3753,5 +3778,88 @@ with:
             lookup_item_column("s", "étiquette", &item).unwrap(),
             &serde_json::json!("valeur")
         );
+    }
+
+    #[test]
+    fn items_from_rows_refuses_cross_row_env_var_collision_and_allows_same_logical_column() {
+        let mut r1 = IndexMap::new();
+        r1.insert("id".to_string(), serde_json::json!("A"));
+        r1.insert("slug".to_string(), serde_json::json!("a/b"));
+        let mut r2 = IndexMap::new();
+        r2.insert("id".to_string(), serde_json::json!("B"));
+        r2.insert("slug_file".to_string(), serde_json::json!("b/c"));
+        let err = items_from_rows("items", "id", vec![r1, r2]).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("ARC_ITEM_SLUG_FILE") && msg.contains("slug") && msg.contains("slug_file"),
+            "sparse cross-row env collision must be refused: {msg}"
+        );
+
+        let mut c1 = IndexMap::new();
+        c1.insert("id".to_string(), serde_json::json!("A"));
+        c1.insert("slug".to_string(), serde_json::json!("a/b"));
+        let mut c2 = IndexMap::new();
+        c2.insert("id".to_string(), serde_json::json!("B"));
+        c2.insert("SLUG".to_string(), serde_json::json!("b/c"));
+        let items = items_from_rows("items", "id", vec![c1, c2]).unwrap();
+        assert_eq!(items.len(), 2);
+    }
+
+    #[test]
+    fn refuse_list_table_clashes_rejects_self_reading_items_table_but_allows_qualified_and_earlier()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        for src in ["orders_items", "\"orders_items\"", "main.orders_items"] {
+            let yaml = format!(
+                r#"name: p
+steps:
+  - name: orders
+    for_each:
+      table: '{src}'
+      key: id
+    steps:
+      - name: s
+        command: "true"
+"#
+            );
+            let manifest = Manifest::from_yaml_str(&yaml).unwrap();
+            let graph = crate::asset::AssetGraph::build(&manifest, dir.path());
+            let err = refuse_list_table_clashes(&manifest, &graph).unwrap_err();
+            let msg = err.to_string();
+            assert!(
+                msg.contains("orders_items") && msg.contains("orders"),
+                "for_each.table '{src}' must be refused as self-overwrite: {msg}"
+            );
+        }
+
+        // Connection-qualified table of the same name and an earlier block's items table
+        // remain allowed.
+        let allowed_yaml = r#"name: p
+steps:
+  - name: first
+    for_each:
+      values: [A]
+      key: id
+    steps:
+      - name: s1
+        command: "true"
+  - name: second
+    for_each:
+      table: first_items
+      key: id
+    steps:
+      - name: s2
+        command: "true"
+  - name: orders
+    for_each:
+      table: warehouse.orders_items
+      key: id
+    steps:
+      - name: s3
+        command: "true"
+"#;
+        let allowed = Manifest::from_yaml_str(allowed_yaml).unwrap();
+        let graph = crate::asset::AssetGraph::build(&allowed, dir.path());
+        refuse_list_table_clashes(&allowed, &graph).unwrap();
     }
 }

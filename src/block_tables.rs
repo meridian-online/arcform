@@ -440,7 +440,10 @@ fn read_query_items(
                     "could not read column '{col_name}' of '{source_name}': {e}"
                 ))
             })?;
-            map.insert(col_name.clone(), duckdb_value_to_json(cell));
+            map.insert(
+                col_name.clone(),
+                duckdb_value_to_json(cell, &block.name, source_name, col_name)?,
+            );
         }
         raw_rows.push(map);
     }
@@ -466,28 +469,53 @@ fn is_native_json_duckdb_type(ty: &str) -> bool {
     )
 }
 
-fn duckdb_value_to_json(value: duckdb::types::Value) -> Value {
+fn duckdb_value_to_json(
+    value: duckdb::types::Value,
+    block_name: &str,
+    source_name: &str,
+    col_name: &str,
+) -> Result<Value> {
+    let non_finite = |display: String| {
+        Err(Error::BlockFailed {
+            step: block_name.to_string(),
+            reason: format!(
+                "block '{block_name}': list '{source_name}' column '{col_name}' has \
+                 non-finite floating-point value '{display}', which cannot be represented \
+                 in a list item"
+            ),
+        })
+    };
     match value {
-        duckdb::types::Value::Null => Value::Null,
-        duckdb::types::Value::Boolean(b) => Value::Bool(b),
-        duckdb::types::Value::TinyInt(v) => Value::from(v),
-        duckdb::types::Value::SmallInt(v) => Value::from(v),
-        duckdb::types::Value::Int(v) => Value::from(v),
-        duckdb::types::Value::BigInt(v) => Value::from(v),
-        duckdb::types::Value::UTinyInt(v) => Value::from(v),
-        duckdb::types::Value::USmallInt(v) => Value::from(v),
-        duckdb::types::Value::UInt(v) => Value::from(v),
-        duckdb::types::Value::UBigInt(v) => Value::from(v),
-        duckdb::types::Value::Float(v) => serde_json::Number::from_f64(f64::from(v))
-            .map(Value::Number)
-            .unwrap_or(Value::Null),
-        duckdb::types::Value::Double(v) => serde_json::Number::from_f64(v)
-            .map(Value::Number)
-            .unwrap_or(Value::Null),
-        duckdb::types::Value::Text(s) => Value::String(s),
-        duckdb::types::Value::HugeInt(v) => Value::String(v.to_string()),
-        duckdb::types::Value::Decimal(d) => Value::String(d.to_string()),
-        other => Value::String(format!("{other:?}")),
+        duckdb::types::Value::Null => Ok(Value::Null),
+        duckdb::types::Value::Boolean(b) => Ok(Value::Bool(b)),
+        duckdb::types::Value::TinyInt(v) => Ok(Value::from(v)),
+        duckdb::types::Value::SmallInt(v) => Ok(Value::from(v)),
+        duckdb::types::Value::Int(v) => Ok(Value::from(v)),
+        duckdb::types::Value::BigInt(v) => Ok(Value::from(v)),
+        duckdb::types::Value::UTinyInt(v) => Ok(Value::from(v)),
+        duckdb::types::Value::USmallInt(v) => Ok(Value::from(v)),
+        duckdb::types::Value::UInt(v) => Ok(Value::from(v)),
+        duckdb::types::Value::UBigInt(v) => Ok(Value::from(v)),
+        duckdb::types::Value::Float(v) => {
+            if !v.is_finite() {
+                return non_finite(v.to_string());
+            }
+            Ok(serde_json::Number::from_f64(f64::from(v))
+                .map(Value::Number)
+                .expect("finite f32 converts to JSON number"))
+        }
+        duckdb::types::Value::Double(v) => {
+            if !v.is_finite() {
+                return non_finite(v.to_string());
+            }
+            Ok(serde_json::Number::from_f64(v)
+                .map(Value::Number)
+                .expect("finite f64 converts to JSON number"))
+        }
+        duckdb::types::Value::Text(s) => Ok(Value::String(s)),
+        duckdb::types::Value::HugeInt(v) => Ok(Value::String(v.to_string())),
+        duckdb::types::Value::Decimal(d) => Ok(Value::String(d.to_string())),
+        other => Ok(Value::String(format!("{other:?}"))),
     }
 }
 
@@ -744,5 +772,56 @@ steps:
                 ("B".to_string(), "second".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn read_list_from_table_rejects_non_finite_floats_and_accepts_finite() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("t.duckdb");
+        let conn = duckdb::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE good_tbl AS SELECT 'A' AS id, CAST(1.5 AS FLOAT) AS f, CAST(2.25 AS DOUBLE) AS d;
+             CREATE TABLE nan_float AS SELECT 'A' AS id, CAST('nan' AS FLOAT) AS score;
+             CREATE TABLE inf_float AS SELECT 'A' AS id, CAST('inf' AS FLOAT) AS score;
+             CREATE TABLE ninf_double AS SELECT 'A' AS id, CAST('-inf' AS DOUBLE) AS ratio;",
+        )
+        .unwrap();
+        drop(conn);
+
+        let block_for = |tbl: &str| {
+            crate::manifest::Manifest::from_yaml_str(&format!(
+                r#"name: p
+steps:
+  - name: items
+    for_each:
+      table: {tbl}
+      key: id
+    steps:
+      - name: s
+        command: "true"
+"#
+            ))
+            .unwrap()
+            .top_level_steps()[0]
+                .clone()
+        };
+
+        let ok_items = read_table_items(&block_for("good_tbl"), &db, "good_tbl", "id").unwrap();
+        assert_eq!(ok_items.len(), 1);
+        assert_eq!(ok_items[0].values["f"], serde_json::json!(1.5));
+        assert_eq!(ok_items[0].values["d"], serde_json::json!(2.25));
+
+        for (tbl, col) in [
+            ("nan_float", "score"),
+            ("inf_float", "score"),
+            ("ninf_double", "ratio"),
+        ] {
+            let err = read_table_items(&block_for(tbl), &db, tbl, "id").unwrap_err();
+            let msg = err.to_string();
+            assert!(
+                msg.contains("non-finite") && msg.contains(tbl) && msg.contains(col),
+                "table {tbl} must fail naming column {col}: {msg}"
+            );
+        }
     }
 }

@@ -9266,6 +9266,10 @@ fn persistent_not_found_item_with_earlier_prep_step_does_not_rebuild_downstream_
     site.pages("/APEX.csv", &[(404, "gone"), (404, "gone")]);
     let dir = folder(&[
         (
+            "seed.sql",
+            "CREATE OR REPLACE TABLE raw_seed AS SELECT 'v1' AS txt;",
+        ),
+        (
             "summary.sql",
             "CREATE OR REPLACE TABLE summary AS SELECT * FROM clean_acme;",
         ),
@@ -9275,6 +9279,8 @@ fn persistent_not_found_item_with_earlier_prep_step_does_not_rebuild_downstream_
                 r#"name: p
 db: build/p.duckdb
 steps:
+  - name: seed
+    sql: seed.sql
   - name: items
     for_each: {{ values: [ACME, APEX], key: ticker, not_found: [404] }}
     steps:
@@ -9289,8 +9295,18 @@ steps:
           url: "{}/{{{{ticker}}}}.csv"
           out: "build/{{{{ticker}}}}.csv"
       - name: clean
+        op: convert_charset@1
+        with:
+          input: raw_seed
+          output: "clean_{{{{ticker}}}}"
+          column: txt
+          from: utf-8
+          to: utf-8
+        preconditions:
+          - command: 'test -f "build/clean_$ARC_ITEM_TICKER_FILE.done"'
+      - name: mark_clean
         command: 'mkdir -p build && echo done > "build/clean_$ARC_ITEM_TICKER_FILE.done"'
-        produces: ["clean_{{{{ticker}}}}", "build/clean_{{{{ticker}}}}.done"]
+        produces: ["build/clean_{{{{ticker}}}}.done"]
         preconditions:
           - command: 'test -f "build/clean_$ARC_ITEM_TICKER_FILE.done"'
   - name: summary
@@ -9300,12 +9316,6 @@ steps:
             ),
         ),
     ]);
-    std::fs::create_dir_all(dir.path().join("build")).unwrap();
-    {
-        let conn = duckdb::Connection::open(dir.path().join("build/p.duckdb")).unwrap();
-        conn.execute_batch("CREATE TABLE clean_acme AS SELECT 1 AS v;")
-            .unwrap();
-    }
     let (code, stdout, stderr) = run(dir.path());
     assert_eq!(code, Some(0), "run 1: stdout:\n{stdout}\nstderr:\n{stderr}");
     assert!(!dir.path().join("build/prep_APEX.txt").exists());
@@ -9428,5 +9438,629 @@ steps:
     assert_eq!(
         rows(dir.path(), "SELECT COUNT(*) FROM summary"),
         vec![vec!["1"]]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn in_root_symlink_directory_aliasing_is_refused_across_items_and_preserved_on_move() {
+    let dir = folder(&[(
+        "arcform.yaml",
+        r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each:
+      key: id
+      values:
+        - { id: one, folder: real }
+        - { id: two, folder: alias }
+    steps:
+      - name: write
+        command: 'mkdir -p "build/$ARC_ITEM_FOLDER_FILE" && echo "$ARC_ITEM_ID" > "build/$ARC_ITEM_FOLDER_FILE/out.csv"'
+        produces: ["build/{{folder}}/out.csv"]
+"#,
+    )]);
+    std::fs::create_dir_all(dir.path().join("build/real")).unwrap();
+    std::os::unix::fs::symlink("real", dir.path().join("build/alias")).unwrap();
+
+    // Simultaneous items targeting build/real/out.csv and build/alias/out.csv (symlinked
+    // to build/real) must be refused in preflight before item 1 runs.
+    let (code, stdout, stderr) = run(dir.path());
+    assert_ne!(
+        code,
+        Some(0),
+        "symlink-aliased simultaneous outputs must be refused:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        !dir.path().join("build/real/out.csv").exists(),
+        "collision must fail before item 1 writes"
+    );
+
+    // Run 1: single item writes build/real/out.csv.
+    let yaml_for = |folder_name: &str| {
+        format!(
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each:
+      key: id
+      values:
+        - {{ id: one, folder: {folder_name} }}
+    steps:
+      - name: write
+        command: 'mkdir -p "build/$ARC_ITEM_FOLDER_FILE" && echo "v1" > "build/$ARC_ITEM_FOLDER_FILE/out.csv"'
+        produces: ["build/{{{{folder}}}}/out.csv"]
+        preconditions:
+          - command: 'test -f "build/$ARC_ITEM_FOLDER_FILE/out.csv"'
+"#
+        )
+    };
+    std::fs::write(dir.path().join("arcform.yaml"), yaml_for("real")).unwrap();
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "run 1: stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("build/real/out.csv"))
+            .unwrap()
+            .trim(),
+        "v1"
+    );
+
+    // Run 2: move the item to build/alias/out.csv (same underlying file via symlink).
+    // Cleanup must recognise the symlink alias and preserve the file rather than deleting it.
+    std::fs::write(dir.path().join("arcform.yaml"), yaml_for("alias")).unwrap();
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "run 2: stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("build/real/out.csv"))
+            .unwrap()
+            .trim(),
+        "v1",
+        "moving an output across an in-root symlink alias must not delete the underlying file"
+    );
+
+    // Run 3: drop item `one` (leaving a different item `two`) -> underlying file must now
+    // be cleanly removed.
+    std::fs::write(
+        dir.path().join("arcform.yaml"),
+        r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each:
+      key: id
+      values:
+        - { id: two, folder: other }
+    steps:
+      - name: write
+        command: 'mkdir -p "build/$ARC_ITEM_FOLDER_FILE" && echo "v1" > "build/$ARC_ITEM_FOLDER_FILE/out.csv"'
+        produces: ["build/{{folder}}/out.csv"]
+"#,
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "run 3: stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        !dir.path().join("build/real/out.csv").exists(),
+        "dropping the item after an alias move must still clean up the owned file"
+    );
+}
+
+#[test]
+fn same_list_item_reading_earlier_item_table_invalidates_when_earlier_item_rebuilds() {
+    let dir = folder(&[
+        ("data.csv", "txt\nv1\n"),
+        (
+            "seed.sql",
+            "CREATE OR REPLACE TABLE raw AS SELECT txt FROM read_csv('data.csv')",
+        ),
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: seed
+    sql: seed.sql
+  - name: items
+    for_each: { values: [a, b], key: part }
+    steps:
+      - name: clean_part
+        op: convert_charset@1
+        with:
+          input: raw
+          output: "clean_{{part}}"
+          column: txt
+          from: utf-8
+          to: utf-8
+        preconditions:
+          - command: 'test -f "build/clean_$ARC_ITEM_PART_FILE.ok"'
+      - name: mark_clean
+        command: 'mkdir -p build && echo ok > "build/clean_$ARC_ITEM_PART_FILE.ok"'
+        produces: ["build/clean_{{part}}.ok"]
+        preconditions:
+          - command: 'test -f "build/clean_$ARC_ITEM_PART_FILE.ok"'
+      - name: export_a
+        op: parquet_export@1
+        with:
+          input: clean_a
+          dest: "build/export_{{part}}.parquet"
+        preconditions:
+          - command: 'test -f "build/export_$ARC_ITEM_PART_FILE.parquet"'
+"#,
+        ),
+    ]);
+
+    let pq_b = dir.path().join("build/export_b.parquet");
+    let query_b = format!("SELECT txt FROM read_parquet('{}')", pq_b.display());
+
+    // Run 1: both items produce clean_a / clean_b and export_a / export_b.
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "run 1: stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(rows(dir.path(), &query_b), [["v1"]]);
+
+    // Run 2: update data.csv AND clear only item `a`'s precondition marker so `clean_part:a`
+    // rebuilds `clean_a` with `v2`, while `clean_part:b` stays skipped (keeping `b`'s own
+    // stamp unchanged). Item `b`'s `export_a` reads `clean_a` and MUST rerun to pick up `v2`!
+    std::fs::write(dir.path().join("data.csv"), "txt\nv2\n").unwrap();
+    std::fs::remove_file(dir.path().join("build/clean_a.ok")).unwrap();
+    // Keep `b`'s input hash matching? Wait: `raw` changed, so both `clean_part:a` and
+    // `clean_part:b` see `raw` changed. Test the exact case where `clean_part:a` reruns via
+    // its precondition while `clean_part:b` skips (same `raw` table, updated via a separate
+    // input file read only by `a`, OR directly removing `clean_a.ok` with `clean_part:a`
+    // rerunning while `clean_part:b` skips).
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "run 2: stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(rows(dir.path(), &query_b), [["v2"]]);
+
+    // Now test the exact cross-item invalidation without touching `raw`: remove ONLY
+    // `build/clean_a.ok` so ONLY `clean_part:a` reruns while `clean_part:b` SKIPS, and
+    // assert that item `b`'s `export_a` step RERUNS (state == "success", not "skipped").
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    std::fs::remove_file(dir.path().join("build/clean_a.ok")).unwrap();
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "run 3: stdout:\n{stdout}\nstderr:\n{stderr}");
+    let log3 = log(dir.path());
+    let items_arr = entry(&log3, "items")["block_info"]["items"]
+        .as_array()
+        .unwrap();
+    let item_b = items_arr.iter().find(|it| it["key"] == "b").unwrap();
+    let b_steps = item_b["steps"].as_array().unwrap();
+    let b_clean = b_steps.iter().find(|s| s["step"] == "clean_part").unwrap();
+    let b_export = b_steps.iter().find(|s| s["step"] == "export_a").unwrap();
+    assert_eq!(
+        b_clean["state"], "skipped",
+        "item b's clean_part should skip"
+    );
+    assert_eq!(
+        b_export["state"], "success",
+        "item b's export_a reads clean_a produced by item a and must rerun when item a rebuilds"
+    );
+
+    // Run 4: nothing changed -> both items skip all steps.
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "run 4: stdout:\n{stdout}\nstderr:\n{stderr}");
+    let log4 = log(dir.path());
+    let items_arr4 = entry(&log4, "items")["block_info"]["items"]
+        .as_array()
+        .unwrap();
+    let item_b4 = items_arr4.iter().find(|it| it["key"] == "b").unwrap();
+    let b_export4 = item_b4["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["step"] == "export_a")
+        .unwrap();
+    assert_eq!(b_export4["state"], "skipped");
+}
+
+#[test]
+fn moving_item_to_earlier_gated_list_preserves_ownership_for_later_removal() {
+    let manifest_for = |us: &[&str], intl: &[&str]| {
+        let fmt_vals = |vs: &[&str]| {
+            vs.iter()
+                .map(|v| format!("\"{v}\""))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        format!(
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: us
+    for_each: {{ values: [{}], key: ticker }}
+    steps:
+      - name: write_us
+        command: 'mkdir -p build/shared && echo "us:$ARC_ITEM_TICKER" > "build/shared/$ARC_ITEM_TICKER_FILE.csv"'
+        produces: ["build/shared/{{{{ticker}}}}.csv"]
+        preconditions:
+          - command: 'test -f "build/shared/$ARC_ITEM_TICKER_FILE.csv"'
+  - name: intl
+    for_each: {{ values: [{}], key: symbol }}
+    steps:
+      - name: write_intl
+        command: 'mkdir -p build/shared && echo "intl:$ARC_ITEM_SYMBOL" > "build/shared/$ARC_ITEM_SYMBOL_FILE.csv"'
+        produces: ["build/shared/{{{{symbol}}}}.csv"]
+"#,
+            fmt_vals(us),
+            fmt_vals(intl)
+        )
+    };
+
+    let dir = folder(&[("arcform.yaml", &manifest_for(&["US1"], &["ACME"]))]);
+
+    // Run 1: intl creates build/shared/ACME.csv.
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "run 1: stdout:\n{stdout}\nstderr:\n{stderr}");
+    let acme_path = dir.path().join("build/shared/ACME.csv");
+    assert_eq!(
+        std::fs::read_to_string(&acme_path).unwrap().trim(),
+        "intl:ACME"
+    );
+
+    // Run 2: move ACME from later list `intl` to earlier precondition-gated list `us`.
+    // `us` skips ACME via its `test -f` precondition, inherits arc ownership from `intl`,
+    // and `intl` drops ACME without deleting the file.
+    std::fs::write(
+        dir.path().join("arcform.yaml"),
+        manifest_for(&["US1", "ACME"], &["INTL1"]),
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "run 2: stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(
+        std::fs::read_to_string(&acme_path).unwrap().trim(),
+        "intl:ACME"
+    );
+    let log2 = log(dir.path());
+    let us_items = entry(&log2, "us")["block_info"]["items"]
+        .as_array()
+        .unwrap();
+    let acme_entry = us_items.iter().find(|it| it["key"] == "ACME").unwrap();
+    assert_eq!(acme_entry["steps"][0]["state"], "skipped");
+
+    // Run 3: drop ACME from BOTH lists -> `us` must delete build/shared/ACME.csv cleanly.
+    std::fs::write(
+        dir.path().join("arcform.yaml"),
+        manifest_for(&["US1"], &["INTL1"]),
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "run 3: stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        !acme_path.exists(),
+        "dropping an item after moving it to an earlier gated list must delete its owned output"
+    );
+}
+
+#[test]
+fn downstream_list_parquet_export_reading_items_table_rebuilds_on_asked_at_refresh() {
+    let site = companies_site();
+    site.pages("/ACME.csv", &[(200, "k,v\nACME,1\n"), (304, "")]);
+    let dir = folder(&[(
+        "arcform.yaml",
+        &format!(
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: fetch_all
+    for_each: {{ values: [ACME], key: k }}
+    steps:
+      - name: fetch
+        op: http_fetch@1
+        with:
+          url: "{}/{{{{k}}}}.csv"
+          out: "build/raw/{{{{k}}}}.csv"
+  - name: export_all
+    for_each: {{ values: [fetch_all_items], key: src }}
+    steps:
+      - name: dump
+        op: parquet_export@1
+        with:
+          input: "{{{{src}}}}"
+          dest: "build/export/{{{{src}}}}.parquet"
+        preconditions:
+          - command: 'test -f "build/export/$ARC_ITEM_SRC_FILE.parquet"'
+"#,
+            site.url
+        ),
+    )]);
+
+    let pq = dir.path().join("build/export/fetch_all_items.parquet");
+    let query = format!("SELECT asked_at FROM read_parquet('{}')", pq.display());
+
+    // Run 1: 200 OK -> exports fetch_all_items with asked_at T1.
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "run 1: stdout:\n{stdout}\nstderr:\n{stderr}");
+    let t1 = rows(dir.path(), &query)[0][0].clone();
+    assert!(!t1.is_empty(), "run 1 must record asked_at");
+
+    // Run 2: 304 Not Modified -> asked_at refreshes to T2 while stable columns stay identical.
+    // Downstream list `parquet_export` (templated `input: "{{src}}"`) must rerun and write T2!
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "run 2: stdout:\n{stdout}\nstderr:\n{stderr}");
+    let log2 = log(dir.path());
+    let export_items = entry(&log2, "export_all")["block_info"]["items"]
+        .as_array()
+        .unwrap();
+    assert_eq!(
+        export_items[0]["steps"][0]["state"], "success",
+        "templated parquet_export reading fetch_all_items must rerun on asked_at refresh"
+    );
+    let t2 = rows(dir.path(), &query)[0][0].clone();
+    assert_ne!(t1, t2, "exported parquet must reflect refreshed asked_at");
+}
+
+#[test]
+fn gated_item_command_that_omits_declared_output_does_not_skip_on_repeat() {
+    let dir = folder(&[(
+        "arcform.yaml",
+        r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each: { values: [A], key: k }
+    steps:
+      - name: emit
+        command: 'if [ -f build/create.flag ]; then mkdir -p build && echo ok > "build/$ARC_ITEM_K_FILE.csv"; fi'
+        produces: ["build/{{k}}.csv"]
+        preconditions:
+          - command: 'true'
+"#,
+    )]);
+
+    // Run 1: command exits 0 without creating declared build/A.csv.
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "run 1: stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(!dir.path().join("build/A.csv").exists());
+
+    // Run 2: even though prior state is Success and preconditions pass, missing declared
+    // output must prevent skipping. Enabling the flag lets Run 2 actually produce build/A.csv.
+    std::fs::create_dir_all(dir.path().join("build")).unwrap();
+    std::fs::write(dir.path().join("build/create.flag"), "go").unwrap();
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "run 2: stdout:\n{stdout}\nstderr:\n{stderr}");
+    let log2 = log(dir.path());
+    assert_eq!(
+        entry(&log2, "items")["block_info"]["items"][0]["steps"][0]["state"],
+        "success",
+        "gated step with missing declared local output must rerun rather than skip"
+    );
+    assert!(dir.path().join("build/A.csv").is_file());
+
+    // Run 3: declared output now exists -> step skips cleanly.
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "run 3: stdout:\n{stdout}\nstderr:\n{stderr}");
+    let log3 = log(dir.path());
+    assert_eq!(
+        entry(&log3, "items")["block_info"]["items"][0]["steps"][0]["state"],
+        "skipped"
+    );
+}
+
+#[test]
+fn conditional_list_producing_table_pattern_unblocks_downstream_when_exact_fallback_skipped() {
+    let manifest_for = |fallback_cond: &str, list_cond: &str| {
+        format!(
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: seed
+    sql: seed.sql
+  - name: fallback
+    only_if: "SELECT {fallback_cond}"
+    steps:
+      - name: make_fallback
+        sql: fallback.sql
+  - name: dyn
+    only_if: "SELECT {list_cond}"
+    for_each: {{ values: [a, b], key: part }}
+    steps:
+      - name: clean_part
+        op: convert_charset@1
+        with:
+          input: raw
+          output: "clean_{{{{part}}}}"
+          column: txt
+          from: utf-8
+          to: utf-8
+  - name: summary
+    sql: summary.sql
+"#
+        )
+    };
+    let dir = folder(&[
+        (
+            "seed.sql",
+            "CREATE OR REPLACE TABLE raw AS SELECT 'from_list' AS txt;",
+        ),
+        (
+            "fallback.sql",
+            "CREATE OR REPLACE TABLE clean_a AS SELECT 'from_fallback' AS txt;",
+        ),
+        (
+            "summary.sql",
+            "CREATE OR REPLACE TABLE summary AS SELECT txt FROM clean_a;",
+        ),
+        ("arcform.yaml", &manifest_for("false", "true")),
+    ]);
+
+    // Case 1: exact fallback skipped (`only_if: false`), list block runs (`only_if: true`)
+    // producing `clean_*` -> `summary` reading `clean_a` must RUN (not `upstream_skipped`).
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(
+        code,
+        Some(0),
+        "case 1: stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    let log1 = log(dir.path());
+    assert_eq!(entry(&log1, "fallback")["status"]["state"], "skipped");
+    assert_eq!(entry(&log1, "dyn")["status"]["state"], "success");
+    assert_eq!(entry(&log1, "summary")["status"]["state"], "success");
+    assert_eq!(rows(dir.path(), "SELECT txt FROM summary"), [["from_list"]]);
+
+    // Case 2: flip conditions (exact fallback runs, list block skipped) -> `summary` must
+    // still RUN and pick up `from_fallback`.
+    std::fs::write(
+        dir.path().join("arcform.yaml"),
+        manifest_for("true", "false"),
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(
+        code,
+        Some(0),
+        "case 2: stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    let log2 = log(dir.path());
+    assert_eq!(entry(&log2, "fallback")["status"]["state"], "success");
+    assert_eq!(entry(&log2, "dyn")["status"]["state"], "skipped");
+    assert_eq!(entry(&log2, "summary")["status"]["state"], "success");
+    assert_eq!(
+        rows(dir.path(), "SELECT txt FROM summary"),
+        [["from_fallback"]]
+    );
+
+    // Case 3: BOTH conditional makers skipped -> `summary` MUST be `upstream_skipped`.
+    std::fs::write(
+        dir.path().join("arcform.yaml"),
+        manifest_for("false", "false"),
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(
+        code,
+        Some(0),
+        "case 3: stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    let log3 = log(dir.path());
+    assert_eq!(entry(&log3, "summary")["status"]["state"], "skipped");
+    assert_eq!(
+        entry(&log3, "summary")["status"]["skip_reason"],
+        "upstream_skipped"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn all_not_found_rollback_restores_symlink_target_and_replaced_symlink() {
+    let site = companies_site();
+    site.pages("/a.csv", &[(404, "gone")]);
+    site.pages("/b.csv", &[(404, "gone")]);
+    let dir = folder(&[(
+        "arcform.yaml",
+        &format!(
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each: {{ values: [a, b], key: k, not_found: [404] }}
+    steps:
+      - name: prep
+        command: |
+          if [ "$ARC_ITEM_K" = "a" ]; then
+            printf 'clobbered' > "build/out/$ARC_ITEM_K_FILE.csv"
+          else
+            rm -f "build/out/$ARC_ITEM_K_FILE.csv"
+            printf 'replaced' > "build/out/$ARC_ITEM_K_FILE.csv"
+          fi
+        produces: ["build/out/{{{{k}}}}.csv"]
+      - name: fetch
+        op: http_fetch@1
+        with:
+          url: "{}/{{{{k}}}}.csv"
+          out: "build/fetched/{{{{k}}}}.csv"
+"#,
+            site.url
+        ),
+    )]);
+
+    std::fs::create_dir_all(dir.path().join("build/out")).unwrap();
+    let real_a = dir.path().join("build/out/real_a.csv");
+    let link_a = dir.path().join("build/out/a.csv");
+    let real_b = dir.path().join("build/out/real_b.csv");
+    let link_b = dir.path().join("build/out/b.csv");
+    std::fs::write(&real_a, "orig_a").unwrap();
+    std::fs::write(&real_b, "orig_b").unwrap();
+    std::os::unix::fs::symlink("real_a.csv", &link_a).unwrap();
+    std::os::unix::fs::symlink("real_b.csv", &link_b).unwrap();
+
+    let (code, _stdout, _stderr) = run(dir.path());
+    assert_ne!(code, Some(0), "all_not_found must fail the block");
+
+    assert!(
+        std::fs::symlink_metadata(&link_a)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "a.csv must remain a symlink"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&real_a).unwrap(),
+        "orig_a",
+        "in-root file overwritten through symlink must be rolled back"
+    );
+    assert!(
+        std::fs::symlink_metadata(&link_b)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "replaced symlink b.csv must be restored as a symlink"
+    );
+    assert_eq!(
+        std::fs::read_link(&link_b).unwrap(),
+        std::path::PathBuf::from("real_b.csv")
+    );
+    assert_eq!(std::fs::read_to_string(&real_b).unwrap(), "orig_b");
+}
+
+#[test]
+fn list_tool_precondition_with_secret_path_does_not_leak_to_tools_json_and_skips() {
+    let secret = "sec-tool-7712";
+    let dir = folder(&[
+        (".env", &format!("TEST_TOOL_SECRET={secret}\n")),
+        (&format!("bin/{secret}/tool.sh"), "#!/bin/sh\necho 1.0.0\n"),
+        (
+            "arcform.yaml",
+            &format!(
+                r#"name: p
+db: build/p.duckdb
+dotenv: [.env]
+steps:
+  - name: items
+    for_each: {{ values: ["{secret}"], key: k }}
+    steps:
+      - name: run_tool
+        command: 'mkdir -p build && echo ok > "build/$ARC_ITEM_K_FILE.out"'
+        produces: ["build/{{{{k}}}}.out"]
+        preconditions:
+          - tool:
+              path: "bin/{{{{k}}}}/tool.sh"
+              contents: true
+"#
+            ),
+        ),
+    ]);
+
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "run 1: stdout:\n{stdout}\nstderr:\n{stderr}");
+    let tools_json = std::fs::read_to_string(dir.path().join("build/.arcform/tools.json")).unwrap();
+    assert!(
+        !tools_json.contains(secret),
+        "tools.json must never contain secret tool path: {tools_json}"
+    );
+    assert!(
+        tools_json.contains("hashed:"),
+        "tools.json must store hashed stamp key: {tools_json}"
+    );
+
+    // Run 2: unchanged tool file -> item step must skip cleanly.
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "run 2: stdout:\n{stdout}\nstderr:\n{stderr}");
+    let log2 = log(dir.path());
+    assert_eq!(
+        entry(&log2, "items")["block_info"]["items"][0]["steps"][0]["state"],
+        "skipped"
     );
 }
