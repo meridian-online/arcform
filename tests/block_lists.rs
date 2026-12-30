@@ -10312,3 +10312,104 @@ steps:
         "top-level tool-gated step with secret path must skip on run 2"
     );
 }
+
+#[test]
+fn opposite_conditional_lists_clean_up_seeded_not_found_output_and_prune_stale_owner() {
+    let site = companies_site();
+    site.pages(
+        "/X.csv",
+        &[
+            (200, "k,v\nX,1\n"),
+            (200, "k,v\nX,2\n"),
+            (200, "k,v\nX,3\n"),
+        ],
+    );
+    site.pages("/Y.csv", &[(200, "k,v\nY,1\n"), (404, "gone")]);
+    let manifest_for = |mode: &str, vals: &[&str]| {
+        let joined = vals
+            .iter()
+            .map(|v| format!("\"{v}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: incr
+    only_if: "SELECT '{mode}' = 'incr'"
+    for_each: {{ values: [{joined}], key: incr_k, not_found: [404] }}
+    steps:
+      - name: fetch_incr
+        op: http_fetch@1
+        with:
+          url: "{site}/{{{{incr_k}}}}.csv"
+          out: "build/shared/{{{{incr_k}}}}.csv"
+  - name: full
+    only_if: "SELECT '{mode}' = 'full'"
+    for_each: {{ values: [{joined}], key: full_k, not_found: [404] }}
+    steps:
+      - name: fetch_full
+        op: http_fetch@1
+        with:
+          url: "{site}/{{{{full_k}}}}.csv"
+          out: "build/shared/{{{{full_k}}}}.csv"
+  - name: summary
+    sql: summary.sql
+"#,
+            site = site.url
+        )
+    };
+    let dir = folder(&[
+        (
+            "summary.sql",
+            "CREATE OR REPLACE TABLE summary AS SELECT k FROM read_csv_auto('build/shared/*.csv') ORDER BY k;",
+        ),
+        ("arcform.yaml", &manifest_for("incr", &["X", "Y"])),
+    ]);
+    let y_path = dir.path().join("build/shared/Y.csv");
+
+    // Step 1: `incr` fetches X and Y -> both recorded in `:list_outputs:incr`.
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(
+        code,
+        Some(0),
+        "step 1: stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(y_path.is_file());
+    assert_eq!(rows(dir.path(), "SELECT k FROM summary"), [["X"], ["Y"]]);
+
+    // Step 2: `full` runs while `incr` is condition-skipped. X succeeds (200) and Y
+    // returns 404 (`not_found`). `full` took over Y through seeding, so `incr`'s old
+    // record must NOT protect Y.csv: Y.csv must be deleted, `summary` must drop Y, and
+    // `:list_outputs:incr` must be pruned of Y.
+    std::fs::write(
+        dir.path().join("arcform.yaml"),
+        manifest_for("full", &["X", "Y"]),
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(
+        code,
+        Some(0),
+        "step 2: stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        !y_path.exists(),
+        "Y.csv owned by condition-skipped incr must be deleted when full gets not_found"
+    );
+    assert_eq!(rows(dir.path(), "SELECT k FROM summary"), [["X"]]);
+
+    // Step 3: `incr` runs again without Y -> must exit 0 cleanly.
+    std::fs::write(
+        dir.path().join("arcform.yaml"),
+        manifest_for("incr", &["X"]),
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(
+        code,
+        Some(0),
+        "step 3: stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(!y_path.exists());
+}

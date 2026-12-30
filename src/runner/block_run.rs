@@ -2022,7 +2022,7 @@ fn run_list_block(
             }
         }
     }
-    seed_prior_outputs_from_other_lists(
+    let (seeded_other_paths, seeded_other_hashes) = seed_prior_outputs_from_other_lists(
         &mut preflight_resolver,
         &block.name,
         &items,
@@ -3584,23 +3584,29 @@ fn run_list_block(
             .collect();
 
         let cleanup_res = (|| -> Result<()> {
+            let mut cleanup_resolver = PathResolver::new(run.dir);
             // Protect concrete paths (and secret-path hash markers) recorded by other
-            // list blocks so moving an item from one list block into another sharing a
-            // folder does not delete the other list block's newly written output.
+            // list blocks that THIS block did not take over via seeding, so moving an item
+            // into another list block preserves its output while paths this block actively
+            // took over (and then saw `not_found`) still clean up cleanly.
             for other_block in run.manifest.blocks() {
                 if other_block.name == block.name {
                     continue;
                 }
                 for rec in load_recorded_outputs(run.state, &other_block.name)?.values() {
                     for f in &rec.files {
-                        protected_overlap.push(crate::manifest::normalize_declared_path(&f.path));
+                        let norm = crate::manifest::normalize_declared_path(&f.path);
+                        if !seeded_other_paths.contains_same(&mut cleanup_resolver, &norm) {
+                            protected_overlap.push(norm);
+                        }
                     }
                     for h in &rec.file_hashes {
-                        protected_hashes.insert(h.path_hash.clone());
+                        if !seeded_other_hashes.contains(&h.path_hash) {
+                            protected_hashes.insert(h.path_hash.clone());
+                        }
                     }
                 }
             }
-            let mut cleanup_resolver = PathResolver::new(run.dir);
             let mut protected_overlap_index = ResolvedPathIndex::default();
             for owned in &protected_overlap {
                 protected_overlap_index.insert(&mut cleanup_resolver, owned);
@@ -3765,6 +3771,9 @@ fn run_list_block(
             });
 
             let mut refused_dirs: Vec<String> = Vec::new();
+            let mut cleaned_paths: Vec<String> = Vec::new();
+            let mut cleaned_hashes: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
             for (owner_key, rec, hashed) in &candidates {
                 if is_protected(&rec.path, rec.kind) {
                     continue;
@@ -3774,16 +3783,18 @@ fn run_list_block(
                     continue;
                 }
                 match remove_recorded_output(run.dir, &block.name, &rec.path, rec.kind, &rec.hash) {
-                    Ok(true) => {
+                    Ok(removed) => {
+                        let norm = crate::manifest::normalize_declared_path(&rec.path);
                         let path_hash = hashed.as_ref().map_or_else(
-                            || crate::state::content_hash(rec.path.as_bytes()),
+                            || crate::state::content_hash(norm.as_bytes()),
                             |h| h.path_hash.clone(),
                         );
-                        if pre_run_output_hashes.contains(&path_hash) {
+                        cleaned_paths.push(norm);
+                        cleaned_hashes.insert(path_hash.clone());
+                        if removed && pre_run_output_hashes.contains(&path_hash) {
                             removed_any_output = true;
                         }
                     }
-                    Ok(false) => {}
                     Err(err) => {
                         if first_cleanup_err.is_none() {
                             first_cleanup_err = Some(err);
@@ -3863,6 +3874,8 @@ fn run_list_block(
                 run.manifest,
                 &block.name,
                 &next_outputs,
+                &cleaned_paths,
+                &cleaned_hashes,
                 &mut cleanup_resolver,
             )?;
             if let Some(err) = first_cleanup_err {
@@ -4839,7 +4852,9 @@ fn seed_prior_outputs_from_other_lists(
     other_records: &[RecordedItemOutputs],
     prior_outputs: &mut std::collections::BTreeMap<String, RecordedItemOutputs>,
     scrubber: &crate::secrets::SecretScrubber,
-) {
+) -> (ResolvedPathIndex, std::collections::HashSet<String>) {
+    let mut seeded_paths = ResolvedPathIndex::default();
+    let mut seeded_hashes: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut other_files_by_lower: HashMap<String, Vec<(String, &RecordedOutput)>> = HashMap::new();
     let mut other_from_dir_by_parent: HashMap<String, Vec<(String, &RecordedOutput)>> =
         HashMap::new();
@@ -4921,6 +4936,10 @@ fn seed_prior_outputs_from_other_lists(
                         {
                             let entry = prior_outputs.entry(rec_key.clone()).or_default();
                             push_plain(entry, &mut resolved_seen, rec, rec_r);
+                            seeded_paths.insert(resolver, &rec.path);
+                            seeded_hashes.insert(crate::state::content_hash(
+                                crate::manifest::normalize_declared_path(&rec.path).as_bytes(),
+                            ));
                         }
                     }
                 }
@@ -4934,6 +4953,10 @@ fn seed_prior_outputs_from_other_lists(
                             let rec_r = resolver.resolve(&rec.path);
                             let entry = prior_outputs.entry(rec_key.clone()).or_default();
                             push_plain(entry, &mut resolved_seen, rec, &rec_r);
+                            seeded_paths.insert(resolver, &rec.path);
+                            seeded_hashes.insert(crate::state::content_hash(
+                                crate::manifest::normalize_declared_path(&rec.path).as_bytes(),
+                            ));
                         }
                     }
                 }
@@ -4949,26 +4972,34 @@ fn seed_prior_outputs_from_other_lists(
                             {
                                 entry.file_hashes.push((*h).clone());
                             }
+                            seeded_hashes.insert(h.path_hash.clone());
                         }
                     }
                 }
             }
         }
     }
+    (seeded_paths, seeded_hashes)
 }
 
-/// Remove any path (or secret path-hash marker) now recorded in `claimed_outputs` from
+/// Remove any path (or secret path-hash marker) now recorded in `claimed_outputs` or
+/// cleanly deleted during this block's cleanup (`cleaned_paths` / `cleaned_hashes`) from
 /// every other list block's `:list_outputs:<other>` record so no two list blocks retain
-/// conflicting hashes for the same output path.
+/// conflicting or stale hashes for the same output path.
 fn prune_claimed_outputs_from_other_lists(
     state: &dyn crate::state::StateBackend,
     manifest: &Manifest,
     block_name: &str,
     claimed_outputs: &std::collections::BTreeMap<String, RecordedItemOutputs>,
+    cleaned_paths: &[String],
+    cleaned_hashes: &std::collections::HashSet<String>,
     resolver: &mut PathResolver<'_>,
 ) -> Result<()> {
     let mut claimed_paths = ResolvedPathIndex::default();
-    let mut claimed_hashes: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut claimed_hashes: std::collections::HashSet<String> = cleaned_hashes.clone();
+    for norm in cleaned_paths {
+        claimed_paths.insert(resolver, norm);
+    }
     for rec in claimed_outputs.values() {
         for f in &rec.files {
             let norm = crate::manifest::normalize_declared_path(&f.path);
