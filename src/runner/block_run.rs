@@ -3829,7 +3829,9 @@ fn run_list_block(
                 );
                 let mut waiting_on: Vec<String> = Vec::new();
                 for (other_name, idx) in &deferred_file_protectors {
-                    if idx.contains_same(&mut cleanup_resolver, &norm_cand)
+                    if idx
+                        .overlapping_path(&mut cleanup_resolver, &norm_cand)
+                        .is_some()
                         && !waiting_on.contains(other_name)
                     {
                         waiting_on.push(other_name.clone());
@@ -4054,53 +4056,74 @@ fn run_list_block(
                 // `full`, even across a failed middle run), advance this step's summary
                 // row so downstream multi-producer readers rebuild against this block's
                 // files rather than keeping the other block's data.
-                let overwritten_since = block.only_if.is_some() && {
-                    let my_last_run = prior_state.as_ref().map(|p| p.last_run_at.as_str());
-                    let mut found = false;
-                    if let Some(sa) = run.asset_graph.steps.get(&inner.name) {
-                        'check_overwritten: for asset in &sa.creates {
-                            let kind = sa
-                                .declared_kind
-                                .get(asset)
-                                .copied()
-                                .unwrap_or(AssetKind::Table);
-                            for other in &leaves {
-                                if other.name == inner.name {
-                                    continue;
-                                }
-                                if !run
-                                    .manifest
-                                    .block_of(&other.name)
-                                    .is_some_and(|ob| ob.name != block.name && ob.only_if.is_some())
-                                {
-                                    continue;
-                                }
-                                let other_creates =
-                                    run.asset_graph.steps.get(&other.name).is_some_and(|osa| {
-                                        osa.creates_matching(asset, kind)
-                                            || (kind == AssetKind::Pattern
-                                                && osa.creates.iter().any(|oa| {
-                                                    osa.declared_kind.get(oa)
-                                                        == Some(&AssetKind::Pattern)
-                                                        && crate::block::may_meet(oa, asset, false)
-                                                }))
-                                    });
-                                if other_creates
-                                    && let Some(other_state) =
-                                        run.state.get_step_state(&other.name)?
-                                    && my_last_run.is_none_or(|mine| {
-                                        pad_utc_timestamp(&other_state.last_run_at)
-                                            > pad_utc_timestamp(mine)
-                                    })
-                                {
-                                    found = true;
-                                    break 'check_overwritten;
+                let overwritten_since =
+                    block.only_if.is_some() && {
+                        let my_last_run = prior_state.as_ref().map(|p| p.last_run_at.as_str());
+                        let mut found = false;
+                        if let Some(sa) = run.asset_graph.steps.get(&inner.name) {
+                            'check_overwritten: for asset in &sa.creates {
+                                let kind = sa
+                                    .declared_kind
+                                    .get(asset)
+                                    .copied()
+                                    .unwrap_or(AssetKind::Table);
+                                for other in &leaves {
+                                    if other.name == inner.name {
+                                        continue;
+                                    }
+                                    if !run.manifest.block_of(&other.name).is_some_and(|ob| {
+                                        ob.name != block.name && ob.only_if.is_some()
+                                    }) {
+                                        continue;
+                                    }
+                                    let other_creates =
+                                        run.asset_graph.steps.get(&other.name).is_some_and(|osa| {
+                                            osa.creates_matching(asset, kind)
+                                                || osa.creates.iter().any(|oa| {
+                                                    let oa_kind = osa
+                                                        .declared_kind
+                                                        .get(oa)
+                                                        .copied()
+                                                        .unwrap_or(AssetKind::Table);
+                                                    match (kind, oa_kind) {
+                                                        (
+                                                            AssetKind::Pattern,
+                                                            AssetKind::File
+                                                            | AssetKind::Directory
+                                                            | AssetKind::Pattern,
+                                                        ) => crate::block::may_meet(
+                                                            asset,
+                                                            oa,
+                                                            oa_kind == AssetKind::Directory,
+                                                        ),
+                                                        (
+                                                            AssetKind::File | AssetKind::Directory,
+                                                            AssetKind::Pattern,
+                                                        ) => crate::block::may_meet(
+                                                            oa,
+                                                            asset,
+                                                            kind == AssetKind::Directory,
+                                                        ),
+                                                        _ => false,
+                                                    }
+                                                })
+                                        });
+                                    if other_creates
+                                        && let Some(other_state) =
+                                            run.state.get_step_state(&other.name)?
+                                        && my_last_run.is_none_or(|mine| {
+                                            pad_utc_timestamp(&other_state.last_run_at)
+                                                > pad_utc_timestamp(mine)
+                                        })
+                                    {
+                                        found = true;
+                                        break 'check_overwritten;
+                                    }
                                 }
                             }
                         }
-                    }
-                    found
-                };
+                        found
+                    };
                 let prior_same = !agg.has_non_file_outputs
                     && !agg.item_file_hashes.is_empty()
                     && !overwritten_since
@@ -4762,11 +4785,34 @@ fn resolve_deferred_list_cleanups_on_skip(
         )
     });
     let mut resolver = PathResolver::new(run.dir);
+    let mut active_claimed = ResolvedPathIndex::default();
+    for active in progress
+        .list_active_files
+        .iter()
+        .chain(progress.list_active_unowned_dirs.iter())
+    {
+        active_claimed.insert(&mut resolver, active);
+    }
     let leaves = run.manifest.leaves();
     let empty_claimed = std::collections::BTreeMap::new();
-    let mut first_err: Option<(String, Error)> = None;
-    let mut steps_to_bump: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut block_errors: IndexMap<String, Error> = IndexMap::new();
+    let mut refused_dirs: Vec<String> = Vec::new();
+    let mut steps_to_bump: std::collections::BTreeMap<String, String> =
+        std::collections::BTreeMap::new();
     for item in ready {
+        let norm_item = crate::manifest::normalize_declared_path(&item.rec.path);
+        if active_claimed
+            .overlapping_path(&mut resolver, &norm_item)
+            .is_some()
+        {
+            continue;
+        }
+        if refused_dirs
+            .iter()
+            .any(|dir_rel| is_strict_parent_path(run.dir, dir_rel, &norm_item))
+        {
+            continue;
+        }
         match remove_recorded_output(
             run.dir,
             &item.block_name,
@@ -4775,12 +4821,11 @@ fn resolve_deferred_list_cleanups_on_skip(
             &item.rec.hash,
         ) {
             Ok(removed) => {
-                let norm = crate::manifest::normalize_declared_path(&item.rec.path);
                 let path_hash = item.hashed.as_ref().map_or_else(
-                    || crate::state::content_hash(norm.as_bytes()),
+                    || crate::state::content_hash(norm_item.as_bytes()),
                     |h| h.path_hash.clone(),
                 );
-                let cleaned_paths = vec![norm];
+                let cleaned_paths = vec![norm_item];
                 let mut cleaned_hashes = std::collections::HashSet::new();
                 cleaned_hashes.insert(path_hash);
                 if let Err(err) = prune_claimed_outputs_from_other_lists(
@@ -4791,38 +4836,55 @@ fn resolve_deferred_list_cleanups_on_skip(
                     &cleaned_paths,
                     &cleaned_hashes,
                     &mut resolver,
-                ) && first_err.is_none()
-                {
-                    first_err = Some((item.block_name.clone(), run.scrubber.scrub_error(err)));
+                ) {
+                    block_errors
+                        .entry(item.block_name.clone())
+                        .or_insert_with(|| run.scrubber.scrub_error(err));
                 }
                 if removed {
-                    steps_to_bump.extend(item.inner_steps);
+                    for inner_step in item.inner_steps {
+                        steps_to_bump
+                            .entry(inner_step)
+                            .or_insert_with(|| item.block_name.clone());
+                    }
                 }
             }
             Err(err) => {
-                if first_err.is_none() {
-                    first_err = Some((item.block_name.clone(), run.scrubber.scrub_error(err)));
+                if matches!(item.rec.kind, RecordedKind::Dir) {
+                    refused_dirs.push(norm_item);
                 }
+                block_errors
+                    .entry(item.block_name.clone())
+                    .or_insert_with(|| run.scrubber.scrub_error(err));
             }
         }
     }
-    for step_name in steps_to_bump {
-        if let Ok(Some(prev)) = run.state.get_step_state(&step_name)
-            && let Err(err) = run.state.record_step(
-                &step_name,
-                RanWith {
-                    sql_hash: &prev.sql_hash,
-                    artifact_hash: &prev.artifact_hash,
-                    param_hash: &prev.param_hash,
-                    remote_state: &prev.remote_state,
-                    pack_hash: &prev.pack_hash,
-                    ..RanWith::default()
-                },
-                prev.status,
-            )
-            && first_err.is_none()
-        {
-            first_err = Some((step_name.clone(), run.scrubber.scrub_error(err)));
+    for (step_name, owner_block) in steps_to_bump {
+        match run.state.get_step_state(&step_name) {
+            Ok(Some(prev)) => {
+                if let Err(err) = run.state.record_step(
+                    &step_name,
+                    RanWith {
+                        sql_hash: &prev.sql_hash,
+                        artifact_hash: &prev.artifact_hash,
+                        param_hash: &prev.param_hash,
+                        remote_state: &prev.remote_state,
+                        pack_hash: &prev.pack_hash,
+                        ..RanWith::default()
+                    },
+                    prev.status,
+                ) {
+                    block_errors
+                        .entry(owner_block.clone())
+                        .or_insert_with(|| run.scrubber.scrub_error(err));
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                block_errors
+                    .entry(owner_block.clone())
+                    .or_insert_with(|| run.scrubber.scrub_error(err));
+            }
         }
         progress.live_stale.extend(downstream_for_step(
             &step_name,
@@ -4831,28 +4893,28 @@ fn resolve_deferred_list_cleanups_on_skip(
             run.asset_graph,
         ));
     }
-    if let Some((failed_block, err)) = first_err {
-        let err_text = step_error_text(&err, run.scrubber);
+    for (failed_block, err) in &block_errors {
+        let err_text = step_error_text(err, run.scrubber);
         println!(
             "{}",
             terminal::format_verb_line(
                 run.stdout_style,
                 VerbTone::Fail,
                 "Failed",
-                &failed_block,
+                failed_block,
                 None,
                 None,
             )
         );
-        run.stream.step(&failed_block, "failed");
-        if let Some(outcome) = progress.step_outcomes.get_mut(&failed_block) {
+        run.stream.step(failed_block, "failed");
+        if let Some(outcome) = progress.step_outcomes.get_mut(failed_block) {
             outcome.state = "failed".to_string();
             outcome.skip_reason = None;
             outcome.error = Some(err_text);
         }
-        let prev = run.state.get_step_state(&failed_block).ok().flatten();
+        let prev = run.state.get_step_state(failed_block).ok().flatten();
         let _ = run.state.record_step(
-            &failed_block,
+            failed_block,
             RanWith {
                 sql_hash: prev.as_ref().map_or("list:failed", |s| s.sql_hash.as_str()),
                 artifact_hash: prev.as_ref().map_or("", |s| s.artifact_hash.as_str()),
@@ -4862,6 +4924,8 @@ fn resolve_deferred_list_cleanups_on_skip(
             },
             StepStatus::Failed,
         );
+    }
+    if let Some((_, err)) = block_errors.into_iter().next() {
         return Err(err);
     }
     Ok(())

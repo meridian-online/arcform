@@ -10862,3 +10862,229 @@ steps:
         "last stream event for full must be failed"
     );
 }
+
+#[test]
+fn deferred_cleanup_preserves_intervening_backup_list_output_and_refused_dir_children() {
+    // Part A: intervening active `backup` list writes Y.csv between `full` (404 ->
+    // deferred on `incr`) and skipped `incr`; deferred cleanup must preserve `backup`'s
+    // Y.csv and `:list_outputs:backup`.
+    let site = companies_site();
+    site.pages("/full/X.csv", &[(200, "k,v\nX,1\n")]);
+    site.pages("/full/Y.csv", &[(404, "gone")]);
+    site.pages("/backup/Y.csv", &[(200, "k,v\nY,from_backup\n")]);
+    site.pages("/incr/X.csv", &[(200, "k,v\nX,1\n")]);
+    site.pages("/incr/Y.csv", &[(200, "k,v\nY,from_incr\n")]);
+    let manifest_for = |mode: &str, backup_vals: &str| {
+        format!(
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: full
+    only_if: "SELECT '{mode}' = 'full'"
+    for_each: {{ values: [X, Y], key: fk, not_found: [404] }}
+    steps:
+      - name: fetch_full
+        op: http_fetch@1
+        with:
+          url: "{site}/full/{{{{fk}}}}.csv"
+          out: "build/shared/{{{{fk}}}}.csv"
+  - name: backup
+    for_each: {{ values: [{backup_vals}], key: bk }}
+    steps:
+      - name: fetch_backup
+        op: http_fetch@1
+        with:
+          url: "{site}/backup/{{{{bk}}}}"
+          out: "build/shared/{{{{bk}}}}"
+  - name: incr
+    only_if: "SELECT '{mode}' = 'incr'"
+    for_each: {{ values: [X, Y], key: ik, not_found: [404] }}
+    steps:
+      - name: fetch_incr
+        op: http_fetch@1
+        with:
+          url: "{site}/incr/{{{{ik}}}}.csv"
+          out: "build/shared/{{{{ik}}}}.csv"
+"#,
+            site = site.url
+        )
+    };
+    site.page("/backup/Z.csv", 200, "k,v\nZ,1\n");
+    let dir = folder(&[("arcform.yaml", &manifest_for("incr", "\"Z.csv\""))]);
+    let y_path = dir.path().join("build/shared/Y.csv");
+
+    // Run 1: incr owns Y.csv, backup writes Z.csv.
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "run 1: stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(
+        std::fs::read_to_string(&y_path).unwrap(),
+        "k,v\nY,from_incr\n"
+    );
+
+    // Run 2: full gets Y=404 (defers on incr), backup writes Y.csv, then incr skips.
+    // Deferred cleanup must see backup's active claim and leave Y.csv intact!
+    std::fs::write(
+        dir.path().join("arcform.yaml"),
+        manifest_for("full", "\"Z.csv\", \"Y.csv\""),
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "run 2: stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(
+        std::fs::read_to_string(&y_path).unwrap(),
+        "k,v\nY,from_backup\n",
+        "intervening active backup list output must survive deferred cleanup on incr skip"
+    );
+
+    // Part B: deferred cleanup with a refused directory (`build/dirs/Y`) must leave child
+    // file `build/dirs/Y/a.csv` untouched so removing the user note lets the next run
+    // clean up cleanly.
+    let site2 = companies_site();
+    site2.pages(
+        "/X.csv",
+        &[
+            (200, "k,v\nX,1\n"),
+            (200, "k,v\nX,2\n"),
+            (200, "k,v\nX,3\n"),
+        ],
+    );
+    site2.pages(
+        "/Y.csv",
+        &[(200, "k,v\nY,1\n"), (404, "gone"), (404, "gone")],
+    );
+    let dir_manifest = |mode: &str| {
+        format!(
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: full
+    only_if: "SELECT '{mode}' = 'full'"
+    for_each: {{ values: [X, Y], key: fk, not_found: [404] }}
+    steps:
+      - name: fetch_full
+        op: http_fetch@1
+        with:
+          url: "{site}/{{{{fk}}}}.csv"
+          out: "build/f/{{{{fk}}}}.csv"
+      - name: make_file_f
+        command: 'mkdir -p "build/dirs/$ARC_ITEM_FK_FILE" && echo ok > "build/dirs/$ARC_ITEM_FK_FILE/a.csv"'
+        produces: ["build/dirs/{{{{fk}}}}/a.csv"]
+      - name: mark_dir_f
+        command: 'true'
+        produces: ["build/dirs/{{{{fk}}}}/"]
+  - name: incr
+    only_if: "SELECT '{mode}' = 'incr'"
+    for_each: {{ values: [X, Y], key: ik, not_found: [404] }}
+    steps:
+      - name: fetch_incr
+        op: http_fetch@1
+        with:
+          url: "{site}/{{{{ik}}}}.csv"
+          out: "build/f/{{{{ik}}}}.csv"
+      - name: make_file_i
+        command: 'mkdir -p "build/dirs/$ARC_ITEM_IK_FILE" && echo ok > "build/dirs/$ARC_ITEM_IK_FILE/a.csv"'
+        produces: ["build/dirs/{{{{ik}}}}/a.csv"]
+      - name: mark_dir_i
+        command: 'true'
+        produces: ["build/dirs/{{{{ik}}}}/"]
+"#,
+            site = site2.url
+        )
+    };
+    let dir2 = folder(&[("arcform.yaml", &dir_manifest("incr"))]);
+    let (code, stdout, stderr) = run(dir2.path());
+    assert_eq!(
+        code,
+        Some(0),
+        "dir run 1: stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    let note = dir2.path().join("build/dirs/Y/note.txt");
+    let child_a = dir2.path().join("build/dirs/Y/a.csv");
+    std::fs::write(&note, "keep me\n").unwrap();
+
+    // Run 2: full gets Y=404 -> deferred refusal on build/dirs/Y must NOT delete child a.csv.
+    std::fs::write(dir2.path().join("arcform.yaml"), dir_manifest("full")).unwrap();
+    let (code, _stdout, _stderr) = run(dir2.path());
+    assert_ne!(code, Some(0), "dirty deferred dir must be refused");
+    assert!(note.is_file());
+    assert!(
+        child_a.is_file(),
+        "child file inside a refused deferred directory must stay untouched"
+    );
+
+    // Run 3: user removes note.txt -> next full run cleans up build/dirs/Y cleanly!
+    std::fs::remove_file(&note).unwrap();
+    let (code, stdout, stderr) = run(dir2.path());
+    assert_eq!(
+        code,
+        Some(0),
+        "dir run 3: stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(!dir2.path().join("build/dirs/Y").exists());
+}
+
+#[test]
+fn conditional_list_overwritten_by_conditional_directory_step_rebuilds_downstream_sql() {
+    let manifest_for = |mode: &str| {
+        format!(
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: full
+    only_if: "SELECT '{mode}' = 'full'"
+    for_each: {{ values: [X], key: fk }}
+    steps:
+      - name: write_full
+        command: 'mkdir -p build/shared && printf "k,src\n%s,full\n" "$ARC_ITEM_FK" > "build/shared/$ARC_ITEM_FK_FILE.csv"'
+        produces: ["build/shared/{{{{fk}}}}.csv"]
+  - name: snapshot
+    only_if: "SELECT '{mode}' = 'snapshot'"
+    steps:
+      - name: write_snap
+        command: 'mkdir -p build/shared && printf "k,src\nX,snapshot\n" > build/shared/X.csv'
+        produces: ["build/shared/"]
+  - name: summary
+    sql: summary.sql
+"#
+        )
+    };
+    let dir = folder(&[
+        (
+            "summary.sql",
+            "CREATE OR REPLACE TABLE summary AS SELECT src FROM read_csv_auto('build/shared/*.csv');",
+        ),
+        ("arcform.yaml", &manifest_for("full")),
+    ]);
+
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(
+        code,
+        Some(0),
+        "step 1: stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert_eq!(rows(dir.path(), "SELECT src FROM summary"), [["full"]]);
+
+    std::fs::write(dir.path().join("arcform.yaml"), manifest_for("snapshot")).unwrap();
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(
+        code,
+        Some(0),
+        "step 2: stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert_eq!(rows(dir.path(), "SELECT src FROM summary"), [["snapshot"]]);
+
+    // Switching back to `full` with identical bytes must see `snapshot`'s newer Directory
+    // write via `overwritten_since`, advance `write_full`, and rebuild `summary` to "full".
+    std::fs::write(dir.path().join("arcform.yaml"), manifest_for("full")).unwrap();
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(
+        code,
+        Some(0),
+        "step 3: stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert_eq!(
+        rows(dir.path(), "SELECT src FROM summary"),
+        [["full"]],
+        "conditional list overwritten by a non-list conditional Directory step must rebuild downstream SQL"
+    );
+}
