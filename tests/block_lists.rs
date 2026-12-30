@@ -5863,3 +5863,94 @@ steps:
     );
     assert!(!dir2.path().join("build/ACME").exists());
 }
+
+#[test]
+fn killed_run_after_file_step_inside_later_declared_outer_folder_cleans_up_when_item_leaves() {
+    let site = companies_site();
+    site.page("/BOLT.csv", 200, "ticker,price\nBOLT,40\n");
+    let manifest_for = |values: &str, version: &str, url: &str| {
+        format!(
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each: {{ values: [{values}], key: ticker }}
+    steps:
+      - name: write_child
+        command: 'mkdir -p "build/dir_$ARC_ITEM_TICKER_FILE" && echo "{version}" > "build/dir_$ARC_ITEM_TICKER_FILE/a.txt"'
+        produces: ["build/dir_{{{{ticker}}}}/a.txt"]
+      - name: fetch
+        op: http_fetch@1
+        with: {{ url: "{url}/{{{{ticker}}}}.csv", out: "build/{{{{ticker}}}}.csv" }}
+      - name: finalize_dir
+        command: 'echo "{version}" > "build/dir_$ARC_ITEM_TICKER_FILE/done.txt"'
+        produces: ["build/dir_{{{{ticker}}}}/"]
+"#
+        )
+    };
+    let dir = folder(&[(
+        "arcform.yaml",
+        &manifest_for("ACME, APEX, BOLT", "v1", &site.url),
+    )]);
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "run 1: stdout:\n{stdout}\nstderr:\n{stderr}");
+
+    // Run 2: APEX runs step 1 (writing a file inside the outer folder declared by step 3)
+    // and then stalls at step 2 where we kill the process before step 3 runs.
+    let stall_site = Site::start();
+    stall_site.page("/ACME.csv", 200, "ticker,price\nACME,11\n");
+    stall_site.stall("/APEX.csv");
+    std::fs::write(
+        dir.path().join("arcform.yaml"),
+        manifest_for("ACME, APEX, BOLT", "v2", &stall_site.url),
+    )
+    .unwrap();
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_arc"))
+        .args(["run"])
+        .current_dir(dir.path())
+        .env("ARCFORM_DB_DIR", std::env::temp_dir().join("arc-tests-db"))
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn arc run");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let mut saw_apex = false;
+    while std::time::Instant::now() < deadline {
+        if stall_site.asked().iter().any(|p| p == "/APEX.csv") {
+            saw_apex = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(saw_apex, "APEX never reached stalled fetch during Run 2");
+    let _ = child.kill();
+    let _ = child.wait();
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("build/dir_APEX/a.txt"))
+            .unwrap()
+            .trim(),
+        "v2"
+    );
+
+    // Run 3 completes against the healthy site.
+    std::fs::write(
+        dir.path().join("arcform.yaml"),
+        manifest_for("ACME, APEX, BOLT", "v2", &site.url),
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "run 3: stdout:\n{stdout}\nstderr:\n{stderr}");
+
+    // Run 4 drops APEX; its outer folder must be removed cleanly.
+    std::fs::write(
+        dir.path().join("arcform.yaml"),
+        manifest_for("ACME, BOLT", "v2", &site.url),
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "run 4: stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        !dir.path().join("build/dir_APEX").exists(),
+        "APEX outer folder rewritten by earlier file step before kill must be cleaned up"
+    );
+}

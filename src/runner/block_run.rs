@@ -2020,7 +2020,7 @@ fn run_list_block(
         let mut item_asked_at: Option<String> = None;
         let mut item_ran_a_step = false;
 
-        for filled in filled_steps {
+        for (step_idx, filled) in filled_steps.iter().enumerate() {
             let mut step_res = run.run_item_step(filled, item, &list.not_found, progress);
             if step_res.entry.attempts > 0 {
                 item_ran_a_step = true;
@@ -2131,49 +2131,111 @@ fn run_list_block(
             // Checkpoint in-flight directory outputs between inner steps when an
             // all-`not_found` rollback is already impossible, so a kill during a later
             // inner step (such as a stalled fetch) never leaves a rewritten folder
-            // looking user-edited on the next run.
+            // looking user-edited on the next run. Also re-hash clean prior recorded
+            // folders that an earlier inner step just wrote inside (before a later step
+            // declares that outer folder).
             if step_ran
                 && step_succeeded
+                && step_idx + 1 < filled_steps.len()
                 && (counts.done > 0 || counts.failed > 0 || list.not_found.is_empty())
-                && owned_item_files.iter().any(|f| f.is_dir)
+                && !owned_item_files.is_empty()
             {
-                let in_flight_recs: Vec<RecordedOutput> = owned_item_files
+                let same_path = |a: &str, b: &str| {
+                    a == b
+                        || (a.eq_ignore_ascii_case(b)
+                            && same_file_on_disk(&run.dir.join(a), &run.dir.join(b)))
+                };
+                let is_dirty_dir = |path: &str| {
+                    prior_dirty_dirs.contains(path)
+                        || prior_dirty_dirs.iter().any(|d| same_path(d, path))
+                };
+                let owned_norms: Vec<String> = owned_item_files
                     .iter()
-                    .map(|f| {
-                        let hash = if f.is_dir {
-                            hash_dir_for_cleanup(&run.dir.join(&f.path))
-                                .unwrap_or_else(|| f.hash.clone())
-                        } else {
-                            String::new()
-                        };
-                        RecordedOutput {
-                            path: crate::manifest::normalize_declared_path(&f.path),
-                            kind: if f.is_dir {
-                                RecordedKind::Dir
-                            } else {
-                                RecordedKind::File
-                            },
-                            hash,
-                        }
-                    })
+                    .map(|f| crate::manifest::normalize_declared_path(&f.path))
                     .collect();
-                persist_list_outputs_checkpoint(
-                    run.state,
-                    &outputs_state_key,
-                    &next_outputs,
-                    &prior_outputs,
-                    &pending_not_found_cleanups,
-                    &pending_moved_files,
-                    &pending_moved_hashes,
-                    Some(InFlightCheckpoint {
-                        item_key: &rec_key,
-                        recs: &in_flight_recs,
-                        step_keys: &item_step_keys,
-                        prior_dirty_dirs: &prior_dirty_dirs,
-                        dir: run.dir,
-                    }),
-                    run.scrubber,
-                );
+                let mut overlapped_prior_dirs: Vec<RecordedOutput> = Vec::new();
+                if let Some(prev) = prior_outputs.get(&rec_key) {
+                    let mut maybe_add_prior_dir = |dir_path: &str| {
+                        let norm = crate::manifest::normalize_declared_path(dir_path);
+                        if is_dirty_dir(&norm)
+                            || overlapped_prior_dirs
+                                .iter()
+                                .any(|e| same_path(&e.path, &norm))
+                            || !owned_norms
+                                .iter()
+                                .any(|o| paths_refer_to_same_or_overlap(run.dir, &norm, o))
+                        {
+                            return;
+                        }
+                        if let Some(fresh) = hash_dir_for_cleanup(&run.dir.join(&norm)) {
+                            overlapped_prior_dirs.push(RecordedOutput {
+                                path: norm,
+                                kind: RecordedKind::Dir,
+                                hash: fresh,
+                            });
+                        }
+                    };
+                    for rec in &prev.files {
+                        if matches!(rec.kind, RecordedKind::Dir) {
+                            maybe_add_prior_dir(&rec.path);
+                        }
+                    }
+                    if !prev.file_hashes.is_empty() {
+                        for (rel, _) in declared_writes {
+                            let norm = crate::manifest::normalize_declared_path(rel);
+                            let marker = crate::state::content_hash(norm.as_bytes());
+                            if prev.file_hashes.iter().any(|e| {
+                                e.path_hash == marker && matches!(e.kind, RecordedKind::Dir)
+                            }) {
+                                maybe_add_prior_dir(&norm);
+                            }
+                        }
+                    }
+                }
+                if owned_item_files.iter().any(|f| f.is_dir) || !overlapped_prior_dirs.is_empty() {
+                    let mut in_flight_recs: Vec<RecordedOutput> = owned_item_files
+                        .iter()
+                        .map(|f| {
+                            let hash = if f.is_dir {
+                                hash_dir_for_cleanup(&run.dir.join(&f.path))
+                                    .unwrap_or_else(|| f.hash.clone())
+                            } else {
+                                String::new()
+                            };
+                            RecordedOutput {
+                                path: crate::manifest::normalize_declared_path(&f.path),
+                                kind: if f.is_dir {
+                                    RecordedKind::Dir
+                                } else {
+                                    RecordedKind::File
+                                },
+                                hash,
+                            }
+                        })
+                        .collect();
+                    for rec in overlapped_prior_dirs {
+                        if !in_flight_recs.iter().any(|e| same_path(&e.path, &rec.path)) {
+                            in_flight_recs.push(rec);
+                        }
+                    }
+                    persist_list_outputs_checkpoint(
+                        run.state,
+                        &outputs_state_key,
+                        &next_outputs,
+                        &prior_outputs,
+                        &pending_not_found_cleanups,
+                        &pending_moved_files,
+                        &pending_moved_hashes,
+                        Some(InFlightCheckpoint {
+                            item_key: &rec_key,
+                            recs: &in_flight_recs,
+                            step_keys: &item_step_keys,
+                            prior_dirty_dirs: &prior_dirty_dirs,
+                            dir: run.dir,
+                        }),
+                        run.scrubber,
+                    );
+                }
             }
 
             if let Some(err) = step_res.error {
