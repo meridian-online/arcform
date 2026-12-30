@@ -9383,18 +9383,36 @@ steps:
         "run 2 must fail refusing to delete user-edited secret output"
     );
     assert!(sec_file.is_file());
+    let fetch_us_after_run2: i64 = rows(
+        dir.path(),
+        "SELECT epoch_us(last_run_at) FROM _arcform_state WHERE step_name = 'fetch'",
+    )[0][0]
+        .parse()
+        .unwrap();
 
     // Run 3: user reverts their edit back to the recorded bytes. Now `step_keys` was
     // already cleared in Run 2, so ONLY deleting the retained secret `file_hashes` entry
     // (matched via `declared_writes` with `hashed = None`) removes an output. That deletion
-    // MUST set `removed_any_output = true`, advance `fetch`'s summary row, and rebuild
-    // `summary` so the dropped row disappears!
+    // MUST set `removed_any_output = true`, advance `fetch`'s summary row `last_run_at`,
+    // and rebuild `summary` so the dropped row disappears!
+    std::thread::sleep(std::time::Duration::from_millis(20));
     std::fs::write(&sec_file, &orig_bytes).unwrap();
     let (code, stdout, stderr) = run(dir.path());
     assert_eq!(code, Some(0), "run 3: stdout:\n{stdout}\nstderr:\n{stderr}");
     assert!(
         !sec_file.exists(),
         "reverted secret output must be deleted on run 3"
+    );
+    let fetch_us_after_run3: i64 = rows(
+        dir.path(),
+        "SELECT epoch_us(last_run_at) FROM _arcform_state WHERE step_name = 'fetch'",
+    )[0][0]
+        .parse()
+        .unwrap();
+    assert!(
+        fetch_us_after_run3 > fetch_us_after_run2,
+        "fetch summary last_run_at must strictly advance on delayed secret-output deletion \
+         (run2={fetch_us_after_run2}, run3={fetch_us_after_run3})"
     );
     let log3 = log(dir.path());
     assert_eq!(
