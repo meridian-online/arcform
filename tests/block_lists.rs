@@ -8317,9 +8317,15 @@ steps:
 "#,
     )
     .unwrap();
-    // Run 2 may succeed (or report refusal on key 1's replaced file); either way `user_keep.txt`
-    // must never be adopted as arc-owned when key 2 later leaves.
-    let _ = run(dir_f2d.path());
+    // Run 2: key 2 writes `build/a/child.csv` inside the user-created `build/a/` without
+    // adopting `user_keep.txt`.
+    let (code, stdout, stderr) = run(dir_f2d.path());
+    assert_eq!(
+        code,
+        Some(0),
+        "f2d run 2: stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(dir_f2d.path().join("build/a/child.csv").is_file());
     assert!(dir_f2d.path().join("build/a/user_keep.txt").is_file());
 
     std::fs::write(
@@ -8339,7 +8345,17 @@ steps:
 "#,
     )
     .unwrap();
-    let _ = run(dir_f2d.path());
+    let (code, stdout, stderr) = run(dir_f2d.path());
+    assert_eq!(
+        code,
+        Some(0),
+        "f2d run 3: stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(dir_f2d.path().join("build/other/child.csv").is_file());
+    assert!(
+        !dir_f2d.path().join("build/a/child.csv").exists(),
+        "dropping key 2 must remove its own child file inside build/a/"
+    );
     assert!(
         dir_f2d.path().join("build/a/user_keep.txt").is_file(),
         "user directory replacing prior file must never be adopted and deleted across key swap"
@@ -8391,7 +8407,12 @@ steps:
 "#,
     )
     .unwrap();
-    let _ = run(dir_d2f.path());
+    let (code, stdout, stderr) = run(dir_d2f.path());
+    assert_eq!(
+        code,
+        Some(0),
+        "d2f run 2: stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
     assert_eq!(
         std::fs::read_to_string(dir_d2f.path().join("build/a")).unwrap(),
         "user file\n"
@@ -8414,7 +8435,13 @@ steps:
 "#,
     )
     .unwrap();
-    let _ = run(dir_d2f.path());
+    let (code, stdout, stderr) = run(dir_d2f.path());
+    assert_eq!(
+        code,
+        Some(0),
+        "d2f run 3: stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(dir_d2f.path().join("build/other").is_file());
     assert_eq!(
         std::fs::read_to_string(dir_d2f.path().join("build/a")).unwrap(),
         "user file\n",

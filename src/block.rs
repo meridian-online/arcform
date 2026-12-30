@@ -891,7 +891,9 @@ fn is_non_asset_local_path_setting(op: &str, key: &str, template: &str) -> bool 
     };
     match (op, key) {
         ("run_protocol", "protocol") => !is_whole(template),
-        ("uv" | "bun" | "uvr", "script") | ("finetype_validate", "extension") => true,
+        ("uv" | "bun" | "uvr", "script")
+        | ("finetype_validate", "extension")
+        | ("archive_create", "relative_to") => true,
         ("lake_descriptor", "catalog") => {
             let bare = template.strip_prefix("ducklake:").unwrap_or(template);
             !is_whole(bare) && !crate::operator::is_lake_descriptor_url(bare)
@@ -903,9 +905,10 @@ fn is_non_asset_local_path_setting(op: &str, key: &str, template: &str) -> bool 
 /// Return any filled non-asset local paths from `filled.with` whose unfilled template in
 /// `template.with` contained a `{{column}}` placeholder, paired with whether the setting
 /// resolves against `source_dir` (`true` for `run_protocol.protocol`) rather than the
-/// Protocol's working folder (`dir`, used by carried scripts, extensions, and local lake
-/// catalogues). Static settings with no placeholders (such as `run_protocol`
-/// `protocol: ../child`) are left untouched so legitimate relative paths continue to work.
+/// Protocol's working folder (`dir`, used by carried scripts, extensions, archive
+/// `relative_to` roots, and local lake catalogues). Static settings with no placeholders
+/// (such as `run_protocol` `protocol: ../child`) are left untouched so legitimate relative
+/// paths continue to work.
 pub(crate) fn filled_non_asset_local_paths(template: &Step, filled: &Step) -> Vec<(String, bool)> {
     let Some(op) = op_name(filled) else {
         return Vec::new();
@@ -914,6 +917,7 @@ pub(crate) fn filled_non_asset_local_paths(template: &Step, filled: &Step) -> Ve
         "run_protocol" => ("protocol", true),
         "uv" | "bun" | "uvr" => ("script", false),
         "finetype_validate" => ("extension", false),
+        "archive_create" => ("relative_to", false),
         "lake_descriptor" => ("catalog", false),
         _ => return Vec::new(),
     };
@@ -3348,6 +3352,30 @@ with:
         let extract_with = filled_extract.with.as_ref().unwrap();
         assert_eq!(extract_with["dest"].as_str(), Some("BRK%2FB"));
         assert_eq!(extract_with["archive"].as_str(), Some("build/BRK%2FB.zip"));
+
+        // `archive_create`'s `relative_to` is a non-asset local folder path and must use
+        // `path_safe` encoding matching `files` and `dest`, and surface in preflight paths.
+        let archive = list_step(
+            r#"name: pack
+op: archive_create@1
+with:
+  files: ["build/{{ticker}}/report.csv"]
+  relative_to: "build/{{ticker}}"
+  dest: "build/{{ticker}}.zip"
+"#,
+        );
+        let filled_archive = fill(&archive, &child_item).unwrap();
+        let archive_with = filled_archive.with.as_ref().unwrap();
+        assert_eq!(archive_with["relative_to"].as_str(), Some("build/BRK%2FB"));
+        assert_eq!(archive_with["dest"].as_str(), Some("build/BRK%2FB.zip"));
+        assert_eq!(
+            archive_with["files"][0].as_str(),
+            Some("build/BRK%2FB/report.csv")
+        );
+        assert_eq!(
+            filled_non_asset_local_paths(&archive, &filled_archive),
+            vec![("build/BRK%2FB".to_string(), false)]
+        );
     }
 
     #[test]
