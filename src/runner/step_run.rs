@@ -1834,15 +1834,13 @@ impl StepRun<'_> {
                                 f.rewritten = false;
                                 let dir_rel = f.path.clone();
                                 files.push(f);
-                                if prior.is_some() {
-                                    files.extend(prior_owned_files_in_dir(
-                                        self.dir,
-                                        &dir_rel,
-                                        &is_prior_owned,
-                                    ));
-                                }
+                                files.extend(prior_owned_files_in_dir(
+                                    self.dir,
+                                    &dir_rel,
+                                    &is_prior_owned,
+                                ));
                             } else {
-                                f.owned = prior.is_some() && is_prior_owned(&f.path);
+                                f.owned = is_prior_owned(&f.path);
                                 f.rewritten = false;
                                 files.push(f);
                             }
@@ -2409,7 +2407,7 @@ struct FileIdentity {
 }
 
 pub(super) struct PreFileState {
-    hash: String,
+    pub(super) hash: String,
     identity: FileIdentity,
 }
 

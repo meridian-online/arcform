@@ -1977,6 +1977,11 @@ fn run_list_block(
     let mut next_outputs: std::collections::BTreeMap<String, RecordedItemOutputs> =
         std::collections::BTreeMap::new();
     let mut active_run_files: Vec<String> = Vec::new();
+    let mut active_run_unowned_dirs: Vec<String> = Vec::new();
+    let current_rec_keys: std::collections::HashSet<String> = items
+        .iter()
+        .map(|it| super::step_run::item_state_key(&block.name, &it.key, run.scrubber))
+        .collect();
     let mut pending_not_found_cleanups: Vec<(String, Vec<RecordedOutput>, Vec<String>)> =
         Vec::new();
     let mut pending_not_found_hashes: Vec<(String, RecordedHashedOutput)> = Vec::new();
@@ -2241,13 +2246,57 @@ fn run_list_block(
         // Track any previously recorded directory or file output for this item that already
         // differs on disk before this run touches it (for example a user placed a file
         // inside a folder or replaced an output file between runs), plus the set of paths
-        // this item already owned from earlier runs.
+        // this item already owned from earlier runs. When an item key was renamed while
+        // keeping the same declared output path, transfer matching recorded outputs from
+        // the dropped key so ownership and pre-existing user-edit checks carry across the
+        // rename.
         let mut prior_dirty_dirs: std::collections::BTreeSet<String> =
             std::collections::BTreeSet::new();
         let mut prior_dirty_files: std::collections::BTreeSet<String> =
             std::collections::BTreeSet::new();
         let mut item_prior_owned: std::collections::HashSet<String> =
             std::collections::HashSet::new();
+        if !prior_outputs.contains_key(&rec_key) {
+            let declared_norms: Vec<String> = declared_writes
+                .iter()
+                .flat_map(|(rel, _)| [rel.clone(), format!("{rel}.arcmeta")])
+                .map(|p| crate::manifest::normalize_declared_path(&p))
+                .collect();
+            let declared_markers: std::collections::HashSet<String> = declared_norms
+                .iter()
+                .map(|p| crate::state::content_hash(p.as_bytes()))
+                .collect();
+            let mut transferred = RecordedItemOutputs::default();
+            for (other_key, other) in &mut prior_outputs {
+                if current_rec_keys.contains(other_key) {
+                    continue;
+                }
+                let mut keep_files = Vec::with_capacity(other.files.len());
+                for rec in std::mem::take(&mut other.files) {
+                    if declared_norms
+                        .iter()
+                        .any(|norm| same_recorded_path(run.dir, &rec.path, norm))
+                    {
+                        transferred.files.push(rec);
+                    } else {
+                        keep_files.push(rec);
+                    }
+                }
+                other.files = keep_files;
+                let mut keep_hashes = Vec::with_capacity(other.file_hashes.len());
+                for h in std::mem::take(&mut other.file_hashes) {
+                    if declared_markers.contains(&h.path_hash) {
+                        transferred.file_hashes.push(h);
+                    } else {
+                        keep_hashes.push(h);
+                    }
+                }
+                other.file_hashes = keep_hashes;
+            }
+            if !transferred.files.is_empty() || !transferred.file_hashes.is_empty() {
+                prior_outputs.insert(rec_key.clone(), transferred);
+            }
+        }
         if let Some(prev) = prior_outputs.get(&rec_key) {
             for rec in &prev.files {
                 item_prior_owned.insert(rec.path.clone());
@@ -2339,6 +2388,23 @@ fn run_list_block(
             if std::fs::symlink_metadata(&full).is_ok_and(|m| m.is_dir()) {
                 item_preexisting_unowned_dirs
                     .insert(norm, super::step_run::snapshot_dir_files(&full));
+            }
+        }
+        // Recover prior ownership and pre-run dirty state for secret-bearing child files
+        // inside pre-existing unowned directories (stored only as path hashes).
+        if let Some(prev) = prior_outputs.get(&rec_key) {
+            for (dir_rel, pre_files) in &item_preexisting_unowned_dirs {
+                for (child_rel, pre_state) in pre_files {
+                    let full_rel =
+                        crate::manifest::normalize_declared_path(&format!("{dir_rel}/{child_rel}"));
+                    let marker = crate::state::content_hash(full_rel.as_bytes());
+                    if let Some(h) = prev.file_hashes.iter().find(|e| e.path_hash == marker) {
+                        item_prior_owned.insert(full_rel.clone());
+                        if !h.hash.is_empty() && pre_state.hash != h.hash {
+                            prior_dirty_files.insert(full_rel);
+                        }
+                    }
+                }
             }
         }
 
@@ -2715,6 +2781,16 @@ fn run_list_block(
                     }
                 }
             };
+        let mut record_active_item_files = |files: &[super::step_run::ProducedFile]| {
+            for f in files {
+                let norm = crate::manifest::normalize_declared_path(&f.path);
+                if f.owned || !f.is_dir {
+                    active_run_files.push(norm);
+                } else {
+                    active_run_unowned_dirs.push(norm);
+                }
+            }
+        };
         let (outcome, attempts) = if pipeline_timed_out.is_some()
             && item_failed_step.is_none()
             && !item_not_found
@@ -2729,9 +2805,7 @@ fn run_list_block(
             );
             apply_refreshed_prior_dirs(&mut merged, &refreshed_prior_dirs);
             merge_recorded(&mut merged, &owned_item_files, &item_step_keys);
-            for f in &item_files {
-                active_run_files.push(crate::manifest::normalize_declared_path(&f.path));
-            }
+            record_active_item_files(&item_files);
             if !merged.files.is_empty()
                 || !merged.file_hashes.is_empty()
                 || !merged.step_keys.is_empty()
@@ -2846,9 +2920,7 @@ fn run_list_block(
             );
             apply_refreshed_prior_dirs(&mut merged, &refreshed_prior_dirs);
             merge_recorded(&mut merged, &owned_item_files, &item_step_keys);
-            for f in &item_files {
-                active_run_files.push(crate::manifest::normalize_declared_path(&f.path));
-            }
+            record_active_item_files(&item_files);
             if !merged.files.is_empty()
                 || !merged.file_hashes.is_empty()
                 || !merged.step_keys.is_empty()
@@ -2868,10 +2940,6 @@ fn run_list_block(
             counts.failed += 1;
             ("failed", max_step_attempts)
         } else {
-            let current_exact: Vec<String> = item_files
-                .iter()
-                .map(|f| crate::manifest::normalize_declared_path(&f.path))
-                .collect();
             // Do not let an unowned pre-existing parent directory mask a previously owned
             // child file that the item no longer writes.
             let current_covering: Vec<String> = item_files
@@ -2879,9 +2947,7 @@ fn run_list_block(
                 .filter(|f| f.owned || !f.is_dir)
                 .map(|f| crate::manifest::normalize_declared_path(&f.path))
                 .collect();
-            for p in &current_exact {
-                active_run_files.push(p.clone());
-            }
+            record_active_item_files(&item_files);
             let mut rec = RecordedItemOutputs::default();
             let prev_opt = prior_outputs.remove(&rec_key);
             if let Some(ref prev) = prev_opt
@@ -3329,6 +3395,9 @@ fn run_list_block(
         }
         protected_overlap.extend(progress.list_active_files.iter().cloned());
         protected_overlap.extend(active_run_files.iter().cloned());
+        for dir in &active_run_unowned_dirs {
+            protected_outside.push((dir.clone(), AssetKind::Directory));
+        }
         let mut protected_hashes: std::collections::BTreeSet<String> =
             std::collections::BTreeSet::new();
         for rec in next_outputs.values() {
@@ -3599,6 +3668,7 @@ fn run_list_block(
             inner_state_err = Some(run.scrubber.scrub_error(err));
         }
         progress.list_active_files.extend(active_run_files);
+        progress.list_active_files.extend(active_run_unowned_dirs);
         for tbl in written_tables.keys() {
             progress
                 .list_active_tables
@@ -3790,11 +3860,6 @@ fn run_list_block(
             },
         );
     }
-
-    // Capture whether the previous `<block>_items` table had any non-null `asked_at`
-    // before replacing it, so transitions from a timestamp to `NULL` (for example a pinned
-    // `http_fetch` hitting local disk on Run 2) still mark `asked_at` readers forced stale.
-    let prior_had_asked_at = prior_items_had_asked_at(run.db_path, &block.name);
 
     // Write `<block>_items` whether the block succeeded or failed.
     if let Err(err) = crate::block_tables::write_items_table(run.db_path, block, &item_states) {
@@ -4067,12 +4132,19 @@ fn run_list_block(
     } else {
         "list:done"
     };
-    let block_prior_same = match run.state.get_step_state(&block.name) {
-        Ok(prev) => prev.is_some_and(|prev| {
-            prev.status == StepStatus::Success
-                && prev.sql_hash == block_sql_hash
-                && prev.artifact_hash == items_hash
-        }),
+    let has_asked_at = item_states.iter().any(|it| it.asked_at.is_some());
+    let asked_at_fp = if has_asked_at {
+        let pairs: Vec<(&str, Option<&str>)> = item_states
+            .iter()
+            .map(|it| (it.key.as_str(), it.asked_at.as_deref()))
+            .collect();
+        let bytes = serde_json::to_vec(&pairs).unwrap_or_default();
+        crate::state::content_hash(&bytes)
+    } else {
+        String::new()
+    };
+    let prev_block_state = match run.state.get_step_state(&block.name) {
+        Ok(prev) => prev,
         Err(err) => {
             let err = run.scrubber.scrub_error(err);
             let elapsed = block_start.elapsed();
@@ -4109,17 +4181,45 @@ fn run_list_block(
             return Err(err);
         }
     };
-    if (!block_prior_same || run.force)
-        && let Err(err) = run.state.record_step(
+    let block_prior_same = prev_block_state.as_ref().is_some_and(|prev| {
+        prev.status == StepStatus::Success
+            && prev.sql_hash == block_sql_hash
+            && prev.artifact_hash == items_hash
+    });
+    let asked_at_changed = has_asked_at
+        || prev_block_state
+            .as_ref()
+            .is_some_and(|prev| prev.param_hash != asked_at_fp);
+    let mut effective_asked_at_changed_at = prev_block_state
+        .as_ref()
+        .map(|prev| prev.remote_state.clone())
+        .unwrap_or_default();
+    let state_write_res = if !block_prior_same || run.force {
+        effective_asked_at_changed_at.clear();
+        run.state.record_step(
             &block.name,
             RanWith {
                 sql_hash: block_sql_hash,
                 artifact_hash: &items_hash,
+                param_hash: &asked_at_fp,
+                remote_state: "",
                 ..RanWith::default()
             },
             StepStatus::Success,
         )
-    {
+    } else if asked_at_changed {
+        let changed_at = utc_now_timestamp();
+        let mut updated = prev_block_state
+            .clone()
+            .expect("block_prior_same implies previous state row");
+        updated.param_hash = asked_at_fp.clone();
+        updated.remote_state = changed_at.clone();
+        effective_asked_at_changed_at = changed_at;
+        run.state.restore_step_state(&block.name, &updated)
+    } else {
+        Ok(())
+    };
+    if let Err(err) = state_write_res {
         let err = run.scrubber.scrub_error(err);
         let elapsed = block_start.elapsed();
         run.stream.step(&block.name, "failed");
@@ -4145,9 +4245,9 @@ fn run_list_block(
     }
     // Even when stable columns and `attempts` did not change, any downstream reader of
     // `<block>_items` that selects `asked_at` or `*` (or is non-SQL) must rebuild when
-    // `asked_at` was refreshed in this run OR changed from a previous timestamp to NULL.
-    let asked_at_changed = item_states.iter().any(|it| it.asked_at.is_some()) || prior_had_asked_at;
-    if block_prior_same && asked_at_changed {
+    // `asked_at` was refreshed in this run, transitioned between timestamp and `NULL`,
+    // or changed in an earlier run whose downstream reader did not finish yet.
+    if block_prior_same && (asked_at_changed || !effective_asked_at_changed_at.is_empty()) {
         let items_tbl = crate::block::normalize_local_table_ident(&format!("{}_items", block.name));
         let mut stale_readers: Vec<String> = Vec::new();
         for leaf in &leaves {
@@ -4171,7 +4271,17 @@ fn run_list_block(
                 None => true,
             };
             if reads_asked_at {
-                stale_readers.push(leaf.name.clone());
+                let stale = asked_at_changed
+                    || match run.state.get_step_state(&leaf.name) {
+                        Ok(Some(st)) if st.status == StepStatus::Success => {
+                            pad_utc_timestamp(&st.last_run_at)
+                                < pad_utc_timestamp(&effective_asked_at_changed_at)
+                        }
+                        _ => true,
+                    };
+                if stale {
+                    stale_readers.push(leaf.name.clone());
+                }
             }
         }
         for reader in stale_readers {
@@ -4374,31 +4484,48 @@ fn quote_sql_ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
-/// Whether `main."<block>_items"` currently holds any non-null `asked_at` value.
-fn prior_items_had_asked_at(db_path: &Path, block_name: &str) -> bool {
-    if !db_path.is_file() {
-        return false;
+/// Current UTC wall-clock timestamp formatted to match DuckDB's `TIMESTAMP` string
+/// representation (`YYYY-MM-DD HH:MM:SS.ffffff`).
+fn utc_now_timestamp() -> String {
+    humantime::format_rfc3339_micros(std::time::SystemTime::now())
+        .to_string()
+        .replace('T', " ")
+        .trim_end_matches('Z')
+        .to_string()
+}
+
+/// Normalise a UTC timestamp string (`YYYY-MM-DD HH:MM:SS` or `YYYY-MM-DD HH:MM:SS.f..`)
+/// to 6 fractional digits so string comparison matches DuckDB timestamp order even when
+/// DuckDB omits trailing zeroes in `CAST(last_run_at AS VARCHAR)`.
+fn pad_utc_timestamp(ts: &str) -> String {
+    let trimmed = ts.trim();
+    match trimmed.split_once('.') {
+        Some((whole, frac)) => {
+            let mut padded = String::new();
+            padded.push_str(whole);
+            padded.push('.');
+            for ch in frac.chars().take(6) {
+                padded.push(ch);
+            }
+            for _ in frac.chars().count()..6 {
+                padded.push('0');
+            }
+            padded
+        }
+        None => format!("{trimmed}.000000"),
     }
-    let Ok(conn) = crate::scratch_duckdb::open(db_path) else {
-        return false;
-    };
-    let table_name = crate::block::items_table(block_name);
-    let sql = format!(
-        "SELECT EXISTS(SELECT 1 FROM main.{} WHERE \"asked_at\" IS NOT NULL)",
-        quote_sql_ident(&table_name)
-    );
-    conn.query_row(&sql, [], |row| row.get::<_, bool>(0))
-        .unwrap_or(false)
 }
 
 /// Snapshot metadata for one local DuckDB table backed up before an item runs while
 /// `all_not_found` rollback is still possible, preserving its exact `CREATE TABLE` DDL
-/// (including constraints and defaults) and secondary index definitions.
+/// (including constraints, defaults, and generated columns), non-generated column list,
+/// and secondary index definitions.
 struct SavedTableRollback {
     schema: String,
     name: String,
     bak_name: String,
     table_ddl: Option<String>,
+    data_columns: String,
     index_ddls: Vec<String>,
 }
 
@@ -4466,6 +4593,43 @@ where
         .ok()
         .flatten()
         .filter(|s| !s.trim().is_empty());
+    let mut data_cols: Vec<String> = Vec::new();
+    let mut col_stmt = conn
+        .prepare(
+            "SELECT column_name FROM information_schema.columns \
+             WHERE table_schema = ?1 AND table_name = ?2 \
+               AND upper(coalesce(is_generated, 'NEVER')) = 'NEVER' \
+             ORDER BY ordinal_position",
+        )
+        .map_err(|e| Error::BlockFailed {
+            step: block_name.to_string(),
+            reason: format!(
+                "block '{block_name}': could not inspect columns of table '{exact_name}': {e}"
+            ),
+        })?;
+    let col_rows = col_stmt
+        .query_map(duckdb::params![&exact_schema, &exact_name], |row| {
+            row.get::<_, String>(0)
+        })
+        .map_err(|e| Error::BlockFailed {
+            step: block_name.to_string(),
+            reason: format!(
+                "block '{block_name}': could not read columns of table '{exact_name}': {e}"
+            ),
+        })?;
+    for col in col_rows {
+        data_cols.push(col.map_err(|e| Error::BlockFailed {
+            step: block_name.to_string(),
+            reason: format!(
+                "block '{block_name}': could not decode column of table '{exact_name}': {e}"
+            ),
+        })?);
+    }
+    let data_columns = data_cols
+        .iter()
+        .map(|c| quote_sql_ident(c))
+        .collect::<Vec<_>>()
+        .join(", ");
     let mut index_ddls: Vec<String> = Vec::new();
     if let Ok(mut stmt) = conn.prepare(
         "SELECT sql FROM duckdb_indexes() \
@@ -4485,7 +4649,7 @@ where
     let bak_name = format!("bak_{}", saved_tables.len());
     let sql = format!(
         "ATTACH '{escaped_db}' AS _arc_nf_bak;\n\
-         CREATE OR REPLACE TABLE _arc_nf_bak.{} AS SELECT * FROM {}.{};\n\
+         CREATE OR REPLACE TABLE _arc_nf_bak.{} AS SELECT {data_columns} FROM {}.{};\n\
          DETACH _arc_nf_bak;",
         quote_sql_ident(&bak_name),
         quote_sql_ident(&exact_schema),
@@ -4502,14 +4666,16 @@ where
         name: exact_name,
         bak_name,
         table_ddl,
+        data_columns,
         index_ddls,
     });
     Ok(())
 }
 
 /// Restore backed-up local DuckDB tables (rebuilding their original DDL, constraints,
-/// defaults, and secondary indexes) and drop newly created tables during an
-/// `all_not_found` rollback, skipping any table whose producing step never ran.
+/// defaults, generated columns, and secondary indexes inside a per-table transaction)
+/// and drop newly created tables during an `all_not_found` rollback, skipping any table
+/// whose producing step never ran.
 fn restore_local_tables_for_rollback(
     db_path: &Path,
     backup_root: Option<&Path>,
@@ -4557,17 +4723,25 @@ fn restore_local_tables_for_rollback(
                 );
                 let bak_sql = format!("_arc_nf_bak.{}", quote_sql_ident(&saved.bak_name));
                 let restore_res = if let Some(ref ddl) = saved.table_ddl {
+                    let ddl_body = ddl.trim().trim_end_matches(';');
+                    let cols = &saved.data_columns;
                     let mut batch = format!(
-                        "DROP TABLE IF EXISTS {target_sql};\n\
-                         {ddl};\n\
-                         INSERT INTO {target_sql} SELECT * FROM {bak_sql};"
+                        "BEGIN TRANSACTION;\n\
+                         DROP TABLE IF EXISTS {target_sql};\n\
+                         {ddl_body};\n\
+                         INSERT INTO {target_sql} ({cols}) SELECT {cols} FROM {bak_sql};"
                     );
                     for idx_ddl in &saved.index_ddls {
                         batch.push('\n');
-                        batch.push_str(idx_ddl);
+                        batch.push_str(idx_ddl.trim().trim_end_matches(';'));
                         batch.push(';');
                     }
-                    conn.execute_batch(&batch)
+                    batch.push_str("\nCOMMIT;");
+                    let res = conn.execute_batch(&batch);
+                    if res.is_err() {
+                        let _ = conn.execute_batch("ROLLBACK;");
+                    }
+                    res
                 } else {
                     conn.execute_batch(&format!(
                         "CREATE OR REPLACE TABLE {target_sql} AS SELECT * FROM {bak_sql};"
@@ -5869,15 +6043,21 @@ steps:
     }
 
     #[test]
-    fn table_rollback_restores_primary_key_constraints_and_indexes() {
+    fn table_rollback_restores_primary_key_constraints_generated_columns_and_is_transactional() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("p.duckdb");
         {
             let conn = crate::scratch_duckdb::open(&db).unwrap();
             conn.execute_batch(
-                "CREATE TABLE clean_a (id INTEGER PRIMARY KEY, label VARCHAR NOT NULL DEFAULT 'x');
+                "CREATE TABLE clean_a (
+                     id INTEGER PRIMARY KEY,
+                     label VARCHAR NOT NULL DEFAULT 'x',
+                     qty INTEGER NOT NULL,
+                     price INTEGER NOT NULL,
+                     total INTEGER GENERATED ALWAYS AS (qty * price) VIRTUAL
+                 );
                  CREATE INDEX idx_clean_a_label ON clean_a (label);
-                 INSERT INTO clean_a VALUES (1, 'orig');",
+                 INSERT INTO clean_a (id, label, qty, price) VALUES (1, 'orig', 3, 7);",
             )
             .unwrap();
         }
@@ -5907,11 +6087,11 @@ steps:
         .unwrap();
         assert_eq!(saved_tables.len(), 1);
 
-        // Overwrite table without constraints, then roll back.
+        // Overwrite table without constraints or generated column, then roll back.
         {
             let conn = crate::scratch_duckdb::open(&db).unwrap();
             conn.execute_batch(
-                "CREATE OR REPLACE TABLE clean_a AS SELECT 2 AS id, 'mut' AS label;",
+                "CREATE OR REPLACE TABLE clean_a AS SELECT 2 AS id, 'mut' AS label, 1 AS qty, 1 AS price;",
             )
             .unwrap();
         }
@@ -5929,10 +6109,13 @@ steps:
         assert!(errors.is_empty(), "restore errors: {errors:?}");
 
         let conn = crate::scratch_duckdb::open(&db).unwrap();
-        let val: String = conn
-            .query_row("SELECT label FROM clean_a WHERE id = 1", [], |r| r.get(0))
+        let (val, total): (String, i32) = conn
+            .query_row("SELECT label, total FROM clean_a WHERE id = 1", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
             .unwrap();
         assert_eq!(val, "orig");
+        assert_eq!(total, 21, "generated column must compute restored value");
         let pk_count: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM duckdb_constraints() \
@@ -5951,5 +6134,95 @@ steps:
             )
             .unwrap();
         assert_eq!(idx_count, 1, "secondary index must survive rollback");
+        drop(conn);
+
+        // Inject a failing statement after DROP TABLE on `clean_a` alongside a second
+        // healthy table `clean_b`, proving the per-table transaction rolls back so
+        // `clean_a` stays intact AND the connection resets so `clean_b` still restores.
+        {
+            let conn = crate::scratch_duckdb::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE clean_b (id INTEGER PRIMARY KEY, label VARCHAR);
+                 INSERT INTO clean_b VALUES (10, 'b_orig');",
+            )
+            .unwrap();
+        }
+        snapshot_local_table_for_rollback(
+            "items",
+            &db,
+            "main",
+            "clean_b",
+            &mut backup_root,
+            &ensure_backup_dir,
+            &mut saved_tables,
+            &mut absent_tables,
+        )
+        .unwrap();
+        {
+            let conn = crate::scratch_duckdb::open(&db).unwrap();
+            conn.execute_batch("UPDATE clean_b SET label = 'b_mut';")
+                .unwrap();
+        }
+        saved_tables[0]
+            .index_ddls
+            .push("CREATE INDEX idx_broken ON no_such_table (label)".to_string());
+        let touched_both = std::collections::BTreeSet::from([
+            ("main".to_string(), "clean_a".to_string()),
+            ("main".to_string(), "clean_b".to_string()),
+        ]);
+        let mut tx_errors = Vec::new();
+        restore_local_tables_for_rollback(
+            &db,
+            backup_root.as_ref().map(|d| d.path()),
+            &saved_tables,
+            &absent_tables,
+            &touched_both,
+            &mut tx_errors,
+        );
+        assert_eq!(tx_errors.len(), 1, "expected restore error on broken index");
+        let conn = crate::scratch_duckdb::open(&db).unwrap();
+        let still_there: i64 = conn
+            .query_row("SELECT COUNT(*) FROM clean_a", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            still_there, 1,
+            "failed restore transaction must leave existing table intact"
+        );
+        let b_val: String = conn
+            .query_row("SELECT label FROM clean_b WHERE id = 10", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            b_val, "b_orig",
+            "ROLLBACK after failed table must let subsequent tables restore cleanly"
+        );
+    }
+
+    #[test]
+    fn pad_utc_timestamp_and_utc_now_format_consistently() {
+        assert_eq!(
+            pad_utc_timestamp("2026-12-30 03:00:00"),
+            "2026-12-30 03:00:00.000000"
+        );
+        assert_eq!(
+            pad_utc_timestamp("2026-12-30 03:00:00.5"),
+            "2026-12-30 03:00:00.500000"
+        );
+        assert_eq!(
+            pad_utc_timestamp("2026-12-30 03:00:00.123456"),
+            "2026-12-30 03:00:00.123456"
+        );
+        assert!(
+            pad_utc_timestamp("2026-12-30 03:00:00")
+                < pad_utc_timestamp("2026-12-30 03:00:00.000001")
+        );
+        assert_eq!(
+            pad_utc_timestamp("2026-12-30 03:00:00.50"),
+            pad_utc_timestamp("2026-12-30 03:00:00.5")
+        );
+        let now = utc_now_timestamp();
+        assert_eq!(now.len(), 26, "expected YYYY-MM-DD HH:MM:SS.ffffff: {now}");
+        assert_eq!(&now[10..11], " ");
+        assert_eq!(&now[19..20], ".");
+        assert!(!now.contains('T') && !now.contains('Z'));
     }
 }

@@ -7330,3 +7330,456 @@ steps:
         "all_not_found must not strip PRIMARY KEY / NOT NULL constraints from untouched table"
     );
 }
+
+#[test]
+fn moved_child_file_inside_preexisting_unowned_dir_is_cleaned_up() {
+    let dir = folder(&[
+        ("build/shared/user_keep.txt", "keep\n"),
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each:
+      key: id
+      values:
+        - { id: A, out_dir: shared, kind: file }
+    steps:
+      - name: write_child
+        command: 'mkdir -p "build/$ARC_ITEM_OUT_DIR_FILE" && echo v1 > "build/$ARC_ITEM_OUT_DIR_FILE/a.csv"'
+        produces: ["build/{{out_dir}}/a.csv"]
+"#,
+        ),
+    ]);
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "run 1: stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(dir.path().join("build/shared/a.csv").is_file());
+    assert!(dir.path().join("build/shared/user_keep.txt").is_file());
+
+    // Run 2: item A moves its file out of `build/shared/` to `build/other/a.csv`, while
+    // item B declares the pre-existing unowned directory `build/shared/` and writes
+    // `b.csv` inside it. Item B's unowned directory must NOT mask cleanup of item A's
+    // moved `build/shared/a.csv`, while `build/shared/`, `user_keep.txt`, and `b.csv`
+    // all survive.
+    std::fs::write(
+        dir.path().join("arcform.yaml"),
+        r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each:
+      key: id
+      values:
+        - { id: A, out_dir: other, extra_dir: a_dir }
+        - { id: B, out_dir: b_out, extra_dir: shared }
+    steps:
+      - name: write_child
+        command: 'mkdir -p "build/$ARC_ITEM_OUT_DIR_FILE" && echo v2 > "build/$ARC_ITEM_OUT_DIR_FILE/a.csv"'
+        produces: ["build/{{out_dir}}/a.csv"]
+      - name: write_dir
+        command: 'mkdir -p "build/$ARC_ITEM_EXTRA_DIR_FILE" && echo b > "build/$ARC_ITEM_EXTRA_DIR_FILE/b.csv"'
+        produces: ["build/{{extra_dir}}/"]
+"#,
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "run 2: stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        !dir.path().join("build/shared/a.csv").exists(),
+        "moved child file inside pre-existing unowned dir must not be masked by another item's unowned dir declaration"
+    );
+    assert!(dir.path().join("build/other/a.csv").is_file());
+    assert!(dir.path().join("build/shared/b.csv").is_file());
+    assert!(
+        dir.path().join("build/shared/user_keep.txt").is_file(),
+        "unrelated pre-existing file must stay untouched"
+    );
+}
+
+#[test]
+fn secret_child_file_in_preexisting_unowned_dir_survives_skip_and_cleans_on_drop() {
+    let secret = "tok-preexist-dir-7744";
+    let dir_rel = format!("build/dir_{secret}");
+    let dir = folder(&[
+        (".env", &format!("TEST_DIR_SECRET={secret}\n")),
+        (&format!("{dir_rel}/keep.txt"), "keep\n"),
+        (
+            "arcform.yaml",
+            &format!(
+                r#"name: p
+db: build/p.duckdb
+dotenv: [.env]
+steps:
+  - name: items
+    for_each:
+      key: id
+      values:
+        - {{ id: A, tok: "{secret}" }}
+    steps:
+      - name: write_secret_child
+        command: 'echo data > "build/dir_$ARC_ITEM_TOK_FILE/a.csv"'
+        produces: ["build/dir_{{{{tok}}}}/"]
+        preconditions:
+          - command: 'test -f "build/dir_$ARC_ITEM_TOK_FILE/a.csv"'
+"#
+            ),
+        ),
+    ]);
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "run 1: stdout:\n{stdout}\nstderr:\n{stderr}");
+    let child = dir.path().join(format!("{dir_rel}/a.csv"));
+    let keep = dir.path().join(format!("{dir_rel}/keep.txt"));
+    assert!(child.is_file());
+    assert!(keep.is_file());
+
+    // Run 2: step skips via precondition (`a.csv` already exists). Prior ownership of the
+    // secret-bearing child file must carry forward across the skip.
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "run 2: stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(child.is_file());
+
+    // Run 3: drop item A. `a.csv` must be deleted while `keep.txt` and the pre-existing
+    // folder remain intact.
+    std::fs::write(
+        dir.path().join("arcform.yaml"),
+        r#"name: p
+db: build/p.duckdb
+dotenv: [.env]
+steps:
+  - name: items
+    for_each:
+      key: id
+      values:
+        - { id: B, tok: "other" }
+    steps:
+      - name: write_secret_child
+        command: 'mkdir -p "build/dir_$ARC_ITEM_TOK_FILE" && echo data > "build/dir_$ARC_ITEM_TOK_FILE/b.csv"'
+        produces: ["build/dir_{{tok}}/"]
+"#,
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "run 3: stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        !child.exists(),
+        "secret child file in pre-existing unowned dir must be deleted when item drops"
+    );
+    assert!(
+        keep.is_file(),
+        "unrelated user file in pre-existing unowned dir must survive"
+    );
+}
+
+#[test]
+fn renamed_item_key_keeps_directory_ownership_and_dirty_checks() {
+    // Case 1: rename key `FB` -> `META` keeping the same output folder `build/meta/`,
+    // even when Run 2 skips via precondition, then drop `META` on Run 3 -> `build/meta/`
+    // must be completely deleted.
+    let manifest = |key: &str, slug: &str| {
+        format!(
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each:
+      key: id
+      values:
+        - {{ id: "{key}", slug: "{slug}" }}
+    steps:
+      - name: write_bundle
+        command: 'mkdir -p "build/$ARC_ITEM_SLUG_FILE" && echo p1 > "build/$ARC_ITEM_SLUG_FILE/part1.csv" && echo p2 > "build/$ARC_ITEM_SLUG_FILE/part2.csv"'
+        produces: ["build/{{{{slug}}}}/"]
+        preconditions:
+          - command: 'test -f "build/$ARC_ITEM_SLUG_FILE/part1.csv"'
+"#
+        )
+    };
+    let dir = folder(&[("arcform.yaml", &manifest("FB", "meta"))]);
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "run 1: stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(dir.path().join("build/meta/part1.csv").is_file());
+    assert!(dir.path().join("build/meta/part2.csv").is_file());
+
+    // Run 2: rename key FB -> META (same folder `build/meta/`); precondition skips!
+    std::fs::write(dir.path().join("arcform.yaml"), manifest("META", "meta")).unwrap();
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "run 2: stdout:\n{stdout}\nstderr:\n{stderr}");
+
+    // Run 3: drop META (replace with OTHER in `build/other/`). `build/meta/` must be gone.
+    std::fs::write(dir.path().join("arcform.yaml"), manifest("OTHER", "other")).unwrap();
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "run 3: stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        !dir.path().join("build/meta").exists(),
+        "renamed key's owned directory must be removed when the renamed key leaves"
+    );
+
+    // Case 2: user drops a file into `build/meta/` before the key rename `FB` -> `META`.
+    // Run 2 rewrites `part1.csv`, Run 3 drops `META` -> cleanup must refuse and keep user file!
+    let manifest_rewrite = |key: &str, slug: &str| {
+        format!(
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each:
+      key: id
+      values:
+        - {{ id: "{key}", slug: "{slug}" }}
+    steps:
+      - name: write_bundle
+        command: 'mkdir -p "build/$ARC_ITEM_SLUG_FILE" && echo "$ARC_ITEM_ID" > "build/$ARC_ITEM_SLUG_FILE/part1.csv"'
+        produces: ["build/{{{{slug}}}}/"]
+"#
+        )
+    };
+    let dir2 = folder(&[("arcform.yaml", &manifest_rewrite("FB", "meta"))]);
+    let (code, stdout, stderr) = run(dir2.path());
+    assert_eq!(
+        code,
+        Some(0),
+        "case 2 run 1: stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    std::fs::write(dir2.path().join("build/meta/user.txt"), "keep me\n").unwrap();
+
+    std::fs::write(
+        dir2.path().join("arcform.yaml"),
+        manifest_rewrite("META", "meta"),
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run(dir2.path());
+    assert_eq!(
+        code,
+        Some(0),
+        "case 2 run 2: stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+
+    std::fs::write(
+        dir2.path().join("arcform.yaml"),
+        manifest_rewrite("OTHER", "other"),
+    )
+    .unwrap();
+    let (code, _stdout, stderr) = run(dir2.path());
+    assert_ne!(
+        code,
+        Some(0),
+        "dropping a renamed key whose folder gained a user file before rename must refuse cleanup"
+    );
+    assert!(
+        dir2.path().join("build/meta/user.txt").is_file(),
+        "user file must be preserved when cleanup refuses: {stderr}"
+    );
+}
+
+#[test]
+fn asked_at_transition_to_null_survives_failed_middle_run_and_failed_intermediate_step() {
+    // Part A: intermediate step `mid` fails on Run 2 after `pinned` transitions `asked_at`
+    // from timestamp -> NULL, preventing `pin_all_reader` from running on Run 2. Run 3
+    // fixes `mid` and `pin_all_reader` must still rebuild (`asked_at IS NULL`) while
+    // `pin_stable_reader` skips; Run 4 must skip both.
+    let site = companies_site();
+    let payload = format!("ticker,v\nACME,{}\n", site.url);
+    let digest = {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(payload.as_bytes());
+        format!("{:x}", h.finalize())
+    };
+    site.pages("/ACME.csv", &[(200, &payload)]);
+    let manifest_a = format!(
+        r#"name: p
+db: build/p.duckdb
+steps:
+  - name: pinned
+    for_each: {{ values: [ACME], key: ticker }}
+    steps:
+      - name: fetch_pin
+        op: http_fetch@1
+        with:
+          url: "{}/{{{{ticker}}}}.csv"
+          out: "build/pin_{{{{ticker}}}}.csv"
+          sha256: "{digest}"
+  - name: gate
+    sql: gate.sql
+  - name: pin_all_reader
+    sql: pin_all.sql
+  - name: pin_stable_reader
+    sql: pin_stable.sql
+"#,
+        site.url
+    );
+    let dir = folder(&[
+        (
+            "gate.sql",
+            "CREATE OR REPLACE TABLE gate AS SELECT 1 AS ok;",
+        ),
+        (
+            "pin_all.sql",
+            "CREATE OR REPLACE TABLE pin_all AS SELECT * FROM pinned_items;",
+        ),
+        (
+            "pin_stable.sql",
+            "CREATE OR REPLACE TABLE pin_stable AS SELECT ticker, outcome FROM pinned_items;",
+        ),
+        ("arcform.yaml", &manifest_a),
+    ]);
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(
+        code,
+        Some(0),
+        "part A run 1: stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert_eq!(
+        rows(dir.path(), "SELECT asked_at IS NOT NULL FROM pin_all"),
+        vec![vec!["true"]]
+    );
+
+    // Run 2: `pinned` succeeds with local pin hit (`asked_at = NULL`), then unrelated
+    // earlier step `gate` fails so `pin_all_reader` never runs on Run 2.
+    std::fs::write(
+        dir.path().join("gate.sql"),
+        "SELECT * FROM no_such_table_for_gate;",
+    )
+    .unwrap();
+    let (code, _stdout, _stderr) = run(dir.path());
+    assert_ne!(code, Some(0), "part A run 2 must fail at gate");
+    assert_eq!(
+        rows(dir.path(), "SELECT asked_at IS NOT NULL FROM pin_all"),
+        vec![vec!["true"]],
+        "pin_all did not run on failed run 2"
+    );
+
+    // Run 3: restore `gate`. `pin_all_reader` (which does NOT depend on `gate`) must still
+    // rebuild because `pinned`'s `asked_at` changed after `pin_all_reader` last ran, while
+    // `pin_stable_reader` skips.
+    std::fs::write(
+        dir.path().join("gate.sql"),
+        "CREATE OR REPLACE TABLE gate AS SELECT 1 AS ok;",
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(
+        code,
+        Some(0),
+        "part A run 3: stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    let log3 = log(dir.path());
+    assert_eq!(entry(&log3, "pin_all_reader")["status"]["state"], "success");
+    assert_eq!(
+        entry(&log3, "pin_stable_reader")["status"]["state"],
+        "skipped"
+    );
+    assert_eq!(
+        rows(dir.path(), "SELECT asked_at IS NULL FROM pin_all"),
+        vec![vec!["true"]],
+        "pin_all must reflect NULL asked_at after recovery run"
+    );
+
+    // Run 4: steady state — both downstream readers skip.
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(
+        code,
+        Some(0),
+        "part A run 4: stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    let log4 = log(dir.path());
+    assert_eq!(entry(&log4, "pin_all_reader")["status"]["state"], "skipped");
+    assert_eq!(
+        entry(&log4, "pin_stable_reader")["status"]["state"],
+        "skipped"
+    );
+
+    // Part B: `pinned` block itself fails on Run 2 (overwriting `pinned_items` with
+    // `asked_at = NULL`), then recovers on Run 3 -> `pin_all_reader` must rebuild while
+    // `pin_stable_reader` skips.
+    let site2 = companies_site();
+    let payload2 = format!("ticker,v\nBETA,{}\n", site2.url);
+    let digest2 = {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(payload2.as_bytes());
+        format!("{:x}", h.finalize())
+    };
+    site2.pages("/BETA.csv", &[(200, &payload2)]);
+    let manifest_b = |inner_cmd: &str| {
+        format!(
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: pinned
+    for_each: {{ values: [BETA], key: ticker }}
+    steps:
+      - name: fetch_pin
+        op: http_fetch@1
+        with:
+          url: "{}/{{{{ticker}}}}.csv"
+          out: "build/pin_{{{{ticker}}}}.csv"
+          sha256: "{digest2}"
+      - name: post
+        command: '{inner_cmd}'
+        produces: ["build/post_{{{{ticker}}}}.txt"]
+  - name: pin_all_reader
+    sql: pin_all.sql
+  - name: pin_stable_reader
+    sql: pin_stable.sql
+"#,
+            site2.url
+        )
+    };
+    let dir2 = folder(&[
+        (
+            "pin_all.sql",
+            "CREATE OR REPLACE TABLE pin_all AS SELECT * FROM pinned_items;",
+        ),
+        (
+            "pin_stable.sql",
+            "CREATE OR REPLACE TABLE pin_stable AS SELECT ticker, outcome FROM pinned_items;",
+        ),
+        (
+            "arcform.yaml",
+            &manifest_b(r#"echo ok > "build/post_$ARC_ITEM_TICKER_FILE.txt""#),
+        ),
+    ]);
+    let (code, stdout, stderr) = run(dir2.path());
+    assert_eq!(
+        code,
+        Some(0),
+        "part B run 1: stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert_eq!(
+        rows(dir2.path(), "SELECT asked_at IS NOT NULL FROM pin_all"),
+        vec![vec!["true"]]
+    );
+
+    // Run 2: inner step `post` fails after `fetch_pin` hits local pin, overwriting
+    // `pinned_items` with `asked_at = NULL` while leaving `pinned`'s state row untouched.
+    std::fs::write(dir2.path().join("arcform.yaml"), manifest_b("exit 1")).unwrap();
+    let (code, _stdout, _stderr) = run(dir2.path());
+    assert_ne!(code, Some(0), "part B run 2 must fail inside pinned");
+
+    // Run 3: fix `post`. `pin_all_reader` must rebuild to reflect NULL `asked_at`, while
+    // `pin_stable_reader` skips!
+    std::fs::write(
+        dir2.path().join("arcform.yaml"),
+        manifest_b(r#"echo ok > "build/post_$ARC_ITEM_TICKER_FILE.txt""#),
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run(dir2.path());
+    assert_eq!(
+        code,
+        Some(0),
+        "part B run 3: stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    let log3 = log(dir2.path());
+    assert_eq!(entry(&log3, "pin_all_reader")["status"]["state"], "success");
+    assert_eq!(
+        entry(&log3, "pin_stable_reader")["status"]["state"],
+        "skipped"
+    );
+    assert_eq!(
+        rows(dir2.path(), "SELECT asked_at IS NULL FROM pin_all"),
+        vec![vec!["true"]],
+        "pin_all must reflect NULL asked_at even after failed middle run overwrote pinned_items"
+    );
+}
