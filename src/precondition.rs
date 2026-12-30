@@ -708,15 +708,26 @@ pub(crate) fn record_all(
 }
 
 /// Remove any recorded `tool` precondition identities for `step_names` from
-/// `build/.arcform/tools.json`, leaving untouched steps' identities intact.
+/// `build/.arcform/tools.json`, failing closed on read/parse errors and skipping the
+/// rewrite when `step_names` is empty or matches no stored entry.
 pub(crate) fn clear_tool_stamps(manifest_dir: &Path, step_names: &[String]) -> std::io::Result<()> {
+    if step_names.is_empty() {
+        return Ok(());
+    }
     let path = stamp_store_path(manifest_dir);
     if !path.is_file() {
         return Ok(());
     }
-    let mut stamps = read_stamps(manifest_dir);
+    let raw = std::fs::read_to_string(&path)?;
+    let mut stamps: ToolStamps = serde_json::from_str(&raw).map_err(std::io::Error::other)?;
+    let mut removed = false;
     for name in step_names {
-        stamps.remove(name);
+        if stamps.remove(name).is_some() {
+            removed = true;
+        }
+    }
+    if !removed {
+        return Ok(());
     }
     let json = serde_json::to_string_pretty(&stamps).map_err(std::io::Error::other)?;
     std::fs::write(&path, json + "\n")
@@ -2093,7 +2104,7 @@ mod tests {
     }
 
     #[test]
-    fn clear_tool_stamps_skips_missing_store_and_removes_only_named_steps() {
+    fn clear_tool_stamps_fails_closed_skips_noop_writes_and_removes_only_named_steps() {
         let dir = tempfile::tempdir().unwrap();
         clear_tool_stamps(dir.path(), &["prep:A".to_string()]).unwrap();
         assert!(
@@ -2103,7 +2114,20 @@ mod tests {
 
         let store = stamp_store_path(dir.path());
         std::fs::create_dir_all(store.parent().unwrap()).unwrap();
-        std::fs::write(&store, r#"{"prep:A":{"sh":"v1"},"prep:B":{"sh":"v1"}}"#).unwrap();
+        std::fs::write(&store, "{not valid json").unwrap();
+        // Empty `step_names` is a no-op and must not read or overwrite tools.json.
+        clear_tool_stamps(dir.path(), &[]).unwrap();
+        // Non-empty `step_names` must fail closed on corrupt JSON and leave file untouched.
+        assert!(clear_tool_stamps(dir.path(), &["prep:A".to_string()]).is_err());
+        assert_eq!(std::fs::read_to_string(&store).unwrap(), "{not valid json");
+
+        // Unmatched key must skip rewriting tools.json (keep exact bytes intact).
+        let raw_valid = r#"{"prep:A":{"sh":"v1"},"prep:B":{"sh":"v1"}}"#;
+        std::fs::write(&store, raw_valid).unwrap();
+        clear_tool_stamps(dir.path(), &["prep:Z".to_string()]).unwrap();
+        assert_eq!(std::fs::read_to_string(&store).unwrap(), raw_valid);
+
+        // Matching key removes only `prep:A` and preserves `prep:B`.
         clear_tool_stamps(dir.path(), &["prep:A".to_string()]).unwrap();
         let after = read_stamps(dir.path());
         assert!(!after.contains_key("prep:A"));

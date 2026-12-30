@@ -8707,7 +8707,7 @@ steps:
         format!(
             r#"name: p
 db: build/p.duckdb
-timeout_sec: 1.0
+timeout_sec: 2.0
 steps:
   - name: fetch_all
     for_each:
@@ -8733,6 +8733,23 @@ steps:
     assert!(
         stderr.to_lowercase().contains("timed out") || stderr.to_lowercase().contains("timeout"),
         "expected timeout error: {stderr}"
+    );
+    let asked = stall_site.asked();
+    assert!(
+        asked.iter().any(|p| p == "/A.csv") && asked.iter().any(|p| p == "/B.csv"),
+        "run 2 must have reached both /A.csv and /B.csv before timing out: {asked:?}"
+    );
+    let log2 = log(dir.path());
+    let items2 = entry(&log2, "fetch_all")["block_info"]["items"]
+        .as_array()
+        .unwrap();
+    let item_a = items2.iter().find(|it| it["key"] == "A").unwrap();
+    let item_b = items2.iter().find(|it| it["key"] == "B").unwrap();
+    assert_eq!(item_a["outcome"], "not_found");
+    assert_eq!(item_b["outcome"], "not_run");
+    assert_eq!(
+        item_b["steps"][0]["state"], "success",
+        "item B must have succeeded on make_new before timing out on fetch: {item_b}"
     );
     assert!(
         !dir.path().join("build/A_new.txt").exists(),
@@ -8936,6 +8953,11 @@ steps:
         "part B run 2 must fail with pipeline timeout"
     );
     assert_eq!(
+        rows(dir2.path(), "SELECT k, outcome FROM items_items ORDER BY k"),
+        vec![vec!["A", "not_found"], vec!["B", "not_run"]],
+        "part B run 2 must have completed prep+404 on A before timing out prior to B"
+    );
+    assert_eq!(
         std::fs::read_to_string(dir2.path().join("build/A_prep.txt"))
             .unwrap()
             .trim(),
@@ -8962,4 +8984,122 @@ steps:
             .trim(),
         "v2"
     );
+}
+
+#[test]
+fn gated_command_with_no_prior_state_runs_when_declared_output_missing_and_skips_when_present() {
+    // A `command:` step whose precondition returns true even when the output is absent
+    // (`command: 'true'`) must NOT skip when `prior` is None and its declared local output
+    // does not exist, while still skipping when the output is already present on disk.
+    let dir = folder(&[
+        ("build/B.csv", "hand-placed\n"),
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each: { values: [A, B], key: k }
+    steps:
+      - name: make
+        command: 'mkdir -p build && echo generated > "build/$ARC_ITEM_K_FILE.csv"'
+        produces: ["build/{{k}}.csv"]
+        preconditions:
+          - command: 'true'
+"#,
+        ),
+    ]);
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "run 1: stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("build/A.csv"))
+            .unwrap()
+            .trim(),
+        "generated",
+        "item A had no output on disk so gated command with None prior state must run"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("build/B.csv"))
+            .unwrap()
+            .trim(),
+        "hand-placed",
+        "item B already had output on disk so gated command with None prior state must skip"
+    );
+    let log1 = log(dir.path());
+    let items1 = entry(&log1, "items")["block_info"]["items"]
+        .as_array()
+        .unwrap();
+    let item_a = items1.iter().find(|it| it["key"] == "A").unwrap();
+    let item_b = items1.iter().find(|it| it["key"] == "B").unwrap();
+    assert_eq!(item_a["steps"][0]["state"], "success");
+    assert_eq!(item_a["steps"][0]["attempts"], 1);
+    assert_eq!(item_b["steps"][0]["state"], "skipped");
+    assert_eq!(item_b["steps"][0]["attempts"], 0);
+}
+
+#[test]
+fn failed_tool_stamp_cleanup_retains_step_keys_for_retry_on_next_run() {
+    let dir = folder(&[(
+        "arcform.yaml",
+        r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each: { values: [A, B], key: k }
+    steps:
+      - name: touch_tool
+        command: 'true'
+        preconditions:
+          - tool: { name: sh, version: "echo tool-v1" }
+"#,
+    )]);
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "run 1: stdout:\n{stdout}\nstderr:\n{stderr}");
+    let tools_path = dir.path().join("build/.arcform/tools.json");
+    let saved_tools = std::fs::read_to_string(&tools_path).unwrap();
+    assert!(saved_tools.contains("touch_tool:A"));
+
+    // Run 2: corrupt tools.json while dropping A (and removing the tool precondition so B
+    // does not rewrite tools.json before cleanup runs) -> cleanup must fail closed AND
+    // retain `touch_tool:A` in `:list_outputs:items` for retry on Run 3.
+    std::fs::write(&tools_path, "{corrupt").unwrap();
+    std::fs::write(
+        dir.path().join("arcform.yaml"),
+        r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each: { values: [B], key: k }
+    steps:
+      - name: touch_tool
+        command: 'true'
+"#,
+    )
+    .unwrap();
+    let (code, _stdout, stderr) = run(dir.path());
+    assert_ne!(
+        code,
+        Some(0),
+        "corrupt tools.json during cleanup must fail closed"
+    );
+    assert!(
+        stderr.contains("tool identities"),
+        "expected tool identity cleanup error: {stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&tools_path).unwrap(),
+        "{corrupt",
+        "failed cleanup must not overwrite corrupt tools.json"
+    );
+
+    // Run 3: restore valid tools.json -> retained `step_keys` retry clears `touch_tool:A`!
+    std::fs::write(&tools_path, &saved_tools).unwrap();
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "run 3: stdout:\n{stdout}\nstderr:\n{stderr}");
+    let after_tools = std::fs::read_to_string(&tools_path).unwrap();
+    assert!(
+        !after_tools.contains("touch_tool:A"),
+        "retained step_keys must clear touch_tool:A once tools.json is valid again: {after_tools}"
+    );
+    assert!(after_tools.contains("touch_tool:B"));
 }

@@ -3638,16 +3638,16 @@ fn run_list_block(
                     }
                 }
             }
-            let mut cleared_tool_keys: Vec<String> = Vec::new();
+            let mut cleared_tool_keys: Vec<(String, String)> = Vec::new();
             for (owner_key, sk) in pending_key_clears {
                 if !active_step_keys.contains(sk.as_str()) {
                     match run.state.clear_step_state(&sk) {
                         Ok(true) => {
                             removed_any_output = true;
-                            cleared_tool_keys.push(sk);
+                            cleared_tool_keys.push((owner_key, sk));
                         }
                         Ok(false) => {
-                            cleared_tool_keys.push(sk);
+                            cleared_tool_keys.push((owner_key, sk));
                         }
                         Err(err) => {
                             if first_cleanup_err.is_none() {
@@ -3661,16 +3661,24 @@ fn run_list_block(
                     }
                 }
             }
-            if let Err(err) = crate::precondition::clear_tool_stamps(run.dir, &cleared_tool_keys)
-                && first_cleanup_err.is_none()
-            {
-                first_cleanup_err = Some(Error::BlockFailed {
-                    step: block.name.clone(),
-                    reason: format!(
-                        "block '{}': could not clear tool identities during cleanup: {err}",
-                        block.name
-                    ),
-                });
+            let tool_key_names: Vec<String> =
+                cleared_tool_keys.iter().map(|(_, sk)| sk.clone()).collect();
+            if let Err(err) = crate::precondition::clear_tool_stamps(run.dir, &tool_key_names) {
+                for (owner_key, sk) in cleared_tool_keys {
+                    let entry = next_outputs.entry(owner_key).or_default();
+                    if !entry.step_keys.contains(&sk) {
+                        entry.step_keys.push(sk);
+                    }
+                }
+                if first_cleanup_err.is_none() {
+                    first_cleanup_err = Some(Error::BlockFailed {
+                        step: block.name.clone(),
+                        reason: format!(
+                            "block '{}': could not clear tool identities during cleanup: {err}",
+                            block.name
+                        ),
+                    });
+                }
             }
             let json = serde_json::to_string(&next_outputs).map_err(|e| {
                 Error::StateBackend(format!(
