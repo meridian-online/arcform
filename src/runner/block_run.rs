@@ -3659,7 +3659,11 @@ fn run_list_block(
                 match remove_recorded_output(run.dir, &block.name, &rec.path, rec.kind, &rec.hash) {
                     Ok(true) => {
                         let existed_before = hashed.as_ref().map_or_else(
-                            || pre_run_files.contains(&rec.path),
+                            || {
+                                pre_run_files.contains(&rec.path)
+                                    || pre_run_hashes
+                                        .contains(&crate::state::content_hash(rec.path.as_bytes()))
+                            },
                             |h| pre_run_hashes.contains(&h.path_hash),
                         );
                         if existed_before {
@@ -5329,9 +5333,10 @@ fn set_path_mtime(path: &Path, is_dir: bool, mtime: std::time::SystemTime) -> st
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
         const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
         let mut opts = std::fs::OpenOptions::new();
-        opts.write(true);
+        opts.access_mode(FILE_WRITE_ATTRIBUTES);
         if is_dir {
             opts.custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
         }

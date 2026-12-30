@@ -9325,3 +9325,85 @@ steps:
         "persistent not_found item with prep step must not trigger downstream SQL rebuild"
     );
 }
+
+#[test]
+fn retrying_refused_secret_not_found_output_advances_summary_and_rebuilds_downstream_sql() {
+    let secret = "sec-retry-nf-8811";
+    let site = companies_site();
+    site.pages("/ACME.csv", &[(200, "k,v\nACME,1\n"), (304, ""), (304, "")]);
+    site.pages(
+        &format!("/{secret}.csv"),
+        &[(200, "k,v\nSEC,2\n"), (404, "gone"), (404, "gone")],
+    );
+    let dir = folder(&[
+        (".env", &format!("TEST_RETRY_NF_SECRET={secret}\n")),
+        (
+            "summary.sql",
+            "CREATE OR REPLACE TABLE summary AS SELECT * FROM read_csv_auto('build/out/*.csv');",
+        ),
+        (
+            "arcform.yaml",
+            &format!(
+                r#"name: p
+db: build/p.duckdb
+dotenv: [.env]
+steps:
+  - name: items
+    for_each: {{ values: [ACME, "{secret}"], key: k, not_found: [404] }}
+    steps:
+      - name: fetch
+        op: http_fetch@1
+        with:
+          url: "{}/{{{{k}}}}.csv"
+          out: "build/out/{{{{k}}}}.csv"
+  - name: summary
+    sql: summary.sql
+"#,
+                site.url
+            ),
+        ),
+    ]);
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "run 1: stdout:\n{stdout}\nstderr:\n{stderr}");
+    let sec_file = dir.path().join(format!("build/out/{secret}.csv"));
+    let orig_bytes = std::fs::read(&sec_file).unwrap();
+    assert_eq!(
+        rows(dir.path(), "SELECT COUNT(*) FROM summary"),
+        vec![vec!["2"]]
+    );
+
+    // Run 2: user edits the secret output while the secret item returns 404 -> cleanup
+    // clears its `step_keys` and refuses deleting the edited secret file (retaining it in
+    // `file_hashes`), failing the block.
+    std::fs::write(&sec_file, "k,v\nSEC,999\n").unwrap();
+    let (code, _stdout, _stderr) = run(dir.path());
+    assert_ne!(
+        code,
+        Some(0),
+        "run 2 must fail refusing to delete user-edited secret output"
+    );
+    assert!(sec_file.is_file());
+
+    // Run 3: user reverts their edit back to the recorded bytes. Now `step_keys` was
+    // already cleared in Run 2, so ONLY deleting the retained secret `file_hashes` entry
+    // (matched via `declared_writes` with `hashed = None`) removes an output. That deletion
+    // MUST set `removed_any_output = true`, advance `fetch`'s summary row, and rebuild
+    // `summary` so the dropped row disappears!
+    std::fs::write(&sec_file, &orig_bytes).unwrap();
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "run 3: stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        !sec_file.exists(),
+        "reverted secret output must be deleted on run 3"
+    );
+    let log3 = log(dir.path());
+    assert_eq!(
+        entry(&log3, "summary")["status"]["state"],
+        "success",
+        "downstream SQL must rebuild after delayed secret-output deletion"
+    );
+    assert_eq!(
+        rows(dir.path(), "SELECT COUNT(*) FROM summary"),
+        vec![vec!["1"]]
+    );
+}
