@@ -8091,3 +8091,179 @@ steps:
         "unrelated pre-existing file must survive"
     );
 }
+
+#[test]
+fn output_reassignment_and_slug_swap_between_existing_keys_preserve_files_and_cleanup() {
+    // Part A: pre-existing unowned dirs `build/a/` and `build/b/` with write-if-missing
+    // command. Run 1 has {1: a, 2: b}. Run 2 has {2: a}: `build/a/data.csv` must survive
+    // (transferred from dropped key 1 to surviving key 2) and `build/b/data.csv` must be
+    // removed. Run 3 drops key 2: `build/a/data.csv` is gone and `user_keep.txt` remains.
+    let manifest_for = |entries: &str| {
+        format!(
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each:
+      key: id
+      values:
+{entries}
+    steps:
+      - name: write_data
+        command: 'mkdir -p "build/$ARC_ITEM_SLUG_FILE" && [ -f "build/$ARC_ITEM_SLUG_FILE/data.csv" ] || echo "$ARC_ITEM_ID" > "build/$ARC_ITEM_SLUG_FILE/data.csv"'
+        produces: ["build/{{{{slug}}}}/"]
+"#
+        )
+    };
+    let dir = folder(&[
+        ("build/a/user_keep.txt", "keep a\n"),
+        ("build/b/user_keep.txt", "keep b\n"),
+        (
+            "arcform.yaml",
+            &manifest_for("        - { id: '1', slug: a }\n        - { id: '2', slug: b }"),
+        ),
+    ]);
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(
+        code,
+        Some(0),
+        "part A run 1: stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(dir.path().join("build/a/data.csv").is_file());
+    assert!(dir.path().join("build/b/data.csv").is_file());
+
+    // Run 2: {2: a} (surviving key 2 takes over key 1's folder `build/a/`).
+    std::fs::write(
+        dir.path().join("arcform.yaml"),
+        manifest_for("        - { id: '2', slug: a }"),
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(
+        code,
+        Some(0),
+        "part A run 2: stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        dir.path().join("build/a/data.csv").is_file(),
+        "build/a/data.csv must survive when existing key 2 takes over build/a/"
+    );
+    assert!(
+        !dir.path().join("build/b/data.csv").exists(),
+        "build/b/data.csv must be removed when no item declares build/b/"
+    );
+    assert!(dir.path().join("build/a/user_keep.txt").is_file());
+    assert!(dir.path().join("build/b/user_keep.txt").is_file());
+
+    // Run 3: drop key 2 -> `build/a/data.csv` removed, `user_keep.txt` remains.
+    std::fs::write(
+        dir.path().join("arcform.yaml"),
+        manifest_for("        - { id: '3', slug: c }"),
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(
+        code,
+        Some(0),
+        "part A run 3: stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        !dir.path().join("build/a/data.csv").exists(),
+        "dropping key 2 must remove transferred build/a/data.csv"
+    );
+    assert!(dir.path().join("build/a/user_keep.txt").is_file());
+
+    // Part B: slug swap between two surviving keys {1: a, 2: b} -> {1: b, 2: a} in
+    // pre-existing unowned dirs -> both files survive and still clean up when dropped.
+    let dir_swap = folder(&[
+        ("build/a/user_keep.txt", "keep a\n"),
+        ("build/b/user_keep.txt", "keep b\n"),
+        (
+            "arcform.yaml",
+            &manifest_for("        - { id: '1', slug: a }\n        - { id: '2', slug: b }"),
+        ),
+    ]);
+    let (code, stdout, stderr) = run(dir_swap.path());
+    assert_eq!(
+        code,
+        Some(0),
+        "part B run 1: stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    std::fs::write(
+        dir_swap.path().join("arcform.yaml"),
+        manifest_for("        - { id: '1', slug: b }\n        - { id: '2', slug: a }"),
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run(dir_swap.path());
+    assert_eq!(
+        code,
+        Some(0),
+        "part B run 2: stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        dir_swap.path().join("build/a/data.csv").is_file(),
+        "slug swap must preserve build/a/data.csv"
+    );
+    assert!(
+        dir_swap.path().join("build/b/data.csv").is_file(),
+        "slug swap must preserve build/b/data.csv"
+    );
+
+    // Drop key 1 (now owning `build/b/`); `build/b/data.csv` removed while `build/a/data.csv` stays.
+    std::fs::write(
+        dir_swap.path().join("arcform.yaml"),
+        manifest_for("        - { id: '2', slug: a }"),
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run(dir_swap.path());
+    assert_eq!(
+        code,
+        Some(0),
+        "part B run 3: stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(!dir_swap.path().join("build/b/data.csv").exists());
+    assert!(dir_swap.path().join("build/a/data.csv").is_file());
+    assert!(dir_swap.path().join("build/b/user_keep.txt").is_file());
+
+    // Part C: slug swap with arc-created folders (no pre-existing dirs) preserves folder
+    // ownership so later dropping removes the entire folder cleanly.
+    let dir_owned = folder(&[(
+        "arcform.yaml",
+        &manifest_for("        - { id: '1', slug: a }\n        - { id: '2', slug: b }"),
+    )]);
+    let (code, stdout, stderr) = run(dir_owned.path());
+    assert_eq!(
+        code,
+        Some(0),
+        "part C run 1: stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    std::fs::write(
+        dir_owned.path().join("arcform.yaml"),
+        manifest_for("        - { id: '1', slug: b }\n        - { id: '2', slug: a }"),
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run(dir_owned.path());
+    assert_eq!(
+        code,
+        Some(0),
+        "part C run 2: stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(dir_owned.path().join("build/a/data.csv").is_file());
+    assert!(dir_owned.path().join("build/b/data.csv").is_file());
+
+    std::fs::write(
+        dir_owned.path().join("arcform.yaml"),
+        manifest_for("        - { id: '3', slug: c }"),
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run(dir_owned.path());
+    assert_eq!(
+        code,
+        Some(0),
+        "part C run 3: stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        !dir_owned.path().join("build/a").exists() && !dir_owned.path().join("build/b").exists(),
+        "dropping swapped arc-owned folders must remove them completely"
+    );
+}

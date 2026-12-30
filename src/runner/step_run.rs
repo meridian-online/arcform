@@ -2386,6 +2386,9 @@ pub(super) struct ProducedFile {
     pub(super) owned: bool,
     /// `true` when this step created or modified the path on disk during this run.
     pub(super) rewritten: bool,
+    /// `true` for child files discovered inside a pre-existing unowned directory output
+    /// (as opposed to explicitly declared file outputs or `.arcmeta` sidecars).
+    pub(super) from_dir: bool,
 }
 
 /// Result of running one filled step for a single item of a `for_each` block.
@@ -2575,6 +2578,7 @@ fn owned_files_in_preexisting_dir(
                             is_sidecar: true,
                             owned: true,
                             rewritten: true,
+                            from_dir: true,
                         });
                     }
                     Some(prev_file) => {
@@ -2589,6 +2593,7 @@ fn owned_files_in_preexisting_dir(
                                 is_sidecar: true,
                                 owned: true,
                                 rewritten: true,
+                                from_dir: true,
                             });
                         } else if include_unchanged_prior && is_prior_owned(&full_rel) {
                             owned.push(ProducedFile {
@@ -2598,6 +2603,7 @@ fn owned_files_in_preexisting_dir(
                                 is_sidecar: true,
                                 owned: true,
                                 rewritten: false,
+                                from_dir: true,
                             });
                         }
                     }
@@ -2649,6 +2655,7 @@ fn prior_owned_files_in_dir(
                         is_sidecar: true,
                         owned: true,
                         rewritten: false,
+                        from_dir: true,
                     });
                 }
             }
@@ -2706,6 +2713,7 @@ fn collect_item_produced_files(step: &crate::manifest::Step, dir: &Path) -> Vec<
                         is_sidecar: false,
                         owned: false,
                         rewritten: false,
+                        from_dir: false,
                     });
                 }
             }
@@ -2720,6 +2728,7 @@ fn collect_item_produced_files(step: &crate::manifest::Step, dir: &Path) -> Vec<
                         is_sidecar: false,
                         owned: false,
                         rewritten: false,
+                        from_dir: false,
                     });
                     // Track operator-written `.arcmeta` sidecars explicitly as regular files
                     // only for operators that actually write sidecars (`http_fetch`,
@@ -2737,6 +2746,7 @@ fn collect_item_produced_files(step: &crate::manifest::Step, dir: &Path) -> Vec<
                                 is_sidecar: true,
                                 owned: false,
                                 rewritten: false,
+                                from_dir: false,
                             });
                         }
                     }

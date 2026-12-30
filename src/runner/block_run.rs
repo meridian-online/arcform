@@ -1982,10 +1982,18 @@ fn run_list_block(
         std::collections::BTreeMap::new();
     let mut active_run_files: Vec<String> = Vec::new();
     let mut active_run_unowned_dirs: Vec<String> = Vec::new();
-    let current_rec_keys: std::collections::HashSet<String> = items
-        .iter()
-        .map(|it| super::step_run::item_state_key(&block.name, &it.key, run.scrubber))
-        .collect();
+    // Resolve ownership transfers across item keys up front (including key renames,
+    // output reassignments to an existing key, and slug swaps between two current keys)
+    // before any item runs, so swaps are order-independent and no giving key's records
+    // are consumed mid-loop.
+    transfer_prior_outputs_between_keys(
+        run.dir,
+        &block.name,
+        &items,
+        &filled_writes,
+        &mut prior_outputs,
+        run.scrubber,
+    );
     let mut pending_not_found_cleanups: Vec<(String, Vec<RecordedOutput>, Vec<String>)> =
         Vec::new();
     let mut pending_not_found_hashes: Vec<(String, RecordedHashedOutput)> = Vec::new();
@@ -2250,88 +2258,14 @@ fn run_list_block(
         // Track any previously recorded directory or file output for this item that already
         // differs on disk before this run touches it (for example a user placed a file
         // inside a folder or replaced an output file between runs), plus the set of paths
-        // this item already owned from earlier runs. When an item key was renamed while
-        // keeping the same declared output path, transfer matching recorded outputs from
-        // the dropped key so ownership and pre-existing user-edit checks carry across the
-        // rename.
+        // this item already owned from earlier runs (including any records transferred from
+        // another key in the pre-loop pass).
         let mut prior_dirty_dirs: std::collections::BTreeSet<String> =
             std::collections::BTreeSet::new();
         let mut prior_dirty_files: std::collections::BTreeSet<String> =
             std::collections::BTreeSet::new();
         let mut item_prior_owned: std::collections::HashSet<String> =
             std::collections::HashSet::new();
-        let had_direct_prior_key = prior_outputs.contains_key(&rec_key);
-        if !had_direct_prior_key {
-            let declared_norms: Vec<String> = declared_writes
-                .iter()
-                .flat_map(|(rel, _)| [rel.clone(), format!("{rel}.arcmeta")])
-                .map(|p| crate::manifest::normalize_declared_path(&p))
-                .collect();
-            let declared_dirs: Vec<String> = declared_writes
-                .iter()
-                .filter(|(_, kind)| *kind == AssetKind::Directory)
-                .map(|(rel, _)| crate::manifest::normalize_declared_path(rel))
-                .collect();
-            let declared_markers: std::collections::HashSet<String> = declared_norms
-                .iter()
-                .map(|p| crate::state::content_hash(p.as_bytes()))
-                .collect();
-            let is_strict_child_of_dir = |path: &str, dir_rel: &str| {
-                let norm = crate::manifest::normalize_declared_path(path);
-                norm.len() > dir_rel.len()
-                    && norm.as_bytes()[dir_rel.len()] == b'/'
-                    && (norm.starts_with(dir_rel)
-                        || (norm[..dir_rel.len()].eq_ignore_ascii_case(dir_rel)
-                            && same_file_on_disk(
-                                &run.dir.join(&norm[..dir_rel.len()]),
-                                &run.dir.join(dir_rel),
-                            )))
-            };
-            let mut transferred = RecordedItemOutputs::default();
-            for (other_key, other) in &mut prior_outputs {
-                if current_rec_keys.contains(other_key) {
-                    continue;
-                }
-                let mut keep_files = Vec::with_capacity(other.files.len());
-                for rec in std::mem::take(&mut other.files) {
-                    let matches_declared = declared_norms
-                        .iter()
-                        .any(|norm| same_recorded_path(run.dir, &rec.path, norm))
-                        || declared_dirs
-                            .iter()
-                            .any(|dir_rel| is_strict_child_of_dir(&rec.path, dir_rel));
-                    if matches_declared {
-                        transferred.files.push(rec);
-                    } else {
-                        keep_files.push(rec);
-                    }
-                }
-                other.files = keep_files;
-                let mut keep_hashes = Vec::with_capacity(other.file_hashes.len());
-                for h in std::mem::take(&mut other.file_hashes) {
-                    if declared_markers.contains(&h.path_hash) {
-                        transferred.file_hashes.push(h);
-                    } else {
-                        keep_hashes.push(h);
-                    }
-                }
-                other.file_hashes = keep_hashes;
-            }
-            for rec in transferred.files {
-                prior_outputs
-                    .entry(rec_key.clone())
-                    .or_default()
-                    .files
-                    .push(rec);
-            }
-            for h in transferred.file_hashes {
-                prior_outputs
-                    .entry(rec_key.clone())
-                    .or_default()
-                    .file_hashes
-                    .push(h);
-            }
-        }
         if let Some(prev) = prior_outputs.get(&rec_key) {
             for rec in &prev.files {
                 item_prior_owned.insert(rec.path.clone());
@@ -2426,50 +2360,21 @@ fn run_list_block(
             }
         }
         // Recover prior ownership and pre-run dirty state for secret-bearing child files
-        // inside pre-existing unowned directories (stored only as path hashes), including
-        // transferring matching hash markers from dropped keys on an item-key rename.
-        let mut transferred_secret_children: Vec<RecordedHashedOutput> = Vec::new();
-        for (dir_rel, pre_files) in &item_preexisting_unowned_dirs {
-            for (child_rel, pre_state) in pre_files {
-                let full_rel =
-                    crate::manifest::normalize_declared_path(&format!("{dir_rel}/{child_rel}"));
-                let marker = crate::state::content_hash(full_rel.as_bytes());
-                let matched = prior_outputs
-                    .get(&rec_key)
-                    .and_then(|prev| prev.file_hashes.iter().find(|e| e.path_hash == marker))
-                    .cloned()
-                    .or_else(|| {
-                        if had_direct_prior_key {
-                            return None;
+        // inside pre-existing unowned directories (stored only as path hashes).
+        if let Some(prev) = prior_outputs.get(&rec_key) {
+            for (dir_rel, pre_files) in &item_preexisting_unowned_dirs {
+                for (child_rel, pre_state) in pre_files {
+                    let full_rel =
+                        crate::manifest::normalize_declared_path(&format!("{dir_rel}/{child_rel}"));
+                    let marker = crate::state::content_hash(full_rel.as_bytes());
+                    if let Some(h) = prev.file_hashes.iter().find(|e| e.path_hash == marker) {
+                        item_prior_owned.insert(full_rel.clone());
+                        if !h.hash.is_empty() && pre_state.hash != h.hash {
+                            prior_dirty_files.insert(full_rel);
                         }
-                        for (other_key, other) in &mut prior_outputs {
-                            if current_rec_keys.contains(other_key) {
-                                continue;
-                            }
-                            if let Some(pos) =
-                                other.file_hashes.iter().position(|e| e.path_hash == marker)
-                            {
-                                let h = other.file_hashes.remove(pos);
-                                transferred_secret_children.push(h.clone());
-                                return Some(h);
-                            }
-                        }
-                        None
-                    });
-                if let Some(h) = matched {
-                    item_prior_owned.insert(full_rel.clone());
-                    if !h.hash.is_empty() && pre_state.hash != h.hash {
-                        prior_dirty_files.insert(full_rel);
                     }
                 }
             }
-        }
-        for h in transferred_secret_children {
-            prior_outputs
-                .entry(rec_key.clone())
-                .or_default()
-                .file_hashes
-                .push(h);
         }
 
         let saved_env = progress.env_map.clone();
@@ -2670,6 +2575,7 @@ fn run_list_block(
                                     RecordedKind::File
                                 },
                                 hash,
+                                from_dir: f.from_dir,
                             },
                             f.rewritten,
                         )
@@ -2762,6 +2668,7 @@ fn run_list_block(
                 RecordedKind::File
             },
             hash: f.hash.clone(),
+            from_dir: f.from_dir,
         };
         let is_prior_dirty_dir = |path: &str| {
             prior_dirty_dirs.contains(path)
@@ -2794,6 +2701,7 @@ fn run_list_block(
                         kind: rec.kind,
                         hash: rec.hash,
                         root: non_secret_parent_root(&rec.path, run.scrubber),
+                        from_dir: rec.from_dir,
                     };
                     if let Some(existing) = target
                         .file_hashes
@@ -2919,6 +2827,7 @@ fn run_list_block(
                                         path: norm,
                                         kind: h.kind,
                                         hash: h.hash.clone(),
+                                        from_dir: h.from_dir,
                                     });
                                 }
                             }
@@ -3058,6 +2967,7 @@ fn run_list_block(
                                     kind: old.kind,
                                     hash: old.hash.clone(),
                                     root: non_secret_parent_root(&cur_path, run.scrubber),
+                                    from_dir: old.from_dir,
                                 });
                             }
                         } else if !rec.files.iter().any(|e| e.path == cur_path) {
@@ -3065,6 +2975,7 @@ fn run_list_block(
                                 path: cur_path,
                                 kind: old.kind,
                                 hash: old.hash.clone(),
+                                from_dir: old.from_dir,
                             });
                         }
                     }
@@ -3084,6 +2995,7 @@ fn run_list_block(
                                 kind: RecordedKind::Dir,
                                 hash: old_h.hash.clone(),
                                 root: non_secret_parent_root(&cur_path, run.scrubber),
+                                from_dir: old_h.from_dir,
                             });
                         }
                     }
@@ -3103,6 +3015,7 @@ fn run_list_block(
                                 kind: RecordedKind::File,
                                 hash: old_h.hash.clone(),
                                 root: non_secret_parent_root(&cur_path, run.scrubber),
+                                from_dir: old_h.from_dir,
                             });
                         }
                     }
@@ -4418,6 +4331,9 @@ struct RecordedOutput {
     /// For `Dir`: `hash_dir_for_cleanup` when arc wrote the directory. For `File`:
     /// SHA-256 hex digest of the file's bytes when arc wrote it.
     hash: String,
+    /// `true` for child files tracked inside a pre-existing unowned directory output.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    from_dir: bool,
 }
 
 /// One secret-bearing output recorded only by the SHA-256 digest of its normalised path.
@@ -4431,6 +4347,158 @@ struct RecordedHashedOutput {
     /// locates and removes the old file without ever storing any secret component.
     #[serde(default)]
     root: String,
+    /// `true` for child files tracked inside a pre-existing unowned directory output.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    from_dir: bool,
+}
+
+/// Transfer recorded outputs (and secret-path hash markers) between item keys of the same
+/// block before the item loop runs: whenever a prior key recorded a path (or a child file
+/// recorded from a pre-existing unowned directory) that the prior key no longer declares in
+/// this run, and another current item now declares that path (or that directory), move the
+/// record and its original recorded hash to the receiving item.
+fn transfer_prior_outputs_between_keys(
+    dir: &Path,
+    block_name: &str,
+    items: &[crate::block::Item],
+    filled_writes: &[Vec<(String, AssetKind)>],
+    prior_outputs: &mut std::collections::BTreeMap<String, RecordedItemOutputs>,
+    scrubber: &crate::secrets::SecretScrubber,
+) {
+    struct ItemWriteSpec {
+        rec_key: String,
+        norms: Vec<String>,
+        dirs: Vec<String>,
+        markers: std::collections::HashSet<String>,
+    }
+
+    let item_specs: Vec<ItemWriteSpec> = items
+        .iter()
+        .zip(filled_writes.iter())
+        .map(|(item, writes)| {
+            let rec_key = super::step_run::item_state_key(block_name, &item.key, scrubber);
+            let norms: Vec<String> = writes
+                .iter()
+                .flat_map(|(rel, _)| [rel.clone(), format!("{rel}.arcmeta")])
+                .map(|p| crate::manifest::normalize_declared_path(&p))
+                .collect();
+            let dirs: Vec<String> = writes
+                .iter()
+                .filter(|(_, kind)| *kind == AssetKind::Directory)
+                .map(|(rel, _)| crate::manifest::normalize_declared_path(rel))
+                .collect();
+            let markers: std::collections::HashSet<String> = norms
+                .iter()
+                .map(|p| crate::state::content_hash(p.as_bytes()))
+                .collect();
+            ItemWriteSpec {
+                rec_key,
+                norms,
+                dirs,
+                markers,
+            }
+        })
+        .collect();
+
+    let is_strict_child_of_dir = |path: &str, dir_rel: &str| {
+        let norm = crate::manifest::normalize_declared_path(path);
+        norm.len() > dir_rel.len()
+            && norm.as_bytes()[dir_rel.len()] == b'/'
+            && (norm.starts_with(dir_rel)
+                || (norm[..dir_rel.len()].eq_ignore_ascii_case(dir_rel)
+                    && same_file_on_disk(&dir.join(&norm[..dir_rel.len()]), &dir.join(dir_rel))))
+    };
+
+    let mut dir_child_markers: HashMap<String, std::collections::HashSet<String>> = HashMap::new();
+    let mut dir_contains_hash = |dir_rel: &str, path_hash: &str| -> bool {
+        let set = dir_child_markers
+            .entry(dir_rel.to_string())
+            .or_insert_with(|| {
+                let full = dir.join(dir_rel);
+                if std::fs::symlink_metadata(&full).is_ok_and(|m| m.is_dir()) {
+                    super::step_run::snapshot_dir_files(&full)
+                        .into_keys()
+                        .map(|child_rel| {
+                            let full_rel = crate::manifest::normalize_declared_path(&format!(
+                                "{dir_rel}/{child_rel}"
+                            ));
+                            crate::state::content_hash(full_rel.as_bytes())
+                        })
+                        .collect()
+                } else {
+                    std::collections::HashSet::new()
+                }
+            });
+        set.contains(path_hash)
+    };
+
+    let spec_claims_file = |idx: usize, rec: &RecordedOutput| -> bool {
+        let spec = &item_specs[idx];
+        spec.norms
+            .iter()
+            .any(|norm| same_recorded_path(dir, &rec.path, norm))
+            || (rec.from_dir
+                && spec
+                    .dirs
+                    .iter()
+                    .any(|d| is_strict_child_of_dir(&rec.path, d)))
+    };
+
+    let rec_key_to_idx: HashMap<&str, usize> = item_specs
+        .iter()
+        .enumerate()
+        .map(|(i, spec)| (spec.rec_key.as_str(), i))
+        .collect();
+
+    let source = std::mem::take(prior_outputs);
+    let mut transferred: std::collections::BTreeMap<String, RecordedItemOutputs> =
+        std::collections::BTreeMap::new();
+    for (old_key, mut old) in source {
+        let self_idx = rec_key_to_idx.get(old_key.as_str()).copied();
+        let mut keep_files = Vec::new();
+        for rec in std::mem::take(&mut old.files) {
+            if !self_idx.is_some_and(|i| spec_claims_file(i, &rec))
+                && let Some(target_idx) = (0..item_specs.len()).find(|&i| spec_claims_file(i, &rec))
+            {
+                transferred
+                    .entry(item_specs[target_idx].rec_key.clone())
+                    .or_default()
+                    .files
+                    .push(rec);
+            } else {
+                keep_files.push(rec);
+            }
+        }
+        old.files = keep_files;
+
+        let mut keep_hashes = Vec::new();
+        for h in std::mem::take(&mut old.file_hashes) {
+            let mut claims_hash = |idx: usize| -> bool {
+                let spec = &item_specs[idx];
+                spec.markers.contains(&h.path_hash)
+                    || (h.from_dir && spec.dirs.iter().any(|d| dir_contains_hash(d, &h.path_hash)))
+            };
+            if !self_idx.is_some_and(&mut claims_hash)
+                && let Some(target_idx) = (0..item_specs.len()).find(|&i| claims_hash(i))
+            {
+                transferred
+                    .entry(item_specs[target_idx].rec_key.clone())
+                    .or_default()
+                    .file_hashes
+                    .push(h);
+            } else {
+                keep_hashes.push(h);
+            }
+        }
+        old.file_hashes = keep_hashes;
+
+        prior_outputs.insert(old_key, old);
+    }
+    for (target_key, moved) in transferred {
+        let entry = prior_outputs.entry(target_key).or_default();
+        entry.files.extend(moved.files);
+        entry.file_hashes.extend(moved.file_hashes);
+    }
 }
 
 /// Longest non-secret parent folder prefix of `rel` (or `"."` if the first component
@@ -4909,6 +4977,7 @@ fn rehashed_overlapped_prior_dirs(
                 path: norm,
                 kind: RecordedKind::Dir,
                 hash: fresh,
+                from_dir: false,
             });
         }
     };
@@ -4999,6 +5068,7 @@ fn persist_list_outputs_checkpoint(
                     kind: rec.kind,
                     hash: rec.hash.clone(),
                     root: non_secret_parent_root(&rec.path, scrubber),
+                    from_dir: rec.from_dir,
                 };
                 if let Some(existing) = entry
                     .file_hashes
@@ -5092,6 +5162,7 @@ fn retain_recorded_output(
                 kind: rec.kind,
                 hash: rec.hash,
                 root: non_secret_parent_root(&rec.path, scrubber),
+                from_dir: rec.from_dir,
             });
         }
     } else if !target.files.iter().any(|e| e.path == rec.path) {
@@ -5542,6 +5613,7 @@ fn resolve_hashed_outputs(
                         path: rel,
                         kind: m.kind,
                         hash: m.hash.clone(),
+                        from_dir: m.from_dir,
                     });
                 }
             }
@@ -6043,6 +6115,7 @@ steps:
             kind: RecordedKind::File,
             hash: "abc".to_string(),
             root: "build".to_string(),
+            from_dir: false,
         };
 
         // Missing root folder is confirmed absent (no error).
