@@ -1317,11 +1317,11 @@ fn run_list_block(
         .collect();
 
     let mut filled_writes: Vec<Vec<(String, AssetKind)>> = Vec::with_capacity(total);
-    let mut filled_tables: Vec<Vec<String>> = Vec::with_capacity(total);
+    let mut filled_step_tables: Vec<Vec<Vec<String>>> = Vec::with_capacity(total);
     for item in &items {
         let mut item_steps = Vec::with_capacity(inner_steps.len());
         let mut item_declared_writes: Vec<(String, AssetKind)> = Vec::new();
-        let mut item_declared_tables: Vec<String> = Vec::new();
+        let mut item_step_tables: Vec<Vec<String>> = Vec::with_capacity(inner_steps.len());
         for inner in inner_steps {
             let filled = match crate::block::fill(inner, item) {
                 Ok(filled) => filled,
@@ -1338,6 +1338,7 @@ fn run_list_block(
             // (path, kind, is_implicit_sidecar)
             let mut step_writes: Vec<(String, AssetKind, bool)> = Vec::new();
             let mut step_tables: Vec<String> = Vec::new();
+            let mut step_rollback_tables: Vec<String> = Vec::new();
             let mut step_table_reads: Vec<String> = Vec::new();
             // (path, is_read, from_source_dir, is_pattern)
             let mut step_local_paths: Vec<(String, bool, bool, bool)> = Vec::new();
@@ -1411,6 +1412,14 @@ fn run_list_block(
                     if matches!(kind, AssetKind::File | AssetKind::Directory) {
                         let sidecar_path = (op_writes_sidecar && kind == AssetKind::File)
                             .then(|| format!("{path}.arcmeta"));
+                        if is_carried_script
+                            && kind == AssetKind::File
+                            && !path.contains(['/', '\\'])
+                            && !crate::asset_kind::is_remote(&path)
+                            && !step_rollback_tables.iter().any(|t| t == &path)
+                        {
+                            step_rollback_tables.push(path.clone());
+                        }
                         step_writes.push((path, kind, false));
                         if let Some(sidecar) = sidecar_path {
                             step_local_paths.push((sidecar.clone(), false, false, false));
@@ -1451,9 +1460,9 @@ fn run_list_block(
                     step_writes.push((path.clone(), kind, false));
                     if !path.contains(['/', '\\'])
                         && !crate::asset_kind::is_remote(path)
-                        && !item_declared_tables.iter().any(|t| t == path)
+                        && !step_rollback_tables.iter().any(|t| t == path)
                     {
-                        item_declared_tables.push(path.clone());
+                        step_rollback_tables.push(path.clone());
                     }
                 } else if kind == AssetKind::Table
                     && !step_tables.iter().any(|existing| existing == path)
@@ -1598,15 +1607,19 @@ fn run_list_block(
                         condition_info,
                     ));
                 }
-                // Check strict ancestors: a `File` cannot sit at a strict ancestor of
-                // another step/item's write, and a `File` write cannot sit at a strict
-                // ancestor of an earlier write. Writing a `File` inside another step's
-                // `Directory` stays allowed.
+                // Check strict ancestors:
+                // - Between DISTINCT items (`prev_key != &item.key`), ANY strict
+                //   ancestor/descendant overlap (whether `File` or `Directory`) is refused
+                //   so one item cannot write inside another item's recorded folder.
+                // - Within the SAME item, a `File` cannot sit at a strict ancestor of
+                //   another step's write, while writing a `File` inside another step's
+                //   `Directory` of the same item stays allowed.
                 let mut cur_prefix = norm_lower.as_str();
                 while let Some(slash) = cur_prefix.rfind('/') {
                     let parent = &cur_prefix[..slash];
-                    if let Some((prev_key, prev_step, AssetKind::File)) = written_paths.get(parent)
-                        && (prev_key != &item.key || prev_step != &filled.name)
+                    if let Some((prev_key, prev_step, prev_kind)) = written_paths.get(parent)
+                        && (prev_key != &item.key
+                            || (prev_step != &filled.name && *prev_kind == AssetKind::File))
                     {
                         let err = clash_with(prev_key, prev_step);
                         return Err(fail_early(
@@ -1619,9 +1632,9 @@ fn run_list_block(
                     }
                     cur_prefix = parent;
                 }
-                if *write_kind == AssetKind::File
-                    && let Some((prev_key, prev_step, _)) = written_ancestors.get(&norm_lower)
-                    && (prev_key != &item.key || prev_step != &filled.name)
+                if let Some((prev_key, prev_step, _)) = written_ancestors.get(&norm_lower)
+                    && (prev_key != &item.key
+                        || (*write_kind == AssetKind::File && prev_step != &filled.name))
                 {
                     let err = clash_with(prev_key, prev_step);
                     return Err(fail_early(
@@ -1761,8 +1774,8 @@ fn run_list_block(
             }
             for table in &step_tables {
                 steps_writing_tables.insert(filled.name.clone());
-                if !item_declared_tables.iter().any(|t| t == table) {
-                    item_declared_tables.push(table.clone());
+                if !step_rollback_tables.iter().any(|t| t == table) {
+                    step_rollback_tables.push(table.clone());
                 }
                 let norm_lower = crate::block::normalize_local_table_ident(table);
                 if let Some((owner_block, _)) =
@@ -1875,10 +1888,11 @@ fn run_list_block(
                 written_tables.insert(norm_lower, (item.key.clone(), filled.name.clone()));
             }
             item_steps.push(filled);
+            item_step_tables.push(step_rollback_tables);
         }
         filled_all.push(item_steps);
         filled_writes.push(item_declared_writes);
-        filled_tables.push(item_declared_tables);
+        filled_step_tables.push(item_step_tables);
     }
 
     // Record concrete filled writes on `progress.yes_blocks` when this list block is
@@ -1975,10 +1989,11 @@ fn run_list_block(
     // soon as an item succeeds or fails normally.
     let mut all_nf_saved_files: Vec<(String, std::path::PathBuf)> = Vec::new();
     let mut all_nf_saved_dirs: Vec<(String, std::path::PathBuf)> = Vec::new();
-    // (schema, exact_table_name, backup_table_name)
-    let mut all_nf_saved_tables: Vec<(String, String, String)> = Vec::new();
+    let mut all_nf_saved_tables: Vec<SavedTableRollback> = Vec::new();
     let mut all_nf_absent_tables: Vec<(String, String)> = Vec::new();
     let mut all_nf_seen_tables: std::collections::BTreeSet<(String, String)> =
+        std::collections::BTreeSet::new();
+    let mut all_nf_touched_tables: std::collections::BTreeSet<(String, String)> =
         std::collections::BTreeSet::new();
     let mut all_nf_backup_root: Option<crate::engine::AnswerDir> = None;
     let mut all_nf_absent_files: std::collections::BTreeSet<String> =
@@ -1991,11 +2006,11 @@ fn run_list_block(
         std::collections::BTreeSet::new();
     let static_roots = static_output_roots(inner_steps);
 
-    for (idx, (((item, filled_steps), declared_writes), declared_tables)) in items
+    for (idx, (((item, filled_steps), declared_writes), step_tables_for_item)) in items
         .iter()
         .zip(filled_all.iter())
         .zip(filled_writes.iter())
-        .zip(filled_tables.iter())
+        .zip(filled_step_tables.iter())
         .enumerate()
     {
         let rec_key = super::step_run::item_state_key(&block.name, &item.key, run.scrubber);
@@ -2197,7 +2212,7 @@ fn run_list_block(
                     }
                 }
             }
-            for tbl in declared_tables {
+            for tbl in step_tables_for_item.iter().flatten() {
                 let (schema, name) = split_local_table_schema_and_name(tbl);
                 if !all_nf_seen_tables.insert((schema.to_lowercase(), name.to_lowercase())) {
                     continue;
@@ -2301,9 +2316,12 @@ fn run_list_block(
         // item runs and is not owned by this item from a prior run, so pre-existing user
         // directories (and any unrelated files already inside them) are never adopted as
         // arc-owned and recursively deleted when the item leaves, while directories newly
-        // created by an earlier inner step of this same item ARE recognised as arc-owned.
-        let mut item_preexisting_unowned_dirs: HashMap<String, std::collections::HashSet<String>> =
-            HashMap::new();
+        // created by an earlier inner step of this same item ARE recognised as arc-owned
+        // and previously owned child files inside pre-existing directories stay tracked.
+        let mut item_preexisting_unowned_dirs: HashMap<
+            String,
+            HashMap<String, super::step_run::PreFileState>,
+        > = HashMap::new();
         for (rel, kind) in declared_writes {
             if *kind != AssetKind::Directory {
                 continue;
@@ -2320,7 +2338,7 @@ fn run_list_block(
             let full = run.dir.join(&norm);
             if std::fs::symlink_metadata(&full).is_ok_and(|m| m.is_dir()) {
                 item_preexisting_unowned_dirs
-                    .insert(norm, super::step_run::collect_dir_relative_entries(&full));
+                    .insert(norm, super::step_run::snapshot_dir_files(&full));
             }
         }
 
@@ -2355,6 +2373,10 @@ fn run_list_block(
             }
             if step_res.entry.attempts > 0 {
                 item_ran_a_step = true;
+                for tbl in &step_tables_for_item[step_idx] {
+                    let (schema, name) = split_local_table_schema_and_name(tbl);
+                    all_nf_touched_tables.insert((schema.to_lowercase(), name.to_lowercase()));
+                }
             }
             if step_res.asked {
                 item_asked_at = Some(contract::now_iso());
@@ -2850,6 +2872,13 @@ fn run_list_block(
                 .iter()
                 .map(|f| crate::manifest::normalize_declared_path(&f.path))
                 .collect();
+            // Do not let an unowned pre-existing parent directory mask a previously owned
+            // child file that the item no longer writes.
+            let current_covering: Vec<String> = item_files
+                .iter()
+                .filter(|f| f.owned || !f.is_dir)
+                .map(|f| crate::manifest::normalize_declared_path(&f.path))
+                .collect();
             for p in &current_exact {
                 active_run_files.push(p.clone());
             }
@@ -2952,7 +2981,7 @@ fn run_list_block(
             merge_recorded(&mut rec, &owned_item_files, &item_step_keys);
             if let Some(prev) = prev_opt {
                 for old in prev.files {
-                    let still_current = current_exact
+                    let still_current = current_covering
                         .iter()
                         .any(|cur| paths_refer_to_same_or_overlap(run.dir, &old.path, cur));
                     if !still_current {
@@ -2993,6 +3022,7 @@ fn run_list_block(
             all_nf_saved_tables.clear();
             all_nf_absent_tables.clear();
             all_nf_seen_tables.clear();
+            all_nf_touched_tables.clear();
             all_nf_absent_files.clear();
             all_nf_created_outputs.clear();
             all_nf_saved_states.clear();
@@ -3202,6 +3232,7 @@ fn run_list_block(
             all_nf_backup_root.as_ref().map(|d| d.path()),
             &all_nf_saved_tables,
             &all_nf_absent_tables,
+            &all_nf_touched_tables,
             &mut all_nf_restore_errors,
         );
         let mut created_sorted = all_nf_created_outputs;
@@ -3760,6 +3791,11 @@ fn run_list_block(
         );
     }
 
+    // Capture whether the previous `<block>_items` table had any non-null `asked_at`
+    // before replacing it, so transitions from a timestamp to `NULL` (for example a pinned
+    // `http_fetch` hitting local disk on Run 2) still mark `asked_at` readers forced stale.
+    let prior_had_asked_at = prior_items_had_asked_at(run.db_path, &block.name);
+
     // Write `<block>_items` whether the block succeeded or failed.
     if let Err(err) = crate::block_tables::write_items_table(run.db_path, block, &item_states) {
         let err = run.scrubber.scrub_error(err);
@@ -4109,8 +4145,9 @@ fn run_list_block(
     }
     // Even when stable columns and `attempts` did not change, any downstream reader of
     // `<block>_items` that selects `asked_at` or `*` (or is non-SQL) must rebuild when
-    // `asked_at` was refreshed in this run.
-    if block_prior_same && item_states.iter().any(|it| it.asked_at.is_some()) {
+    // `asked_at` was refreshed in this run OR changed from a previous timestamp to NULL.
+    let asked_at_changed = item_states.iter().any(|it| it.asked_at.is_some()) || prior_had_asked_at;
+    if block_prior_same && asked_at_changed {
         let items_tbl = crate::block::normalize_local_table_ident(&format!("{}_items", block.name));
         let mut stale_readers: Vec<String> = Vec::new();
         for leaf in &leaves {
@@ -4337,6 +4374,34 @@ fn quote_sql_ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
+/// Whether `main."<block>_items"` currently holds any non-null `asked_at` value.
+fn prior_items_had_asked_at(db_path: &Path, block_name: &str) -> bool {
+    if !db_path.is_file() {
+        return false;
+    }
+    let Ok(conn) = crate::scratch_duckdb::open(db_path) else {
+        return false;
+    };
+    let table_name = crate::block::items_table(block_name);
+    let sql = format!(
+        "SELECT EXISTS(SELECT 1 FROM main.{} WHERE \"asked_at\" IS NOT NULL)",
+        quote_sql_ident(&table_name)
+    );
+    conn.query_row(&sql, [], |row| row.get::<_, bool>(0))
+        .unwrap_or(false)
+}
+
+/// Snapshot metadata for one local DuckDB table backed up before an item runs while
+/// `all_not_found` rollback is still possible, preserving its exact `CREATE TABLE` DDL
+/// (including constraints and defaults) and secondary index definitions.
+struct SavedTableRollback {
+    schema: String,
+    name: String,
+    bak_name: String,
+    table_ddl: Option<String>,
+    index_ddls: Vec<String>,
+}
+
 /// Snapshot a local DuckDB table before an item runs (while `all_not_found` rollback is
 /// still possible) into a private temporary DuckDB file inside `backup_root`, or record
 /// it as absent so an `all_not_found` fault can drop any newly created table.
@@ -4348,7 +4413,7 @@ fn snapshot_local_table_for_rollback<F>(
     name: &str,
     backup_root: &mut Option<crate::engine::AnswerDir>,
     ensure_backup_dir: &F,
-    saved_tables: &mut Vec<(String, String, String)>,
+    saved_tables: &mut Vec<SavedTableRollback>,
     absent_tables: &mut Vec<(String, String)>,
 ) -> Result<()>
 where
@@ -4390,6 +4455,30 @@ where
     if !table_type.eq_ignore_ascii_case("BASE TABLE") {
         return Ok(());
     }
+    let table_ddl: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM duckdb_tables() \
+             WHERE schema_name = ?1 AND table_name = ?2 AND NOT temporary \
+             LIMIT 1",
+            duckdb::params![&exact_schema, &exact_name],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .ok()
+        .flatten()
+        .filter(|s| !s.trim().is_empty());
+    let mut index_ddls: Vec<String> = Vec::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT sql FROM duckdb_indexes() \
+         WHERE schema_name = ?1 AND table_name = ?2 AND sql IS NOT NULL",
+    ) && let Ok(rows) = stmt.query_map(duckdb::params![&exact_schema, &exact_name], |row| {
+        row.get::<_, String>(0)
+    }) {
+        for ddl in rows.flatten() {
+            if !ddl.trim().is_empty() {
+                index_ddls.push(ddl);
+            }
+        }
+    }
     let backup_dir = ensure_backup_dir(backup_root)?;
     let backup_db = backup_dir.join("tables_backup.duckdb");
     let escaped_db = backup_db.display().to_string().replace('\'', "''");
@@ -4408,20 +4497,36 @@ where
             "block '{block_name}': could not back up table '{exact_name}' before running: {e}"
         ),
     })?;
-    saved_tables.push((exact_schema, exact_name, bak_name));
+    saved_tables.push(SavedTableRollback {
+        schema: exact_schema,
+        name: exact_name,
+        bak_name,
+        table_ddl,
+        index_ddls,
+    });
     Ok(())
 }
 
-/// Restore backed-up local DuckDB tables and drop newly created tables during an
-/// `all_not_found` rollback.
+/// Restore backed-up local DuckDB tables (rebuilding their original DDL, constraints,
+/// defaults, and secondary indexes) and drop newly created tables during an
+/// `all_not_found` rollback, skipping any table whose producing step never ran.
 fn restore_local_tables_for_rollback(
     db_path: &Path,
     backup_root: Option<&Path>,
-    saved_tables: &[(String, String, String)],
+    saved_tables: &[SavedTableRollback],
     absent_tables: &[(String, String)],
+    touched_tables: &std::collections::BTreeSet<(String, String)>,
     errors: &mut Vec<String>,
 ) {
-    if (saved_tables.is_empty() && absent_tables.is_empty()) || !db_path.is_file() {
+    let touched_saved: Vec<&SavedTableRollback> = saved_tables
+        .iter()
+        .filter(|t| touched_tables.contains(&(t.schema.to_lowercase(), t.name.to_lowercase())))
+        .collect();
+    let touched_absent: Vec<&(String, String)> = absent_tables
+        .iter()
+        .filter(|(s, n)| touched_tables.contains(&(s.to_lowercase(), n.to_lowercase())))
+        .collect();
+    if (touched_saved.is_empty() && touched_absent.is_empty()) || !db_path.is_file() {
         return;
     }
     let conn = match crate::scratch_duckdb::open(db_path) {
@@ -4434,7 +4539,7 @@ fn restore_local_tables_for_rollback(
             return;
         }
     };
-    if !saved_tables.is_empty()
+    if !touched_saved.is_empty()
         && let Some(root) = backup_root
     {
         let backup_db = root.join("tables_backup.duckdb");
@@ -4444,21 +4549,38 @@ fn restore_local_tables_for_rollback(
         )) {
             errors.push(format!("could not attach backup database: {e}"));
         } else {
-            for (schema, name, bak_name) in saved_tables {
-                let sql = format!(
-                    "CREATE OR REPLACE TABLE {}.{} AS SELECT * FROM _arc_nf_bak.{};",
-                    quote_sql_ident(schema),
-                    quote_sql_ident(name),
-                    quote_sql_ident(bak_name),
+            for saved in touched_saved {
+                let target_sql = format!(
+                    "{}.{}",
+                    quote_sql_ident(&saved.schema),
+                    quote_sql_ident(&saved.name)
                 );
-                if let Err(e) = conn.execute_batch(&sql) {
-                    errors.push(format!("could not restore table '{name}': {e}"));
+                let bak_sql = format!("_arc_nf_bak.{}", quote_sql_ident(&saved.bak_name));
+                let restore_res = if let Some(ref ddl) = saved.table_ddl {
+                    let mut batch = format!(
+                        "DROP TABLE IF EXISTS {target_sql};\n\
+                         {ddl};\n\
+                         INSERT INTO {target_sql} SELECT * FROM {bak_sql};"
+                    );
+                    for idx_ddl in &saved.index_ddls {
+                        batch.push('\n');
+                        batch.push_str(idx_ddl);
+                        batch.push(';');
+                    }
+                    conn.execute_batch(&batch)
+                } else {
+                    conn.execute_batch(&format!(
+                        "CREATE OR REPLACE TABLE {target_sql} AS SELECT * FROM {bak_sql};"
+                    ))
+                };
+                if let Err(e) = restore_res {
+                    errors.push(format!("could not restore table '{}': {e}", saved.name));
                 }
             }
             let _ = conn.execute_batch("DETACH _arc_nf_bak;");
         }
     }
-    for (schema, name) in absent_tables {
+    for (schema, name) in touched_absent {
         let sql = format!(
             "DROP TABLE IF EXISTS {}.{};",
             quote_sql_ident(schema),
@@ -5723,7 +5845,8 @@ steps:
         let corrupt = dir.path().join("corrupt.duckdb");
         std::fs::write(&corrupt, b"not a duckdb database").unwrap();
         let mut errors = Vec::new();
-        restore_local_tables_for_rollback(&corrupt, None, &[], &[], &mut errors);
+        let touched = std::collections::BTreeSet::from([("main".to_string(), "t".to_string())]);
+        restore_local_tables_for_rollback(&corrupt, None, &[], &[], &touched, &mut errors);
         assert!(
             errors.is_empty(),
             "empty table rollback must not open db: {errors:?}"
@@ -5735,6 +5858,7 @@ steps:
             None,
             &[],
             &[("main".to_string(), "t".to_string())],
+            &touched,
             &mut errors,
         );
         assert!(errors.is_empty());
@@ -5742,5 +5866,90 @@ steps:
             !missing.exists(),
             "missing db must not be created during rollback"
         );
+    }
+
+    #[test]
+    fn table_rollback_restores_primary_key_constraints_and_indexes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("p.duckdb");
+        {
+            let conn = crate::scratch_duckdb::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE clean_a (id INTEGER PRIMARY KEY, label VARCHAR NOT NULL DEFAULT 'x');
+                 CREATE INDEX idx_clean_a_label ON clean_a (label);
+                 INSERT INTO clean_a VALUES (1, 'orig');",
+            )
+            .unwrap();
+        }
+        let mut backup_root = None;
+        let ensure_backup_dir =
+            |root: &mut Option<crate::engine::AnswerDir>| -> Result<std::path::PathBuf> {
+                if let Some(d) = root.as_ref() {
+                    return Ok(d.path().to_path_buf());
+                }
+                let d = crate::engine::AnswerDir::new().unwrap();
+                let p = d.path().to_path_buf();
+                *root = Some(d);
+                Ok(p)
+            };
+        let mut saved_tables = Vec::new();
+        let mut absent_tables = Vec::new();
+        snapshot_local_table_for_rollback(
+            "items",
+            &db,
+            "main",
+            "clean_a",
+            &mut backup_root,
+            &ensure_backup_dir,
+            &mut saved_tables,
+            &mut absent_tables,
+        )
+        .unwrap();
+        assert_eq!(saved_tables.len(), 1);
+
+        // Overwrite table without constraints, then roll back.
+        {
+            let conn = crate::scratch_duckdb::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE OR REPLACE TABLE clean_a AS SELECT 2 AS id, 'mut' AS label;",
+            )
+            .unwrap();
+        }
+        let touched =
+            std::collections::BTreeSet::from([("main".to_string(), "clean_a".to_string())]);
+        let mut errors = Vec::new();
+        restore_local_tables_for_rollback(
+            &db,
+            backup_root.as_ref().map(|d| d.path()),
+            &saved_tables,
+            &absent_tables,
+            &touched,
+            &mut errors,
+        );
+        assert!(errors.is_empty(), "restore errors: {errors:?}");
+
+        let conn = crate::scratch_duckdb::open(&db).unwrap();
+        let val: String = conn
+            .query_row("SELECT label FROM clean_a WHERE id = 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(val, "orig");
+        let pk_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM duckdb_constraints() \
+                 WHERE table_name = 'clean_a' AND constraint_type = 'PRIMARY KEY'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(pk_count, 1, "PRIMARY KEY constraint must survive rollback");
+        let idx_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM duckdb_indexes() \
+                 WHERE table_name = 'clean_a' AND index_name = 'idx_clean_a_label'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(idx_count, 1, "secondary index must survive rollback");
     }
 }

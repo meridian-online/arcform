@@ -1657,7 +1657,7 @@ impl StepRun<'_> {
         item: &crate::block::Item,
         not_found: &[crate::block::NotFound],
         prior_owned_paths: &std::collections::HashSet<String>,
-        preexisting_unowned_dirs: &HashMap<String, std::collections::HashSet<String>>,
+        preexisting_unowned_dirs: &HashMap<String, HashMap<String, PreFileState>>,
         progress: &mut Progress,
     ) -> ItemStepRun {
         let item_key = item.key.as_str();
@@ -1827,14 +1827,26 @@ impl StepRun<'_> {
                         }
                     };
                     if can_skip {
-                        let files: Vec<ProducedFile> = current_files
-                            .into_iter()
-                            .map(|mut f| {
+                        let mut files: Vec<ProducedFile> = Vec::with_capacity(current_files.len());
+                        for mut f in current_files {
+                            if f.is_dir && preexisting_unowned_dirs.contains_key(&f.path) {
+                                f.owned = false;
+                                f.rewritten = false;
+                                let dir_rel = f.path.clone();
+                                files.push(f);
+                                if prior.is_some() {
+                                    files.extend(prior_owned_files_in_dir(
+                                        self.dir,
+                                        &dir_rel,
+                                        &is_prior_owned,
+                                    ));
+                                }
+                            } else {
                                 f.owned = prior.is_some() && is_prior_owned(&f.path);
                                 f.rewritten = false;
-                                f
-                            })
-                            .collect();
+                                files.push(f);
+                            }
+                        }
                         return ItemStepRun {
                             entry: contract::ItemStep {
                                 step: step.name.clone(),
@@ -1890,18 +1902,25 @@ impl StepRun<'_> {
                 let mut out: Vec<ProducedFile> = Vec::with_capacity(all_after.len());
                 for mut f in all_after {
                     if f.is_dir {
-                        if let Some(pre_entries) = preexisting_unowned_dirs.get(&f.path) {
+                        if let Some(pre_files) = preexisting_unowned_dirs.get(&f.path) {
                             // Directory already existed on disk before this item started
                             // and was not owned by this item: never adopt the directory
-                            // itself for recursive deletion, and track only newly created
-                            // child files for cleanup.
+                            // itself for recursive deletion. Track newly created files,
+                            // files modified by this step, and previously owned child
+                            // files inside it (preserving untouched pre-existing user files).
                             f.owned = false;
                             f.rewritten = false;
                             let dir_rel = f.path.clone();
                             if include_unchanged_prior {
                                 out.push(f);
                             }
-                            out.extend(newly_created_dir_files(self.dir, &dir_rel, pre_entries));
+                            out.extend(owned_files_in_preexisting_dir(
+                                self.dir,
+                                &dir_rel,
+                                pre_files,
+                                include_unchanged_prior,
+                                &is_prior_owned,
+                            ));
                         } else {
                             let full = self.dir.join(&f.path);
                             let after_cleanup = crate::state::hash_dir_for_cleanup(&full);
@@ -2389,7 +2408,7 @@ struct FileIdentity {
     ino: u64,
 }
 
-struct PreFileState {
+pub(super) struct PreFileState {
     hash: String,
     identity: FileIdentity,
 }
@@ -2445,8 +2464,8 @@ fn same_disk_entry(a: &Path, b: &Path) -> bool {
     }
 }
 
-pub(super) fn collect_dir_relative_entries(dir: &Path) -> std::collections::HashSet<String> {
-    let mut entries = std::collections::HashSet::new();
+pub(super) fn snapshot_dir_files(dir: &Path) -> HashMap<String, PreFileState> {
+    let mut files = HashMap::new();
     let mut stack = vec![dir.to_path_buf()];
     while let Some(cur) = stack.pop() {
         let Ok(read_dir) = std::fs::read_dir(&cur) else {
@@ -2454,18 +2473,33 @@ pub(super) fn collect_dir_relative_entries(dir: &Path) -> std::collections::Hash
         };
         for entry in read_dir.flatten() {
             let path = entry.path();
-            if let Ok(rel) = path.strip_prefix(dir) {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                stack.push(path);
+            } else if ft.is_file()
+                && let Ok(rel) = path.strip_prefix(dir)
+                && let Some(identity) = file_identity(&path)
+                && let Ok(bytes) = std::fs::read(&path)
+            {
                 let norm = rel
                     .to_string_lossy()
                     .replace(std::path::MAIN_SEPARATOR, "/");
-                entries.insert(norm);
-            }
-            if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
-                stack.push(path);
+                files.insert(
+                    norm,
+                    PreFileState {
+                        hash: crate::state::content_hash(&bytes),
+                        identity,
+                    },
+                );
             }
         }
     }
-    entries
+    files
 }
 
 fn snapshot_item_declared_outputs(step: &crate::manifest::Step, dir: &Path) -> PreStepSnapshot {
@@ -2493,13 +2527,15 @@ fn snapshot_item_declared_outputs(step: &crate::manifest::Step, dir: &Path) -> P
     PreStepSnapshot { files, dirs }
 }
 
-fn newly_created_dir_files(
+fn owned_files_in_preexisting_dir(
     root: &Path,
     dir_rel: &str,
-    existing_entries: &std::collections::HashSet<String>,
+    pre_files: &HashMap<String, PreFileState>,
+    include_unchanged_prior: bool,
+    is_prior_owned: &dyn Fn(&str) -> bool,
 ) -> Vec<ProducedFile> {
     let base = root.join(dir_rel);
-    let mut created = Vec::new();
+    let mut owned = Vec::new();
     let mut stack = vec![base.clone()];
     while let Some(cur) = stack.pop() {
         let Ok(read_dir) = std::fs::read_dir(&cur) else {
@@ -2522,23 +2558,100 @@ fn newly_created_dir_files(
             if ft.is_dir() {
                 stack.push(path);
             } else if ft.is_file()
-                && !existing_entries.contains(&rel_str)
                 && let Ok(bytes) = std::fs::read(&path)
             {
                 let full_rel =
                     crate::manifest::normalize_declared_path(&format!("{dir_rel}/{rel_str}"));
-                created.push(ProducedFile {
-                    path: full_rel,
-                    hash: crate::state::content_hash(&bytes),
-                    is_dir: false,
-                    is_sidecar: true,
-                    owned: true,
-                    rewritten: true,
-                });
+                let hash = crate::state::content_hash(&bytes);
+                match pre_files.get(&rel_str) {
+                    None => {
+                        owned.push(ProducedFile {
+                            path: full_rel,
+                            hash,
+                            is_dir: false,
+                            is_sidecar: true,
+                            owned: true,
+                            rewritten: true,
+                        });
+                    }
+                    Some(prev_file) => {
+                        let after_meta = file_identity(&path);
+                        let modified = prev_file.hash != hash
+                            || after_meta.as_ref() != Some(&prev_file.identity);
+                        if modified {
+                            owned.push(ProducedFile {
+                                path: full_rel,
+                                hash,
+                                is_dir: false,
+                                is_sidecar: true,
+                                owned: true,
+                                rewritten: true,
+                            });
+                        } else if include_unchanged_prior && is_prior_owned(&full_rel) {
+                            owned.push(ProducedFile {
+                                path: full_rel,
+                                hash,
+                                is_dir: false,
+                                is_sidecar: true,
+                                owned: true,
+                                rewritten: false,
+                            });
+                        }
+                    }
+                }
             }
         }
     }
-    created
+    owned
+}
+
+fn prior_owned_files_in_dir(
+    root: &Path,
+    dir_rel: &str,
+    is_prior_owned: &dyn Fn(&str) -> bool,
+) -> Vec<ProducedFile> {
+    let base = root.join(dir_rel);
+    let mut owned = Vec::new();
+    let mut stack = vec![base.clone()];
+    while let Some(cur) = stack.pop() {
+        let Ok(read_dir) = std::fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in read_dir.flatten() {
+            let path = entry.path();
+            let Ok(rel) = path.strip_prefix(&base) else {
+                continue;
+            };
+            let rel_str = rel
+                .to_string_lossy()
+                .replace(std::path::MAIN_SEPARATOR, "/");
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                stack.push(path);
+            } else if ft.is_file() {
+                let full_rel =
+                    crate::manifest::normalize_declared_path(&format!("{dir_rel}/{rel_str}"));
+                if is_prior_owned(&full_rel)
+                    && let Ok(bytes) = std::fs::read(&path)
+                {
+                    owned.push(ProducedFile {
+                        path: full_rel,
+                        hash: crate::state::content_hash(&bytes),
+                        is_dir: false,
+                        is_sidecar: true,
+                        owned: true,
+                        rewritten: false,
+                    });
+                }
+            }
+        }
+    }
+    owned
 }
 
 /// Collect each file, directory, and operator-owned `.arcmeta` sidecar that a filled item

@@ -666,10 +666,11 @@ fn lookup_item_column<'a>(
     if let Some(val) = item.values.get(column) {
         return Ok(val);
     }
+    let col_lower = column.to_lowercase();
     if let Some((_, val)) = item
         .values
         .iter()
-        .find(|(col, _)| col.eq_ignore_ascii_case(column))
+        .find(|(col, _)| col.to_lowercase() == col_lower)
     {
         return Ok(val);
     }
@@ -3611,6 +3612,17 @@ with:
         assert!(
             msg.contains("differ only in case"),
             "Unicode case-colliding columns must be refused: {msg}"
+        );
+
+        let mut single = IndexMap::new();
+        single.insert("Étiquette".to_string(), serde_json::json!("valeur"));
+        let item = Item {
+            key: "1".to_string(),
+            values: single,
+        };
+        assert_eq!(
+            lookup_item_column("s", "étiquette", &item).unwrap(),
+            &serde_json::json!("valeur")
         );
     }
 }

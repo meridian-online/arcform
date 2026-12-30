@@ -6338,8 +6338,14 @@ steps:
     assert_eq!(code, Some(0), "run 1: stdout:\n{stdout}\nstderr:\n{stderr}");
     assert!(dir.path().join("build/dir_B/arc_data.csv").is_file());
 
-    // Remove item B on Run 2: untouched `build/B.csv` and pre-existing `build/dir_B/user_keep.txt`
-    // must survive, while arc's newly written `build/dir_B/arc_data.csv` is cleaned up.
+    // Run 2 keeps B active: ownership of `build/dir_B/arc_data.csv` must persist across
+    // repeated successful runs without adopting `user_keep.txt`.
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "run 2: stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(dir.path().join("build/dir_B/arc_data.csv").is_file());
+
+    // Remove item B on Run 3: untouched `build/B.csv` and pre-existing `build/dir_B/user_keep.txt`
+    // must survive, while arc's `build/dir_B/arc_data.csv` is still cleaned up.
     std::fs::write(
         dir.path().join("arcform.yaml"),
         r#"name: p
@@ -6991,10 +6997,19 @@ fn pinned_http_fetch_local_hit_leaves_asked_at_null_while_304_records_asked_at()
     };
     site.pages("/ACME.csv", &[(200, &payload)]);
     site.pages("/COND.csv", &[(200, "ticker,v\nCOND,1\n"), (304, "")]);
-    let dir = folder(&[(
-        "arcform.yaml",
-        &format!(
-            r#"name: p
+    let dir = folder(&[
+        (
+            "pin_all.sql",
+            "CREATE OR REPLACE TABLE pin_all AS SELECT * FROM pinned_items;",
+        ),
+        (
+            "pin_stable.sql",
+            "CREATE OR REPLACE TABLE pin_stable AS SELECT ticker, outcome FROM pinned_items;",
+        ),
+        (
+            "arcform.yaml",
+            &format!(
+                r#"name: p
 db: build/p.duckdb
 steps:
   - name: pinned
@@ -7006,6 +7021,10 @@ steps:
           url: "{}/{{{{ticker}}}}.csv"
           out: "build/pin_{{{{ticker}}}}.csv"
           sha256: "{digest}"
+  - name: pin_all_reader
+    sql: pin_all.sql
+  - name: pin_stable_reader
+    sql: pin_stable.sql
   - name: conditional
     for_each: {{ values: [COND], key: ticker }}
     steps:
@@ -7015,19 +7034,25 @@ steps:
           url: "{}/{{{{ticker}}}}.csv"
           out: "build/cond_{{{{ticker}}}}.csv"
 "#,
-            site.url, site.url
+                site.url, site.url
+            ),
         ),
-    )]);
+    ]);
     let (code, stdout, stderr) = run(dir.path());
     assert_eq!(code, Some(0), "run 1: stdout:\n{stdout}\nstderr:\n{stderr}");
     assert_eq!(
         rows(dir.path(), "SELECT asked_at IS NOT NULL FROM pinned_items"),
         vec![vec!["true"]]
     );
+    assert_eq!(
+        rows(dir.path(), "SELECT asked_at IS NOT NULL FROM pin_all"),
+        vec![vec!["true"]]
+    );
     let _ = site.asked();
 
-    // Run 2: pinned hits local disk without contacting server (asked_at IS NULL),
-    // while conditional fetch sends a request and gets 304 (asked_at IS NOT NULL).
+    // Run 2: pinned hits local disk without contacting server (asked_at changes from
+    // timestamp -> NULL). `pin_all_reader` (`SELECT *`) must rebuild so `pin_all.asked_at`
+    // becomes NULL, while `pin_stable_reader` (stable columns only) skips.
     let (code, stdout, stderr) = run(dir.path());
     assert_eq!(code, Some(0), "run 2: stdout:\n{stdout}\nstderr:\n{stderr}");
     let asked_paths = site.asked();
@@ -7044,6 +7069,22 @@ steps:
         vec![vec!["true"]],
         "pinned local hit must leave asked_at NULL"
     );
+    let log2 = log(dir.path());
+    assert_eq!(
+        entry(&log2, "pin_all_reader")["status"]["state"],
+        "success",
+        "SELECT * reader must rebuild when asked_at transitions from timestamp to NULL"
+    );
+    assert_eq!(
+        entry(&log2, "pin_stable_reader")["status"]["state"],
+        "skipped",
+        "stable-column reader must still skip"
+    );
+    assert_eq!(
+        rows(dir.path(), "SELECT asked_at IS NULL FROM pin_all"),
+        vec![vec!["true"]],
+        "downstream SELECT * table must reflect NULL asked_at after local pin hit"
+    );
     assert_eq!(
         rows(
             dir.path(),
@@ -7051,6 +7092,17 @@ steps:
         ),
         vec![vec!["true"]],
         "304 revalidation must record asked_at"
+    );
+
+    // Run 3: pinned local hit again (`asked_at` stays NULL) — both downstream readers skip.
+    site.pages("/COND.csv", &[(304, "")]);
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "run 3: stdout:\n{stdout}\nstderr:\n{stderr}");
+    let log3 = log(dir.path());
+    assert_eq!(entry(&log3, "pin_all_reader")["status"]["state"], "skipped");
+    assert_eq!(
+        entry(&log3, "pin_stable_reader")["status"]["state"],
+        "skipped"
     );
 }
 
@@ -7161,5 +7213,120 @@ steps:
     assert!(
         !secret_file.exists(),
         "retained secret hash marker must remove stale secret file once folder is readable again"
+    );
+}
+
+#[test]
+fn cross_item_directory_and_child_file_overlap_is_refused_in_both_orders() {
+    // Order 1 (dir first): item A declares folder `build/out/`, item B declares `build/out/b.txt`.
+    let dir1 = folder(&[(
+        "arcform.yaml",
+        r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each:
+      key: id
+      values:
+        - { id: A, dir: out, file_dir: a_only }
+        - { id: B, dir: b_only, file_dir: out }
+    steps:
+      - name: make_dir
+        command: 'true'
+        produces: ["build/{{dir}}/"]
+      - name: make_file
+        command: 'true'
+        produces: ["build/{{file_dir}}/item.txt"]
+"#,
+    )]);
+    let (code, _stdout, stderr) = run(dir1.path());
+    assert_ne!(
+        code,
+        Some(0),
+        "cross-item dir/child overlap (dir first) must be refused"
+    );
+    assert!(stderr.contains("both write"), "{stderr}");
+
+    // Order 2 (file first): item A declares `build/out/item.txt`, item B declares folder `build/out/`.
+    let dir2 = folder(&[(
+        "arcform.yaml",
+        r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each:
+      key: id
+      values:
+        - { id: A, file_dir: out, dir: a_only }
+        - { id: B, file_dir: b_only, dir: out }
+    steps:
+      - name: make_file
+        command: 'true'
+        produces: ["build/{{file_dir}}/item.txt"]
+      - name: make_dir
+        command: 'true'
+        produces: ["build/{{dir}}/"]
+"#,
+    )]);
+    let (code, _stdout, stderr) = run(dir2.path());
+    assert_ne!(
+        code,
+        Some(0),
+        "cross-item dir/child overlap (file first) must be refused"
+    );
+    assert!(stderr.contains("both write"), "{stderr}");
+}
+
+#[test]
+fn all_not_found_leaves_untouched_table_constraints_intact() {
+    let site = companies_site();
+    site.pages("/a.csv", &[(404, "gone")]);
+    let dir = folder(&[(
+        "arcform.yaml",
+        &format!(
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each: {{ values: [a], key: part, not_found: [404] }}
+    steps:
+      - name: fetch
+        op: http_fetch@1
+        with:
+          url: "{}/{{{{part}}}}.csv"
+          out: "build/{{{{part}}}}.csv"
+      - name: write_tbl
+        command: 'true'
+        produces: ["clean_{{{{part}}}}"]
+"#,
+            site.url
+        ),
+    )]);
+    std::fs::create_dir_all(dir.path().join("build")).unwrap();
+    {
+        let conn = duckdb::Connection::open(dir.path().join("build/p.duckdb")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE clean_a (id INTEGER PRIMARY KEY, label VARCHAR NOT NULL);
+             INSERT INTO clean_a VALUES (1, 'orig');",
+        )
+        .unwrap();
+    }
+    let before_constraints = rows(
+        dir.path(),
+        "SELECT constraint_type, constraint_text FROM duckdb_constraints() \
+         WHERE table_name = 'clean_a' ORDER BY constraint_index",
+    );
+    assert!(!before_constraints.is_empty());
+
+    let (code, _stdout, _stderr) = run(dir.path());
+    assert_ne!(code, Some(0), "all_not_found must fail");
+    let after_constraints = rows(
+        dir.path(),
+        "SELECT constraint_type, constraint_text FROM duckdb_constraints() \
+         WHERE table_name = 'clean_a' ORDER BY constraint_index",
+    );
+    assert_eq!(
+        after_constraints, before_constraints,
+        "all_not_found must not strip PRIMARY KEY / NOT NULL constraints from untouched table"
     );
 }
