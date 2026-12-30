@@ -3593,15 +3593,19 @@ fn run_list_block(
                 if other_block.name == block.name {
                     continue;
                 }
+                let other_skipped =
+                    contract::is_condition_skipped(&progress.step_outcomes, &other_block.name);
                 for rec in load_recorded_outputs(run.state, &other_block.name)?.values() {
                     for f in &rec.files {
                         let norm = crate::manifest::normalize_declared_path(&f.path);
-                        if !seeded_other_paths.contains_same(&mut cleanup_resolver, &norm) {
+                        if !(other_skipped
+                            && seeded_other_paths.contains_same(&mut cleanup_resolver, &norm))
+                        {
                             protected_overlap.push(norm);
                         }
                     }
                     for h in &rec.file_hashes {
-                        if !seeded_other_hashes.contains(&h.path_hash) {
+                        if !(other_skipped && seeded_other_hashes.contains(&h.path_hash)) {
                             protected_hashes.insert(h.path_hash.clone());
                         }
                     }
@@ -3975,10 +3979,12 @@ fn run_list_block(
                 summary_buf.push('\n');
             }
             let summary_hash = crate::state::content_hash(summary_buf.as_bytes());
+            let took_over_from_other_list = !seeded_other_hashes.is_empty();
             let persist_res = (|| -> Result<bool> {
                 let prior_state = run.state.get_step_state(&inner.name)?;
                 let prior_same = !agg.has_non_file_outputs
                     && !agg.item_file_hashes.is_empty()
+                    && !took_over_from_other_list
                     && prior_state.as_ref().is_some_and(|prev| {
                         prev.status == StepStatus::Success && prev.artifact_hash == summary_hash
                     });
@@ -3989,7 +3995,7 @@ fn run_list_block(
                     let summary_ts = prior_state
                         .filter(|s| s.status == StepStatus::Success)
                         .map(|s| s.last_run_at);
-                    let mut behind = removed_any_output;
+                    let mut behind = removed_any_output || took_over_from_other_list;
                     for key in &agg.skipped_state_keys {
                         if let Some(prev) = run.state.get_step_state(key)?
                             && prev.status == StepStatus::Success

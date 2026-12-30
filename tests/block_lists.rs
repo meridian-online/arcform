@@ -10398,8 +10398,20 @@ steps:
         "Y.csv owned by condition-skipped incr must be deleted when full gets not_found"
     );
     assert_eq!(rows(dir.path(), "SELECT k FROM summary"), [["X"]]);
+    let incr_record = rows(
+        dir.path(),
+        "SELECT artifact_hash FROM _arcform_state WHERE step_name = ':list_outputs:incr'",
+    );
+    assert!(
+        !incr_record[0][0].contains("Y.csv"),
+        "stale :list_outputs:incr record must be pruned of cleaned Y.csv: {:?}",
+        incr_record
+    );
 
-    // Step 3: `incr` runs again without Y -> must exit 0 cleanly.
+    // Step 3: place a fresh user file at Y.csv and run `incr` without Y -> because
+    // `:list_outputs:incr` was pruned of Y.csv, `incr` must exit 0 and preserve the
+    // user file untouched (without pruning it would fail with a stale-hash refusal).
+    std::fs::write(&y_path, "k,v\nUSER,99\n").unwrap();
     std::fs::write(
         dir.path().join("arcform.yaml"),
         manifest_for("incr", &["X"]),
@@ -10411,5 +10423,149 @@ steps:
         Some(0),
         "step 3: stdout:\n{stdout}\nstderr:\n{stderr}"
     );
-    assert!(!y_path.exists());
+    assert_eq!(
+        std::fs::read_to_string(&y_path).unwrap(),
+        "k,v\nUSER,99\n",
+        "pruned stale owner must leave a newly placed user file untouched"
+    );
+}
+
+#[test]
+fn opposite_conditional_lists_switching_back_rebuilds_downstream_sql() {
+    let manifest_for = |mode: &str| {
+        format!(
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: full
+    only_if: "SELECT '{mode}' = 'full'"
+    for_each: {{ values: [X], key: full_k }}
+    steps:
+      - name: write_full
+        command: 'mkdir -p build/shared && printf "k,src\n%s,full\n" "$ARC_ITEM_FULL_K" > "build/shared/$ARC_ITEM_FULL_K_FILE.csv"'
+        produces: ["build/shared/{{{{full_k}}}}.csv"]
+  - name: incr
+    only_if: "SELECT '{mode}' = 'incr'"
+    for_each: {{ values: [X], key: incr_k }}
+    steps:
+      - name: write_incr
+        command: 'mkdir -p build/shared && printf "k,src\n%s,incr\n" "$ARC_ITEM_INCR_K" > "build/shared/$ARC_ITEM_INCR_K_FILE.csv"'
+        produces: ["build/shared/{{{{incr_k}}}}.csv"]
+  - name: summary
+    sql: summary.sql
+"#
+        )
+    };
+    let dir = folder(&[
+        (
+            "summary.sql",
+            "CREATE OR REPLACE TABLE summary AS SELECT src FROM read_csv_auto('build/shared/*.csv');",
+        ),
+        ("arcform.yaml", &manifest_for("full")),
+    ]);
+
+    // Step 1: `full` writes v1 ("full"); summary builds from "full".
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(
+        code,
+        Some(0),
+        "step 1: stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert_eq!(rows(dir.path(), "SELECT src FROM summary"), [["full"]]);
+
+    // Step 2: `incr` writes v2 ("incr"); summary rebuilds with "incr".
+    std::fs::write(dir.path().join("arcform.yaml"), manifest_for("incr")).unwrap();
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(
+        code,
+        Some(0),
+        "step 2: stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert_eq!(rows(dir.path(), "SELECT src FROM summary"), [["incr"]]);
+
+    // Step 3: switch back to `full` writing the exact same v1 bytes as step 1 ->
+    // `full` took over from `incr`, so `write_full`'s summary row MUST advance and
+    // `summary` MUST rebuild back to "full".
+    std::fs::write(dir.path().join("arcform.yaml"), manifest_for("full")).unwrap();
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(
+        code,
+        Some(0),
+        "step 3: stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert_eq!(
+        rows(dir.path(), "SELECT src FROM summary"),
+        [["full"]],
+        "switching back to full after incr must rebuild downstream SQL even when bytes match step 1"
+    );
+
+    // Step 4: running `full` again with no other writer in between still skips `summary`.
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(
+        code,
+        Some(0),
+        "step 4: stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    let log4 = log(dir.path());
+    assert_eq!(entry(&log4, "summary")["status"]["state"], "skipped");
+}
+
+#[test]
+fn primary_list_not_found_preserves_later_active_backup_list_output() {
+    let site = companies_site();
+    site.pages(
+        "/primary/X.csv",
+        &[(200, "k,v\nX,1\n"), (200, "k,v\nX,2\n")],
+    );
+    site.pages("/primary/Y.csv", &[(404, "gone"), (404, "gone")]);
+    site.pages(
+        "/backup/Y.csv",
+        &[(200, "k,v\nY,backup_v1\n"), (500, "boom")],
+    );
+    let dir = folder(&[(
+        "arcform.yaml",
+        &format!(
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: primary_list
+    for_each: {{ values: [X, Y], key: pk, not_found: [404] }}
+    steps:
+      - name: fetch_primary
+        op: http_fetch@1
+        with:
+          url: "{site}/primary/{{{{pk}}}}.csv"
+          out: "build/shared/{{{{pk}}}}.csv"
+  - name: backup_list
+    for_each: {{ values: [Y], key: bk }}
+    steps:
+      - name: fetch_backup
+        op: http_fetch@1
+        with:
+          url: "{site}/backup/{{{{bk}}}}.csv"
+          out: "build/shared/{{{{bk}}}}.csv"
+"#,
+            site = site.url
+        ),
+    )]);
+    let y_path = dir.path().join("build/shared/Y.csv");
+
+    // Run 1: Y is 404 in primary_list; backup_list fetches and owns build/shared/Y.csv.
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "run 1: stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(
+        std::fs::read_to_string(&y_path).unwrap(),
+        "k,v\nY,backup_v1\n"
+    );
+
+    // Run 2: Y is still 404 in primary_list, and backup_list's fetch fails with 500.
+    // primary_list must NOT delete Y.csv owned by the active later backup_list, so
+    // backup_list's last good output from run 1 survives its 500 failure.
+    let (code, _stdout, _stderr) = run(dir.path());
+    assert_ne!(code, Some(0), "run 2 should fail on backup_list 500");
+    assert_eq!(
+        std::fs::read_to_string(&y_path).unwrap(),
+        "k,v\nY,backup_v1\n",
+        "active later backup_list's good file must survive primary_list's not_found"
+    );
 }
