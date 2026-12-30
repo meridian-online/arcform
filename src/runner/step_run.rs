@@ -1830,7 +1830,10 @@ impl StepRun<'_> {
                                         .staleness_reason(&step.name, &prev.pack_hash)
                                         .is_none()
                             }
-                            None => step.command.is_some(),
+                            None => {
+                                step.command.is_some()
+                                    && missing_item_declared_produces(step, self.dir).is_empty()
+                            }
                         }
                     };
                     if can_skip {

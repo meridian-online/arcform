@@ -8662,3 +8662,304 @@ steps:
     );
     assert!(dir.path().join("build/C.csv").is_file());
 }
+
+#[test]
+fn pipeline_timeout_mid_item_after_not_found_rolls_back_newly_created_output() {
+    let site = companies_site();
+    site.pages("/A.csv", &[(200, "ticker,v\nA,1\n")]);
+    site.pages("/B.csv", &[(200, "ticker,v\nB,2\n")]);
+    let dir = folder(&[(
+        "arcform.yaml",
+        &format!(
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: fetch_all
+    for_each:
+      values: [A, B]
+      key: ticker
+      not_found: [404]
+    steps:
+      - name: fetch
+        op: http_fetch@1
+        with:
+          url: "{}/{{{{ticker}}}}.csv"
+          out: "build/{{{{ticker}}}}.csv"
+"#,
+            site.url
+        ),
+    )]);
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "run 1: stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(dir.path().join("build/A.csv").is_file());
+    assert!(dir.path().join("build/B.csv").is_file());
+
+    // Run 2: add a prep step that creates a brand-new file `build/{{ticker}}_new.txt`
+    // (absent before Run 2) before fetching. Item A returns 404 (`not_found`), then item B
+    // runs `make_new` (creating `build/B_new.txt`) and stalls at `fetch` until `timeout_sec`
+    // fires mid-item. Both newly created files (`A_new.txt` and `B_new.txt`) must be removed
+    // on rollback while `build/A.csv`, `build/B.csv`, and their state rows survive.
+    let stall_site = Site::start();
+    stall_site.page("/A.csv", 404, "gone");
+    stall_site.stall("/B.csv");
+    std::fs::write(
+        dir.path().join("arcform.yaml"),
+        format!(
+            r#"name: p
+db: build/p.duckdb
+timeout_sec: 1.0
+steps:
+  - name: fetch_all
+    for_each:
+      values: [A, B]
+      key: ticker
+      not_found: [404]
+    steps:
+      - name: make_new
+        command: 'mkdir -p build && echo fresh > "build/$ARC_ITEM_TICKER_FILE"_new.txt'
+        produces: ["build/{{{{ticker}}}}_new.txt"]
+      - name: fetch
+        op: http_fetch@1
+        with:
+          url: "{}/{{{{ticker}}}}.csv"
+          out: "build/{{{{ticker}}}}.csv"
+"#,
+            stall_site.url
+        ),
+    )
+    .unwrap();
+    let (code, _stdout, stderr) = run(dir.path());
+    assert_ne!(code, Some(0), "run 2 must fail with pipeline timeout");
+    assert!(
+        stderr.to_lowercase().contains("timed out") || stderr.to_lowercase().contains("timeout"),
+        "expected timeout error: {stderr}"
+    );
+    assert!(
+        !dir.path().join("build/A_new.txt").exists(),
+        "newly created output from not_found item A must be removed on timeout rollback"
+    );
+    assert!(
+        !dir.path().join("build/B_new.txt").exists(),
+        "newly created output from mid-item timed-out item B must be removed on timeout rollback"
+    );
+    assert!(dir.path().join("build/A.csv").is_file());
+    assert!(dir.path().join("build/B.csv").is_file());
+    let state_keys = rows(
+        dir.path(),
+        "SELECT step_name FROM _arcform_state WHERE step_name LIKE 'fetch:%' ORDER BY step_name",
+    );
+    assert_eq!(state_keys, vec![vec!["fetch:A"], vec!["fetch:B"]]);
+}
+
+#[test]
+fn tool_gated_command_reruns_when_removed_item_returns() {
+    let manifest = |values: &str| {
+        format!(
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each: {{ values: [{values}], key: k }}
+    steps:
+      - name: make
+        command: 'mkdir -p build && echo "$ARC_ITEM_K" > "build/$ARC_ITEM_K_FILE.csv"'
+        produces: ["build/{{{{k}}}}.csv"]
+        preconditions:
+          - tool: {{ name: sh, version: "echo tool-v1" }}
+"#
+        )
+    };
+    let dir = folder(&[("arcform.yaml", &manifest("A, B"))]);
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "run 1: stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(dir.path().join("build/A.csv").is_file());
+    assert!(dir.path().join("build/B.csv").is_file());
+
+    // Run 2: drop A -> arc removes `build/A.csv`, clears `make:A` state row AND its
+    // `tools.json` identity.
+    std::fs::write(dir.path().join("arcform.yaml"), manifest("B")).unwrap();
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "run 2: stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(!dir.path().join("build/A.csv").exists());
+    assert!(dir.path().join("build/B.csv").is_file());
+
+    // Run 3: A returns -> `make` MUST run for A (not skip with a missing file!) and skip for B.
+    std::fs::write(dir.path().join("arcform.yaml"), manifest("A, B")).unwrap();
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "run 3: stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        dir.path().join("build/A.csv").is_file(),
+        "returning item A must recreate its deleted output file"
+    );
+    let log3 = log(dir.path());
+    let items_list = entry(&log3, "items")["block_info"]["items"]
+        .as_array()
+        .unwrap();
+    let item_a = items_list.iter().find(|it| it["key"] == "A").unwrap();
+    let item_b = items_list.iter().find(|it| it["key"] == "B").unwrap();
+    assert_eq!(item_a["steps"][0]["state"], "success");
+    assert_eq!(item_a["steps"][0]["attempts"], 1);
+    assert_eq!(item_b["steps"][0]["state"], "skipped");
+    assert_eq!(item_b["steps"][0]["attempts"], 0);
+}
+
+#[test]
+fn not_found_rollback_clears_touched_tool_stamps_for_both_all_not_found_and_timeout() {
+    // Part A: all-`not_found` fault after tool upgrade from v1 -> v2.
+    let site = companies_site();
+    site.pages(
+        "/A.csv",
+        &[(200, "k,v\nA,1\n"), (404, "gone"), (200, "k,v\nA,2\n")],
+    );
+    let manifest_a = format!(
+        r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each: {{ values: [A], key: k, not_found: [404] }}
+    steps:
+      - name: prep
+        command: 'mkdir -p build && cat tool_ver.txt > "build/$ARC_ITEM_K_FILE"_prep.txt'
+        produces: ["build/{{{{k}}}}_prep.txt"]
+        preconditions:
+          - tool: {{ name: sh, version: "cat tool_ver.txt" }}
+      - name: fetch
+        op: http_fetch@1
+        with:
+          url: "{}/{{{{k}}}}.csv"
+          out: "build/{{{{k}}}}.csv"
+"#,
+        site.url
+    );
+    let dir = folder(&[("tool_ver.txt", "v1\n"), ("arcform.yaml", &manifest_a)]);
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(
+        code,
+        Some(0),
+        "part A run 1: stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("build/A_prep.txt"))
+            .unwrap()
+            .trim(),
+        "v1"
+    );
+
+    // Run 2: upgrade tool to v2, source answers 404 -> rollback puts back v1 file AND
+    // must clear `prep:A`'s v2 stamp from `tools.json`.
+    std::fs::write(dir.path().join("tool_ver.txt"), "v2\n").unwrap();
+    let (code, _stdout, _stderr) = run(dir.path());
+    assert_ne!(code, Some(0), "part A run 2 must fail all_not_found");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("build/A_prep.txt"))
+            .unwrap()
+            .trim(),
+        "v1"
+    );
+
+    // Run 3: source recovers -> `prep` MUST run and write v2!
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(
+        code,
+        Some(0),
+        "part A run 3: stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("build/A_prep.txt"))
+            .unwrap()
+            .trim(),
+        "v2",
+        "prep must re-run after all_not_found rollback cleared its touched tool stamp"
+    );
+
+    // Part B: undecided pipeline timeout after item A hits `not_found` following tool upgrade.
+    let site2 = companies_site();
+    site2.pages(
+        "/A.csv",
+        &[(200, "k,v\nA,1\n"), (404, "gone"), (200, "k,v\nA,2\n")],
+    );
+    site2.pages("/B.csv", &[(200, "k,v\nB,1\n"), (200, "k,v\nB,2\n")]);
+    let manifest_b = |timeout_line: &str, pause_line: &str| {
+        format!(
+            r#"name: p
+db: build/p.duckdb
+{timeout_line}
+steps:
+  - name: items
+    for_each:
+      values: [A, B]
+      key: k
+      not_found: [404]
+      {pause_line}
+    steps:
+      - name: prep
+        command: 'mkdir -p build && cat tool_ver.txt > "build/$ARC_ITEM_K_FILE"_prep.txt'
+        produces: ["build/{{{{k}}}}_prep.txt"]
+        preconditions:
+          - tool: {{ name: sh, version: "cat tool_ver.txt" }}
+      - name: fetch
+        op: http_fetch@1
+        with:
+          url: "{}/{{{{k}}}}.csv"
+          out: "build/{{{{k}}}}.csv"
+"#,
+            site2.url
+        )
+    };
+    let dir2 = folder(&[
+        ("tool_ver.txt", "v1\n"),
+        ("arcform.yaml", &manifest_b("", "")),
+    ]);
+    let (code, stdout, stderr) = run(dir2.path());
+    assert_eq!(
+        code,
+        Some(0),
+        "part B run 1: stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir2.path().join("build/A_prep.txt"))
+            .unwrap()
+            .trim(),
+        "v1"
+    );
+
+    std::fs::write(dir2.path().join("tool_ver.txt"), "v2\n").unwrap();
+    std::fs::write(
+        dir2.path().join("arcform.yaml"),
+        manifest_b("timeout_sec: 1.5", "pause_sec: 5.0"),
+    )
+    .unwrap();
+    let (code, _stdout, _stderr) = run(dir2.path());
+    assert_ne!(
+        code,
+        Some(0),
+        "part B run 2 must fail with pipeline timeout"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir2.path().join("build/A_prep.txt"))
+            .unwrap()
+            .trim(),
+        "v1"
+    );
+
+    std::fs::write(dir2.path().join("arcform.yaml"), manifest_b("", "")).unwrap();
+    let (code, stdout, stderr) = run(dir2.path());
+    assert_eq!(
+        code,
+        Some(0),
+        "part B run 3: stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir2.path().join("build/A_prep.txt"))
+            .unwrap()
+            .trim(),
+        "v2",
+        "prep must re-run for A after undecided timeout rollback cleared its touched tool stamp"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir2.path().join("build/B_prep.txt"))
+            .unwrap()
+            .trim(),
+        "v2"
+    );
+}

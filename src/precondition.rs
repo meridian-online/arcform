@@ -707,6 +707,21 @@ pub(crate) fn record_all(
     }
 }
 
+/// Remove any recorded `tool` precondition identities for `step_names` from
+/// `build/.arcform/tools.json`, leaving untouched steps' identities intact.
+pub(crate) fn clear_tool_stamps(manifest_dir: &Path, step_names: &[String]) -> std::io::Result<()> {
+    let path = stamp_store_path(manifest_dir);
+    if !path.is_file() {
+        return Ok(());
+    }
+    let mut stamps = read_stamps(manifest_dir);
+    for name in step_names {
+        stamps.remove(name);
+    }
+    let json = serde_json::to_string_pretty(&stamps).map_err(std::io::Error::other)?;
+    std::fs::write(&path, json + "\n")
+}
+
 /// Check a fetched artifact's bytes against the `sha256` its `<path>.arcmeta` sidecar
 /// recorded at fetch time.
 ///
@@ -2075,5 +2090,29 @@ mod tests {
         let yaml = serde_yaml::to_string(&vec![fresh("build/x.parquet")]).unwrap();
         let parsed: Vec<Precondition> = serde_yaml::from_str(&yaml).unwrap();
         assert!(matches!(parsed[0], Precondition::Fresh { .. }));
+    }
+
+    #[test]
+    fn clear_tool_stamps_skips_missing_store_and_removes_only_named_steps() {
+        let dir = tempfile::tempdir().unwrap();
+        clear_tool_stamps(dir.path(), &["prep:A".to_string()]).unwrap();
+        assert!(
+            !stamp_store_path(dir.path()).exists(),
+            "missing tools.json must not be created"
+        );
+
+        let store = stamp_store_path(dir.path());
+        std::fs::create_dir_all(store.parent().unwrap()).unwrap();
+        std::fs::write(&store, r#"{"prep:A":{"sh":"v1"},"prep:B":{"sh":"v1"}}"#).unwrap();
+        clear_tool_stamps(dir.path(), &["prep:A".to_string()]).unwrap();
+        let after = read_stamps(dir.path());
+        assert!(!after.contains_key("prep:A"));
+        assert_eq!(
+            after
+                .get("prep:B")
+                .and_then(|m| m.get("sh"))
+                .map(String::as_str),
+            Some("v1")
+        );
     }
 }

@@ -3319,10 +3319,12 @@ fn run_list_block(
                 all_nf_restore_errors.push(step_error_text(&e, run.scrubber));
             }
         }
+        let mut touched_tool_keys: Vec<String> = Vec::new();
         for (sk, prev) in all_nf_saved_states {
             if !all_nf_touched_states.contains(&sk) {
                 continue;
             }
+            touched_tool_keys.push(sk.clone());
             let res = match prev {
                 Some(row) => run.state.restore_step_state(&sk, &row),
                 None => run.state.clear_step_state(&sk).map(|_| ()),
@@ -3330,6 +3332,9 @@ fn run_list_block(
             if let Err(e) = res {
                 all_nf_restore_errors.push(format!("could not restore state '{sk}': {e}"));
             }
+        }
+        if let Err(e) = crate::precondition::clear_tool_stamps(run.dir, &touched_tool_keys) {
+            all_nf_restore_errors.push(format!("could not clear tool identities: {e}"));
         }
     } else {
         // Protect every path owned by a surviving item in this run, a declared `inputs:`
@@ -3633,11 +3638,17 @@ fn run_list_block(
                     }
                 }
             }
+            let mut cleared_tool_keys: Vec<String> = Vec::new();
             for (owner_key, sk) in pending_key_clears {
                 if !active_step_keys.contains(sk.as_str()) {
                     match run.state.clear_step_state(&sk) {
-                        Ok(true) => removed_any_output = true,
-                        Ok(false) => {}
+                        Ok(true) => {
+                            removed_any_output = true;
+                            cleared_tool_keys.push(sk);
+                        }
+                        Ok(false) => {
+                            cleared_tool_keys.push(sk);
+                        }
                         Err(err) => {
                             if first_cleanup_err.is_none() {
                                 first_cleanup_err = Some(err);
@@ -3649,6 +3660,17 @@ fn run_list_block(
                         }
                     }
                 }
+            }
+            if let Err(err) = crate::precondition::clear_tool_stamps(run.dir, &cleared_tool_keys)
+                && first_cleanup_err.is_none()
+            {
+                first_cleanup_err = Some(Error::BlockFailed {
+                    step: block.name.clone(),
+                    reason: format!(
+                        "block '{}': could not clear tool identities during cleanup: {err}",
+                        block.name
+                    ),
+                });
             }
             let json = serde_json::to_string(&next_outputs).map_err(|e| {
                 Error::StateBackend(format!(
