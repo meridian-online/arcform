@@ -4066,8 +4066,8 @@ fn run_list_block(
                 // `full`, even across a failed middle run), advance this step's summary
                 // row so downstream multi-producer readers rebuild against this block's
                 // files rather than keeping the other block's data.
-                let overwritten_since = block.only_if.is_some()
-                    && {
+                let overwritten_since =
+                    block.only_if.is_some() && {
                         let my_last_run = prior_state.as_ref().map(|p| p.last_run_at.as_str());
                         let mut found = false;
                         if let Some(sa) = run.asset_graph.steps.get(&inner.name) {
@@ -4086,54 +4086,11 @@ fn run_list_block(
                                     }) {
                                         continue;
                                     }
-                                    let other_creates =
-                                        run.asset_graph.steps.get(&other.name).is_some_and(|osa| {
-                                            osa.creates_matching(asset, kind)
-                                                || osa.creates.iter().any(|oa| {
-                                                    let oa_kind = osa
-                                                        .declared_kind
-                                                        .get(oa)
-                                                        .copied()
-                                                        .unwrap_or(AssetKind::Table);
-                                                    match (kind, oa_kind) {
-                                                        (
-                                                            AssetKind::Pattern,
-                                                            AssetKind::File
-                                                            | AssetKind::Directory
-                                                            | AssetKind::Pattern,
-                                                        ) => crate::block::may_meet(
-                                                            asset,
-                                                            oa,
-                                                            oa_kind == AssetKind::Directory,
-                                                        ),
-                                                        (
-                                                            AssetKind::File | AssetKind::Directory,
-                                                            AssetKind::Pattern,
-                                                        ) => crate::block::may_meet(
-                                                            oa,
-                                                            asset,
-                                                            kind == AssetKind::Directory,
-                                                        ),
-                                                        (
-                                                            AssetKind::Directory,
-                                                            AssetKind::File | AssetKind::Directory,
-                                                        )
-                                                        | (AssetKind::File, AssetKind::Directory) => {
-                                                            crate::manifest::normalized_paths_overlap(
-                                                                &crate::manifest::normalize_declared_path(
-                                                                    asset,
-                                                                )
-                                                                .to_lowercase(),
-                                                                &crate::manifest::normalize_declared_path(
-                                                                    oa,
-                                                                )
-                                                                .to_lowercase(),
-                                                            )
-                                                        }
-                                                        _ => false,
-                                                    }
-                                                })
-                                        });
+                                    let other_creates = run
+                                        .asset_graph
+                                        .steps
+                                        .get(&other.name)
+                                        .is_some_and(|osa| osa.feeds_read(asset, kind));
                                     if other_creates
                                         && let Some(other_state) =
                                             run.state.get_step_state(&other.name)?
@@ -4835,18 +4792,14 @@ fn resolve_deferred_list_cleanups_on_skip(
             continue;
         }
         let resolved_item = resolver.resolve(&norm_item);
-        if active_unowned_dirs.iter().any(|dir| match item.rec.kind {
-            RecordedKind::File => resolved_writes_clash(
+        if active_unowned_dirs.iter().any(|dir| {
+            resolved_writes_clash(
                 run.dir,
                 &resolved_item,
                 AssetKind::File,
                 dir,
                 AssetKind::Directory,
-            ),
-            RecordedKind::Dir => {
-                resolved_paths_overlap(run.dir, &resolved_item, dir)
-                    && !resolved_is_strict_parent(run.dir, dir, &resolved_item)
-            }
+            )
         }) {
             continue;
         }

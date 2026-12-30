@@ -11087,6 +11087,20 @@ steps:
         [["full"]],
         "conditional list overwritten by a non-list conditional Directory step must rebuild downstream SQL"
     );
+
+    // Step 4: unchanged re-run of `full` must skip `summary`.
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(
+        code,
+        Some(0),
+        "step 4: stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    let log4 = log(dir.path());
+    assert_eq!(
+        entry(&log4, "summary")["status"]["state"],
+        "skipped",
+        "unchanged conditional list rerun must not advance summary or rebuild downstream SQL"
+    );
 }
 
 #[test]
@@ -11186,4 +11200,262 @@ steps:
             "last stream event for {blk} must be failed"
         );
     }
+}
+
+#[test]
+fn deferred_verbatim_not_found_does_not_block_later_list_from_cleaning_it() {
+    let site = companies_site();
+    site.pages("/X.csv", &[(200, "k,v\nX,1\n"), (200, "k,v\nX,2\n")]);
+    site.pages("/Y.csv", &[(404, "gone"), (404, "gone")]);
+    site.pages("/i/Z.csv", &[(200, "k,v\nZ,1\n"), (200, "k,v\nZ,2\n")]);
+    site.pages("/i/Y.csv", &[(200, "k,v\nY,1\n")]);
+    let manifest_for = |incr_vals: &str| {
+        format!(
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: full
+    for_each: {{ values: [X, Y], key: fk, not_found: [404] }}
+    steps:
+      - name: fetch_full
+        op: http_fetch@1
+        with:
+          url: "{site}/{{{{fk}}}}.csv"
+          out: "build/shared/{{{{fk}}}}.csv"
+  - name: incr
+    only_if: "SELECT true"
+    for_each: {{ values: [{incr_vals}], key: ik, not_found: [404] }}
+    steps:
+      - name: fetch_incr
+        op: http_fetch@1
+        with:
+          url: "{site}/i/{{{{ik}}}}"
+          out: "build/shared/{{{{ik}}}}"
+"#,
+            site = site.url
+        )
+    };
+    let dir = folder(&[("arcform.yaml", &manifest_for("\"Z.csv\", \"Y.csv\""))]);
+    let y_path = dir.path().join("build/shared/Y.csv");
+
+    // Run 1: full gets Y=404; incr fetches Z.csv and Y.csv, recording build/shared/Y.csv
+    // verbatim in :list_outputs:incr.
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "run 1: stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(y_path.is_file());
+
+    // Run 2: full still gets Y=404 (defers Y.csv waiting on incr); incr runs and drops
+    // Y.csv from its list. Because incr already holds Y.csv verbatim, full must not retain
+    // Y.csv in :list_outputs:full, so incr is free to delete Y.csv when it runs next.
+    std::fs::write(dir.path().join("arcform.yaml"), manifest_for("\"Z.csv\"")).unwrap();
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "run 2: stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        !y_path.exists(),
+        "later conditional list must delete dropped Y.csv when earlier list deferred it verbatim"
+    );
+}
+
+#[test]
+fn deferred_non_verbatim_parent_dir_retains_ownership_when_later_list_runs() {
+    let site = companies_site();
+    site.pages(
+        "/X.csv",
+        &[
+            (200, "k,v\nX,1\n"),
+            (200, "k,v\nX,2\n"),
+            (200, "k,v\nX,3\n"),
+        ],
+    );
+    site.pages(
+        "/Y.csv",
+        &[(200, "k,v\nY,1\n"), (404, "gone"), (404, "gone")],
+    );
+    let manifest_for = |run_full: bool, run_incr: bool, with_child_decl: bool, incr_vals: &str| {
+        let extra_step = if with_child_decl {
+            r#"
+      - name: touch_child
+        command: 'true'
+        produces: ["build/{{sub}}/child.csv"]"#
+        } else {
+            ""
+        };
+        format!(
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: full
+    only_if: "SELECT {run_full}"
+    for_each:
+      key: fk
+      not_found: [404]
+      values:
+        - {{ fk: "X", sub: "other" }}
+        - {{ fk: "Y", sub: "shared" }}
+    steps:
+      - name: fetch_full
+        op: http_fetch@1
+        with:
+          url: "{site}/{{{{fk}}}}.csv"
+          out: "build/f/{{{{fk}}}}.csv"
+      - name: make_dir
+        command: 'mkdir -p "build/$ARC_ITEM_SUB_FILE" && echo y > "build/$ARC_ITEM_SUB_FILE/y.txt"'
+        produces: ["build/{{{{sub}}}}/"]{extra_step}
+  - name: incr
+    only_if: "SELECT {run_incr}"
+    for_each:
+      key: ik
+      values: [{incr_vals}]
+    steps:
+      - name: write_child
+        command: 'mkdir -p "build/$ARC_ITEM_DIR_FILE" && echo c > "build/$ARC_ITEM_DIR_FILE/$ARC_ITEM_IK_FILE"'
+        produces: ["build/{{{{dir}}}}/{{{{ik}}}}"]
+"#,
+            site = site.url
+        )
+    };
+    let dir = folder(&[(
+        "arcform.yaml",
+        &manifest_for(true, false, false, r#"{ ik: "child.csv", dir: "shared" }"#),
+    )]);
+    let shared_dir = dir.path().join("build/shared");
+
+    // Run 1: full creates and owns build/shared/ (containing y.txt).
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "run 1: stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(shared_dir.join("y.txt").is_file());
+
+    // Run 2: incr writes build/shared/child.csv (:list_outputs:incr owns child.csv only).
+    std::fs::write(
+        dir.path().join("arcform.yaml"),
+        manifest_for(false, true, false, r#"{ ik: "child.csv", dir: "shared" }"#),
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "run 2: stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(shared_dir.join("child.csv").is_file());
+
+    // Run 3: both run; full seeds child.csv from incr, gets Y=404, and defers parent dir
+    // build/shared/ against incr's child.csv (non-verbatim overlap -> must retain
+    // build/shared/ in :list_outputs:full!). Then incr runs (dropping child.csv), and
+    // because full retained build/shared/, incr leaves build/shared/child.csv intact.
+    std::fs::write(
+        dir.path().join("arcform.yaml"),
+        manifest_for(true, true, true, r#"{ ik: "other.csv", dir: "incr_only" }"#),
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "run 3: stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(shared_dir.join("child.csv").is_file());
+    assert!(shared_dir.join("y.txt").is_file());
+
+    // Run 4: child.csv is gone and incr is skipped; full still gets Y=404. Because full
+    // retained build/shared/ in :list_outputs:full across run 3, deferred cleanup deletes
+    // build/shared/ cleanly on run 4!
+    std::fs::remove_file(shared_dir.join("child.csv")).unwrap();
+    std::fs::write(
+        dir.path().join("arcform.yaml"),
+        manifest_for(
+            true,
+            false,
+            true,
+            r#"{ ik: "other.csv", dir: "incr_only" }"#,
+        ),
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "run 4: stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        !shared_dir.exists(),
+        "non-verbatim deferred parent dir build/shared retained across run 3 must be deleted on run 4"
+    );
+}
+
+#[test]
+fn deferred_cleanup_protects_active_unowned_dir_and_cleans_its_stale_child() {
+    let site = companies_site();
+    site.pages("/X.csv", &[(200, "k,v\nX,1\n"), (200, "k,v\nX,2\n")]);
+    site.pages("/Y.csv", &[(200, "k,v\nY,1\n"), (404, "gone")]);
+    let manifest_for = |mode: &str, backup_vals: &str| {
+        format!(
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: full
+    only_if: "SELECT '{mode}' = 'full'"
+    for_each: {{ values: [X, Y], key: fk, not_found: [404] }}
+    steps:
+      - name: fetch_full
+        op: http_fetch@1
+        with:
+          url: "{site}/{{{{fk}}}}.csv"
+          out: "build/f/{{{{fk}}}}.csv"
+      - name: write_old_f
+        command: 'mkdir -p "build/p_$ARC_ITEM_FK_FILE/sub" && echo old > "build/p_$ARC_ITEM_FK_FILE/sub/old.csv"'
+        produces: ["build/p_{{{{fk}}}}/sub/old.csv"]
+      - name: mark_dir_f
+        command: 'true'
+        produces: ["build/p_{{{{fk}}}}/"]
+  - name: backup
+    for_each:
+      key: bk
+      values: [{backup_vals}]
+    steps:
+      - name: write_backup
+        command: 'mkdir -p "build/$ARC_ITEM_ROOT_FILE/sub" && echo keep > "build/$ARC_ITEM_ROOT_FILE/sub/keep.csv"'
+        produces: ["build/{{{{root}}}}/sub/"]
+  - name: incr
+    only_if: "SELECT '{mode}' = 'incr'"
+    for_each: {{ values: [X, Y], key: ik, not_found: [404] }}
+    steps:
+      - name: fetch_incr
+        op: http_fetch@1
+        with:
+          url: "{site}/{{{{ik}}}}.csv"
+          out: "build/f/{{{{ik}}}}.csv"
+      - name: write_old_i
+        command: 'mkdir -p "build/p_$ARC_ITEM_IK_FILE/sub" && echo old > "build/p_$ARC_ITEM_IK_FILE/sub/old.csv"'
+        produces: ["build/p_{{{{ik}}}}/sub/old.csv"]
+      - name: mark_dir_i
+        command: 'true'
+        produces: ["build/p_{{{{ik}}}}/"]
+"#,
+            site = site.url
+        )
+    };
+    let dir = folder(&[(
+        "arcform.yaml",
+        &manifest_for("incr", r#"{ bk: "Z", root: "p_Z" }"#),
+    )]);
+    let old_y = dir.path().join("build/p_Y/sub/old.csv");
+    let keep_y = dir.path().join("build/p_Y/sub/keep.csv");
+
+    // Run 1: incr creates and owns build/p_Y/ (containing sub/) and build/p_Y/sub/old.csv.
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "run 1: stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(old_y.is_file());
+
+    // Run 2: full gets Y=404 (defers both ancestor dir build/p_Y/ and child file
+    // build/p_Y/sub/old.csv on incr), intervening backup declares the pre-existing unowned
+    // dir build/p_Y/sub/ (list_active_unowned_dirs) and writes keep.csv, then incr skips.
+    // Deferred cleanup must protect ancestor build/p_Y/ (so keep.csv survives and cleanup
+    // does not fail) while still deleting stale child build/p_Y/sub/old.csv.
+    std::fs::write(
+        dir.path().join("arcform.yaml"),
+        manifest_for(
+            "full",
+            r#"{ bk: "Z", root: "p_Z" }, { bk: "Y", root: "p_Y" }"#,
+        ),
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "run 2: stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        keep_y.is_file(),
+        "ancestor dir build/p_Y and backup's keep.csv inside active unowned dir build/p_Y/sub must survive deferred cleanup"
+    );
+    assert!(
+        !old_y.exists(),
+        "stale child build/p_Y/sub/old.csv inside active unowned dir must still be deleted"
+    );
 }
