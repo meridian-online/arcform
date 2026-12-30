@@ -8267,3 +8267,253 @@ steps:
         "dropping swapped arc-owned folders must remove them completely"
     );
 }
+
+#[test]
+fn kind_swap_across_keys_does_not_adopt_user_dir_or_user_file_and_keeps_arcmeta_sibling_distinct() {
+    // Part A (file -> dir kind swap): key 1 writes regular file `build/a`, user replaces
+    // `build/a` with directory `build/a/user_keep.txt`, key 2 declares `produces: ["build/a/"]`
+    // and writes `build/a/child.csv`, then key 2 is dropped -> `build/a/user_keep.txt` MUST
+    // survive!
+    let dir_f2d = folder(&[(
+        "arcform.yaml",
+        r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each:
+      key: id
+      values:
+        - { id: '1', slug: a }
+    steps:
+      - name: write_file
+        command: 'mkdir -p build && echo orig > "build/$ARC_ITEM_SLUG_FILE"'
+        produces: ["build/{{slug}}"]
+"#,
+    )]);
+    let (code, stdout, stderr) = run(dir_f2d.path());
+    assert_eq!(
+        code,
+        Some(0),
+        "f2d run 1: stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    std::fs::remove_file(dir_f2d.path().join("build/a")).unwrap();
+    std::fs::create_dir_all(dir_f2d.path().join("build/a")).unwrap();
+    std::fs::write(dir_f2d.path().join("build/a/user_keep.txt"), "keep\n").unwrap();
+
+    std::fs::write(
+        dir_f2d.path().join("arcform.yaml"),
+        r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each:
+      key: id
+      values:
+        - { id: '2', slug: a }
+    steps:
+      - name: write_dir
+        command: 'mkdir -p "build/$ARC_ITEM_SLUG_FILE" && echo c > "build/$ARC_ITEM_SLUG_FILE/child.csv"'
+        produces: ["build/{{slug}}/"]
+"#,
+    )
+    .unwrap();
+    // Run 2 may succeed (or report refusal on key 1's replaced file); either way `user_keep.txt`
+    // must never be adopted as arc-owned when key 2 later leaves.
+    let _ = run(dir_f2d.path());
+    assert!(dir_f2d.path().join("build/a/user_keep.txt").is_file());
+
+    std::fs::write(
+        dir_f2d.path().join("arcform.yaml"),
+        r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each:
+      key: id
+      values:
+        - { id: '3', slug: other }
+    steps:
+      - name: write_dir
+        command: 'mkdir -p "build/$ARC_ITEM_SLUG_FILE" && echo c > "build/$ARC_ITEM_SLUG_FILE/child.csv"'
+        produces: ["build/{{slug}}/"]
+"#,
+    )
+    .unwrap();
+    let _ = run(dir_f2d.path());
+    assert!(
+        dir_f2d.path().join("build/a/user_keep.txt").is_file(),
+        "user directory replacing prior file must never be adopted and deleted across key swap"
+    );
+
+    // Part B (dir -> file kind swap): key 1 owns directory `build/a/`, user replaces it
+    // with regular file `build/a`, key 2 declares `produces: ["build/a"]` with write-if-missing
+    // (or precondition skip), then key 2 is dropped -> user's regular file `build/a` MUST
+    // survive!
+    let dir_d2f = folder(&[(
+        "arcform.yaml",
+        r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each:
+      key: id
+      values:
+        - { id: '1', slug: a }
+    steps:
+      - name: write_dir
+        command: 'mkdir -p "build/$ARC_ITEM_SLUG_FILE" && echo d > "build/$ARC_ITEM_SLUG_FILE/d.csv"'
+        produces: ["build/{{slug}}/"]
+"#,
+    )]);
+    let (code, stdout, stderr) = run(dir_d2f.path());
+    assert_eq!(
+        code,
+        Some(0),
+        "d2f run 1: stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    std::fs::remove_dir_all(dir_d2f.path().join("build/a")).unwrap();
+    std::fs::write(dir_d2f.path().join("build/a"), "user file\n").unwrap();
+
+    std::fs::write(
+        dir_d2f.path().join("arcform.yaml"),
+        r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each:
+      key: id
+      values:
+        - { id: '2', slug: a }
+    steps:
+      - name: write_file
+        command: '[ -f "build/$ARC_ITEM_SLUG_FILE" ] || echo new > "build/$ARC_ITEM_SLUG_FILE"'
+        produces: ["build/{{slug}}"]
+"#,
+    )
+    .unwrap();
+    let _ = run(dir_d2f.path());
+    assert_eq!(
+        std::fs::read_to_string(dir_d2f.path().join("build/a")).unwrap(),
+        "user file\n"
+    );
+
+    std::fs::write(
+        dir_d2f.path().join("arcform.yaml"),
+        r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each:
+      key: id
+      values:
+        - { id: '3', slug: other }
+    steps:
+      - name: write_file
+        command: 'echo new > "build/$ARC_ITEM_SLUG_FILE"'
+        produces: ["build/{{slug}}"]
+"#,
+    )
+    .unwrap();
+    let _ = run(dir_d2f.path());
+    assert_eq!(
+        std::fs::read_to_string(dir_d2f.path().join("build/a")).unwrap(),
+        "user file\n",
+        "user regular file replacing prior directory must never be adopted and deleted across key swap"
+    );
+
+    // Part C (directory `build/a/` vs sibling file `build/a.arcmeta`): directory item 1
+    // must never claim a prior `build/a.arcmeta` file record intended for file item 2.
+    let dir_meta = folder(&[(
+        "arcform.yaml",
+        r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each:
+      key: id
+      values:
+        - { id: 'old', out_file: a.arcmeta }
+    steps:
+      - name: write_meta
+        command: 'mkdir -p build && echo m > "build/$ARC_ITEM_OUT_FILE_FILE"'
+        produces: ["build/{{out_file}}"]
+"#,
+    )]);
+    let (code, stdout, stderr) = run(dir_meta.path());
+    assert_eq!(
+        code,
+        Some(0),
+        "meta run 1: stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(dir_meta.path().join("build/a.arcmeta").is_file());
+
+    // Run 2: item 1 declares folder `build/a/` BEFORE item 2 declaring `build/a.arcmeta`
+    // (with precondition skip). Item 2 must receive ownership of `build/a.arcmeta` so
+    // dropping item 2 on Run 3 deletes `build/a.arcmeta` cleanly while `build/a/` stays!
+    std::fs::write(
+        dir_meta.path().join("arcform.yaml"),
+        r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each:
+      key: id
+      values:
+        - { id: 'dir_item', out_dir: a, out_file: d1.txt }
+        - { id: 'file_item', out_dir: b, out_file: a.arcmeta }
+    steps:
+      - name: write_dir
+        command: 'mkdir -p "build/$ARC_ITEM_OUT_DIR_FILE" && echo d > "build/$ARC_ITEM_OUT_DIR_FILE/f.txt"'
+        produces: ["build/{{out_dir}}/"]
+      - name: write_file
+        command: 'mkdir -p build && echo m2 > "build/$ARC_ITEM_OUT_FILE_FILE"'
+        produces: ["build/{{out_file}}"]
+        preconditions:
+          - command: 'test -f "build/$ARC_ITEM_OUT_FILE_FILE"'
+"#,
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run(dir_meta.path());
+    assert_eq!(
+        code,
+        Some(0),
+        "meta run 2: stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(dir_meta.path().join("build/a.arcmeta").is_file());
+
+    // Run 3: drop `file_item` while keeping `dir_item` (`build/a/`). `build/a.arcmeta`
+    // must be deleted because `file_item` (not `dir_item`) owned it!
+    std::fs::write(
+        dir_meta.path().join("arcform.yaml"),
+        r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each:
+      key: id
+      values:
+        - { id: 'dir_item', out_dir: a, out_file: d1.txt }
+    steps:
+      - name: write_dir
+        command: 'mkdir -p "build/$ARC_ITEM_OUT_DIR_FILE" && echo d > "build/$ARC_ITEM_OUT_DIR_FILE/f.txt"'
+        produces: ["build/{{out_dir}}/"]
+      - name: write_file
+        command: 'mkdir -p build && echo m2 > "build/$ARC_ITEM_OUT_FILE_FILE"'
+        produces: ["build/{{out_file}}"]
+        preconditions:
+          - command: 'test -f "build/$ARC_ITEM_OUT_FILE_FILE"'
+"#,
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run(dir_meta.path());
+    assert_eq!(
+        code,
+        Some(0),
+        "meta run 3: stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        !dir_meta.path().join("build/a.arcmeta").exists(),
+        "sibling file build/a.arcmeta must transfer to file_item (not dir_item build/a/) and be cleaned up when file_item drops"
+    );
+    assert!(dir_meta.path().join("build/a/f.txt").is_file());
+}

@@ -717,13 +717,13 @@ pub(crate) fn is_not_found(not_found: &[NotFound], answer: &crate::error::Answer
 }
 
 /// Fill `step`'s `with:`, `produces:`, `depends_on:`, and precondition paths with `item`'s
-/// values. Reads `step`'s operator assets through [`stand_in`] first: any string that names
-/// a file, folder, prefix of a reported path asset, or whole-value path asset gets
-/// [`path_safe`] values; any other string gets the value as written; a `with:` value that
-/// is only `{{column}}` and does not name a path keeps its JSON type (or parses a CSV
-/// string when the operator's schema explicitly asks for a number or boolean).
+/// values. Reads `step`'s operator assets through [`stand_in`] first: any `with:` leaf
+/// whose stand-in contributes to a reported local file, folder, or pattern asset (or a
+/// non-asset local path setting) gets [`path_safe`] values; any other string gets the value
+/// as written; a `with:` value that is only `{{column}}` and does not name a path keeps its
+/// JSON type (or parses a CSV string when the operator's schema explicitly asks for a
+/// number or boolean).
 pub(crate) fn fill(step: &Step, item: &Item) -> Result<Step> {
-    let mut path_assets: BTreeSet<String> = BTreeSet::new();
     let op_schema = step
         .op
         .as_deref()
@@ -736,24 +736,10 @@ pub(crate) fn fill(step: &Step, item: &Item) -> Result<Step> {
         })
         .unwrap_or(serde_json::Value::Null);
     let stood_step = step.op.as_ref().and_then(|_| stand_in(step).ok());
-    if let (Some(op_ref), Some(stood)) = (&step.op, stood_step.as_ref())
-        && let Ok(assets) = crate::operator::assets_for(op_ref, stood.with.as_ref())
-    {
-        for name in assets.reads.iter().chain(&assets.produces) {
-            let kind = assets
-                .kinds
-                .get(name)
-                .copied()
-                .unwrap_or_else(|| crate::asset_kind::default_kind_for_declared_name(name));
-            if matches!(
-                kind,
-                AssetKind::File | AssetKind::Directory | AssetKind::Pattern
-            ) {
-                let norm = crate::manifest::normalize_declared_path(name).to_lowercase();
-                path_assets.insert(norm);
-            }
-        }
-    }
+    let base_path_assets = match (&step.op, stood_step.as_ref()) {
+        (Some(op_ref), Some(stood)) => local_path_assets(op_ref, stood.with.as_ref()),
+        _ => BTreeSet::new(),
+    };
 
     let mut filled = step.clone();
     for name in filled
@@ -787,19 +773,104 @@ pub(crate) fn fill(step: &Step, item: &Item) -> Result<Step> {
 
     if let Some(with) = &step.with {
         let stood_with = stood_step.as_ref().and_then(|s| s.with.as_ref());
+        let probe = match (step.op.as_deref(), stood_with) {
+            (Some(op_ref), Some(sw)) => Some(PathProbe {
+                op_ref,
+                stood_with: sw,
+                base_assets: &base_path_assets,
+            }),
+            _ => None,
+        };
         let ctx = op_name(step).map_or(WithPathCtx::Nested, WithPathCtx::Root);
+        let mut key_path = Vec::new();
         filled.with = Some(fill_yaml_value(
             &step.name,
             with,
             stood_with,
             &op_schema,
             item,
-            &path_assets,
+            probe.as_ref(),
+            &mut key_path,
             ctx,
         )?);
     }
 
     Ok(filled)
+}
+
+fn local_path_assets(op_ref: &str, with: Option<&serde_yaml::Value>) -> BTreeSet<String> {
+    let mut path_assets = BTreeSet::new();
+    if let Ok(assets) = crate::operator::assets_for(op_ref, with) {
+        for name in assets.reads.iter().chain(&assets.produces) {
+            let kind = assets
+                .kinds
+                .get(name)
+                .copied()
+                .unwrap_or_else(|| crate::asset_kind::default_kind_for_declared_name(name));
+            if matches!(
+                kind,
+                AssetKind::File | AssetKind::Directory | AssetKind::Pattern
+            ) {
+                path_assets.insert(crate::manifest::normalize_declared_path(name).to_lowercase());
+            }
+        }
+    }
+    path_assets
+}
+
+enum YamlKey {
+    Map(serde_yaml::Value),
+    Seq(usize),
+}
+
+fn set_yaml_leaf(
+    root: &mut serde_yaml::Value,
+    path: &[YamlKey],
+    new_val: serde_yaml::Value,
+) -> bool {
+    let mut cur = root;
+    for step in path {
+        cur = match (cur, step) {
+            (serde_yaml::Value::Mapping(map), YamlKey::Map(k)) => match map.get_mut(k) {
+                Some(next) => next,
+                None => return false,
+            },
+            (serde_yaml::Value::Sequence(seq), YamlKey::Seq(i)) => match seq.get_mut(*i) {
+                Some(next) => next,
+                None => return false,
+            },
+            _ => return false,
+        };
+    }
+    *cur = new_val;
+    true
+}
+
+struct PathProbe<'a> {
+    op_ref: &'a str,
+    stood_with: &'a serde_yaml::Value,
+    base_assets: &'a BTreeSet<String>,
+}
+
+impl PathProbe<'_> {
+    /// Whether changing ONLY the stand-in leaf at `key_path` alters the operator's reported
+    /// local file, folder, or pattern assets. Decides path encoding per setting rather than
+    /// by string-prefix overlap with another key's asset.
+    fn leaf_affects_path_asset(
+        &self,
+        key_path: &[YamlKey],
+        stood_leaf: Option<&serde_yaml::Value>,
+    ) -> bool {
+        let Some(stood_str) = stood_leaf.and_then(serde_yaml::Value::as_str) else {
+            return false;
+        };
+        let probed = stood_str.replace(TOKEN_START, "arcprobe");
+        let mut cloned = self.stood_with.clone();
+        if !set_yaml_leaf(&mut cloned, key_path, serde_yaml::Value::String(probed)) {
+            return false;
+        }
+        local_path_assets(self.op_ref, Some(&cloned)) != *self.base_assets
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -876,13 +947,15 @@ pub(crate) fn filled_non_asset_local_paths(template: &Step, filled: &Step) -> Ve
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn fill_yaml_value(
     step_name: &str,
     value: &serde_yaml::Value,
     stood: Option<&serde_yaml::Value>,
     schema: &serde_json::Value,
     item: &Item,
-    path_assets: &BTreeSet<String>,
+    probe: Option<&PathProbe<'_>>,
+    key_path: &mut Vec<YamlKey>,
     ctx: WithPathCtx<'_>,
 ) -> Result<serde_yaml::Value> {
     match value {
@@ -893,28 +966,12 @@ fn fill_yaml_value(
             }
             let is_whole =
                 found.len() == 1 && found[0].0.start == 0 && found[0].0.end == text.len();
-            let tokened_norm =
-                crate::manifest::normalize_declared_path(&with_tokens(text)).to_lowercase();
-            let matches_path_asset = |candidate: &str| {
-                let prefix_slash = format!("{candidate}/");
-                path_assets.contains(candidate)
-                    || path_assets
-                        .iter()
-                        .any(|asset| asset.starts_with(&prefix_slash))
-            };
-            // Check this specific setting's own tokened value OR the shaped stand-in that
-            // `stand_in` placed at this exact key (e.g. `<token>.zip` for `archive_create`),
-            // never whether the column's token happened to appear inside a different key.
-            let stood_norm = stood
-                .and_then(|v| v.as_str())
-                .map(|s| crate::manifest::normalize_declared_path(s).to_lowercase());
             let is_extra_local_path = matches!(
                 ctx,
                 WithPathCtx::Field(op, key) if is_non_asset_local_path_setting(op, key, text)
             );
             let is_path = is_extra_local_path
-                || matches_path_asset(&tokened_norm)
-                || stood_norm.as_deref().is_some_and(matches_path_asset);
+                || probe.is_some_and(|p| p.leaf_affects_path_asset(key_path, stood));
             // A whole `{{column}}` that does not name a local path keeps its value's type
             // (or coerces between string and number/boolean when the operator's schema
             // explicitly asks for that type).
@@ -934,21 +991,23 @@ fn fill_yaml_value(
         }
         serde_yaml::Value::Sequence(seq) => {
             let stood_seq = stood.and_then(|v| v.as_sequence());
-            seq.iter()
-                .enumerate()
-                .map(|(i, v)| {
-                    fill_yaml_value(
-                        step_name,
-                        v,
-                        stood_seq.and_then(|s| s.get(i)),
-                        &schema["items"],
-                        item,
-                        path_assets,
-                        WithPathCtx::Nested,
-                    )
-                })
-                .collect::<Result<Vec<_>>>()
-                .map(serde_yaml::Value::Sequence)
+            let mut out = Vec::with_capacity(seq.len());
+            for (i, v) in seq.iter().enumerate() {
+                key_path.push(YamlKey::Seq(i));
+                let res = fill_yaml_value(
+                    step_name,
+                    v,
+                    stood_seq.and_then(|s| s.get(i)),
+                    &schema["items"],
+                    item,
+                    probe,
+                    key_path,
+                    WithPathCtx::Nested,
+                );
+                key_path.pop();
+                out.push(res?);
+            }
+            Ok(serde_yaml::Value::Sequence(out))
         }
         serde_yaml::Value::Mapping(map) => {
             let stood_map = stood.and_then(|v| v.as_mapping());
@@ -965,18 +1024,19 @@ fn fill_yaml_value(
                         .map_or(WithPathCtx::Nested, |name| WithPathCtx::Field(op, name)),
                     WithPathCtx::Field(_, _) | WithPathCtx::Nested => WithPathCtx::Nested,
                 };
-                out.insert(
-                    k.clone(),
-                    fill_yaml_value(
-                        step_name,
-                        v,
-                        stood_map.and_then(|m| m.get(k)),
-                        child_schema,
-                        item,
-                        path_assets,
-                        child_ctx,
-                    )?,
+                key_path.push(YamlKey::Map(k.clone()));
+                let res = fill_yaml_value(
+                    step_name,
+                    v,
+                    stood_map.and_then(|m| m.get(k)),
+                    child_schema,
+                    item,
+                    probe,
+                    key_path,
+                    child_ctx,
                 );
+                key_path.pop();
+                out.insert(k.clone(), res?);
             }
             Ok(serde_yaml::Value::Mapping(out))
         }
@@ -3224,6 +3284,24 @@ with:
         assert_eq!(with["components"].as_u64(), Some(2));
         assert_eq!(with["out"].as_str(), Some("build/pca_2.parquet"));
 
+        // Even when the path asset begins directly with `{{k}}/`, `components: "{{k}}"`
+        // is not a path setting and must remain the integer 2.
+        let pca_prefix = list_step(
+            r#"name: pca_prefix
+op: reduce_columns@1
+with:
+  input: build/features.parquet
+  columns: [a, b, c]
+  method: pca
+  components: "{{k}}"
+  out: "{{k}}/pca.parquet"
+"#,
+        );
+        let filled_pca_prefix = fill(&pca_prefix, &item).unwrap();
+        let with_prefix = filled_pca_prefix.with.as_ref().unwrap();
+        assert_eq!(with_prefix["components"].as_u64(), Some(2));
+        assert_eq!(with_prefix["out"].as_str(), Some("2/pca.parquet"));
+
         let child = list_step(
             r#"name: run_child
 op: run_protocol@1
@@ -3232,6 +3310,8 @@ with:
   params:
     ticker: "{{ticker}}"
     year: "{{year}}"
+  outputs:
+    report: "{{ticker}}/report.csv"
 produces: ["build/{{ticker}}.csv"]
 "#,
         );
@@ -3243,10 +3323,31 @@ produces: ["build/{{ticker}}.csv"]
             values: child_vals,
         };
         let filled_child = fill(&child, &child_item).unwrap();
-        let params = &filled_child.with.as_ref().unwrap()["params"];
+        let child_with = filled_child.with.as_ref().unwrap();
+        let params = &child_with["params"];
         assert_eq!(params["ticker"].as_str(), Some("BRK/B"));
         assert_eq!(params["year"].as_str(), Some("2024"));
+        assert_eq!(
+            child_with["outputs"]["report"].as_str(),
+            Some("BRK%2FB/report.csv")
+        );
         assert_eq!(filled_child.produces, vec!["build/BRK%2FB.csv".to_string()]);
+
+        // Real folder-prefix settings such as `archive_extract`'s `dest` with `members`
+        // must remain path-encoded even when `dest` is a bare `{{ticker}}`.
+        let extract = list_step(
+            r#"name: unpack
+op: archive_extract@1
+with:
+  archive: "build/{{ticker}}.zip"
+  dest: "{{ticker}}"
+  members: ["a.csv"]
+"#,
+        );
+        let filled_extract = fill(&extract, &child_item).unwrap();
+        let extract_with = filled_extract.with.as_ref().unwrap();
+        assert_eq!(extract_with["dest"].as_str(), Some("BRK%2FB"));
+        assert_eq!(extract_with["archive"].as_str(), Some("build/BRK%2FB.zip"));
     }
 
     #[test]

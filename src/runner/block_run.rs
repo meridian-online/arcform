@@ -2264,11 +2264,11 @@ fn run_list_block(
             std::collections::BTreeSet::new();
         let mut prior_dirty_files: std::collections::BTreeSet<String> =
             std::collections::BTreeSet::new();
-        let mut item_prior_owned: std::collections::HashSet<String> =
+        let mut item_prior_owned: std::collections::HashSet<(String, bool)> =
             std::collections::HashSet::new();
         if let Some(prev) = prior_outputs.get(&rec_key) {
             for rec in &prev.files {
-                item_prior_owned.insert(rec.path.clone());
+                item_prior_owned.insert((rec.path.clone(), matches!(rec.kind, RecordedKind::Dir)));
                 let full = run.dir.join(&rec.path);
                 match rec.kind {
                     RecordedKind::Dir => {
@@ -2294,12 +2294,17 @@ fn run_list_block(
                 }
             }
             if !prev.file_hashes.is_empty() {
-                for (rel, _) in declared_writes {
-                    for cand in [rel.clone(), format!("{rel}.arcmeta")] {
+                for (rel, kind) in declared_writes {
+                    let mut cands = vec![rel.clone()];
+                    if *kind == AssetKind::File {
+                        cands.push(format!("{rel}.arcmeta"));
+                    }
+                    for cand in cands {
                         let norm = crate::manifest::normalize_declared_path(&cand);
                         let marker = crate::state::content_hash(norm.as_bytes());
                         if let Some(h) = prev.file_hashes.iter().find(|e| e.path_hash == marker) {
-                            item_prior_owned.insert(norm.clone());
+                            item_prior_owned
+                                .insert((norm.clone(), matches!(h.kind, RecordedKind::Dir)));
                             let full = run.dir.join(&norm);
                             match h.kind {
                                 RecordedKind::Dir => {
@@ -2345,9 +2350,10 @@ fn run_list_block(
                 continue;
             }
             let norm = crate::manifest::normalize_declared_path(rel);
-            let already_owned = item_prior_owned.contains(&norm)
-                || item_prior_owned.iter().any(|p| {
-                    p.eq_ignore_ascii_case(&norm)
+            let already_owned = item_prior_owned.contains(&(norm.clone(), true))
+                || item_prior_owned.iter().any(|(p, is_dir)| {
+                    *is_dir
+                        && p.eq_ignore_ascii_case(&norm)
                         && same_file_on_disk(&run.dir.join(p), &run.dir.join(&norm))
                 });
             if already_owned {
@@ -2367,8 +2373,12 @@ fn run_list_block(
                     let full_rel =
                         crate::manifest::normalize_declared_path(&format!("{dir_rel}/{child_rel}"));
                     let marker = crate::state::content_hash(full_rel.as_bytes());
-                    if let Some(h) = prev.file_hashes.iter().find(|e| e.path_hash == marker) {
-                        item_prior_owned.insert(full_rel.clone());
+                    if let Some(h) = prev
+                        .file_hashes
+                        .iter()
+                        .find(|e| e.path_hash == marker && matches!(e.kind, RecordedKind::File))
+                    {
+                        item_prior_owned.insert((full_rel.clone(), false));
                         if !h.hash.is_empty() && pre_state.hash != h.hash {
                             prior_dirty_files.insert(full_rel);
                         }
@@ -2515,7 +2525,8 @@ fn run_list_block(
             let step_succeeded = step_res.error.is_none();
             for f in &step_res.files {
                 if f.owned {
-                    item_prior_owned.insert(crate::manifest::normalize_declared_path(&f.path));
+                    item_prior_owned
+                        .insert((crate::manifest::normalize_declared_path(&f.path), f.is_dir));
                     if let Some(existing) = owned_item_files
                         .iter_mut()
                         .find(|e| e.path == f.path && e.is_dir == f.is_dir)
@@ -4367,9 +4378,10 @@ fn transfer_prior_outputs_between_keys(
 ) {
     struct ItemWriteSpec {
         rec_key: String,
-        norms: Vec<String>,
+        files: Vec<String>,
         dirs: Vec<String>,
-        markers: std::collections::HashSet<String>,
+        file_markers: std::collections::HashSet<String>,
+        dir_markers: std::collections::HashSet<String>,
     }
 
     let item_specs: Vec<ItemWriteSpec> = items
@@ -4377,25 +4389,33 @@ fn transfer_prior_outputs_between_keys(
         .zip(filled_writes.iter())
         .map(|(item, writes)| {
             let rec_key = super::step_run::item_state_key(block_name, &item.key, scrubber);
-            let norms: Vec<String> = writes
+            let mut files = Vec::new();
+            let mut dirs = Vec::new();
+            for (rel, kind) in writes {
+                let norm = crate::manifest::normalize_declared_path(rel);
+                match kind {
+                    AssetKind::Directory => dirs.push(norm),
+                    AssetKind::File => {
+                        files.push(format!("{norm}.arcmeta"));
+                        files.push(norm);
+                    }
+                    _ => {}
+                }
+            }
+            let file_markers: std::collections::HashSet<String> = files
                 .iter()
-                .flat_map(|(rel, _)| [rel.clone(), format!("{rel}.arcmeta")])
-                .map(|p| crate::manifest::normalize_declared_path(&p))
+                .map(|p| crate::state::content_hash(p.as_bytes()))
                 .collect();
-            let dirs: Vec<String> = writes
-                .iter()
-                .filter(|(_, kind)| *kind == AssetKind::Directory)
-                .map(|(rel, _)| crate::manifest::normalize_declared_path(rel))
-                .collect();
-            let markers: std::collections::HashSet<String> = norms
+            let dir_markers: std::collections::HashSet<String> = dirs
                 .iter()
                 .map(|p| crate::state::content_hash(p.as_bytes()))
                 .collect();
             ItemWriteSpec {
                 rec_key,
-                norms,
+                files,
                 dirs,
-                markers,
+                file_markers,
+                dir_markers,
             }
         })
         .collect();
@@ -4414,34 +4434,62 @@ fn transfer_prior_outputs_between_keys(
         let set = dir_child_markers
             .entry(dir_rel.to_string())
             .or_insert_with(|| {
-                let full = dir.join(dir_rel);
-                if std::fs::symlink_metadata(&full).is_ok_and(|m| m.is_dir()) {
-                    super::step_run::snapshot_dir_files(&full)
-                        .into_keys()
-                        .map(|child_rel| {
-                            let full_rel = crate::manifest::normalize_declared_path(&format!(
-                                "{dir_rel}/{child_rel}"
-                            ));
-                            crate::state::content_hash(full_rel.as_bytes())
-                        })
-                        .collect()
-                } else {
-                    std::collections::HashSet::new()
+                let base = dir.join(dir_rel);
+                let mut markers = std::collections::HashSet::new();
+                if !std::fs::symlink_metadata(&base).is_ok_and(|m| m.is_dir()) {
+                    return markers;
                 }
+                let mut stack = vec![base.clone()];
+                while let Some(cur) = stack.pop() {
+                    let Ok(read_dir) = std::fs::read_dir(&cur) else {
+                        continue;
+                    };
+                    for entry in read_dir.flatten() {
+                        let path = entry.path();
+                        let Ok(ft) = entry.file_type() else {
+                            continue;
+                        };
+                        if ft.is_symlink() {
+                            continue;
+                        }
+                        if ft.is_dir() {
+                            stack.push(path);
+                        } else if ft.is_file()
+                            && let Ok(rel) = path.strip_prefix(&base)
+                        {
+                            let rel_str = rel
+                                .to_string_lossy()
+                                .replace(std::path::MAIN_SEPARATOR, "/");
+                            let full_rel = crate::manifest::normalize_declared_path(&format!(
+                                "{dir_rel}/{rel_str}"
+                            ));
+                            markers.insert(crate::state::content_hash(full_rel.as_bytes()));
+                        }
+                    }
+                }
+                markers
             });
         set.contains(path_hash)
     };
 
     let spec_claims_file = |idx: usize, rec: &RecordedOutput| -> bool {
         let spec = &item_specs[idx];
-        spec.norms
-            .iter()
-            .any(|norm| same_recorded_path(dir, &rec.path, norm))
-            || (rec.from_dir
-                && spec
-                    .dirs
+        match rec.kind {
+            RecordedKind::Dir => spec
+                .dirs
+                .iter()
+                .any(|d| same_recorded_path(dir, &rec.path, d)),
+            RecordedKind::File => {
+                spec.files
                     .iter()
-                    .any(|d| is_strict_child_of_dir(&rec.path, d)))
+                    .any(|f| same_recorded_path(dir, &rec.path, f))
+                    || (rec.from_dir
+                        && spec
+                            .dirs
+                            .iter()
+                            .any(|d| is_strict_child_of_dir(&rec.path, d)))
+            }
+        }
     };
 
     let rec_key_to_idx: HashMap<&str, usize> = item_specs
@@ -4475,8 +4523,14 @@ fn transfer_prior_outputs_between_keys(
         for h in std::mem::take(&mut old.file_hashes) {
             let mut claims_hash = |idx: usize| -> bool {
                 let spec = &item_specs[idx];
-                spec.markers.contains(&h.path_hash)
-                    || (h.from_dir && spec.dirs.iter().any(|d| dir_contains_hash(d, &h.path_hash)))
+                match h.kind {
+                    RecordedKind::Dir => spec.dir_markers.contains(&h.path_hash),
+                    RecordedKind::File => {
+                        spec.file_markers.contains(&h.path_hash)
+                            || (h.from_dir
+                                && spec.dirs.iter().any(|d| dir_contains_hash(d, &h.path_hash)))
+                    }
+                }
             };
             if !self_idx.is_some_and(&mut claims_hash)
                 && let Some(target_idx) = (0..item_specs.len()).find(|&i| claims_hash(i))

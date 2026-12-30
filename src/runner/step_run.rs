@@ -1661,7 +1661,7 @@ impl StepRun<'_> {
         step: &crate::manifest::Step,
         item: &crate::block::Item,
         not_found: &[crate::block::NotFound],
-        prior_owned_paths: &std::collections::HashSet<String>,
+        prior_owned_paths: &std::collections::HashSet<(String, bool)>,
         preexisting_unowned_dirs: &HashMap<String, HashMap<String, PreFileState>>,
         progress: &mut Progress,
     ) -> ItemStepRun {
@@ -1708,13 +1708,15 @@ impl StepRun<'_> {
             &progress.captured_hashes,
         );
 
-        let is_prior_owned = |norm: &str| {
-            prior_owned_paths.contains(norm)
-                || prior_owned_paths.iter().any(|p| {
-                    p.eq_ignore_ascii_case(norm)
+        let is_prior_owned = |norm: &str, is_dir: bool| {
+            prior_owned_paths.contains(&(norm.to_string(), is_dir))
+                || prior_owned_paths.iter().any(|(p, d)| {
+                    *d == is_dir
+                        && p.eq_ignore_ascii_case(norm)
                         && same_disk_entry(&self.dir.join(p), &self.dir.join(norm))
                 })
         };
+        let is_prior_owned_file = |norm: &str| is_prior_owned(norm, false);
 
         // Evaluate filled preconditions before executing this item step unless `--force`
         // or an upstream `asked_at` refresh marked this step forced stale.
@@ -1842,10 +1844,10 @@ impl StepRun<'_> {
                                 files.extend(prior_owned_files_in_dir(
                                     self.dir,
                                     &dir_rel,
-                                    &is_prior_owned,
+                                    &is_prior_owned_file,
                                 ));
                             } else {
-                                f.owned = is_prior_owned(&f.path);
+                                f.owned = is_prior_owned(&f.path, f.is_dir);
                                 f.rewritten = false;
                                 files.push(f);
                             }
@@ -1922,7 +1924,7 @@ impl StepRun<'_> {
                                 &dir_rel,
                                 pre_files,
                                 include_unchanged_prior,
-                                &is_prior_owned,
+                                &is_prior_owned_file,
                             ));
                         } else {
                             let full = self.dir.join(&f.path);
@@ -1938,7 +1940,7 @@ impl StepRun<'_> {
                                     // Either already owned by this item from an earlier
                                     // run or created by an earlier inner step of this item.
                                     let changed = prev_dir.cleanup_hash != after_cleanup;
-                                    let newly_made_this_item = !is_prior_owned(&f.path);
+                                    let newly_made_this_item = !is_prior_owned(&f.path, true);
                                     f.owned =
                                         include_unchanged_prior || changed || newly_made_this_item;
                                     f.rewritten = changed || newly_made_this_item;
@@ -1965,7 +1967,7 @@ impl StepRun<'_> {
                                     f.rewritten = true;
                                     out.push(f);
                                 } else if include_unchanged_prior {
-                                    f.owned = is_prior_owned(&f.path);
+                                    f.owned = is_prior_owned(&f.path, false);
                                     f.rewritten = false;
                                     out.push(f);
                                 }
@@ -3473,11 +3475,11 @@ mod tests {
             total_retries: 0,
         };
         let state_key = item_state_key(&filled.name, &item.key, step_run.scrubber);
-        let prior_owned: std::collections::HashSet<String> =
+        let prior_owned: std::collections::HashSet<(String, bool)> =
             if state.get_step_state(&state_key).ok().flatten().is_some() {
                 collect_item_produced_files(filled, dir)
                     .into_iter()
-                    .map(|f| f.path)
+                    .map(|f| (f.path, f.is_dir))
                     .collect()
             } else {
                 std::collections::HashSet::new()
