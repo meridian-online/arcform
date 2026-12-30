@@ -1007,8 +1007,9 @@ fn read_table_list_items(
     table: &str,
     key: &str,
     progress: &Progress,
+    block_notes: &mut Vec<String>,
 ) -> Result<Vec<crate::block::Item>> {
-    let query = crate::block::list_table_query(table).ok_or_else(|| Error::BlockFailed {
+    let mut query = crate::block::list_table_query(table).ok_or_else(|| Error::BlockFailed {
         step: block.name.clone(),
         reason: format!("block '{}': invalid list table name '{table}'", block.name),
     })?;
@@ -1029,6 +1030,39 @@ fn read_table_list_items(
     let step_timeout = run
         .pipeline_timeout
         .map(|pt| pt.saturating_sub(run.pipeline_start.elapsed()));
+    let probe_start = Instant::now();
+    if let Some(rewritten) = super::step_run::rewrite_bigquery_views_in_sql(
+        &super::step_run::BqViewRewriteContext {
+            manifest: run.manifest,
+            dir: run.dir,
+            secret_resolver: run.secret_resolver,
+            scrubber: run.scrubber,
+            step_name: &block.name,
+            timeout: step_timeout,
+            offline: run.assets.offline || crate::local_assets::run_plan::offline_from_env(),
+        },
+        step_session.needs.as_ref(),
+        &query,
+        block_notes,
+    )? {
+        query = rewritten;
+    }
+    let remaining_timeout =
+        super::step_run::remaining_after_probe(step_timeout, probe_start.elapsed(), &block.name)
+            .map_err(|e| {
+                if matches!(e, Error::StepTimeout { .. })
+                    && run
+                        .pipeline_timeout
+                        .is_some_and(|pt| run.pipeline_start.elapsed() >= pt)
+                {
+                    Error::PipelineTimeout {
+                        step: block.name.clone(),
+                        elapsed_sec: run.pipeline_start.elapsed().as_secs_f64(),
+                    }
+                } else {
+                    e
+                }
+            })?;
     let tmp = crate::engine::AnswerDir::new().ok_or_else(|| Error::BlockFailed {
         step: block.name.clone(),
         reason: format!(
@@ -1054,7 +1088,7 @@ fn read_table_list_items(
             run.db_path,
             &sql_path,
             &progress.env_map,
-            step_timeout,
+            remaining_timeout,
             &mut answer,
             extra,
         )
@@ -1099,12 +1133,18 @@ fn run_list_block(
     block: &crate::manifest::Step,
     progress: &mut Progress,
     condition_info: Option<ConditionInfo>,
-    block_notes: Vec<String>,
+    mut block_notes: Vec<String>,
     block_start: Instant,
     start_sec: f64,
 ) -> Result<()> {
     let list = block.for_each.as_ref().expect("for_each present");
     let source_label = list_source_label(list);
+
+    let read_list_res = if let Some(table) = &list.table {
+        read_table_list_items(run, block, table, &list.key, progress, &mut block_notes)
+    } else {
+        crate::block::read_list(block, run.dir, run.db_path, &run.manifest.inputs)
+    };
 
     let fail_early = |run: &mut StepRun,
                       progress: &mut Progress,
@@ -1151,11 +1191,6 @@ fn run_list_block(
         err
     };
 
-    let read_list_res = if let Some(table) = &list.table {
-        read_table_list_items(run, block, table, &list.key, progress)
-    } else {
-        crate::block::read_list(block, run.dir, run.db_path, &run.manifest.inputs)
-    };
     let items = match read_list_res {
         Ok(items) => items,
         Err(err) => {
@@ -2140,59 +2175,24 @@ fn run_list_block(
                 && (counts.done > 0 || counts.failed > 0 || list.not_found.is_empty())
                 && !owned_item_files.is_empty()
             {
-                let same_path = |a: &str, b: &str| {
-                    a == b
-                        || (a.eq_ignore_ascii_case(b)
-                            && same_file_on_disk(&run.dir.join(a), &run.dir.join(b)))
-                };
-                let is_dirty_dir = |path: &str| {
-                    prior_dirty_dirs.contains(path)
-                        || prior_dirty_dirs.iter().any(|d| same_path(d, path))
-                };
-                let owned_norms: Vec<String> = owned_item_files
-                    .iter()
-                    .map(|f| crate::manifest::normalize_declared_path(&f.path))
-                    .collect();
-                let mut overlapped_prior_dirs: Vec<RecordedOutput> = Vec::new();
-                if let Some(prev) = prior_outputs.get(&rec_key) {
-                    let mut maybe_add_prior_dir = |dir_path: &str| {
-                        let norm = crate::manifest::normalize_declared_path(dir_path);
-                        if is_dirty_dir(&norm)
-                            || overlapped_prior_dirs
-                                .iter()
-                                .any(|e| same_path(&e.path, &norm))
-                            || !owned_norms
-                                .iter()
-                                .any(|o| paths_refer_to_same_or_overlap(run.dir, &norm, o))
-                        {
-                            return;
-                        }
-                        if let Some(fresh) = hash_dir_for_cleanup(&run.dir.join(&norm)) {
-                            overlapped_prior_dirs.push(RecordedOutput {
-                                path: norm,
-                                kind: RecordedKind::Dir,
-                                hash: fresh,
-                            });
-                        }
-                    };
-                    for rec in &prev.files {
-                        if matches!(rec.kind, RecordedKind::Dir) {
-                            maybe_add_prior_dir(&rec.path);
-                        }
-                    }
-                    if !prev.file_hashes.is_empty() {
-                        for (rel, _) in declared_writes {
-                            let norm = crate::manifest::normalize_declared_path(rel);
-                            let marker = crate::state::content_hash(norm.as_bytes());
-                            if prev.file_hashes.iter().any(|e| {
-                                e.path_hash == marker && matches!(e.kind, RecordedKind::Dir)
-                            }) {
-                                maybe_add_prior_dir(&norm);
-                            }
-                        }
-                    }
-                }
+                let overlapped_prior_dirs = prior_outputs
+                    .get(&rec_key)
+                    .map(|prev| {
+                        rehashed_overlapped_prior_dirs(
+                            run.dir,
+                            prev,
+                            &owned_item_files,
+                            declared_writes,
+                            &prior_dirty_dirs,
+                        )
+                    })
+                    .unwrap_or_default();
                 if owned_item_files.iter().any(|f| f.is_dir) || !overlapped_prior_dirs.is_empty() {
+                    let same_path = |a: &str, b: &str| {
+                        a == b
+                            || (a.eq_ignore_ascii_case(b)
+                                && same_file_on_disk(&run.dir.join(a), &run.dir.join(b)))
+                    };
                     let mut in_flight_recs: Vec<RecordedOutput> = owned_item_files
                         .iter()
                         .map(|f| {
@@ -2351,11 +2351,40 @@ fn run_list_block(
                 }
             }
         };
+        let apply_refreshed_prior_dirs =
+            |target: &mut RecordedItemOutputs, refreshed: &[RecordedOutput]| {
+                for rec in refreshed {
+                    if run.scrubber.path_contains_secret(&rec.path) {
+                        let marker = crate::state::content_hash(rec.path.as_bytes());
+                        if let Some(existing) = target
+                            .file_hashes
+                            .iter_mut()
+                            .find(|e| e.path_hash == marker)
+                        {
+                            existing.hash = rec.hash.clone();
+                        }
+                    } else if let Some(existing) = target
+                        .files
+                        .iter_mut()
+                        .find(|e| same_recorded_path(&e.path, &rec.path))
+                    {
+                        existing.hash = rec.hash.clone();
+                    }
+                }
+            };
         let (outcome, attempts) = if pipeline_timed_out.is_some()
             && item_failed_step.is_none()
             && !item_not_found
         {
             let mut merged = prior_outputs.remove(&rec_key).unwrap_or_default();
+            let refreshed_prior_dirs = rehashed_overlapped_prior_dirs(
+                run.dir,
+                &merged,
+                &owned_item_files,
+                declared_writes,
+                &prior_dirty_dirs,
+            );
+            apply_refreshed_prior_dirs(&mut merged, &refreshed_prior_dirs);
             merge_recorded(&mut merged, &owned_item_files, &item_step_keys);
             for f in &item_files {
                 active_run_files.push(crate::manifest::normalize_declared_path(&f.path));
@@ -2383,7 +2412,15 @@ fn run_list_block(
             // restores earlier steps' outputs and preserves the last good outputs and state.
             let mut files_to_clean: Vec<RecordedOutput> = Vec::new();
             let mut keys_to_clear: Vec<String> = Vec::new();
+            let mut refreshed_prior_dirs: Vec<RecordedOutput> = Vec::new();
             if let Some(prev) = prior_outputs.remove(&rec_key) {
+                refreshed_prior_dirs = rehashed_overlapped_prior_dirs(
+                    run.dir,
+                    &prev,
+                    &owned_item_files,
+                    declared_writes,
+                    &prior_dirty_dirs,
+                );
                 files_to_clean.extend(prev.files);
                 keys_to_clear.extend(prev.step_keys);
                 if !prev.file_hashes.is_empty() {
@@ -2402,6 +2439,14 @@ fn run_list_block(
                             }
                         }
                     }
+                }
+            }
+            for rec in refreshed_prior_dirs {
+                if let Some(existing) = files_to_clean
+                    .iter_mut()
+                    .find(|e| same_recorded_path(&e.path, &rec.path))
+                {
+                    existing.hash = rec.hash;
                 }
             }
             for f in &owned_item_files {
@@ -2434,6 +2479,14 @@ fn run_list_block(
             ("not_found", max_step_attempts)
         } else if item_failed_step.is_some() {
             let mut merged = prior_outputs.remove(&rec_key).unwrap_or_default();
+            let refreshed_prior_dirs = rehashed_overlapped_prior_dirs(
+                run.dir,
+                &merged,
+                &owned_item_files,
+                declared_writes,
+                &prior_dirty_dirs,
+            );
+            apply_refreshed_prior_dirs(&mut merged, &refreshed_prior_dirs);
             merge_recorded(&mut merged, &owned_item_files, &item_step_keys);
             for f in &item_files {
                 active_run_files.push(crate::manifest::normalize_declared_path(&f.path));
@@ -3722,6 +3775,70 @@ struct RecordedItemOutputs {
     step_keys: Vec<String>,
 }
 
+/// Re-hash any previously recorded `Dir` output of this item (plain `files` or
+/// `declared_writes`-matched `file_hashes`, excluding `prior_dirty_dirs`) that overlaps a
+/// path written in `owned_item_files`, so stopping before a later step that declares the
+/// outer folder never leaves a stale hash for a folder only arc modified.
+fn rehashed_overlapped_prior_dirs(
+    dir: &Path,
+    prev: &RecordedItemOutputs,
+    owned_item_files: &[super::step_run::ProducedFile],
+    declared_writes: &[(String, AssetKind)],
+    prior_dirty_dirs: &std::collections::BTreeSet<String>,
+) -> Vec<RecordedOutput> {
+    if owned_item_files.is_empty() {
+        return Vec::new();
+    }
+    let same_path = |a: &str, b: &str| {
+        a == b || (a.eq_ignore_ascii_case(b) && same_file_on_disk(&dir.join(a), &dir.join(b)))
+    };
+    let is_dirty_dir = |path: &str| {
+        prior_dirty_dirs.contains(path) || prior_dirty_dirs.iter().any(|d| same_path(d, path))
+    };
+    let owned_norms: Vec<String> = owned_item_files
+        .iter()
+        .map(|f| crate::manifest::normalize_declared_path(&f.path))
+        .collect();
+    let mut refreshed: Vec<RecordedOutput> = Vec::new();
+    let mut maybe_add = |dir_path: &str| {
+        let norm = crate::manifest::normalize_declared_path(dir_path);
+        if is_dirty_dir(&norm)
+            || refreshed.iter().any(|e| same_path(&e.path, &norm))
+            || !owned_norms
+                .iter()
+                .any(|o| paths_refer_to_same_or_overlap(dir, &norm, o))
+        {
+            return;
+        }
+        if let Some(fresh) = hash_dir_for_cleanup(&dir.join(&norm)) {
+            refreshed.push(RecordedOutput {
+                path: norm,
+                kind: RecordedKind::Dir,
+                hash: fresh,
+            });
+        }
+    };
+    for rec in &prev.files {
+        if matches!(rec.kind, RecordedKind::Dir) {
+            maybe_add(&rec.path);
+        }
+    }
+    if !prev.file_hashes.is_empty() {
+        for (rel, _) in declared_writes {
+            let norm = crate::manifest::normalize_declared_path(rel);
+            let marker = crate::state::content_hash(norm.as_bytes());
+            if prev
+                .file_hashes
+                .iter()
+                .any(|e| e.path_hash == marker && matches!(e.kind, RecordedKind::Dir))
+            {
+                maybe_add(&norm);
+            }
+        }
+    }
+    refreshed
+}
+
 /// In-flight item outputs merged into a mid-item `list_outputs:<block>` checkpoint.
 struct InFlightCheckpoint<'a> {
     item_key: &'a str,
@@ -4655,5 +4772,70 @@ mod tests {
             matches!(err, Error::StateBackend(ref m) if m.contains("block 'fetch_all'")),
             "corrupt list_outputs must fail closed: {err:?}"
         );
+    }
+
+    #[test]
+    fn list_table_query_over_bigquery_view_rewrites_and_records_note() {
+        let manifest: Manifest = serde_yaml::from_str(
+            r#"
+name: bq_list_demo
+connections:
+  bq:
+    type: bigquery
+    database: demo-proj
+steps:
+  - name: items
+    for_each: { table: bq.analytics.tickers_view, key: ticker }
+    steps:
+      - name: write_item
+        command: 'echo "$ARC_ITEM_TICKER" > "build/$ARC_ITEM_TICKER_FILE.txt"'
+        produces: ["build/{{ticker}}.txt"]
+"#,
+        )
+        .unwrap();
+        let query = crate::block::list_table_query("bq.analytics.tickers_view").unwrap();
+        let bq_conns: std::collections::BTreeMap<String, &crate::connection::Connection> =
+            std::collections::BTreeMap::from([("bq".to_string(), &manifest.connections["bq"])]);
+        let catalogue = std::collections::BTreeMap::from([(
+            ("bq".to_string(), "analytics".to_string()),
+            vec![("tickers_view".to_string(), "VIEW".to_string())],
+        )]);
+        let (rewritten, notes) =
+            crate::database::rewrite_bigquery_views(&query, &bq_conns, &catalogue);
+        assert!(
+            rewritten.contains("bigquery_query('bq'"),
+            "quoted list_table_query over BigQuery view must rewrite: {rewritten}"
+        );
+        assert_eq!(notes.len(), 1, "rewrite must emit a note: {notes:?}");
+
+        // Offline probe via `rewrite_bigquery_views_in_sql` records a note on `block_notes`.
+        let dir = tempfile::tempdir().unwrap();
+        let resolver = crate::secrets::SecretResolver::new(None, HashMap::new());
+        let scrubber = crate::secrets::SecretScrubber::new(Vec::new());
+        let needs =
+            crate::connection::Needs::Only(std::collections::BTreeSet::from(["bq".to_string()]));
+        let mut block_notes = Vec::new();
+        let res = super::super::step_run::rewrite_bigquery_views_in_sql(
+            &super::super::step_run::BqViewRewriteContext {
+                manifest: &manifest,
+                dir: dir.path(),
+                secret_resolver: &resolver,
+                scrubber: &scrubber,
+                step_name: "items",
+                timeout: None,
+                offline: true,
+            },
+            Some(&needs),
+            &query,
+            &mut block_notes,
+        )
+        .unwrap();
+        assert!(res.is_none());
+        assert_eq!(
+            block_notes.len(),
+            1,
+            "offline probe must record note: {block_notes:?}"
+        );
+        assert!(block_notes[0].contains("bq"), "{block_notes:?}");
     }
 }

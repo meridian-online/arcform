@@ -5954,3 +5954,125 @@ steps:
         "APEX outer folder rewritten by earlier file step before kill must be cleaned up"
     );
 }
+
+#[test]
+fn stopping_before_outer_folder_step_on_not_found_or_failure_keeps_outer_folder_cleanable() {
+    let manifest_for = |values: &str, version: &str, url: &str| {
+        format!(
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each: {{ values: [{values}], key: ticker, not_found: [404] }}
+    steps:
+      - name: write_child
+        command: 'mkdir -p "build/dir_$ARC_ITEM_TICKER_FILE" && echo "{version}" > "build/dir_$ARC_ITEM_TICKER_FILE/a.txt"'
+        produces: ["build/dir_{{{{ticker}}}}/a.txt"]
+      - name: fetch
+        op: http_fetch@1
+        with: {{ url: "{url}/{{{{ticker}}}}.csv", out: "build/{{{{ticker}}}}.csv" }}
+      - name: finalize_dir
+        command: 'echo "{version}" > "build/dir_$ARC_ITEM_TICKER_FILE/done.txt"'
+        produces: ["build/dir_{{{{ticker}}}}/"]
+"#
+        )
+    };
+
+    // Case (a): step 1 rewrites a file inside step 3's outer folder, then step 2 answers 404
+    // for APEX while ACME succeeds. Run 2 must exit 0 and remove `build/dir_APEX`.
+    let site_a = companies_site();
+    site_a.pages(
+        "/ACME.csv",
+        &[
+            (200, "ticker,price\nACME,10\n"),
+            (200, "ticker,price\nACME,11\n"),
+        ],
+    );
+    site_a.pages(
+        "/APEX.csv",
+        &[(200, "ticker,price\nAPEX,20\n"), (404, "gone")],
+    );
+    let dir_a = folder(&[(
+        "arcform.yaml",
+        &manifest_for("ACME, APEX", "v1", &site_a.url),
+    )]);
+    let (code, stdout, stderr) = run(dir_a.path());
+    assert_eq!(
+        code,
+        Some(0),
+        "a run 1: stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    std::fs::write(
+        dir_a.path().join("arcform.yaml"),
+        manifest_for("ACME, APEX", "v2", &site_a.url),
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run(dir_a.path());
+    assert_eq!(
+        code,
+        Some(0),
+        "a run 2: stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(!dir_a.path().join("build/dir_APEX").exists());
+    assert!(dir_a.path().join("build/dir_ACME/done.txt").exists());
+
+    // Case (b): step 1 rewrites a file inside step 3's outer folder, then step 2 fails (500)
+    // for APEX on Run 2, succeeds on Run 3, and APEX is dropped on Run 4. Run 4 must remove
+    // `build/dir_APEX` cleanly.
+    let site_b = companies_site();
+    site_b.pages(
+        "/ACME.csv",
+        &[
+            (200, "ticker,price\nACME,10\n"),
+            (200, "ticker,price\nACME,11\n"),
+            (200, "ticker,price\nACME,12\n"),
+            (200, "ticker,price\nACME,13\n"),
+        ],
+    );
+    site_b.pages(
+        "/APEX.csv",
+        &[
+            (200, "ticker,price\nAPEX,20\n"),
+            (500, "boom"),
+            (200, "ticker,price\nAPEX,21\n"),
+        ],
+    );
+    let dir_b = folder(&[(
+        "arcform.yaml",
+        &manifest_for("ACME, APEX", "v1", &site_b.url),
+    )]);
+    let (code, stdout, stderr) = run(dir_b.path());
+    assert_eq!(
+        code,
+        Some(0),
+        "b run 1: stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    std::fs::write(
+        dir_b.path().join("arcform.yaml"),
+        manifest_for("ACME, APEX", "v2", &site_b.url),
+    )
+    .unwrap();
+    let (code, _stdout, stderr) = run(dir_b.path());
+    assert_ne!(code, Some(0), "b run 2 should fail on APEX 500: {stderr}");
+
+    let (code, stdout, stderr) = run(dir_b.path());
+    assert_eq!(
+        code,
+        Some(0),
+        "b run 3: stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+
+    std::fs::write(
+        dir_b.path().join("arcform.yaml"),
+        manifest_for("ACME", "v2", &site_b.url),
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run(dir_b.path());
+    assert_eq!(
+        code,
+        Some(0),
+        "b run 4: stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(!dir_b.path().join("build/dir_APEX").exists());
+    assert!(dir_b.path().join("build/dir_ACME/done.txt").exists());
+}
