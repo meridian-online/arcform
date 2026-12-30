@@ -1993,7 +1993,7 @@ fn run_list_block(
     // before any item runs, so swaps are order-independent and no giving key's records
     // are consumed mid-loop.
     transfer_prior_outputs_between_keys(
-        run.dir,
+        &mut preflight_resolver,
         &block.name,
         &items,
         &filled_writes,
@@ -4589,9 +4589,10 @@ struct RecordedHashedOutput {
 /// block before the item loop runs: whenever a prior key recorded a path (or a child file
 /// recorded from a pre-existing unowned directory) that the prior key no longer declares in
 /// this run, and another current item now declares that path (or that directory), move the
-/// record and its original recorded hash to the receiving item.
+/// record and its original recorded hash to the receiving item. Resolves and indexes item
+/// paths once via `resolver` so transfers scale linearly with the number of paths.
 fn transfer_prior_outputs_between_keys(
-    dir: &Path,
+    resolver: &mut PathResolver<'_>,
     block_name: &str,
     items: &[crate::block::Item],
     filled_writes: &[Vec<(String, AssetKind)>],
@@ -4600,51 +4601,67 @@ fn transfer_prior_outputs_between_keys(
 ) {
     struct ItemWriteSpec {
         rec_key: String,
-        files: Vec<String>,
         dirs: Vec<String>,
         file_markers: std::collections::HashSet<String>,
         dir_markers: std::collections::HashSet<String>,
     }
 
-    let item_specs: Vec<ItemWriteSpec> = items
-        .iter()
-        .zip(filled_writes.iter())
-        .map(|(item, writes)| {
-            let rec_key = super::step_run::item_state_key(block_name, &item.key, scrubber);
-            let mut files = Vec::new();
-            let mut dirs = Vec::new();
-            for (rel, kind) in writes {
-                let norm = crate::manifest::normalize_declared_path(rel);
-                match kind {
-                    AssetKind::Directory => dirs.push(norm),
-                    AssetKind::File => {
-                        files.push(format!("{norm}.arcmeta"));
-                        files.push(norm);
-                    }
-                    _ => {}
+    let mut files_by_lower: HashMap<String, Vec<(usize, String)>> = HashMap::new();
+    let mut dirs_by_lower: HashMap<String, Vec<(usize, String)>> = HashMap::new();
+    let mut file_marker_owner: HashMap<String, usize> = HashMap::new();
+    let mut dir_marker_owner: HashMap<String, usize> = HashMap::new();
+    let mut item_specs: Vec<ItemWriteSpec> = Vec::with_capacity(items.len());
+    for (idx, (item, writes)) in items.iter().zip(filled_writes.iter()).enumerate() {
+        let rec_key = super::step_run::item_state_key(block_name, &item.key, scrubber);
+        let mut files = Vec::new();
+        let mut dirs = Vec::new();
+        for (rel, kind) in writes {
+            let norm = crate::manifest::normalize_declared_path(rel);
+            match kind {
+                AssetKind::Directory => {
+                    let resolved = resolver.resolve(&norm);
+                    dirs_by_lower
+                        .entry(resolved.to_lowercase())
+                        .or_default()
+                        .push((idx, resolved));
+                    dirs.push(norm);
                 }
+                AssetKind::File => {
+                    for cand in [format!("{norm}.arcmeta"), norm] {
+                        let resolved = resolver.resolve(&cand);
+                        files_by_lower
+                            .entry(resolved.to_lowercase())
+                            .or_default()
+                            .push((idx, resolved));
+                        files.push(cand);
+                    }
+                }
+                _ => {}
             }
-            let file_markers: std::collections::HashSet<String> = files
-                .iter()
-                .map(|p| crate::state::content_hash(p.as_bytes()))
-                .collect();
-            let dir_markers: std::collections::HashSet<String> = dirs
-                .iter()
-                .map(|p| crate::state::content_hash(p.as_bytes()))
-                .collect();
-            ItemWriteSpec {
-                rec_key,
-                files,
-                dirs,
-                file_markers,
-                dir_markers,
-            }
-        })
-        .collect();
+        }
+        let file_markers: std::collections::HashSet<String> = files
+            .iter()
+            .map(|p| crate::state::content_hash(p.as_bytes()))
+            .collect();
+        for m in &file_markers {
+            file_marker_owner.entry(m.clone()).or_insert(idx);
+        }
+        let dir_markers: std::collections::HashSet<String> = dirs
+            .iter()
+            .map(|p| crate::state::content_hash(p.as_bytes()))
+            .collect();
+        for m in &dir_markers {
+            dir_marker_owner.entry(m.clone()).or_insert(idx);
+        }
+        item_specs.push(ItemWriteSpec {
+            rec_key,
+            dirs,
+            file_markers,
+            dir_markers,
+        });
+    }
 
-    let is_strict_child_of_dir =
-        |path: &str, dir_rel: &str| is_strict_parent_path(dir, dir_rel, path);
-
+    let dir = resolver.dir;
     let mut dir_child_markers: HashMap<String, std::collections::HashSet<String>> = HashMap::new();
     let mut dir_contains_hash = |dir_rel: &str, path_hash: &str| -> bool {
         let set = dir_child_markers
@@ -4688,24 +4705,41 @@ fn transfer_prior_outputs_between_keys(
         set.contains(path_hash)
     };
 
-    let spec_claims_file = |idx: usize, rec: &RecordedOutput| -> bool {
-        let spec = &item_specs[idx];
+    let mut find_file_claimant = |rec: &RecordedOutput,
+                                  self_idx: Option<usize>|
+     -> (bool, Option<usize>) {
+        let rec_r = resolver.resolve(&rec.path);
+        let mut self_claimed = false;
+        let mut lowest: Option<usize> = None;
+        let mut visit = |bucket: Option<&Vec<(usize, String)>>, target: &str| {
+            if let Some(entries) = bucket {
+                for (idx, cand_r) in entries {
+                    if cand_r == target || same_file_on_disk(&dir.join(cand_r), &dir.join(target)) {
+                        if Some(*idx) == self_idx {
+                            self_claimed = true;
+                        }
+                        lowest = Some(lowest.map_or(*idx, |cur| cur.min(*idx)));
+                    }
+                }
+            }
+        };
         match rec.kind {
-            RecordedKind::Dir => spec
-                .dirs
-                .iter()
-                .any(|d| same_recorded_path(dir, &rec.path, d)),
+            RecordedKind::Dir => {
+                visit(dirs_by_lower.get(&rec_r.to_lowercase()), &rec_r);
+            }
             RecordedKind::File => {
-                spec.files
-                    .iter()
-                    .any(|f| same_recorded_path(dir, &rec.path, f))
-                    || (rec.from_dir
-                        && spec
-                            .dirs
-                            .iter()
-                            .any(|d| is_strict_child_of_dir(&rec.path, d)))
+                visit(files_by_lower.get(&rec_r.to_lowercase()), &rec_r);
+                if rec.from_dir {
+                    let mut cur = rec_r.as_str();
+                    while let Some(slash) = cur.rfind('/') {
+                        let parent_r = &cur[..slash];
+                        visit(dirs_by_lower.get(&parent_r.to_lowercase()), parent_r);
+                        cur = parent_r;
+                    }
+                }
             }
         }
+        (self_claimed, lowest)
     };
 
     let rec_key_to_idx: HashMap<&str, usize> = item_specs
@@ -4721,9 +4755,8 @@ fn transfer_prior_outputs_between_keys(
         let self_idx = rec_key_to_idx.get(old_key.as_str()).copied();
         let mut keep_files = Vec::new();
         for rec in std::mem::take(&mut old.files) {
-            if !self_idx.is_some_and(|i| spec_claims_file(i, &rec))
-                && let Some(target_idx) = (0..item_specs.len()).find(|&i| spec_claims_file(i, &rec))
-            {
+            let (self_claimed, target) = find_file_claimant(&rec, self_idx);
+            if !self_claimed && let Some(target_idx) = target {
                 transferred
                     .entry(item_specs[target_idx].rec_key.clone())
                     .or_default()
@@ -4737,7 +4770,7 @@ fn transfer_prior_outputs_between_keys(
 
         let mut keep_hashes = Vec::new();
         for h in std::mem::take(&mut old.file_hashes) {
-            let mut claims_hash = |idx: usize| -> bool {
+            let self_claimed = self_idx.is_some_and(|idx| {
                 let spec = &item_specs[idx];
                 match h.kind {
                     RecordedKind::Dir => spec.dir_markers.contains(&h.path_hash),
@@ -4747,10 +4780,32 @@ fn transfer_prior_outputs_between_keys(
                                 && spec.dirs.iter().any(|d| dir_contains_hash(d, &h.path_hash)))
                     }
                 }
+            });
+            let target = if self_claimed {
+                None
+            } else {
+                match h.kind {
+                    RecordedKind::Dir => dir_marker_owner.get(&h.path_hash).copied(),
+                    RecordedKind::File => {
+                        let direct = file_marker_owner.get(&h.path_hash).copied();
+                        let from_dir_idx = if h.from_dir {
+                            item_specs.iter().enumerate().find_map(|(i, spec)| {
+                                spec.dirs
+                                    .iter()
+                                    .any(|d| dir_contains_hash(d, &h.path_hash))
+                                    .then_some(i)
+                            })
+                        } else {
+                            None
+                        };
+                        match (direct, from_dir_idx) {
+                            (Some(a), Some(b)) => Some(a.min(b)),
+                            (a, b) => a.or(b),
+                        }
+                    }
+                }
             };
-            if !self_idx.is_some_and(&mut claims_hash)
-                && let Some(target_idx) = (0..item_specs.len()).find(|&i| claims_hash(i))
-            {
+            if let Some(target_idx) = target {
                 transferred
                     .entry(item_specs[target_idx].rec_key.clone())
                     .or_default()

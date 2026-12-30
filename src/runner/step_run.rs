@@ -3073,9 +3073,8 @@ fn collect_item_read_fingerprint(
                     Some((prod_item_key, prod_step)) if prod_step == producer => {
                         item_state_key(producer, prod_item_key, scrubber)
                     }
-                    Some(_) => continue,
-                    None if !producer_untyped => continue,
-                    None => return Ok(None),
+                    _ if !producer_untyped => continue,
+                    _ => return Ok(None),
                 }
             } else {
                 producer.clone()
@@ -3811,5 +3810,64 @@ steps:
         let picked = needed_bigquery_connections(&manifest, Some(&needs));
         let keys: Vec<&str> = picked.keys().map(String::as_str).collect();
         assert_eq!(keys, vec!["bq_used"]);
+    }
+
+    #[test]
+    fn untyped_same_list_table_producer_alongside_typed_producer_stays_uncacheable() {
+        let dir = tempfile::tempdir().unwrap();
+        let yaml = r#"name: p
+steps:
+  - name: items
+    for_each: { values: [a], key: k }
+    steps:
+      - name: load
+        op: convert_charset@1
+        with:
+          input: raw
+          output: "t_{{k}}"
+          column: txt
+          from: utf-8
+          to: utf-8
+      - name: mutate
+        command: "true"
+        produces: ["t_{{k}}"]
+      - name: export
+        op: parquet_export@1
+        with:
+          input: "t_{{k}}"
+          dest: "build/{{k}}.parquet"
+        preconditions:
+          - command: "true"
+"#;
+        let manifest = Manifest::from_yaml_str(yaml).unwrap();
+        let graph = AssetGraph::build(&manifest, dir.path());
+        let state = MockStateBackend::new();
+        let scrubber = crate::secrets::SecretScrubber::new(Vec::new());
+        let mut vals = IndexMap::new();
+        vals.insert("k".to_string(), serde_json::json!("a"));
+        let item = crate::block::Item {
+            key: "a".to_string(),
+            values: vals,
+        };
+        let export_step = &manifest.top_level_steps()[0].steps.as_ref().unwrap()[2];
+        let filled_export = crate::block::fill(export_step, &item).unwrap();
+        let mut same_list_producers = HashMap::new();
+        same_list_producers.insert("t_a".to_string(), ("a".to_string(), "load".to_string()));
+
+        let (_, has_uncacheable) = collect_item_read_fingerprint(
+            &manifest,
+            &filled_export,
+            dir.path(),
+            &graph,
+            &state,
+            &scrubber,
+            &same_list_producers,
+        )
+        .unwrap();
+        assert!(
+            has_uncacheable,
+            "untyped same-list command declaring produces: [t_{{k}}] alongside a typed producer \
+             must mark the read uncacheable so edits to the command cannot be skipped"
+        );
     }
 }
