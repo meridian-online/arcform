@@ -8,6 +8,7 @@
 //! so a refused request leaves the folder as it was: no new `schemas/`,
 //! `charts/`, `dashboards/` or `checks/` folder, and no file.
 
+use std::collections::VecDeque;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::Read;
@@ -183,19 +184,56 @@ pub(crate) struct ProtectedTargets {
     links: Vec<(&'static str, crate::subflow::Trail)>,
 }
 
+/// The priority of a protected filename (`arcform.yaml` before `protocol-versions.jsonl`
+/// before `arcform-log.txt`), matching [`PROTECTED`].
+fn protected_rank(path: &Path) -> usize {
+    let name = Path::new(path.file_name().unwrap_or_default());
+    PROTECTED
+        .into_iter()
+        .position(|own| crate::subflow::same_place(name, Path::new(own)))
+        .unwrap_or(PROTECTED.len())
+}
+
+/// Directory entries of `folder` in deterministic order: protected files first in
+/// [`PROTECTED`] order (`arcform.yaml`, `protocol-versions.jsonl`, `arcform-log.txt`),
+/// then remaining entries by case-insensitive name.
+fn sorted_entries(folder: &Path) -> Vec<fs::DirEntry> {
+    let mut entries: Vec<_> = fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .collect();
+    entries.sort_by(|a, b| {
+        let a_path = a.path();
+        let b_path = b.path();
+        let a_name = a.file_name();
+        let b_name = b.file_name();
+        protected_rank(&a_path)
+            .cmp(&protected_rank(&b_path))
+            .then_with(|| {
+                a_name
+                    .to_string_lossy()
+                    .to_lowercase()
+                    .cmp(&b_name.to_string_lossy().to_lowercase())
+            })
+            .then_with(|| a_name.cmp(&b_name))
+    });
+    entries
+}
+
 impl ProtectedTargets {
     pub(crate) fn scan(dir: &Path) -> Self {
         let mut links = Vec::new();
         // A folder that cannot be listed holds no spec arc could read, and is passed over.
-        let mut folders = vec![dir.to_path_buf()];
-        while let Some(folder) = folders.pop() {
-            for found in fs::read_dir(&folder).into_iter().flatten().flatten() {
+        let mut folders = VecDeque::from([dir.to_path_buf()]);
+        while let Some(folder) = folders.pop_front() {
+            for found in sorted_entries(&folder) {
                 let Ok(kind) = found.file_type() else {
                     continue;
                 };
                 if kind.is_dir() {
                     if found.file_name() != ".git" {
-                        folders.push(found.path());
+                        folders.push_back(found.path());
                     }
                 } else if kind.is_symlink()
                     && let Some(own) = protected_name(&found.path())
@@ -283,9 +321,9 @@ fn path_within(path: &Path, dir: &Path) -> bool {
 /// Whether `dir` (without following linked folders) holds a spec or version log anywhere
 /// inside it. Used before replacing an existing folder whole.
 pub(crate) fn dir_holds_protected(dir: &Path) -> Option<&'static str> {
-    let mut folders = vec![dir.to_path_buf()];
-    while let Some(folder) = folders.pop() {
-        for found in fs::read_dir(&folder).into_iter().flatten().flatten() {
+    let mut folders = VecDeque::from([dir.to_path_buf()]);
+    while let Some(folder) = folders.pop_front() {
+        for found in sorted_entries(&folder) {
             let Ok(kind) = found.file_type() else {
                 continue;
             };
@@ -293,7 +331,7 @@ pub(crate) fn dir_holds_protected(dir: &Path) -> Option<&'static str> {
                 return Some(own);
             }
             if kind.is_dir() && found.file_name() != ".git" {
-                folders.push(found.path());
+                folders.push_back(found.path());
             }
         }
     }
@@ -1453,5 +1491,54 @@ mod tests {
         .unwrap();
         assert_eq!(not_a_check_in_dir(custom_dir.path(), pg_query), None);
         assert!(not_a_check_in_dir(custom_dir.path(), "DROP TABLE events;").is_some());
+    }
+
+    #[test]
+    fn protected_directory_scans_pick_entries_deterministically() {
+        let root = tempfile::tempdir().unwrap();
+        let both = root.path().join("both");
+        fs::create_dir_all(&both).unwrap();
+        fs::write(both.join("arcform-log.txt"), "").unwrap();
+        fs::write(both.join("protocol-versions.jsonl"), "").unwrap();
+        fs::write(both.join("arcform.yaml"), "name: p\n").unwrap();
+        assert_eq!(dir_holds_protected(&both), Some("arcform.yaml"));
+
+        let logs_only = root.path().join("logs_only");
+        fs::create_dir_all(&logs_only).unwrap();
+        fs::write(logs_only.join("arcform-log.txt"), "").unwrap();
+        fs::write(logs_only.join("protocol-versions.jsonl"), "").unwrap();
+        assert_eq!(
+            dir_holds_protected(&logs_only),
+            Some("protocol-versions.jsonl")
+        );
+
+        let shallow_vs_deep = root.path().join("shallow_vs_deep");
+        fs::create_dir_all(shallow_vs_deep.join("a_child")).unwrap();
+        fs::write(
+            shallow_vs_deep.join("a_child/arcform.yaml"),
+            "name: child\n",
+        )
+        .unwrap();
+        fs::write(shallow_vs_deep.join("arcform-log.txt"), "").unwrap();
+        assert_eq!(
+            dir_holds_protected(&shallow_vs_deep),
+            Some("arcform-log.txt")
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let linked = root.path().join("linked");
+            fs::create_dir_all(linked.join("build")).unwrap();
+            symlink("build/shared.dat", linked.join("arcform-log.txt")).unwrap();
+            symlink("build/shared.dat", linked.join("protocol-versions.jsonl")).unwrap();
+            symlink("build/shared.dat", linked.join("arcform.yaml")).unwrap();
+            let targets = ProtectedTargets::scan(&linked);
+            assert_eq!(
+                targets.check(&linked.join("build/shared.dat")),
+                Some("arcform.yaml")
+            );
+        }
     }
 }
