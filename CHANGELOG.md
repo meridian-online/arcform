@@ -9,6 +9,16 @@ Rationale for each change is recorded in the project's design notes and commit h
 
 ## [Unreleased]
 
+## [0.4.0] - 2027-01-01
+
+arc 0.4.0 turns a local DuckDB Protocol into a full end-to-end workbench for reading external data, connecting to databases, modelling, and publishing reports and outputs.
+
+For ingress and egress, arc now reads SAS, SPSS, Stata, PDF, Windows event logs, YAML, server logs, OpenDocument spreadsheets, Google Sheets, XML, HTML tables, Avro, ORC, Arrow IPC, Delta Lake and Iceberg; writes delimited, JSON, columnar, Excel, XML, HTML, RSS/Atom, spatial, Stata, archive and Google Sheets outputs; reaches FTP, SFTP and HDFS alongside S3, R2, GCS and Azure; and adds `arc storage ls`, `opendal_list@1` and `opendal_put@1`. Protocols can declare PostgreSQL, MySQL, SQL Server, BigQuery, MongoDB, SQLite, DuckDB, DuckLake and MotherDuck under `connections:`, browse and sample them through `arc database` and MCP `database_browse`, record `read-table` and `query-in-database` steps, and write tables back transactionally with `database_write@1`.
+
+For analytics and automation, this release adds `ydf@1` tuning, feature selection, out-of-fold predictions, `ydf_analyze@1`, `ydf_apply@1`, `model_store@1`, `sklearn_linear@1`, `sklearn_mlp@1`, `statsforecast@1`, `surprise@1`, `hmmlearn@1`, `highs@1`, `rules@1`, `reduce_columns@1`, `calibrate-confidence`, survival, distribution, density, simulation, clustering and hypothesis-testing operations, local text embeddings, classification, search, sentiment, language detection, topic modelling and `image_embed@1`, ten spatial operations, address and contact parsing, reconciliation, and pinned JavaScript/TypeScript (`bun@1`) and R (`uvr@1`) script steps. It also adds `only_if:` conditional blocks, `for_each:` list blocks, declared local `secrets:` with per-step isolation and `arc secrets check`, Protocol-bound Markdown reports (`arc report check`/`write`), `arc chart render`, step-level `extensions:` with `arc extensions ensure`, `arc lake check --protocols`, an allow-list for `command:` steps, and shared guards against overwriting Protocol specs or version logs.
+
+Install a release build for macOS or Linux (`x86_64` and `aarch64`) with `curl -fsSL https://install.meridian.online/arc | bash`, or build from source with `cargo install arcform --locked --features mcp,bundled-duckdb,opendal` (add `libpostal` for `parse_international_address`).
+
 ### Added
 
 - **List blocks (`for_each:`) run their steps once for each item of a list (files, commands and operators).** Items come from typed `values:`, a local or connection-backed DuckDB `table:` (in key order), or a `.csv`, `.json`/`.jsonl`, `.parquet` or `.txt` `file:` (in written order). `{{column}}` fills in `with:`, `produces:`, `depends_on:` and precondition paths (percent-encoding unsafe path characters so items cannot escape their folder or collide), commands and scripts receive `ARC_ITEM_<COLUMN>` and `ARC_ITEM_<COLUMN>_FILE`, each item runs with isolated captured outputs and its own step retries and timeouts, each finished item writes an `item` line to the live status stream, and `<block>_items` records every item's outcome whether the block succeeds or fails. When an item answers `not_found:` (in a run where not every item is `not_found`), moves its output path, or leaves the list on a clean run, arc removes only the files and `.arcmeta` sidecars it previously recorded inside the Protocol folder (provided no active item, declared `inputs:` entry, or outside step owns them) and clears its per-item state rows; per-item DuckDB tables are not dropped. Precondition-gated list steps never skip when they read or produce a remote URL. `dlt@1` (`1.1.1`) reports no `arc-source-status` for 4xx client errors other than 429 after the first page has loaded, so a broken pagination link is never mistaken for a missing item.
@@ -562,7 +572,8 @@ Then `arc mcp` serves arc to an AI agent over the Model Context Protocol. An age
 - Shell command steps with real-time stdout streaming.
 - Sequential step execution with per-step progress feedback.
 
-[Unreleased]: https://github.com/meridian-online/arcform/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/meridian-online/arcform/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/meridian-online/arcform/releases/tag/v0.4.0
 [0.3.0]: https://github.com/meridian-online/arcform/releases/tag/v0.3.0
 [0.2.3]: https://github.com/meridian-online/arcform/releases/tag/v0.2.3
 [0.2.2]: https://github.com/meridian-online/arcform/releases/tag/v0.2.2

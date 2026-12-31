@@ -2,7 +2,7 @@
 name: presenting-findings
 description: "Use once a run is clean and every table holds the rows you expect, to hand the user the answer: whenever they want a chart, a summary, a write-up or a report of an analysis done in a Protocol. Writes each chart as a Mosaic spec holding one plot, in a YAML file under charts/ in the Protocol folder, reading a table the Protocol makes, in a chart kind Brightfield draws, and acts on any warning the chart check returns. States the answer, the quality caveats from profiling and the next steps; guides the user to open the Protocol folder in Brightfield to see the charts and how the answer was derived; writes a bound report (report.md) with live bindings, charts and narrative guards when they want a document, and checks it with report_check. Do not use it to draw a chart with another tool, or to present a number no measure or table in the Protocol holds."
 metadata:
-  arc_version: "0.3.0"
+  arc_version: "0.4.0"
 ---
 
 # Presenting findings

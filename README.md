@@ -24,7 +24,7 @@ From a checkout of this repository, with `make` and C and C++ compilers installe
 cargo build --release --locked --features mcp,bundled-duckdb,opendal,libpostal
 ```
 
-The `mcp`, `opendal` and `libpostal` features (which add `arc mcp`, the `opendal_fetch`, `opendal_list` and `opendal_put` operators, `arc storage ls`, and `parse_international_address`) are off by default, and `bundled-duckdb` compiles DuckDB into `arc` so the build needs no DuckDB library. From the first release after v0.3.0, to run `parse_international_address` in an arc installed with `cargo install`, add `libpostal` to the features; it needs `make` and a C compiler, and with GCC 14 or later `CFLAGS=-Wno-incompatible-pointer-types` in the environment.
+The `mcp`, `opendal` and `libpostal` features (which add `arc mcp`, the `opendal_fetch`, `opendal_list` and `opendal_put` operators, `arc storage ls`, and `parse_international_address`) are off by default, and `bundled-duckdb` compiles DuckDB into `arc` so the build needs no DuckDB library. From v0.4.0, to run `parse_international_address` in an arc installed with `cargo install`, add `libpostal` to the features; it needs `make` and a C compiler, and with GCC 14 or later `CFLAGS=-Wno-incompatible-pointer-types` in the environment.
 
 What arc needs beside it:
 
@@ -386,7 +386,7 @@ The `arcform` crate ships a library target alongside the `arc` binary, for one p
 
 ```toml
 [dependencies]
-arcform = { version = "=0.3.0", default-features = false }
+arcform = { version = "=0.4.0", default-features = false }
 ```
 
 `default-features = false` turns off the `cli` feature. That feature exists for the `arc` binary; it also compiles a doc-hidden `cli_main` into the crate root, and `cli_main` parses the *calling* process's `argv` and can exit it. With the feature off the crate root is `spec` and `words` and nothing else, and `clap` leaves the dependency graph. `words` holds what each operation arc holds is called: its title, the sentence saying what it gives, and the words other tools use for it, taken from Meridian's operation catalogue. It also gives each operation's stage: connect, shape, model or publish.
