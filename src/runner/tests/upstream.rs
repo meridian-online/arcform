@@ -1524,3 +1524,168 @@ fn a_block_is_written_over_only_by_one_that_shares_its_output_and_started_later(
             .expect_err("a failed read");
     }
 }
+
+/// A backend whose reads of the rows under `step`'s name can be told to fail once.
+struct FailsOneRead {
+    inner: MockStateBackend,
+    step: &'static str,
+    /// How many reads of those rows succeed before one fails, counted from the last time it
+    /// was set, and from the step's last record when `after_record` is set.
+    left: std::cell::Cell<Option<usize>>,
+    after_record: bool,
+}
+
+impl StateBackend for FailsOneRead {
+    fn init(&self) -> Result<()> {
+        self.inner.init()
+    }
+
+    fn get_step_state(&self, step_name: &str) -> Result<Option<crate::state::StepState>> {
+        if step_name.starts_with(self.step)
+            && let Some(left) = self.left.get()
+        {
+            self.left.set(left.checked_sub(1));
+            if left == 0 {
+                return Err(Error::StateBackend("the row cannot be read".to_string()));
+            }
+        }
+        self.inner.get_step_state(step_name)
+    }
+
+    fn record_step(
+        &self,
+        step_name: &str,
+        ran_with: RanWith<'_>,
+        status: StepStatus,
+    ) -> Result<()> {
+        if self.after_record && step_name.starts_with(self.step) {
+            self.left.set(Some(0));
+        }
+        self.inner.record_step(step_name, ran_with, status)
+    }
+
+    fn start_run(&self) -> Result<String> {
+        self.inner.start_run()
+    }
+
+    fn finish_run(
+        &self,
+        run_id: &str,
+        steps_executed: usize,
+        outcome: &str,
+        total_retries: usize,
+    ) -> Result<()> {
+        self.inner
+            .finish_run(run_id, steps_executed, outcome, total_retries)
+    }
+}
+
+/// When arc can't read when an item's step last ran, it can't say what that step left, so the
+/// item fails: its later steps are not judged by a guess.
+#[test]
+fn an_item_fails_when_what_its_earlier_step_left_cant_be_told() {
+    let dir = tempfile::tempdir().unwrap();
+    setup_project(
+        dir.path(),
+        "name: t\ndb: t.duckdb\nsteps:\n  - name: each\n    for_each: { values: [a], key: k }\n    \
+         steps:\n      - name: load\n        command: echo load\n        produces: [\"seen_{{k}}\"]\n      \
+         - name: then\n        command: echo then\n",
+        &[],
+    );
+    let state = FailsOneRead {
+        inner: MockStateBackend::new(),
+        step: "load",
+        left: std::cell::Cell::new(None),
+        after_record: true,
+    };
+    let err = run(dir.path(), &crate::engine::DuckDbEngine, &state, false).unwrap_err();
+    assert!(err.to_string().contains("the row cannot be read"), "{err}");
+}
+
+/// A pause is taken when arc can't tell whether the steps after it would run.
+#[test]
+fn a_pause_is_taken_when_the_steps_after_it_cant_be_judged() {
+    let dir = tempfile::tempdir().unwrap();
+    setup_project(
+        dir.path(),
+        "name: t\ndb: t.duckdb\nsteps:\n  - name: raw\n    sql: raw.sql\n  - name: each\n    \
+         for_each: { values: [a], key: k }\n    steps:\n      - name: rest\n        \
+         wait: { for: { sec: 0.01 } }\n      - name: fill\n        op: convert_charset@1\n        \
+         with: { input: raw, output: \"clean_{{k}}\", column: txt }\n",
+        &[(
+            "raw.sql",
+            "CREATE OR REPLACE TABLE raw AS SELECT 'x' AS txt;",
+        )],
+    );
+    let state = FailsOneRead {
+        inner: MockStateBackend::new(),
+        step: "fill",
+        left: std::cell::Cell::new(None),
+        after_record: false,
+    };
+    let states = |run_id: &str| {
+        let log = dir
+            .path()
+            .join(format!("build/.arcform/runs/{run_id}.json"));
+        let record: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(log).unwrap()).unwrap();
+        let each = record["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == "each")
+            .unwrap()
+            .clone();
+        let steps = each["block_info"]["items"][0]["steps"].clone();
+        [0, 1].map(|i| steps[i]["state"].as_str().unwrap().to_string())
+    };
+    let engine = crate::engine::DuckDbEngine;
+    run(dir.path(), &engine, &state, false).unwrap();
+    assert_eq!(states("run-1"), ["success", "success"]);
+    run(dir.path(), &engine, &state, false).unwrap();
+    assert_eq!(states("run-2"), ["skipped", "skipped"]);
+    // The row is read once to judge the step and once to say what it left.
+    for (run_id, reads) in [("run-3", 0), ("run-4", 1)] {
+        state.left.set(Some(reads));
+        run(dir.path(), &engine, &state, false).unwrap();
+        assert_eq!(states(run_id), ["success", "skipped"], "{reads} reads");
+    }
+}
+
+/// When arc can't read whether another conditional block has written over this one, the run
+/// stops, for a list and a plain block alike, where passing the steps over would be a guess.
+#[test]
+fn a_run_stops_when_it_cant_tell_whether_a_block_was_written_over() {
+    let plain = "  - name: mine\n    only_if: \"SELECT true\"\n    steps:\n      - name: sum\n        \
+                 sql: sum.sql\n";
+    let list = "  - name: mine\n    only_if: \"SELECT true\"\n    \
+                for_each: { values: [a], key: k }\n    steps:\n      - name: fill\n        \
+                op: convert_charset@1\n        \
+                with: { input: raw, output: \"clean_{{k}}\", column: txt }\n";
+    for block in [plain, list] {
+        let dir = tempfile::tempdir().unwrap();
+        setup_project(
+            dir.path(),
+            &format!("name: t\ndb: t.duckdb\nsteps:\n  - name: raw\n    sql: raw.sql\n{block}"),
+            &[
+                (
+                    "raw.sql",
+                    "CREATE OR REPLACE TABLE raw AS SELECT 'x' AS txt;",
+                ),
+                ("sum.sql", "CREATE OR REPLACE TABLE total AS SELECT 1 AS n;"),
+            ],
+        );
+        let state = FailsOneRead {
+            inner: MockStateBackend::new(),
+            step: ":block_finished:mine",
+            left: std::cell::Cell::new(None),
+            after_record: false,
+        };
+        let engine = crate::engine::DuckDbEngine;
+        run(dir.path(), &engine, &state, false).unwrap();
+        state.left.set(Some(0));
+        let err = run(dir.path(), &engine, &state, false).unwrap_err();
+        assert!(err.to_string().contains("the row cannot be read"), "{err}");
+        run(dir.path(), &engine, &state, false).unwrap();
+    }
+}

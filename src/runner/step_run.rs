@@ -2969,29 +2969,30 @@ impl StepRun<'_> {
     ) -> Result<((String, String), (String, String))> {
         let state_key = item_state_key(&step.name, &item.key, self.scrubber);
         let all_hashed = !super::block_run::step_has_unhashed_declared_output(step, files);
-        let mark = |given: Option<&str>| {
+        let mark = |given: &dyn Fn() -> Option<String>| {
             self.earlier_step_mark(step, &state_key, files, all_hashed, given, progress)
         };
-        let given = if question.not_found.is_empty() {
-            None
-        } else {
-            self.given_to_step(step, item, owned.table_producers, progress)
+        let given = || {
+            (!question.not_found.is_empty())
+                .then(|| self.given_to_step(step, item, owned.table_producers, progress))
+                .flatten()
         };
-        Ok((mark(None)?, mark(given.as_deref())?))
+        Ok((mark(&|| None)?, mark(&given)?))
     }
 
     /// What a finished step left for its item, as a later step of the item compares it: the
     /// hashes of its files and the value it captured. A step that left something neither of
     /// those shows, or declares nothing, is marked by `given`, or else by when it last ran.
     /// One that declares nothing and runs every time is no sign that anything changed, so its
-    /// mark is always the same: a later step follows what it made by reading it.
+    /// mark is always the same: a later step follows what it made by reading it. `given` reads
+    /// the step's inputs, so it is called only for a step it marks.
     fn earlier_step_mark(
         &self,
         step: &crate::manifest::Step,
         state_key: &str,
         files: &[(String, String)],
         all_outputs_hashed: bool,
-        given: Option<&str>,
+        given: &dyn Fn() -> Option<String>,
         progress: &Progress,
     ) -> Result<(String, String)> {
         let captured = progress.captured_hashes.get(&step.name);
@@ -3005,7 +3006,7 @@ impl StepRun<'_> {
         if !all_outputs_hashed
             || (text.is_empty() && item_step_may_skip(step, self.dir, &self.manifest.inputs))
         {
-            if let Some(given) = given {
+            if let Some(given) = given() {
                 text.push_str(&format!("given={given}\n"));
             } else {
                 let last_run = self.state.get_step_state(state_key)?.map(|s| s.last_run_at);
