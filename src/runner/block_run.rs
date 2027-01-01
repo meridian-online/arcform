@@ -383,6 +383,49 @@ fn condition_block_info(sql_text: Option<&str>, answer: Option<bool>) -> Option<
     })
 }
 
+/// Record that a block whose condition said yes failed before any of its steps ran.
+fn fail_after_yes(
+    run: &mut StepRun<'_>,
+    block: &crate::manifest::Step,
+    progress: &mut Progress,
+    err: &Error,
+    notes: Vec<String>,
+    block_start: Instant,
+    start_sec: f64,
+) {
+    let elapsed = block_start.elapsed();
+    println!(
+        "{}",
+        terminal::format_verb_line(
+            run.stdout_style,
+            VerbTone::Fail,
+            "Failed",
+            &block.name,
+            None,
+            Some(elapsed),
+        )
+    );
+    run.stream.step(&block.name, "failed");
+    progress.step_outcomes.insert(
+        block.name.clone(),
+        StepOutcome {
+            state: "failed".to_string(),
+            attempts: 1,
+            skip_reason: None,
+            error: Some(step_error_text(err, run.scrubber)),
+            start_sec: Some(start_sec),
+            duration_sec: Some(elapsed.as_secs_f64()),
+            report: None,
+            check: None,
+            measure: None,
+            packs: Vec::new(),
+            child_run: None,
+            block_info: condition_block_info(block.only_if.as_deref(), Some(true)),
+            notes,
+        },
+    );
+}
+
 /// Run a block: evaluate any `only_if` condition, and either skip its steps with
 /// `condition_no` or run its `for_each` list or inner steps in order.
 pub(super) fn run_block(
@@ -821,36 +864,14 @@ pub(super) fn run_block(
                         earlier.name, block.name
                     ),
                 };
-                let elapsed = block_start.elapsed();
-                println!(
-                    "{}",
-                    terminal::format_verb_line(
-                        run.stdout_style,
-                        VerbTone::Fail,
-                        "Failed",
-                        &block.name,
-                        None,
-                        Some(elapsed),
-                    )
-                );
-                run.stream.step(&block.name, "failed");
-                progress.step_outcomes.insert(
-                    block.name.clone(),
-                    StepOutcome {
-                        state: "failed".to_string(),
-                        attempts: 1,
-                        skip_reason: None,
-                        error: Some(step_error_text(&err, run.scrubber)),
-                        start_sec: Some(start_sec),
-                        duration_sec: Some(elapsed.as_secs_f64()),
-                        report: None,
-                        check: None,
-                        measure: None,
-                        packs: Vec::new(),
-                        child_run: None,
-                        block_info: condition_block_info(Some(sql_text), Some(true)),
-                        notes: block_notes,
-                    },
+                fail_after_yes(
+                    run,
+                    block,
+                    progress,
+                    &err,
+                    block_notes,
+                    block_start,
+                    start_sec,
                 );
                 return Err(err);
             }
@@ -870,8 +891,21 @@ pub(super) fn run_block(
         });
         // Before any step, so that a run which fails or is killed part-way still leaves word
         // that this block may have written over another's results.
-        record_block_run(run.state, &block_started_state_key(&block.name), progress)
-            .map_err(|err| run.scrubber.scrub_error(err))?;
+        if let Err(err) =
+            record_block_run(run.state, &block_started_state_key(&block.name), progress)
+        {
+            let err = run.scrubber.scrub_error(err);
+            fail_after_yes(
+                run,
+                block,
+                progress,
+                &err,
+                block_notes,
+                block_start,
+                start_sec,
+            );
+            return Err(err);
+        }
     }
 
     if block.for_each.is_some() {

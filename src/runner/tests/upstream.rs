@@ -1293,3 +1293,79 @@ fn starting_to_read_an_older_file_does_not_run_an_unchanged_step() {
     run(dir.path(), &engine, &state, false).unwrap();
     assert!(sql_run(&engine).is_empty(), "{:?}", sql_run(&engine));
 }
+
+/// A backend that can't record that a conditional block started.
+struct RefusesBlockStart(MockStateBackend);
+
+impl StateBackend for RefusesBlockStart {
+    fn init(&self) -> Result<()> {
+        self.0.init()
+    }
+
+    fn get_step_state(&self, step_name: &str) -> Result<Option<crate::state::StepState>> {
+        self.0.get_step_state(step_name)
+    }
+
+    fn record_step(
+        &self,
+        step_name: &str,
+        ran_with: RanWith<'_>,
+        status: StepStatus,
+    ) -> Result<()> {
+        if step_name.starts_with(":block_started:") {
+            return Err(Error::StateBackend("the state is locked".to_string()));
+        }
+        self.0.record_step(step_name, ran_with, status)
+    }
+
+    fn start_run(&self) -> Result<String> {
+        self.0.start_run()
+    }
+
+    fn finish_run(
+        &self,
+        run_id: &str,
+        steps_executed: usize,
+        outcome: &str,
+        total_retries: usize,
+    ) -> Result<()> {
+        self.0
+            .finish_run(run_id, steps_executed, outcome, total_retries)
+    }
+}
+
+/// A conditional block whose start can't be recorded runs nothing, and reads as failed in
+/// the run log and the status stream alike.
+#[test]
+fn a_block_whose_start_cant_be_recorded_reads_as_failed_everywhere() {
+    let dir = tempfile::tempdir().unwrap();
+    setup_project(
+        dir.path(),
+        "name: t\ndb: t.duckdb\nsteps:\n  - name: gate\n    only_if: \"SELECT true\"\n    \
+         steps:\n      - name: inner\n        command: echo ran > ran.txt\n",
+        &[],
+    );
+    let state = RefusesBlockStart(MockStateBackend::new());
+    let err = run(dir.path(), &crate::engine::DuckDbEngine, &state, false).unwrap_err();
+    assert!(err.to_string().contains("the state is locked"), "{err}");
+    assert!(!dir.path().join("ran.txt").exists());
+
+    let log = dir.path().join("build/.arcform/runs");
+    let record: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(log.join("run-1.json")).unwrap()).unwrap();
+    let gate = record["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "gate")
+        .unwrap();
+    assert_eq!(gate["status"]["state"], "failed", "{gate}");
+    let stream = fs::read_to_string(log.join("run-1.jsonl")).unwrap();
+    assert!(
+        stream
+            .lines()
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+            .any(|l| l["step"] == "gate" && l["state"] == "failed"),
+        "{stream}"
+    );
+}
