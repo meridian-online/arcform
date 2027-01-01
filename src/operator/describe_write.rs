@@ -249,6 +249,13 @@ impl Operator for DescribeWrite {
     }
 }
 
+/// Read a manifest-referenced SQL file after checking that it stays inside `dir`.
+fn read_checked_sql(dir: &Path, path: &str) -> Option<Vec<u8>> {
+    crate::protocol_files::checked_sql_path(dir, path)
+        .ok()
+        .and_then(|full| std::fs::read(full).ok())
+}
+
 /// A digest of what the Protocol's lineage is read from, or `None` when it cannot be read.
 fn protocol_digest(dir: &Path) -> Option<String> {
     let text = std::fs::read_to_string(dir.join(MANIFEST_FILENAME)).ok()?;
@@ -273,9 +280,8 @@ fn protocol_digest(dir: &Path) -> Option<String> {
     add(env!("CARGO_PKG_VERSION").as_bytes());
     add(text.as_bytes());
     for path in sql {
-        let full = crate::protocol_files::checked_sql_path(dir, path).ok()?;
         add(path.as_bytes());
-        add(&std::fs::read(&full).ok()?);
+        add(&read_checked_sql(dir, path)?);
     }
     Some(format!("lineage:{:x}", digest.finalize()))
 }
@@ -395,8 +401,7 @@ fn comment_digest(dir: &Path) -> Option<String> {
             Some(())
         };
         if let Some(path) = step.sql_file() {
-            let full = crate::protocol_files::checked_sql_path(dir, path).ok()?;
-            let bytes = std::fs::read(&full).ok()?;
+            let bytes = read_checked_sql(dir, path)?;
             match sql_comment_presence(&bytes) {
                 SqlCommentPresence::None => {}
                 SqlCommentPresence::Opaque => return None,
@@ -1191,6 +1196,17 @@ mod tests {
                 "symlinked hook SQL escaping the Protocol folder must not be hashed"
             );
             std::fs::remove_file(dir.path().join("done.sql")).unwrap();
+
+            let orig_init = std::fs::read_to_string(dir.path().join("init.sql")).unwrap();
+            std::fs::remove_file(dir.path().join("init.sql")).unwrap();
+            std::os::unix::fs::symlink(&escaped, dir.path().join("init.sql")).unwrap();
+            assert_eq!(
+                hash("{input: a, dictionary: d.json}"),
+                ExtraConfigHash::AlwaysStale,
+                "symlinked on_init SQL escaping the Protocol folder must not be hashed"
+            );
+            std::fs::remove_file(dir.path().join("init.sql")).unwrap();
+            write("init.sql", &orig_init);
         }
         write("done.sql", "SELECT * FROM a;");
         prev = hash("{lineage: l.json}");
