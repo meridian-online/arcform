@@ -41,8 +41,14 @@ const NAME: &str = "database_write";
 const PROTOCOL: &str = "__arc_protocol";
 
 /// How long reading what is at the destination may take where the step sets no
-/// `timeout_sec:`.
-const DESCRIBE_SECONDS: u64 = 60;
+/// `timeout_sec:`. A Databricks warehouse that has stopped may take minutes to start, and
+/// this read is what starts it.
+fn describe_seconds(kind: ConnectionType) -> u64 {
+    match kind {
+        ConnectionType::Databricks => 600,
+        _ => 60,
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1160,14 +1166,17 @@ impl Write<'_> {
     /// closed again before the write opens the database.
     fn destination(&self, table: &TableRef) -> std::result::Result<Option<Destination>, String> {
         // What is left of the step's limit, in the whole seconds the read counts in.
-        let seconds = self.deadline.map_or(DESCRIBE_SECONDS, |deadline| {
-            // Rounded up, so the read is never stopped short of the step's own limit.
-            (deadline
-                .saturating_duration_since(Instant::now())
-                .as_secs_f64()
-                .ceil() as u64)
-                .max(1)
-        });
+        let seconds = self.deadline.map_or(
+            describe_seconds(self.handed.connection.r#type),
+            |deadline| {
+                // Rounded up, so the read is never stopped short of the step's own limit.
+                (deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_secs_f64()
+                    .ceil() as u64)
+                    .max(1)
+            },
+        );
         let attached = crate::database::open_before_write_offline(
             &self.handed.name,
             &self.handed.connection,
@@ -4195,6 +4204,12 @@ mod tests {
         ] {
             assert!(!dbx_answer_was_lost(answered), "{answered}");
         }
+    }
+
+    #[test]
+    fn a_stopped_databricks_warehouse_is_given_time_to_start() {
+        assert_eq!(describe_seconds(ConnectionType::Databricks), 600);
+        assert_eq!(describe_seconds(ConnectionType::Postgres), 60);
     }
 
     #[test]

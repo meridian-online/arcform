@@ -3,7 +3,8 @@
 //! environment variables and temp-file contents its caller sets up around it.
 //!
 //! Pure: it reads the environment its caller resolves and passes in, never the
-//! process's, and joins relative paths without touching the filesystem.
+//! process's, and joins relative paths without touching the filesystem. The one thing it
+//! asks of the disk is where Linux keeps its trusted certificates, for Databricks.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -387,7 +388,9 @@ pub(crate) fn resolved_step_connection<'a>(
 ///
 /// Pure: credentials and implicit settings are read from `env` (the resolved `dotenv:`
 /// and process environment), never from the process itself, and relative paths are
-/// joined to `protocol_dir` without touching the filesystem. Secret values go into
+/// joined to `protocol_dir` without touching the filesystem. On Linux, a Databricks
+/// connection's prelude names the file of trusted certificates found there, the one thing
+/// asked of the disk. Secret values go into
 /// `CREATE TEMP SECRET`, `env_vars` or `temp_files`, never into an `ATTACH` string or a
 /// descriptor, and each is listed in `secret_values`.
 /// Per-session PostgreSQL connection-string settings applied by `arc database`:
