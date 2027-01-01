@@ -11823,3 +11823,48 @@ fn a_fetch_outside_a_list_still_isnt_asked_again() {
         json!({"state": "skipped", "skip_reason": "hash_clean"})
     );
 }
+
+/// Two lists with opposite conditions fill one table. Neither trusts its own record of the
+/// table once the other has filled it.
+#[test]
+fn a_list_fills_its_table_again_after_another_condition_filled_it() {
+    let manifest_for = |mode: &str| {
+        let list = |name: &str| {
+            format!(
+                r#"  - name: {name}
+    only_if: "SELECT '{mode}' = '{name}'"
+    for_each: {{ values: [x], key: k }}
+    steps:
+      - name: fill_{name}
+        op: convert_charset@1
+        with: {{ input: raw_{name}, output: "clean_{{{{k}}}}", column: txt }}
+"#
+            )
+        };
+        format!(
+            "name: p\ndb: build/p.duckdb\nsteps:\n  - name: raw\n    sql: raw.sql\n{}{}",
+            list("full"),
+            list("incr")
+        )
+    };
+    let dir = folder(&[
+        (
+            "raw.sql",
+            "CREATE OR REPLACE TABLE raw_full AS SELECT 'full' AS txt; \
+             CREATE OR REPLACE TABLE raw_incr AS SELECT 'incr' AS txt;",
+        ),
+        ("arcform.yaml", ""),
+    ]);
+    for (mode, state) in [
+        ("full", "success"),
+        ("full", "skipped"),
+        ("incr", "success"),
+        ("full", "success"),
+        ("full", "skipped"),
+    ] {
+        std::fs::write(dir.path().join("arcform.yaml"), manifest_for(mode)).unwrap();
+        run_ok(dir.path());
+        assert_eq!(rows(dir.path(), "SELECT txt FROM clean_x"), [[mode]]);
+        assert_eq!(state_of(dir.path(), &format!("fill_{mode}")), state);
+    }
+}
