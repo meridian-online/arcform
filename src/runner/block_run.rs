@@ -2576,6 +2576,7 @@ fn run_list_block(
         let mut item_message: Option<String> = None;
         let mut item_asked_at: Option<String> = None;
         let mut item_ran_a_step = false;
+        let mut item_asked_a_source = false;
         let held = held_answers.get(&rec_key).cloned().unwrap_or_default();
         let mut answers = ItemAnswers::default();
         let mut earlier_steps: Vec<(String, String)> = Vec::with_capacity(filled_steps.len());
@@ -2641,6 +2642,7 @@ fn run_list_block(
             if step_res.asked {
                 item_asked_at = Some(contract::now_iso());
                 asked_any_source = true;
+                item_asked_a_source = true;
             } else if item_asked_at.is_none() && step_fetches(filled) {
                 item_asked_at = held.asked_at.clone();
             }
@@ -3413,7 +3415,7 @@ fn run_list_block(
 
         if pipeline_timed_out.is_none()
             && idx + 1 < total
-            && item_ran_a_step
+            && (item_ran_a_step || item_asked_a_source)
             && let Some(pause) = list.pause_sec
             && pause > 0.0
             && let Ok(delay) = Duration::try_from_secs_f64(pause)

@@ -12059,3 +12059,21 @@ steps:
     run_ok(dir.path());
     assert_eq!(state_of(dir.path(), "join"), "success");
 }
+
+/// A pause is there for the source's sake, so it follows an item whose `fresh` asked it.
+#[test]
+fn an_item_passed_over_by_asking_its_source_still_takes_the_pause() {
+    let site = companies_site();
+    let fresh =
+        "        preconditions:\n          - fresh: { path: \"build/companies/{{ticker}}.csv\" }";
+    let list = |settings: &str| logged_companies(&site, "[ACME, APEX]", settings, fresh);
+    let dir = folder(&[("arcform.yaml", &list("")), ("all.sql", ALL_COMPANIES_SQL)]);
+    run_ok(dir.path());
+    site.asked();
+    std::fs::write(dir.path().join("arcform.yaml"), list(", pause_sec: 3")).unwrap();
+    let start = Instant::now();
+    run_ok(dir.path());
+    assert_eq!(state_of(dir.path(), "fetch_company"), "skipped");
+    assert_eq!(site.asked(), ["/ACME.csv", "/APEX.csv"]);
+    assert!(start.elapsed().as_secs_f64() >= 3.0, "no pause was taken");
+}
