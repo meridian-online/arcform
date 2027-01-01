@@ -253,9 +253,16 @@ impl Operator for DescribeWrite {
 fn protocol_digest(dir: &Path) -> Option<String> {
     let text = std::fs::read_to_string(dir.join(MANIFEST_FILENAME)).ok()?;
     let manifest = Manifest::from_yaml_str(&text).ok()?;
+    let hooks = [
+        manifest.hooks.on_init.as_ref(),
+        manifest.hooks.on_success.as_ref(),
+        manifest.hooks.on_failure.as_ref(),
+        manifest.hooks.on_exit.as_ref(),
+    ];
     let sql: BTreeSet<&str> = manifest
         .leaves()
         .into_iter()
+        .chain(hooks.into_iter().flatten())
         .filter_map(|s| s.sql_file())
         .collect();
     let mut digest = Sha256::new();
@@ -266,8 +273,9 @@ fn protocol_digest(dir: &Path) -> Option<String> {
     add(env!("CARGO_PKG_VERSION").as_bytes());
     add(text.as_bytes());
     for path in sql {
+        let full = crate::protocol_files::checked_sql_path(dir, path).ok()?;
         add(path.as_bytes());
-        add(&std::fs::read(dir.join(path)).ok()?);
+        add(&std::fs::read(&full).ok()?);
     }
     Some(format!("lineage:{:x}", digest.finalize()))
 }
@@ -387,7 +395,8 @@ fn comment_digest(dir: &Path) -> Option<String> {
             Some(())
         };
         if let Some(path) = step.sql_file() {
-            let bytes = std::fs::read(dir.join(path)).ok()?;
+            let full = crate::protocol_files::checked_sql_path(dir, path).ok()?;
+            let bytes = std::fs::read(&full).ok()?;
             match sql_comment_presence(&bytes) {
                 SqlCommentPresence::None => {}
                 SqlCommentPresence::Opaque => return None,
@@ -1101,10 +1110,19 @@ mod tests {
         write(
             "arcform.yaml",
             "name: p\nengine: duckdb\nsteps:\n  - name: a\n    sql: a.sql\n  \
-             - name: note\n    sql: note.sql\n",
+             - name: note\n    sql: note.sql\n\
+             hooks:\n  \
+             on_init:\n    name: init\n    sql: init.sql\n  \
+             on_success:\n    name: ok\n    sql: ok.sql\n  \
+             on_failure:\n    name: fail\n    sql: fail.sql\n  \
+             on_exit:\n    name: done\n    sql: done.sql\n",
         );
         write("a.sql", "CREATE TABLE a AS SELECT 1 AS x;");
         write("note.sql", "COMMENT ON COLUMN a.x IS 'First';");
+        write("init.sql", "CREATE TABLE init_tbl AS SELECT 1 AS x;");
+        write("ok.sql", "SELECT * FROM a;");
+        write("fail.sql", "SELECT * FROM a;");
+        write("done.sql", "SELECT * FROM a;");
         let hash = |yaml: &str| {
             DescribeWrite.extra_config_hash(&serde_yaml::from_str(yaml).unwrap(), dir.path())
         };
@@ -1142,19 +1160,52 @@ mod tests {
         );
         write("note.sql", "COMMENT ON COLUMN a.x IS 'Second';");
 
-        // Lineage still tracks the whole Protocol.
+        // Lineage still tracks the whole Protocol, including lifecycle hook SQL files.
         let first = hash("{lineage: l.json}");
         assert!(matches!(first, ExtraConfigHash::Digest(_)));
         assert_eq!(first, hash("{lineage: l.json}"));
         write("a.sql", "CREATE TABLE a AS SELECT * FROM b;");
-        let second = hash("{lineage: l.json}");
-        assert_ne!(first, second);
+        let mut prev = hash("{lineage: l.json}");
+        assert_ne!(first, prev);
+        for hook_file in ["init.sql", "ok.sql", "fail.sql", "done.sql"] {
+            write(hook_file, "CREATE TABLE changed_hook AS SELECT * FROM a;");
+            let next = hash("{lineage: l.json}");
+            assert_ne!(prev, next, "editing {hook_file} should move lineage digest");
+            prev = next;
+        }
+        std::fs::remove_file(dir.path().join("done.sql")).unwrap();
+        assert_eq!(
+            hash("{lineage: l.json}"),
+            ExtraConfigHash::AlwaysStale,
+            "missing hook SQL file should make lineage AlwaysStale"
+        );
+        #[cfg(unix)]
+        {
+            let outside = tempfile::tempdir().unwrap();
+            let escaped = outside.path().join("outside.sql");
+            std::fs::write(&escaped, "SELECT 1;").unwrap();
+            std::os::unix::fs::symlink(&escaped, dir.path().join("done.sql")).unwrap();
+            assert_eq!(
+                hash("{lineage: l.json}"),
+                ExtraConfigHash::AlwaysStale,
+                "symlinked hook SQL escaping the Protocol folder must not be hashed"
+            );
+            std::fs::remove_file(dir.path().join("done.sql")).unwrap();
+        }
+        write("done.sql", "SELECT * FROM a;");
+        prev = hash("{lineage: l.json}");
+        assert!(matches!(prev, ExtraConfigHash::Digest(_)));
         write(
             "arcform.yaml",
             "name: q\nengine: duckdb\nsteps:\n  - name: a\n    sql: a.sql\n  \
-             - name: note\n    sql: note.sql\n",
+             - name: note\n    sql: note.sql\n\
+             hooks:\n  \
+             on_init:\n    name: init\n    sql: init.sql\n  \
+             on_success:\n    name: ok\n    sql: ok.sql\n  \
+             on_failure:\n    name: fail\n    sql: fail.sql\n  \
+             on_exit:\n    name: done\n    sql: done.sql\n",
         );
-        assert_ne!(second, hash("{lineage: l.json}"));
+        assert_ne!(prev, hash("{lineage: l.json}"));
         std::fs::remove_file(dir.path().join("a.sql")).unwrap();
         assert_eq!(hash("{lineage: l.json}"), ExtraConfigHash::AlwaysStale);
         assert_eq!(
