@@ -12235,3 +12235,46 @@ fn a_command_that_declares_nothing_doesnt_make_the_rest_of_the_item_due() {
     assert!(site.asked().is_empty());
     assert_eq!(logged(dir.path()), ["ACME"]);
 }
+
+/// Two conditions may both hold when their blocks make different things, even where the
+/// list's pattern covers the other block's name. Neither is a reason to run the other again.
+#[test]
+fn blocks_that_both_say_yes_and_share_nothing_settle() {
+    let list = r#"  - name: parts
+    only_if: "SELECT true"
+    for_each: { values: [a, b], key: k }
+    steps:
+      - name: fill
+        op: convert_charset@1
+        with: { input: raw, output: "clean_{{k}}", column: txt }
+"#;
+    let plain = r#"  - name: total
+    only_if: "SELECT true"
+    steps:
+      - name: sum
+        sql: sum.sql
+"#;
+    for blocks in [[plain, list], [list, plain]] {
+        let manifest = format!(
+            "name: p\ndb: build/p.duckdb\nsteps:\n  - name: raw\n    sql: raw.sql\n{}",
+            blocks.concat()
+        );
+        let dir = folder(&[
+            (
+                "raw.sql",
+                "CREATE OR REPLACE TABLE raw AS SELECT 'x' AS txt;",
+            ),
+            (
+                "sum.sql",
+                "CREATE OR REPLACE TABLE clean_total AS SELECT 1 AS n;",
+            ),
+            ("arcform.yaml", &manifest),
+        ]);
+        run_ok(dir.path());
+        for _ in 0..2 {
+            run_ok(dir.path());
+            assert_eq!(state_of(dir.path(), "sum"), "skipped");
+            assert_eq!(state_of(dir.path(), "fill"), "skipped");
+        }
+    }
+}

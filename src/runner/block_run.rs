@@ -868,6 +868,10 @@ pub(super) fn run_block(
             sql_text: sql_text.to_string(),
             answer: Some(true),
         });
+        // Before any step, so that a run which fails or is killed part-way still leaves word
+        // that this block may have written over another's results.
+        record_block_run(run.state, &block_started_state_key(&block.name), progress)
+            .map_err(|err| run.scrubber.scrub_error(err))?;
     }
 
     if block.for_each.is_some() {
@@ -911,14 +915,20 @@ pub(super) fn run_block(
         }
     }
 
-    if let Err(err) = run.state.record_step(
-        &block.name,
-        RanWith {
-            sql_hash: CONDITION_YES,
-            ..RanWith::default()
-        },
-        StepStatus::Success,
-    ) {
+    let recorded = run
+        .state
+        .record_step(
+            &block.name,
+            RanWith {
+                sql_hash: CONDITION_YES,
+                ..RanWith::default()
+            },
+            StepStatus::Success,
+        )
+        .and_then(|()| {
+            record_block_run(run.state, &block_finished_state_key(&block.name), progress)
+        });
+    if let Err(err) = recorded {
         let err = run.scrubber.scrub_error(err);
         let elapsed = block_start.elapsed();
         run.stream.step(&block.name, "failed");
@@ -2112,40 +2122,21 @@ fn run_list_block(
                 .state
                 .get_step_state(&block.name)?
                 .is_some_and(|prior| prior.sql_hash != CONDITION_YES);
-            let unfinished_key = list_unfinished_state_key(&block.name);
-            // What an unfinished run was due to make again is still due: it may have
-            // reached some items and not others.
-            let owed: Vec<String> = run
-                .state
-                .get_step_state(&unfinished_key)?
-                .and_then(|row| serde_json::from_str(&row.artifact_hash).ok())
-                .unwrap_or_default();
             let mut due = Vec::new();
             for inner in inner_steps {
                 if skipped_last
-                    || owed.contains(&inner.name)
                     || remade_by_another_condition(
                         run.manifest,
                         run.asset_graph,
                         run.state,
                         block,
                         &inner.name,
+                        this_run(progress),
                     )?
                 {
                     due.push(inner.name.clone());
                 }
             }
-            // Cleared once the block finishes, so a run that fails or is killed part-way
-            // leaves word that this list may have written over another's results.
-            run.state.record_step(
-                &unfinished_key,
-                RanWith {
-                    sql_hash: "list:unfinished",
-                    artifact_hash: &serde_json::json!(due).to_string(),
-                    ..RanWith::default()
-                },
-                StepStatus::Success,
-            )?;
             Ok(due)
         })();
         match due {
@@ -4283,6 +4274,7 @@ fn run_list_block(
                         run.state,
                         block,
                         &inner.name,
+                        this_run(progress),
                     )?;
                 let prior_same = !agg.has_non_file_outputs
                     && !agg.item_file_hashes.is_empty()
@@ -4758,8 +4750,7 @@ fn run_list_block(
     };
     let state_write_res = state_write_res.and_then(|()| {
         if block.only_if.is_some() {
-            run.state
-                .clear_step_state(&list_unfinished_state_key(&block.name))?;
+            record_block_run(run.state, &block_finished_state_key(&block.name), progress)?;
         }
         Ok(())
     });
@@ -4877,32 +4868,62 @@ fn run_list_block(
     Ok(())
 }
 
-/// Whether another conditional block that makes something `inner` makes has run since
-/// `inner` last left a summary row, or started to: a list that stops part-way leaves its
-/// steps' summary rows as they were.
+/// The id of the run under way.
+fn this_run(progress: &Progress) -> &str {
+    progress
+        .env_map
+        .get(super::RUN_ID_ENV)
+        .map_or("", String::as_str)
+}
+
+/// A conditional block's row for the last run in which it said yes and started its steps.
+fn block_started_state_key(block_name: &str) -> String {
+    format!(":block_started:{block_name}")
+}
+
+/// A conditional block's row for the last run in which it finished.
+fn block_finished_state_key(block_name: &str) -> String {
+    format!(":block_finished:{block_name}")
+}
+
+/// Record that a conditional block started or finished in this run.
+fn record_block_run(
+    state: &dyn crate::state::StateBackend,
+    key: &str,
+    progress: &Progress,
+) -> Result<()> {
+    state.record_step(
+        key,
+        RanWith {
+            sql_hash: "block:run",
+            artifact_hash: this_run(progress),
+            ..RanWith::default()
+        },
+        StepStatus::Success,
+    )
+}
+
+/// Whether another conditional block may have written over what `inner`, a step of `block`,
+/// made: the two make something in common, and the other has started in a run since the last
+/// one `block` finished.
+///
+/// Two blocks that both say yes in one run share nothing, or that run is refused, so a start
+/// in the run `block` last finished, or in `this_run`, is no sign of it. It stays true until
+/// `block` finishes, since a run that stops part-way may have reached some of its items and
+/// steps and not others.
 pub(super) fn remade_by_another_condition(
     manifest: &crate::manifest::Manifest,
     asset_graph: &crate::asset::AssetGraph,
     state: &dyn crate::state::StateBackend,
     block: &crate::manifest::Step,
     inner: &str,
+    this_run: &str,
 ) -> Result<bool> {
     let Some(sa) = asset_graph.steps.get(inner) else {
         return Ok(false);
     };
-    let mine = state
-        .get_step_state(inner)?
-        .map(|prior| pad_utc_timestamp(&prior.last_run_at));
-    for other in manifest.leaves() {
-        // Steps of the same block, and steps outside any condition, are followed through
-        // what each step reads.
-        let Some(other_block) = manifest
-            .block_of(&other.name)
-            .filter(|ob| ob.name != block.name && ob.only_if.is_some())
-        else {
-            continue;
-        };
-        let makes_the_same = asset_graph.steps.get(&other.name).is_some_and(|theirs| {
+    let makes_the_same = |other: &crate::manifest::Step| {
+        asset_graph.steps.get(&other.name).is_some_and(|theirs| {
             sa.creates.iter().any(|asset| {
                 let kind = sa
                     .declared_kind
@@ -4925,21 +4946,34 @@ pub(super) fn remade_by_another_condition(
                 .through_creates
                 .iter()
                 .any(|table| theirs.through_creates.contains(table))
-        });
-        if !makes_the_same {
+        })
+    };
+    let finished = state.get_step_state(&block_finished_state_key(&block.name))?;
+    // top level: a conditional block is always a top-level entry.
+    for other in manifest.top_level_steps() {
+        if other.only_if.is_none()
+            || other.name == block.name
+            || !other
+                .steps
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .any(makes_the_same)
+        {
             continue;
         }
-        for key in [
-            other.name.clone(),
-            list_unfinished_state_key(&other_block.name),
-        ] {
-            if let Some(theirs) = state.get_step_state(&key)?
-                && mine
-                    .as_ref()
-                    .is_none_or(|mine| pad_utc_timestamp(&theirs.last_run_at) > *mine)
-            {
-                return Ok(true);
-            }
+        let Some(started) = state.get_step_state(&block_started_state_key(&other.name))? else {
+            continue;
+        };
+        let started_in = started.artifact_hash.as_str();
+        if started_in != this_run
+            && finished.as_ref().is_none_or(|mine| {
+                started_in != mine.artifact_hash
+                    && pad_utc_timestamp(&started.last_run_at)
+                        > pad_utc_timestamp(&mine.last_run_at)
+            })
+        {
+            return Ok(true);
         }
     }
     Ok(false)
@@ -5706,12 +5740,6 @@ struct ItemAnswers {
     attempts: std::collections::BTreeMap<String, u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     not_found: Option<super::step_run::NotFoundAnswer>,
-}
-
-/// A conditional list's row while it runs, gone once it finishes. It names the steps the
-/// run was to do again for every item.
-fn list_unfinished_state_key(block_name: &str) -> String {
-    format!(":list_unfinished:{block_name}")
 }
 
 fn item_answers_state_key(block_name: &str) -> String {

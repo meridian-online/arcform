@@ -241,8 +241,8 @@ pub(super) fn compute_staleness(inputs: &mut StalenessInputs<'_>) -> Result<Stal
                 continue;
             }
             // A conditional block whose last answer wasn't yes runs all its steps when it
-            // next says yes, and a step inside one runs when another step that makes the
-            // same asset has run since it last did.
+            // next says yes, and a step inside one runs when another conditional block may
+            // have made the same asset since.
             let last_was_yes = state.get_step_state(&block.name)?.is_some_and(|prior| {
                 prior.status == StepStatus::Success
                     && prior.sql_hash == super::block_run::CONDITION_YES
@@ -257,6 +257,7 @@ pub(super) fn compute_staleness(inputs: &mut StalenessInputs<'_>) -> Result<Stal
                 state,
                 block,
                 &step.name,
+                "",
             )? {
                 stale.insert(step.name.clone());
                 continue;

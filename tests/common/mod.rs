@@ -66,6 +66,9 @@ pub fn arc_run_raw(project: &Path) -> (Option<i32>, String, String) {
     let out = Command::new(env!("CARGO_BIN_EXE_arc"))
         .current_dir(project)
         .env("ARCFORM_DB_DIR", std::env::temp_dir().join("arc-tests-db"))
+        // The user's download cache outlives a test, and finds files by URL: a test server
+        // given a port that an earlier run's had would be answered for from the cache.
+        .env("ARCFORM_FETCH_CACHE", "off")
         .arg("run")
         .output()
         .expect("spawn arc run");
