@@ -11868,3 +11868,140 @@ fn a_list_fills_its_table_again_after_another_condition_filled_it() {
         assert_eq!(state_of(dir.path(), &format!("fill_{mode}")), state);
     }
 }
+
+/// A list that stopped part-way may have filled some of a table that another list, with the
+/// opposite condition, filled before it.
+#[test]
+fn a_list_fills_its_table_again_after_another_condition_stopped_part_way() {
+    let manifest_for = |mode: &str| {
+        let list = |name: &str| {
+            format!(
+                r#"  - name: {name}
+    only_if: "SELECT '{mode}' = '{name}'"
+    for_each: {{ values: [x, y], key: k }}
+    steps:
+      - name: fill_{name}
+        op: convert_charset@1
+        with: {{ input: "raw_{name}_{{{{k}}}}", output: "clean_{{{{k}}}}", column: txt }}
+"#
+            )
+        };
+        format!(
+            "name: p\ndb: build/p.duckdb\nsteps:\n  - name: raw\n    sql: raw.sql\n{}{}",
+            list("incr"),
+            list("full")
+        )
+    };
+    let dir = folder(&[
+        (
+            "raw.sql",
+            "CREATE OR REPLACE TABLE raw_full_x AS SELECT 'full' AS txt; \
+             CREATE OR REPLACE TABLE raw_full_y AS SELECT 'full' AS txt; \
+             CREATE OR REPLACE TABLE raw_incr_x AS SELECT 'incr' AS txt; \
+             CREATE OR REPLACE TABLE raw_incr_y AS SELECT 1 AS other;",
+        ),
+        ("arcform.yaml", &manifest_for("full")),
+    ]);
+    run_ok(dir.path());
+    std::fs::write(dir.path().join("arcform.yaml"), manifest_for("incr")).unwrap();
+    let (code, _, stderr) = run(dir.path());
+    assert_ne!(code, Some(0));
+    assert!(stderr.contains("1 of 2 items failed: y"), "{stderr}");
+    assert_eq!(rows(dir.path(), "SELECT txt FROM clean_x"), [["incr"]]);
+
+    std::fs::write(dir.path().join("arcform.yaml"), manifest_for("full")).unwrap();
+    run_ok(dir.path());
+    assert_eq!(rows(dir.path(), "SELECT txt FROM clean_x"), [["full"]]);
+    run_ok(dir.path());
+    assert_eq!(state_of(dir.path(), "fill_full"), "skipped");
+}
+
+#[test]
+fn a_list_skipped_for_an_earlier_condition_runs_every_step_when_it_resumes() {
+    let manifest_for = |mode: &str| {
+        format!(
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: gate
+    only_if: "SELECT '{mode}' = 'on'"
+    steps:
+      - name: src
+        sql: src.sql
+  - name: notes
+    only_if: "SELECT count(*) > 0 FROM src"
+    for_each: {{ values: [x], key: k }}
+    steps:
+      - name: note
+        command: echo "$ARC_ITEM_K" >> log.txt
+        depends_on: [settings.txt]
+"#
+        )
+    };
+    let dir = folder(&[
+        ("src.sql", "CREATE OR REPLACE TABLE src AS SELECT 1 AS n;"),
+        ("settings.txt", "1"),
+        ("arcform.yaml", ""),
+    ]);
+    for (mode, lines) in [("on", 1), ("on", 1), ("off", 1), ("on", 2), ("on", 2)] {
+        std::fs::write(dir.path().join("arcform.yaml"), manifest_for(mode)).unwrap();
+        run_ok(dir.path());
+        assert_eq!(logged(dir.path()).len(), lines, "{mode}");
+    }
+}
+
+#[test]
+fn when_a_source_was_asked_outlasts_a_run_that_stopped_part_way() {
+    let site = companies_site();
+    let quick = logged_companies(&site, "[ACME]", "", GOOD_FOR_12H);
+    let slow = quick
+        .replace("name: p\n", "name: p\ntimeout_sec: 4\n")
+        .replace(
+            "command: echo",
+            "command: while [ ! -f go ]; do :; done; echo",
+        );
+    let dir = folder(&[("arcform.yaml", &slow), ("all.sql", ALL_COMPANIES_SQL)]);
+    let (code, _, _) = run(dir.path());
+    assert_ne!(code, Some(0));
+    assert_eq!(site.asked(), ["/ACME.csv"]);
+    std::fs::write(dir.path().join("arcform.yaml"), &quick).unwrap();
+    run_ok(dir.path());
+    assert!(site.asked().is_empty());
+    assert_eq!(
+        rows(
+            dir.path(),
+            "SELECT asked_at IS NOT NULL FROM company_files_items"
+        ),
+        [["true"]]
+    );
+}
+
+#[test]
+fn a_step_that_fails_before_the_fetch_leaves_what_the_source_said() {
+    let site = companies_site();
+    site.page("/APEX.csv", 404, "gone");
+    let manifest = logged_companies(&site, "[ACME, APEX]", "", GOOD_FOR_12H).replace(
+        "      - name: fetch_company\n",
+        r#"      - name: gate
+        command: test ! -f stop && echo ok > "build/$ARC_ITEM_TICKER_FILE.gate"
+        produces: ["build/{{ticker}}.gate"]
+      - name: fetch_company
+"#,
+    );
+    let dir = folder(&[
+        ("arcform.yaml", &manifest),
+        ("all.sql", ALL_COMPANIES_SQL),
+        ("build/.keep", ""),
+    ]);
+    let items = "SELECT ticker, outcome, asked_at FROM company_files_items ORDER BY ticker";
+    run_ok(dir.path());
+    let first = rows(dir.path(), items);
+    site.asked();
+    std::fs::write(dir.path().join("stop"), "").unwrap();
+    let (code, _, _) = run(dir.path());
+    assert_ne!(code, Some(0));
+    std::fs::remove_file(dir.path().join("stop")).unwrap();
+    run_ok(dir.path());
+    assert!(site.asked().is_empty());
+    assert_eq!(rows(dir.path(), items), first);
+}

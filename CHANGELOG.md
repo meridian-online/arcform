@@ -12,8 +12,8 @@ Rationale for each change is recorded in the project's design notes and commit h
 ### Changed
 
 - **Running a list again does only the work that changed.** Each step of a `for_each:` block is now passed over for an item when its settings, inputs, the item's values it uses, its files and what the item's earlier steps left are all as they were. Until now only a step with `preconditions:` could be.
-  - **A fetch in a list asks its source on every run** and downloads only what changed. `sha256` means it never asks again, and a `modified_after` precondition says how long an answer is good for. The period counts for an item that wasn't found, too.
-  - **A command in a list is passed over only when it has `depends_on:` or `preconditions:`.** One that doesn't say what it reads runs every time, as it does outside a list.
+  - **A fetch in a list asks its source on every run.** `http_fetch` downloads only what changed, and so does `opendal_fetch` where the store tags its objects; other operators that fetch do their work again for each item. A `sha256` on `http_fetch` means it never asks again, and a `modified_after` precondition says how long any fetch's answer is good for. The period counts for an item that wasn't found, too.
+  - **A command in a list is passed over only when it has `depends_on:` or `preconditions:`.** One that doesn't say what it reads runs every time, as it does outside a list, and so does one that reads a remote address.
   - **An item passed over keeps its `attempts` and `asked_at` in `<block>_items`** and takes no `pause_sec`.
 
 ## [0.4.0] - 2027-01-01

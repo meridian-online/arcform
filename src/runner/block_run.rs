@@ -2103,20 +2103,31 @@ fn run_list_block(
     };
     let mut next_answers: std::collections::BTreeMap<String, ItemAnswers> =
         std::collections::BTreeMap::new();
-    // A conditional list whose last answer was no, or whose results another conditional block
-    // has made again since, runs every step: what is there may be the other block's work.
+    // A conditional list that was skipped last time, or whose results another conditional
+    // block has made again since, runs every step: what is there may be the other block's
+    // work.
     if block.only_if.is_some() {
         let due = (|| -> Result<Vec<String>> {
-            let last_was_no = run
+            let skipped_last = run
                 .state
                 .get_step_state(&block.name)?
-                .is_some_and(|prior| prior.sql_hash == CONDITION_NO);
+                .is_some_and(|prior| prior.sql_hash != CONDITION_YES);
             let mut due = Vec::new();
             for inner in inner_steps {
-                if last_was_no || remade_by_another_condition(run, block, &inner.name)? {
+                if skipped_last || remade_by_another_condition(run, block, &inner.name)? {
                     due.push(inner.name.clone());
                 }
             }
+            // Cleared once the block finishes, so a run that fails or is killed part-way
+            // leaves word that this list may have written over another's results.
+            run.state.record_step(
+                &list_unfinished_state_key(&block.name),
+                RanWith {
+                    sql_hash: "list:unfinished",
+                    ..RanWith::default()
+                },
+                StepStatus::Success,
+            )?;
             Ok(due)
         })();
         match due {
@@ -2609,7 +2620,7 @@ fn run_list_block(
             // A step passed over keeps how many tries its last run took, and a fetch that
             // didn't ask keeps when its source was last asked.
             let passed_over = from_memory || step_res.entry.state == "skipped";
-            let step_attempts = if passed_over {
+            let step_attempts = if passed_over || step_res.entry.attempts == 0 {
                 held.attempts.get(&filled.name).copied().unwrap_or(0)
             } else {
                 step_res.entry.attempts
@@ -2896,7 +2907,20 @@ fn run_list_block(
         let item_message = item_message.map(|m| run.scrubber.scrub(&m));
 
         let max_step_attempts = answers.attempts.values().copied().max().unwrap_or(0);
-        // A step this run didn't reach may be passed over next time.
+        // A step this run didn't reach may be passed over next time, and what its source
+        // last said still holds.
+        if answers.not_found.is_none() {
+            answers.not_found = held
+                .not_found
+                .clone()
+                .filter(|answer| !answers.attempts.contains_key(&answer.step));
+        }
+        answers.asked_at = item_asked_at.clone().or_else(|| {
+            let fetch_reached = filled_steps
+                .iter()
+                .any(|s| step_fetches(s) && answers.attempts.contains_key(&s.name));
+            held.asked_at.clone().filter(|_| !fetch_reached)
+        });
         for inner in inner_steps {
             if let Some(tries) = held.attempts.get(&inner.name) {
                 answers.attempts.entry(inner.name.clone()).or_insert(*tries);
@@ -3322,14 +3346,7 @@ fn run_list_block(
             all_nf_backup_root = None;
         }
 
-        if outcome == "not_run" {
-            if let Some(held) = held_answers.get(&item_answers_key) {
-                next_answers.insert(item_answers_key, held.clone());
-            }
-        } else {
-            answers.asked_at = item_asked_at.clone();
-            next_answers.insert(item_answers_key, answers);
-        }
+        next_answers.insert(item_answers_key, answers);
 
         let item_state_files: Vec<(String, String)> = item_files
             .into_iter()
@@ -4691,6 +4708,13 @@ fn run_list_block(
     } else {
         Ok(())
     };
+    let state_write_res = state_write_res.and_then(|()| {
+        if block.only_if.is_some() {
+            run.state
+                .clear_step_state(&list_unfinished_state_key(&block.name))?;
+        }
+        Ok(())
+    });
     if let Err(err) = state_write_res {
         let err = run.scrubber.scrub_error(err);
         let elapsed = block_start.elapsed();
@@ -4806,7 +4830,8 @@ fn run_list_block(
 }
 
 /// Whether another conditional block that makes something `inner` makes has run since
-/// `inner` last left a summary row.
+/// `inner` last left a summary row, or started to: a list that stops part-way leaves its
+/// steps' summary rows as they were.
 fn remade_by_another_condition(
     run: &StepRun<'_>,
     block: &crate::manifest::Step,
@@ -4826,25 +4851,33 @@ fn remade_by_another_condition(
             .copied()
             .unwrap_or(AssetKind::Table);
         for other in run.manifest.leaves() {
-            let in_another_condition = run
+            let Some(other_block) = run
                 .manifest
                 .block_of(&other.name)
-                .is_some_and(|ob| ob.name != block.name && ob.only_if.is_some());
+                .filter(|ob| ob.name != block.name && ob.only_if.is_some())
+            else {
+                continue;
+            };
             let makes_it = || {
                 run.asset_graph
                     .steps
                     .get(&other.name)
                     .is_some_and(|osa| osa.feeds_read(asset, kind))
             };
-            if other.name != inner
-                && in_another_condition
-                && makes_it()
-                && let Some(theirs) = run.state.get_step_state(&other.name)?
-                && mine
-                    .as_ref()
-                    .is_none_or(|mine| pad_utc_timestamp(&theirs.last_run_at) > *mine)
-            {
-                return Ok(true);
+            if other.name == inner || !makes_it() {
+                continue;
+            }
+            for key in [
+                other.name.clone(),
+                list_unfinished_state_key(&other_block.name),
+            ] {
+                if let Some(theirs) = run.state.get_step_state(&key)?
+                    && mine
+                        .as_ref()
+                        .is_none_or(|mine| pad_utc_timestamp(&theirs.last_run_at) > *mine)
+                {
+                    return Ok(true);
+                }
             }
         }
     }
@@ -5612,6 +5645,11 @@ struct ItemAnswers {
     attempts: std::collections::BTreeMap<String, u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     not_found: Option<super::step_run::NotFoundAnswer>,
+}
+
+/// A conditional list's row while it runs, gone once it finishes.
+fn list_unfinished_state_key(block_name: &str) -> String {
+    format!(":list_unfinished:{block_name}")
 }
 
 fn item_answers_state_key(block_name: &str) -> String {
