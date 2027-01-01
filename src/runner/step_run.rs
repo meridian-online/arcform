@@ -3291,14 +3291,24 @@ fn collect_item_read_fingerprint(
         let fp = match kind {
             AssetKind::File => match std::fs::read(dir.join(&asset)) {
                 Ok(b) => crate::state::content_hash(&b),
-                Err(_) if may_be_table => match table_producer_stamps(&asset)? {
-                    Some(stamps) => stamps,
-                    None => {
-                        has_uncacheable_read = true;
-                        "<external>".to_string()
+                Err(_) => {
+                    let stamps = if may_be_table {
+                        table_producer_stamps(&asset)?
+                    } else {
+                        None
+                    };
+                    // A folder may be written without its trailing slash.
+                    match stamps
+                        .or_else(|| crate::state::hash_directory_contents(&dir.join(&asset)))
+                    {
+                        Some(fp) => fp,
+                        None if may_be_table => {
+                            has_uncacheable_read = true;
+                            "<external>".to_string()
+                        }
+                        None => "<missing>".to_string(),
                     }
-                },
-                Err(_) => "<missing>".to_string(),
+                }
             },
             AssetKind::Directory => crate::state::hash_directory_contents(&dir.join(&asset))
                 .unwrap_or_else(|| "<missing>".to_string()),
@@ -3320,6 +3330,11 @@ fn collect_item_read_fingerprint(
                 "<remote>".to_string()
             }
         };
+        // What can't be read looks the same every time, so it says nothing about whether the
+        // step is up to date. Only the step's own preconditions can vouch for it then.
+        if step.preconditions.is_empty() && (fp == "<missing>" || fp == "<unreadable>") {
+            has_uncacheable_read = true;
+        }
         out.push((asset, fp));
     }
     Ok((out, has_uncacheable_read))

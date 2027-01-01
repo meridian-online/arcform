@@ -12015,3 +12015,47 @@ fn a_step_that_fails_before_the_fetch_leaves_what_the_source_said() {
     assert!(site.asked().is_empty());
     assert_eq!(rows(dir.path(), items), first);
 }
+
+/// With no precondition to vouch for a step, a read arc can't see is never taken as unchanged,
+/// and a folder is read as one however it is written.
+#[test]
+fn a_step_follows_a_folder_written_without_a_slash_and_a_read_that_isnt_there() {
+    let manifest = |reads: &str| {
+        format!(
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: b
+    for_each: {{ values: [x], key: k }}
+    steps:
+      - name: join
+        command: cat data/raw/*.txt > "build/$ARC_ITEM_K_FILE.txt"
+        depends_on: [{reads}]
+        produces: ["build/{{{{k}}}}.txt"]
+"#
+        )
+    };
+    let dir = folder(&[
+        ("data/raw/a.txt", "1\n"),
+        ("arcform.yaml", &manifest("data/raw")),
+        ("build/.keep", ""),
+    ]);
+    run_ok(dir.path());
+    run_ok(dir.path());
+    assert_eq!(state_of(dir.path(), "join"), "skipped");
+    std::fs::write(dir.path().join("data/raw/a.txt"), "2\n").unwrap();
+    run_ok(dir.path());
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("build/x.txt")).unwrap(),
+        "2\n"
+    );
+
+    std::fs::write(
+        dir.path().join("arcform.yaml"),
+        manifest("data/raw, data/not_here.txt"),
+    )
+    .unwrap();
+    run_ok(dir.path());
+    run_ok(dir.path());
+    assert_eq!(state_of(dir.path(), "join"), "success");
+}
