@@ -115,4 +115,5 @@ mod trailing_separator_asset;
 mod umap_project_neighbors_bound;
 mod unread_table_function;
 mod user_agent;
+mod waits;
 mod working_database;

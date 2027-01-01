@@ -29,6 +29,7 @@ mod block_run;
 mod run_log;
 mod staleness;
 mod step_run;
+mod wait_run;
 
 #[cfg(feature = "http-fetch")]
 use run_log::{correct_published_run_logs, published_contract, upload_run_logs};
@@ -2378,8 +2379,8 @@ pub(crate) fn run_with_request(
         _ => None,
     };
 
-    // Unbuilt block settings (`for_each`, block `retry`) and waits are read and checked,
-    // and not run yet. Refused here, after each check above has had its say and before
+    // Unbuilt block settings (SQL inside a list, block `retry`) are read and checked, and
+    // not run yet. Refused here, after each check above has had its say and before
     // anything is initialised, so the refusal leaves no run behind.
     crate::block::refuse_unbuilt(&manifest)?;
 
