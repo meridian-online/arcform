@@ -85,7 +85,7 @@ name = "live_services"
 path = "tests/live_services.rs"
 required-features = ["cli"]
 
-# Against a real BigQuery project; run by hand.
+# Against a real BigQuery project or Databricks workspace; run by hand.
 [[test]]
 name = "cloud_databases"
 path = "tests/cloud_databases.rs"

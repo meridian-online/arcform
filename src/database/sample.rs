@@ -28,6 +28,7 @@ use std::path::{Path, PathBuf};
 
 use super::bigquery::{bq_ident, bq_parent_literal, bq_table};
 use super::catalog::{Facts, my_ident, my_literal, only_schema, pg_literal};
+use super::databricks::{dbx_ident, dbx_key_literal, dbx_table};
 use super::mssql::{format_tsql_temporal, mssql_ident, mssql_literal};
 use super::{
     Attached, Clock, DatabaseError, DatabaseErrorCode, Kind, Limit, Limits, Sample, SampleFile,
@@ -145,7 +146,7 @@ impl Attached {
 
         for link in links {
             let parent_schema = link.parent.schema.as_deref().unwrap_or(facts.schema());
-            if matches!(self.kind, Kind::Mssql | Kind::Bigquery)
+            if matches!(self.kind, Kind::Mssql | Kind::Bigquery | Kind::Databricks)
                 && only_schema(self.kind, self.connection.schema.as_deref(), parent_schema)
                     .is_some()
             {
@@ -239,6 +240,7 @@ impl Attached {
             }
             Kind::Mysql => self.take_mysql(clock, facts, rows, path),
             Kind::Mssql => self.take_mssql(clock, facts, rows, path),
+            Kind::Databricks => self.take_databricks(clock, facts, rows, path),
             Kind::Bigquery => self.take_bigquery(clock, facts, limits, path, bytes_used),
         }
     }
@@ -362,7 +364,7 @@ impl Attached {
                 )?
             }
             // The server is sent the keys themselves, so that it reads only their rows.
-            Kind::Postgres | Kind::Mysql | Kind::Mssql | Kind::Bigquery => {
+            Kind::Postgres | Kind::Mysql | Kind::Mssql | Kind::Bigquery | Kind::Databricks => {
                 // Which keys the sample holds as bytes. Those are read as hexadecimal,
                 // since their text form is not what a server reads back; `hex` takes no
                 // UUID, date or decimal, so it is written for those columns alone.
@@ -431,6 +433,15 @@ impl Attached {
                                 .map(|c| c.r#type.as_str());
                             let is_whole = facts.whole_numbers.contains(column) && whole(value);
                             bq_parent_literal(value, bq_type, duck_ty, is_whole)
+                        }
+                        Kind::Databricks => {
+                            let held = facts
+                                .description
+                                .columns
+                                .iter()
+                                .find(|c| c.name == column)
+                                .map(|c| c.r#type.as_str());
+                            dbx_key_literal(value, held, duck_ty)
                         }
                         Kind::Mssql => {
                             if is_bytes {
@@ -509,7 +520,7 @@ impl Attached {
                     } else {
                         let mut first = true;
                         for pred in &predicates {
-                            self.refresh_mssql_timeout(clock)?;
+                            self.refresh_statement_timeout(clock)?;
                             let query = format!("SELECT * FROM {table} WHERE {pred}");
                             let call = self.remote_call(&query);
                             let stmt = if first {
@@ -572,6 +583,11 @@ impl Attached {
                             bq_table(project, schema, &link.parent.name),
                             link.references.iter().map(|c| bq_ident(c)).collect(),
                         )
+                    } else if kind == Kind::Databricks {
+                        (
+                            dbx_table(self.dbx_catalogue(), schema, &link.parent.name),
+                            link.references.iter().map(|c| dbx_ident(c)).collect(),
+                        )
                     } else {
                         (
                             format!("{}.{}", ident(schema), ident(&link.parent.name)),
@@ -601,7 +617,7 @@ impl Attached {
         sql: &str,
         path: &Path,
     ) -> Result<u64, DatabaseError> {
-        self.refresh_mssql_timeout(clock)?;
+        self.refresh_statement_timeout(clock)?;
         let sql = self.stoppable(clock, sql);
         self.copy(
             clock,
@@ -786,7 +802,8 @@ pub(super) fn prepare(into: &Path) -> Result<PathBuf, DatabaseError> {
 
 /// What a parent that could not be fetched means for the sample: carry on without it
 /// where the database says the reader may not read it, as PostgreSQL ("permission
-/// denied for table") and MySQL ("SELECT command denied to user") do, or that it is not
+/// denied for table"), MySQL ("SELECT command denied to user") and Databricks (by the
+/// class of its error, in square brackets) do, or that it is not
 /// there ("does not exist", MySQL's "doesn't exist"), and fail otherwise.
 fn without_parent(error: DatabaseError) -> Result<(), DatabaseError> {
     let lower = error.message.to_lowercase();
@@ -796,8 +813,11 @@ fn without_parent(error: DatabaseError) -> Result<(), DatabaseError> {
         "command denied",
         "permission was denied",
         "access denied",
+        "[insufficient_permissions]",
     ]);
     let gone = says(&[
+        "[table_or_view_not_found]",
+        "[schema_not_found]",
         "not found: table",
         "not found: dataset",
         "invalid object name",
@@ -937,6 +957,13 @@ mod tests {
             "Catalog Error: Table with name gone does not exist!",
             "ERROR:  relation \"sales.gone\" does not exist",
             "Failed to execute MySQL query: Table 'shop.gone' doesn't exist",
+            "IO Error: Databricks error BAD_REQUEST: [INSUFFICIENT_PERMISSIONS] Insufficient \
+             privileges:\nPrincipal 'arc' does not have USE SCHEMA on Schema 'sales.shop'. \
+             SQLSTATE: 42501 (HTTP 200)",
+            "IO Error: Databricks error BAD_REQUEST: [TABLE_OR_VIEW_NOT_FOUND] The table or \
+             view `shop`.`gone` cannot be found. SQLSTATE: 42P01; line 1 pos 14 (HTTP 200)",
+            "IO Error: Databricks error BAD_REQUEST: [SCHEMA_NOT_FOUND] The schema `shop` \
+             cannot be found. (HTTP 200)",
         ] {
             assert_eq!(without_parent(failed(message)), Ok(()), "{message}");
         }
@@ -945,6 +972,9 @@ mod tests {
             "server closed the connection unexpectedly",
             "IO Error: Cannot open file \"out/main.customers.parquet\": Is a directory",
             "ERROR:  column \"customer_id\" does not exist",
+            "IO Error: Databricks error BAD_REQUEST: [UNRESOLVED_COLUMN.WITH_SUGGESTION] A \
+             column with name `nope` cannot be resolved. SQLSTATE: 42703 (HTTP 200)",
+            "IO Error: Databricks transport error during submit: Timeout was reached",
         ] {
             assert_eq!(
                 without_parent(failed(message)),

@@ -27,17 +27,17 @@ pub(crate) use needs::{
     step_needs, step_reaches_via_definitions,
 };
 pub(crate) use passthrough::{
-    PassthroughRejection, extract_passthrough_query, extract_passthrough_select,
-    extract_passthrough_select_classified, extract_single_select, placed_tokens, query_writes,
-    render_check_passthrough_expr, render_passthrough_sql,
+    PassthroughRejection, databricks_write_refusal, extract_passthrough_query,
+    extract_passthrough_select, extract_passthrough_select_classified, extract_single_select,
+    placed_tokens, query_writes, render_check_passthrough_expr, render_passthrough_sql,
 };
 pub use prelude::{
     ConnectionDescriptor, ConnectionPrelude, IMPLICIT_ENGINE_ALIAS, PreludeMode, PreludeOptions,
     PreludeTempFile, RequiredExtension, SkippedConnection, connection_prelude,
 };
 pub(crate) use prelude::{
-    PostgresSession, check_bigquery_prelude_overlap, connection_prelude_within,
-    resolved_step_connection,
+    DATABRICKS_SUBMIT_MS, PostgresSession, check_bigquery_prelude_overlap,
+    connection_prelude_within, databricks_statement_timeout, resolved_step_connection,
 };
 pub(crate) use prelude::{ambient_secret_env_vars, ambient_secret_slot};
 
@@ -54,6 +54,7 @@ pub enum ConnectionType {
     Ducklake,
     Motherduck,
     Bigquery,
+    Databricks,
     Snowflake,
     Athena,
     Redshift,
@@ -113,6 +114,7 @@ impl ConnectionType {
             "ducklake" => Self::Ducklake,
             "motherduck" => Self::Motherduck,
             "bigquery" => Self::Bigquery,
+            "databricks" => Self::Databricks,
             "snowflake" => Self::Snowflake,
             "athena" => Self::Athena,
             "redshift" => Self::Redshift,
@@ -131,6 +133,7 @@ impl ConnectionType {
             Self::Ducklake => "ducklake",
             Self::Motherduck => "motherduck",
             Self::Bigquery => "bigquery",
+            Self::Databricks => "databricks",
             Self::Snowflake => "snowflake",
             Self::Athena => "athena",
             Self::Redshift => "redshift",
@@ -148,6 +151,7 @@ impl ConnectionType {
             Self::Sqlite => "sqlite",
             Self::Duckdb | Self::Ducklake | Self::Motherduck => "duckdb",
             Self::Bigquery => "bigquery",
+            Self::Databricks => "databricks",
             Self::Snowflake => "snowflake",
             Self::Redshift => "redshift",
             Self::Athena | Self::Mongodb => "generic",
@@ -195,6 +199,7 @@ impl ConnectionType {
             }
             Self::Motherduck => &["token"],
             Self::Bigquery => &["service_account_path", "service_account_json"],
+            Self::Databricks => &["token", "client_id", "client_secret"],
             Self::Snowflake => &[
                 "user",
                 "password",
@@ -217,6 +222,7 @@ impl ConnectionType {
             Self::Sqlite | Self::Duckdb | Self::Motherduck => &[],
             Self::Ducklake => &["data_path"],
             Self::Bigquery => &["billing_project"],
+            Self::Databricks => &["warehouse_id"],
             Self::Snowflake => &["warehouse", "role"],
             Self::Athena => &["workgroup", "region"],
             Self::Redshift => &["region"],
@@ -235,6 +241,7 @@ impl ConnectionType {
             Self::Ducklake => "DuckLake",
             Self::Motherduck => "MotherDuck",
             Self::Bigquery => "BigQuery",
+            Self::Databricks => "Databricks",
             Self::Snowflake => "Snowflake",
             Self::Athena => "Athena",
             Self::Redshift => "Redshift",
@@ -246,7 +253,7 @@ impl ConnectionType {
 /// Whether a connection of `kind` has no DuckDB extension build for Intel Macs, and
 /// therefore requires a Mac with Apple silicon on macOS.
 pub fn needs_apple_silicon(kind: ConnectionType) -> bool {
-    matches!(kind, ConnectionType::Mssql)
+    matches!(kind, ConnectionType::Mssql | ConnectionType::Databricks)
 }
 
 /// Refusal message when `kind` requires Apple silicon and `intel_mac` is true.
@@ -258,6 +265,37 @@ pub(crate) fn apple_silicon_refusal_for(kind: ConnectionType, intel_mac: bool) -
 /// Refusal message on this host when `kind` requires Apple silicon on macOS.
 pub(crate) fn apple_silicon_refusal(kind: ConnectionType) -> Option<String> {
     apple_silicon_refusal_for(kind, cfg!(all(target_os = "macos", target_arch = "x86_64")))
+}
+
+/// The bare host name of a Databricks workspace, from `host:` written with or without
+/// `https://`. Anything else is refused. DuckDB's extension would take an `http://`
+/// address and send the access token to it unencrypted, and would drop a path without
+/// saying so.
+pub(crate) fn databricks_host(host: &str) -> std::result::Result<String, String> {
+    let host = host.trim();
+    let bare = match host.split_once("://") {
+        Some((scheme, rest)) if scheme.eq_ignore_ascii_case("https") => rest,
+        Some(_) => {
+            return Err(
+                "a databricks connection is reached over https:// only, so that its \
+                 credential is never sent unencrypted"
+                    .to_string(),
+            );
+        }
+        None => host,
+    };
+    let bare = bare.strip_suffix('/').unwrap_or(bare);
+    if bare.is_empty()
+        || !bare
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
+    {
+        return Err(
+            "give the workspace's host name alone, as in dbc-example.cloud.databricks.com"
+                .to_string(),
+        );
+    }
+    Ok(bare.to_ascii_lowercase())
 }
 
 /// Parse a boolean option string (`true`/`false`, `yes`/`no`, `1`/`0`, any case) for
@@ -331,7 +369,7 @@ pub(crate) fn engine_is_runnable(engine: &str) -> bool {
 
 /// The engines arc can run, as a refusal lists them.
 const RUNNABLE_ENGINES: &str = "duckdb, postgres, mysql, mssql, sqlite, ducklake, motherduck, \
-                                bigquery, snowflake, athena, redshift";
+                                bigquery, databricks, snowflake, athena, redshift";
 
 /// Refuse to run a Protocol that holds SQL and whose `engine:` is not one arc can run
 /// ([`engine_is_runnable`]): such SQL is only read, in its own dialect. `also_sql` is
@@ -713,6 +751,33 @@ fn validate_connection(manifest: &Manifest, name: &str, conn: &Connection) -> Re
                 {
                     return Err(refuse(format!("{at}.options.{key}: must be true or false")));
                 }
+            }
+        }
+        ConnectionType::Databricks => {
+            for (missing, what) in [
+                (blank(&conn.host), "host: the workspace's host name"),
+                (blank(&conn.database), "database: the catalogue to attach"),
+                (
+                    conn.options
+                        .get("warehouse_id")
+                        .is_none_or(|v| v.trim().is_empty()),
+                    "options.warehouse_id: the SQL warehouse that runs its queries",
+                ),
+            ] {
+                if missing {
+                    return Err(refuse(format!(
+                        "{at}: a databricks connection needs {what}"
+                    )));
+                }
+            }
+            if let Err(why) = databricks_host(conn.host.as_deref().unwrap_or_default()) {
+                return Err(refuse(format!("{at}.host: {why}")));
+            }
+            if conn.port.is_some() {
+                return Err(refuse(format!(
+                    "{at}.port: a databricks connection is always reached over HTTPS on its \
+                     usual port; remove it"
+                )));
             }
         }
         ConnectionType::Mongodb => {
@@ -1258,6 +1323,7 @@ steps:
             "sqlserver",
             "sqlite3",
             "bigquery",
+            "databricks",
         ] {
             assert!(engine_is_runnable(engine), "{engine}");
         }
@@ -1327,6 +1393,68 @@ steps:
         assert!(
             err.contains("connections.docs.options.auth_token") && err.contains("credentials:"),
             "{err}"
+        );
+    }
+
+    #[test]
+    fn databricks_needs_a_warehouse_and_an_https_host() {
+        let with = |settings: &str| {
+            with_connection(&format!(
+                "  dbx:\n    type: databricks\n{settings}    credentials:\n      token: DBX_TOKEN\n"
+            ))
+        };
+        let manifest = load(&with(
+            "    host: https://Shop.cloud.databricks.com/\n    database: sales\n    \
+             schema: shop\n    options:\n      warehouse_id: abc123\n",
+        ))
+        .expect("a full databricks connection loads");
+        let conn = &manifest.connections["dbx"];
+        assert_eq!(conn.r#type.canonical_name(), "databricks");
+        assert_eq!(
+            databricks_host(conn.host.as_deref().unwrap()).as_deref(),
+            Ok("shop.cloud.databricks.com")
+        );
+
+        let rest = "    database: sales\n    options:\n      warehouse_id: abc123\n";
+        for (settings, said) in [
+            (rest.to_string(), "host"),
+            (
+                "    host: h.example\n    options:\n      warehouse_id: abc123\n".to_string(),
+                "database",
+            ),
+            (
+                "    host: h.example\n    database: sales\n".to_string(),
+                "options.warehouse_id",
+            ),
+            (
+                format!("    host: h.example\n    port: 443\n{rest}"),
+                "port",
+            ),
+            // The access token would go over the network unencrypted.
+            (format!("    host: http://h.example\n{rest}"), "https://"),
+            (format!("    host: HTTP://h.example\n{rest}"), "https://"),
+            (
+                format!("    host: h.example/sql/1.0\n{rest}"),
+                "host name alone",
+            ),
+            (format!("    host: user@h.example\n{rest}"), "login"),
+            (
+                format!("    host: h.example:8443\n{rest}"),
+                "host name alone",
+            ),
+        ] {
+            let err = refused(&with(&settings));
+            assert!(err.contains(said), "{settings}: {err}");
+        }
+
+        assert!(needs_apple_silicon(ConnectionType::Databricks));
+        assert_eq!(
+            apple_silicon_refusal_for(ConnectionType::Databricks, true).as_deref(),
+            Some("Databricks needs a Mac with Apple silicon")
+        );
+        assert_eq!(
+            apple_silicon_refusal_for(ConnectionType::Databricks, false),
+            None
         );
     }
 }

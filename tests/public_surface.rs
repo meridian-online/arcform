@@ -281,7 +281,7 @@ const WORDS_EXPORTED: [(&str, &str); 8] = [
 
 /// Every module file in the crate. Frozen so a new one cannot be added without
 /// passing under the checks below.
-const MODULE_FILES: [&str; 245] = [
+const MODULE_FILES: [&str; 246] = [
     "asset.rs",
     "asset_kind.rs",
     // Who made a version, and the configuration file that names the explorer.
@@ -327,6 +327,9 @@ const MODULE_FILES: [&str; 245] = [
     // What each kind of database says of its tables, keys and kept statistics. Private
     // to the crate.
     "database/catalog.rs",
+    // Databricks specifics for `arc database`: Unity Catalog queries, sampling and
+    // Databricks SQL quoting. Private to the crate.
+    "database/databricks.rs",
     // MongoDB browsing and shared pymongo runner under uv. Private to the crate.
     "database/mongodb.rs",
     // SQL Server (MSSQL) specifics for `arc database`: catalogue queries, sampling and

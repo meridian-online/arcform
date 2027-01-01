@@ -1221,6 +1221,11 @@ impl ConnectionSession {
                 &mongo,
             )));
         }
+        if let Some(reason) =
+            crate::connection::databricks_write_refusal(&manifest.connections, sql_text)
+        {
+            return Err(Error::SqlReader(reason));
+        }
         if needs.is_empty() {
             return Ok(StepConnectionPrelude {
                 needs: Some(needs),

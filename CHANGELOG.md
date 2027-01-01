@@ -11,6 +11,11 @@ Rationale for each change is recorded in the project's design notes and commit h
 
 ### Added
 
+- **Databricks (`databricks`) connections join `connections:`, `arc database`, passthrough queries and `database_write@1`, and DuckDB's `databricks` extension joins the vetted list for DuckDB v2.0.1.**
+  - **`connections:` (`type: databricks`)** takes the workspace's `host`, the catalogue as `database`, `options.warehouse_id`, and either a `token` or a service principal's `client_id` and `client_secret`. An `http://` host is refused, since the credential would be sent unencrypted. On macOS it needs Apple silicon.
+  - **A read-only connection stays read-only.** DuckDB's `databricks_query` runs a write even on a connection attached read-only, so arc sends every query there as a `SELECT` and refuses a step that calls the function itself with anything else.
+  - **`arc database`** lists, describes (with keys both ways), samples and queries a catalogue.
+  - **`database_write@1`** loads a staging table (`_arcform_stage_*`), then creates, replaces or adds to the destination in one statement, so a load that fails part way leaves the table as it was.
 - **A `wait:` step holds the run until something is ready, with a time limit.** It waits `for:` one of:
   - **`file:`**, a file in the Protocol's folder that exists.
   - **`url:`**, an address that answers 200 and, with `json: { path, equals }`, holds that value. `headers_env:` sends credentials as `http_fetch` does, and `Retry-After` is obeyed.

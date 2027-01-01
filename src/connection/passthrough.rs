@@ -17,7 +17,7 @@ use sqlparser::dialect::Dialect;
 use sqlparser::keywords::Keyword;
 use sqlparser::tokenizer::{Location, Token, Tokenizer, Whitespace};
 
-use super::ConnectionType;
+use super::{Connection, ConnectionType};
 use crate::error::{Error, Result};
 use crate::introspect::{dialect_for_engine, parse_sql_guarded};
 
@@ -1066,6 +1066,91 @@ fn sql_ident(value: &str) -> String {
     format!("\"{}\"", value.replace('"', "\"\""))
 }
 
+/// Whether `sql` opens with the word `SELECT`, which Databricks can only read as a query:
+/// its grammar has no statement that starts so and writes.
+fn opens_with_select(sql: &str) -> bool {
+    let sql = sql.trim_start();
+    sql.get(..6)
+        .is_some_and(|word| word.eq_ignore_ascii_case("select"))
+        && !sql[6..].starts_with(|c: char| c.is_alphanumeric() || c == '_')
+}
+
+/// `sql`, a query arc read as one that only reads, in a form Databricks cannot take for
+/// anything else. `databricks_query` runs a write even on a connection attached
+/// `READ_ONLY`, and Databricks ends some strings and comments where sqlparser-rs does not,
+/// so a `WITH` query arc reads as a `SELECT` could be an `INSERT` there. One that opens
+/// with `SELECT` cannot be, so any other query is read through one.
+pub(crate) fn databricks_read(sql: &str) -> String {
+    if opens_with_select(sql) {
+        sql.to_string()
+    } else {
+        format!("SELECT * FROM (\n{sql}\n) AS __arc_q")
+    }
+}
+
+/// Why DuckDB SQL an author wrote may not run: it calls `databricks_query` on a read-only
+/// Databricks connection with something that could write. The extension refuses
+/// `databricks_execute` there itself, and lets this through.
+pub(crate) fn databricks_write_refusal(
+    connections: &indexmap::IndexMap<String, Connection>,
+    sql: &str,
+) -> Option<String> {
+    let read_only: Vec<&String> = connections
+        .iter()
+        .filter(|(_, c)| c.r#type == ConnectionType::Databricks && c.read_only != Some(false))
+        .map(|(name, _)| name)
+        .collect();
+    let first = read_only.first()?;
+    let refusal = |name: &str| {
+        format!(
+            "connection '{name}' is read-only, and databricks_query would still run a \
+             statement that writes there. Give it one query that starts with SELECT, \
+             written out as a string, or put the query in a step of its own with \
+             connection: {name}"
+        )
+    };
+    if !sql.to_ascii_lowercase().contains("databricks_query") {
+        return None;
+    }
+    let dialect = dialect_for_engine("duckdb");
+    let Ok(tokens) = Tokenizer::new(dialect.as_ref(), sql).tokenize() else {
+        return Some(refusal(first));
+    };
+    let code: Vec<&Token> = tokens
+        .iter()
+        .filter(|token| !matches!(token, Token::Whitespace(_)))
+        .collect();
+    let text = |token: Option<&&Token>| match token {
+        Some(Token::SingleQuotedString(value)) => Some(value.clone()),
+        Some(Token::DollarQuotedString(value)) => Some(value.value.clone()),
+        _ => None,
+    };
+    for (at, token) in code.iter().enumerate() {
+        let Token::Word(word) = token else { continue };
+        if !word.value.eq_ignore_ascii_case("databricks_query")
+            || code.get(at + 1) != Some(&&Token::LParen)
+        {
+            continue;
+        }
+        let alias = text(code.get(at + 2)).filter(|_| code.get(at + 3) == Some(&&Token::Comma));
+        // A name arc cannot read might be any of them.
+        let name = match &alias {
+            Some(alias) => match read_only.iter().find(|n| n.eq_ignore_ascii_case(alias)) {
+                Some(name) => name.as_str(),
+                None => continue,
+            },
+            None => first.as_str(),
+        };
+        let reads = text(code.get(at + 4))
+            .filter(|_| code.get(at + 5) == Some(&&Token::RParen))
+            .is_some_and(|query| opens_with_select(&query));
+        if alias.is_none() || !reads {
+            return Some(refusal(name));
+        }
+    }
+    None
+}
+
 /// The table function that runs a query on a connection of `conn_type` and returns its
 /// rows, called on `remote_sql`; `None` for the types DuckDB reads itself.
 fn passthrough_call(
@@ -1080,6 +1165,10 @@ fn passthrough_call(
         ConnectionType::Mysql => format!("mysql_query({alias}, {sql})"),
         ConnectionType::Mssql => format!("mssql_scan({alias}, {sql})"),
         ConnectionType::Bigquery => format!("bigquery_query({alias}, {sql})"),
+        ConnectionType::Databricks => format!(
+            "databricks_query({alias}, {})",
+            sql_string(&databricks_read(remote_sql))
+        ),
         // The snowflake extension takes the query first and names the secret, not the
         // attached database; the prelude names each connection's secret `__arc_conn_<name>`.
         ConnectionType::Snowflake => format!(
@@ -2102,6 +2191,71 @@ mod tests {
                     .unwrap_or_else(|e| panic!("{allowed} must pass: {e}")),
                 allowed
             );
+        }
+    }
+
+    /// `databricks_query` writes through a connection attached `READ_ONLY`, and Databricks
+    /// ends this string at a place sqlparser-rs does not, so what arc reads as a query is
+    /// an `INSERT` there. Read through a `SELECT`, it can only be a query.
+    #[test]
+    fn a_databricks_query_is_always_sent_as_a_select() {
+        let bypass = r"WITH x AS (SELECT r'\') SELECT ') INSERT INTO t SELECT 1, 'z' --'";
+        let sent = databricks_read(bypass);
+        assert!(sent.starts_with("SELECT * FROM (\n"), "{sent}");
+        assert!(sent.ends_with("\n) AS __arc_q"), "{sent}");
+
+        for written in ["SELECT 1 AS a", "  select\n1", "SELECT`a` FROM t"] {
+            assert_eq!(databricks_read(written), written);
+        }
+        for other in [
+            "FROM t INSERT INTO u SELECT *",
+            "-- x\nSELECT 1",
+            "SELECTED",
+        ] {
+            assert!(
+                databricks_read(other).starts_with("SELECT * FROM ("),
+                "{other}"
+            );
+        }
+
+        let query = extract(
+            "WITH a AS (SELECT 'it\\'s' AS b) SELECT b FROM a;",
+            ConnectionType::Databricks,
+        );
+        assert_eq!(
+            render_passthrough_sql("dbx", ConnectionType::Databricks, &query, None).unwrap(),
+            "CREATE OR REPLACE TABLE \"recent_orders\" AS SELECT * FROM databricks_query('dbx', \
+             'SELECT * FROM (\nWITH a AS (SELECT ''it\\''s'' AS b) SELECT b FROM a\n) AS __arc_q');"
+        );
+    }
+
+    #[test]
+    fn a_read_only_databricks_connection_is_not_written_through_databricks_query() {
+        let connections: indexmap::IndexMap<String, Connection> = serde_yaml::from_str(
+            "dbx: {type: databricks, host: h, database: c}\n\
+             open: {type: databricks, host: h, database: c, read_only: false}\n\
+             pg: {type: postgres, host: h}\n",
+        )
+        .unwrap();
+        let refused = |sql: &str| databricks_write_refusal(&connections, sql);
+        for sql in [
+            "SELECT * FROM databricks_query('dbx', 'DELETE FROM t')",
+            "SELECT * FROM databricks_query('DBX', 'WITH a AS (SELECT 1) SELECT * FROM a')",
+            "FROM system.main.\"databricks_query\" /* x */ ('dbx', $$MERGE INTO t$$)",
+            "SELECT * FROM databricks_query('dbx', 'SELECT 1' || getvariable('x'))",
+            "SELECT * FROM databricks_query(getvariable('c'), 'SELECT 1')",
+            "SELECT * FROM databricks_query('open', 'SELECT 1'), databricks_query('dbx', ?)",
+        ] {
+            let reason = refused(sql).unwrap_or_else(|| panic!("{sql} should be refused"));
+            assert!(reason.contains("connection 'dbx' is read-only"), "{reason}");
+        }
+        for sql in [
+            "SELECT * FROM databricks_query('dbx', 'SELECT ''it'' AS a')",
+            "SELECT * FROM databricks_query('open', 'DELETE FROM t')",
+            "SELECT 'databricks_query(x)' AS note -- databricks_query('dbx', 'DELETE')",
+            "SELECT * FROM dbx.shop.orders",
+        ] {
+            assert_eq!(refused(sql), None, "{sql}");
         }
     }
 }

@@ -8,6 +8,9 @@
 //!   5. `search-text` (`fts`)
 //!   6. `parse-address` (United States addresses via `us_address_standardizer`)
 //!
+//! and of the `databricks` extension against a stand-in for a workspace, which is how its
+//! `linux_amd64` build is run (`tests/cloud_databases.rs` uses a real one, by hand).
+//!
 //! Offline tests run unconditionally in `cargo test --workspace` with zero
 //! network access: they verify `arc operation record`, `arcform.yaml`
 //! `extensions:` sequence splicing, `LOAD`-only SQL, `arc operation read`,
@@ -21,9 +24,11 @@
 
 use std::collections::BTreeSet;
 use std::fs::{self, File};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, UNIX_EPOCH};
 
 use serde_json::Value;
@@ -249,7 +254,7 @@ fn real_duckdb() -> PathBuf {
         .expect("a DuckDB 2.0.1 CLI via ARC_DUCKDB_RECORD_BIN or on PATH")
 }
 
-/// Ensure all eight extensions exercised by the live tests are installed once
+/// Ensure every extension exercised by the live tests are installed once
 /// before concurrent test threads run, avoiding parallel download races on a
 /// cold CI runner while still going through `arc extensions ensure`.
 fn ensure_live_extensions() {
@@ -263,6 +268,8 @@ fn ensure_live_extensions() {
                 "ensure",
                 "--ext",
                 "avro",
+                "--ext",
+                "databricks",
                 "--ext",
                 "delta",
                 "--ext",
@@ -3514,4 +3521,134 @@ SELECT * FROM (VALUES
         said.contains("the table offices already has a column called __arc_address,"),
         "{said}"
     );
+}
+
+/// What a Databricks workspace answers the `databricks` extension: an `INLINE` statement
+/// with the rows of a catalogue that holds the empty schema `shop`, and any other with a
+/// link to `chunk`. Gives the port it listens on, and the statements it was sent.
+fn stand_in_workspace(chunk: Vec<u8>) -> (u16, Arc<Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let heard = Arc::clone(&sent);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = BufReader::new(stream.unwrap());
+            let (mut first, mut length, mut signed) = (String::new(), 0, false);
+            stream.read_line(&mut first).unwrap();
+            loop {
+                let mut line = String::new();
+                stream.read_line(&mut line).unwrap();
+                let line = line.trim();
+                if line.is_empty() {
+                    break;
+                }
+                let (name, value) = line.split_once(':').unwrap();
+                match name.to_ascii_lowercase().as_str() {
+                    "content-length" => length = value.trim().parse().unwrap(),
+                    "authorization" => signed = value.trim() == "Bearer a-token",
+                    _ => {}
+                }
+            }
+            let mut body = vec![0; length];
+            stream.read_exact(&mut body).unwrap();
+            let answer = if first.starts_with("GET /chunk ") {
+                chunk.clone()
+            } else {
+                let asked: Value = serde_json::from_slice(&body).unwrap();
+                let sql = asked["statement"].as_str().unwrap();
+                assert!(signed, "{sql} came without the token");
+                assert_eq!(asked["warehouse_id"], "a-warehouse");
+                heard.lock().unwrap().push(sql.to_string());
+                let (columns, result) = if asked["disposition"] != "INLINE" {
+                    (
+                        vec![("id", "INT"), ("name", "STRING")],
+                        serde_json::json!({"external_links": [{
+                            "chunk_index": 0,
+                            "external_link": format!("http://127.0.0.1:{port}/chunk"),
+                            "expiration": "2099-01-01T00:00:00Z",
+                        }]}),
+                    )
+                } else if sql.contains("information_schema.tables") {
+                    let columns = [
+                        "table_name",
+                        "table_comment",
+                        "column_name",
+                        "full_data_type",
+                        "is_nullable",
+                        "column_comment",
+                    ];
+                    (
+                        columns.map(|name| (name, "STRING")).to_vec(),
+                        serde_json::json!({"data_array": []}),
+                    )
+                } else {
+                    (
+                        vec![("schema_name", "STRING"), ("comment", "STRING")],
+                        serde_json::json!({"data_array": [["shop", null]]}),
+                    )
+                };
+                let columns: Vec<Value> = columns
+                    .iter()
+                    .map(|(name, ty)| serde_json::json!({"name": name, "type_text": ty}))
+                    .collect();
+                serde_json::json!({
+                    "statement_id": "one",
+                    "status": {"state": "SUCCEEDED"},
+                    "manifest": {"total_chunk_count": 1, "schema": {"columns": columns}},
+                    "result": result,
+                })
+                .to_string()
+                .into_bytes()
+            };
+            let stream = stream.get_mut();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                answer.len()
+            )
+            .unwrap();
+            stream.write_all(&answer).unwrap();
+        }
+    });
+    (port, sent)
+}
+
+#[test]
+#[ignore = "needs a DuckDB 2.0.1 CLI with network access; ci.yml's test-duckdb-lineage job runs it"]
+fn live_databricks_reads_and_writes_through_a_stand_in_workspace() {
+    let p = Protocol::live();
+    let chunk = p.dir.join("chunk.arrows");
+    run_duckdb_cli(&format!(
+        "LOAD nanoarrow; COPY (SELECT 1::INTEGER AS id, 'ann' AS name UNION ALL SELECT 2, NULL) \
+         TO '{}' (FORMAT arrows);",
+        sql_path(&chunk)
+    ));
+    let (port, sent) = stand_in_workspace(fs::read(&chunk).unwrap());
+    let read = p.dir.join("read.csv");
+    // arc refuses a host that is not reached by https, so DuckDB is given this one.
+    run_duckdb_cli(&format!(
+        "LOAD databricks; SET dbx_http_retries = 0; \
+         CREATE TEMP SECRET s (TYPE databricks, HOST 'http://127.0.0.1:{port}', \
+         WAREHOUSE_ID 'a-warehouse', TOKEN 'a-token'); \
+         ATTACH 'sales' AS dbx (TYPE databricks, SECRET s); \
+         COPY (SELECT * FROM databricks_query('dbx', 'SELECT id, name FROM people') ORDER BY id) \
+         TO '{}' (HEADER); \
+         CREATE TABLE dbx.shop.made AS SELECT 7 AS id, 'it''s' AS name;",
+        sql_path(&read)
+    ));
+    assert_eq!(
+        fs::read_to_string(&read).unwrap(),
+        "id,name\n1,ann\n2,\n",
+        "the rows the workspace answered"
+    );
+    let sent = sent.lock().unwrap();
+    let wrote = |start: &str| {
+        sent.iter()
+            .find(|sql| sql.starts_with(start))
+            .unwrap_or_else(|| panic!("no {start} among {sent:?}"))
+    };
+    wrote("CREATE TABLE `sales`.`shop`.`made` (`id` INT, `name` STRING)");
+    let insert = wrote("INSERT INTO `sales`.`shop`.`made`");
+    assert!(insert.ends_with(r"VALUES (7, 'it\'s')"), "{insert}");
 }

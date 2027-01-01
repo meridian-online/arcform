@@ -469,6 +469,7 @@ pub(crate) fn step_needs(
             | ConnectionType::Mysql
             | ConnectionType::Mssql
             | ConnectionType::Bigquery
+            | ConnectionType::Databricks
             | ConnectionType::Snowflake
             | ConnectionType::Athena
             | ConnectionType::Redshift
@@ -509,6 +510,7 @@ pub(crate) fn step_reaches_via_definitions(
             | ConnectionType::Mysql
             | ConnectionType::Mssql
             | ConnectionType::Bigquery
+            | ConnectionType::Databricks
             | ConnectionType::Snowflake
             | ConnectionType::Athena
             | ConnectionType::Redshift
@@ -1147,6 +1149,7 @@ fn connection_arg_spec(name: &str) -> Option<(usize, &'static str)> {
         | "mysql_query"
         | "mssql_scan"
         | "bigquery_query"
+        | "databricks_query"
         | "redshift_query"
         | "athena_query"
         | "sqlite_query"
@@ -1154,6 +1157,7 @@ fn connection_arg_spec(name: &str) -> Option<(usize, &'static str)> {
         | "mysql_execute"
         | "mssql_exec"
         | "bigquery_execute"
+        | "databricks_execute"
         | "redshift_execute"
         | "athena_execute"
         | "sqlite_execute"
@@ -2946,5 +2950,20 @@ mod tests {
             needed("SELECT * FROM remote_orders;", None, &names, &defs),
             Needs::Only(set(&["app_db"]))
         );
+    }
+
+    #[test]
+    fn databricks_functions_need_their_connection() {
+        let names = set(&["dbx", "other"]);
+        for sql in [
+            "SELECT * FROM databricks_query('dbx', 'SELECT 1');",
+            "CALL databricks_execute('dbx', 'DROP TABLE t');",
+        ] {
+            assert_eq!(
+                needed(sql, None, &names, &Definitions::default()),
+                Needs::Only(set(&["dbx"])),
+                "{sql}"
+            );
+        }
     }
 }
