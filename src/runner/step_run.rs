@@ -159,7 +159,8 @@ impl StepRun<'_> {
             Ok((false, Some(SkipReason::ChildPublishDisabled)))
         } else {
             // A step due for a reason of its own after a wait runs, whatever was decided
-            // before the first step.
+            // before the first step. One due only through a step upstream is made so by
+            // that step's run, as in any run.
             let rechecked = progress.rechecked.as_ref();
             let forced = progress.forced_stale.contains(&step.name)
                 || rechecked.is_some_and(|now| {
@@ -167,7 +168,6 @@ impl StepRun<'_> {
                 });
             let mut is_stale = forced
                 || self.staleness.stale.contains(&step.name)
-                || rechecked.is_some_and(|now| now.stale.contains(&step.name))
                 || progress.live_stale.contains(&step.name);
             let mut skip_reason = self.staleness.skip_reasons.get(&step.name).copied();
             // Stale only because a step upstream of it is: if the steps that ran left
@@ -250,7 +250,8 @@ impl StepRun<'_> {
     }
 
     /// Make the checks a run makes before its first step for `step`, when it became due only
-    /// after a wait: its secrets, connections and packs, and the captured values it names.
+    /// after a wait: its secrets, its connections' credentials and its packs, and the
+    /// captured values it names. Its connections themselves are checked as it opens them.
     fn prepare_late_step(
         &mut self,
         step: &crate::manifest::Step,
@@ -293,14 +294,6 @@ impl StepRun<'_> {
             .get(&step.name)
             .cloned()
             .unwrap_or_else(crate::connection::Needs::none);
-        if !needs.is_empty() {
-            self.session.preflight(
-                self.manifest,
-                std::slice::from_ref(&needs),
-                self.engine,
-                self.extensions,
-            )?;
-        }
         crate::secrets::check_missing_secrets(
             self.manifest,
             &only_this,

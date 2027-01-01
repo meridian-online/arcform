@@ -982,3 +982,14 @@ fn a_pause_with_only_a_wait_after_it_is_passed_over() {
     assert_eq!(entry(&log, "pause")["status"]["state"], "skipped");
     assert_eq!(entry(&log, "w")["status"]["state"], "success");
 }
+
+/// Outside a list there is no item to fill a value from, so `{{n}}` is the query's own text.
+#[test]
+fn braces_in_a_query_outside_a_list_are_its_own_text() {
+    let manifest = protocol(
+        "  - name: w\n    wait:\n      for: { query: \"SELECT '{{n}}' = concat('{', '{n}', '}')\" }\n      at_most_sec: 20\n",
+    );
+    let dir = folder(&[("arcform.yaml", &manifest)]);
+    let (code, _, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "{stderr}");
+}
