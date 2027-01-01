@@ -1341,12 +1341,21 @@ impl StateBackend for RefusesRows {
 /// log and the status stream alike, with the reason. Without its start, it runs nothing.
 #[test]
 fn a_block_whose_start_or_finish_cant_be_recorded_reads_as_failed_everywhere() {
-    for (refuses, inner_runs) in [(":block_started:", false), (":block_finished:", true)] {
+    let plain = "    steps:\n      - name: inner\n        sql: inner.sql\n";
+    let list = "    for_each: { values: [a], key: k }\n    steps:\n      - name: inner\n        \
+                command: echo \"$ARC_ITEM_K\"\n";
+    for (steps, refuses, inner_runs) in [
+        (plain, ":block_started:", false),
+        (plain, ":block_finished:", true),
+        (list, ":block_started:", false),
+        (list, ":block_finished:", true),
+    ] {
         let dir = tempfile::tempdir().unwrap();
         setup_project(
             dir.path(),
-            "name: t\ndb: t.duckdb\nsteps:\n  - name: gate\n    only_if: \"SELECT true\"\n    \
-             steps:\n      - name: inner\n        sql: inner.sql\n",
+            &format!(
+                "name: t\ndb: t.duckdb\nsteps:\n  - name: gate\n    only_if: \"SELECT true\"\n{steps}"
+            ),
             &[("inner.sql", "CREATE OR REPLACE TABLE t AS SELECT 1 AS n;")],
         );
         let state = RefusesRows {

@@ -2573,10 +2573,9 @@ impl StepRun<'_> {
         if let Some(value) = captured {
             text.push_str(&format!("captured={value}\n"));
         }
-        let declares_nothing = text.is_empty() && all_outputs_hashed;
-        if declares_nothing && !item_step_may_skip(step, self.dir, &self.manifest.inputs) {
-            text.push_str("declares nothing\n");
-        } else if !all_outputs_hashed || text.is_empty() {
+        if !all_outputs_hashed
+            || (text.is_empty() && item_step_may_skip(step, self.dir, &self.manifest.inputs))
+        {
             if let Some(given) = given {
                 text.push_str(&format!("given={given}\n"));
             } else {

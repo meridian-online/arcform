@@ -12278,3 +12278,37 @@ fn blocks_that_both_say_yes_and_share_nothing_settle() {
         }
     }
 }
+
+/// A command that runs every time and makes a table, which arc can't compare as it does a
+/// file, makes the steps after it run again: nothing says what it left is the same.
+#[test]
+fn a_command_that_makes_something_arc_cant_compare_makes_later_steps_due() {
+    let dir = folder(&[
+        (
+            "raw.sql",
+            "CREATE OR REPLACE TABLE raw AS SELECT 'x' AS txt;",
+        ),
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: raw
+    sql: raw.sql
+  - name: parts
+    for_each: { values: [a, b], key: k }
+    steps:
+      - name: load
+        command: echo "$ARC_ITEM_K"
+        produces: ["seen_{{k}}"]
+      - name: fill
+        op: convert_charset@1
+        with: { input: raw, output: "clean_{{k}}", column: txt }
+"#,
+        ),
+    ]);
+    for _ in 0..2 {
+        run_ok(dir.path());
+        assert_eq!(state_of(dir.path(), "fill"), "success");
+    }
+}
