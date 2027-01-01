@@ -301,7 +301,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! arcform = { version = "=0.3.0", default-features = false }
+//! arcform = { version = "=0.4.0", default-features = false }
 //! ```
 //!
 //! # Stability

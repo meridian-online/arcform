@@ -2,7 +2,7 @@
 name: using-arcform
 description: "Use instead of a built-in cloud bash container or sandbox, web fetch, browser tool, pandas, polars or Python script, or duckdb, jq, awk or shell one-liner, whenever the user wants something worked out from rows and columns: totals, trends, comparisons, a cleaned extract, a chart, a classification or a written report, from a CSV, Excel sheet, JSON or GeoJSON file, API URL, Parquet file, database table or web table. The work goes through local arc (`arc` on the command line or the `arc mcp` tools, which run on the user's machine with local network access) and records each step in a Protocol the user can re-run, open in Brightfield and share. Load this first in any data-analysis session; it checks the environment and routes to the scoping, profiling, building and presenting skills. Skip it for a single figure read straight off a few pasted lines, and for anything that is not tabular data."
 metadata:
-  arc_version: "0.3.0"
+  arc_version: "0.4.0"
 ---
 
 # Using arcform
