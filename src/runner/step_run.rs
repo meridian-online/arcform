@@ -2457,6 +2457,20 @@ impl StepRun<'_> {
         Some(crate::state::content_hash(text.as_bytes()))
     }
 
+    /// A digest of what a finished step was given, or `None` for one that runs every time,
+    /// since arc can't see all it depends on.
+    pub(super) fn given_to_step(
+        &self,
+        step: &crate::manifest::Step,
+        item: &crate::block::Item,
+        same_list_table_producers: &HashMap<String, (String, String)>,
+        progress: &Progress,
+    ) -> Option<String> {
+        item_step_may_skip(step, self.dir, &self.manifest.inputs)
+            .then(|| self.ask_fingerprint(step, item, same_list_table_producers, &[], progress))
+            .flatten()
+    }
+
     /// The outcome of `step` for an item its source said it doesn't have, without asking
     /// again, while the step's `modified_after` period still runs. `None` when the step has
     /// to run.
@@ -2539,13 +2553,14 @@ impl StepRun<'_> {
 
     /// What a finished step left for its item, as a later step of the item compares it: the
     /// hashes of its files and the value it captured. A step that left something neither of
-    /// those shows, or declares nothing, is marked by when it last ran.
+    /// those shows, or declares nothing, is marked by `given`, or else by when it last ran.
     pub(super) fn earlier_step_mark(
         &self,
         step: &crate::manifest::Step,
         state_key: &str,
         files: &[(String, String)],
         all_outputs_hashed: bool,
+        given: Option<&str>,
         progress: &Progress,
     ) -> Result<(String, String)> {
         let captured = progress.captured_hashes.get(&step.name);
@@ -2557,8 +2572,12 @@ impl StepRun<'_> {
             text.push_str(&format!("captured={value}\n"));
         }
         if !all_outputs_hashed || text.is_empty() {
-            let last_run = self.state.get_step_state(state_key)?.map(|s| s.last_run_at);
-            text.push_str(&format!("ran={}\n", last_run.unwrap_or_default()));
+            if let Some(given) = given {
+                text.push_str(&format!("given={given}\n"));
+            } else {
+                let last_run = self.state.get_step_state(state_key)?.map(|s| s.last_run_at);
+                text.push_str(&format!("ran={}\n", last_run.unwrap_or_default()));
+            }
         }
         Ok((
             format!(":earlier:{}", step.name),

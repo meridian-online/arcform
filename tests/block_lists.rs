@@ -12129,3 +12129,86 @@ steps:
     run_ok(dir.path());
     assert_eq!(state_of(dir.path(), "fill_full"), "skipped");
 }
+
+/// The same two takers the other way about: the plain block fills one of the list's tables
+/// and the run stops before it reaches the list.
+#[test]
+fn a_list_fills_its_table_again_after_a_conditional_block_filled_one_of_them() {
+    let manifest_for = |mode: &str| {
+        format!(
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: raw
+    sql: raw.sql
+  - name: full
+    only_if: "SELECT '{mode}' = 'full'"
+    steps:
+      - name: fill_full
+        sql: full.sql
+      - name: stop
+        sql: stop.sql
+  - name: incr
+    only_if: "SELECT '{mode}' = 'incr'"
+    for_each: {{ values: [x, y], key: k }}
+    steps:
+      - name: fill_incr
+        op: convert_charset@1
+        with: {{ input: "raw_{{{{k}}}}", output: "clean_{{{{k}}}}", column: txt }}
+"#
+        )
+    };
+    let dir = folder(&[
+        (
+            "raw.sql",
+            "CREATE OR REPLACE TABLE raw_x AS SELECT 'incr' AS txt; \
+             CREATE OR REPLACE TABLE raw_y AS SELECT 'incr' AS txt;",
+        ),
+        (
+            "full.sql",
+            "CREATE OR REPLACE TABLE clean_x AS SELECT 'full' AS txt;",
+        ),
+        (
+            "stop.sql",
+            "CREATE OR REPLACE TABLE stopped AS SELECT error('stop') AS e;",
+        ),
+        ("arcform.yaml", &manifest_for("incr")),
+    ]);
+    run_ok(dir.path());
+    std::fs::write(dir.path().join("arcform.yaml"), manifest_for("full")).unwrap();
+    let (code, _, _) = run(dir.path());
+    assert_ne!(code, Some(0));
+    assert_eq!(rows(dir.path(), "SELECT txt FROM clean_x"), [["full"]]);
+
+    std::fs::write(dir.path().join("arcform.yaml"), manifest_for("incr")).unwrap();
+    run_ok(dir.path());
+    assert_eq!(rows(dir.path(), "SELECT txt FROM clean_x"), [["incr"]]);
+    run_ok(dir.path());
+    assert_eq!(state_of(dir.path(), "fill_incr"), "skipped");
+}
+
+#[test]
+fn a_period_holds_for_a_missing_item_after_a_step_that_leaves_no_file() {
+    let site = companies_site();
+    site.page("/APEX.csv", 404, "gone");
+    let manifest = logged_companies(&site, "[ACME, APEX]", "", GOOD_FOR_12H).replace(
+        "      - name: fetch_company\n",
+        r#"      - name: gate
+        command: test -f settings.txt
+        depends_on: [settings.txt]
+      - name: fetch_company
+"#,
+    );
+    let dir = folder(&[
+        ("arcform.yaml", &manifest),
+        ("all.sql", ALL_COMPANIES_SQL),
+        ("settings.txt", "1"),
+    ]);
+    run_ok(dir.path());
+    site.asked();
+    run_ok(dir.path());
+    assert!(site.asked().is_empty());
+    std::fs::write(dir.path().join("settings.txt"), "2").unwrap();
+    run_ok(dir.path());
+    assert_eq!(site.asked(), ["/ACME.csv", "/APEX.csv"]);
+}

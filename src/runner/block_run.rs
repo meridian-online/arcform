@@ -2586,6 +2586,7 @@ fn run_list_block(
         let held = held_answers.get(&rec_key).cloned().unwrap_or_default();
         let mut answers = ItemAnswers::default();
         let mut earlier_steps: Vec<(String, String)> = Vec::with_capacity(filled_steps.len());
+        let mut earlier_for_question: Vec<(String, String)> = Vec::new();
 
         for (step_idx, filled) in filled_steps.iter().enumerate() {
             // Only a fetch with a period can go without asking about an item that wasn't there.
@@ -2595,7 +2596,13 @@ fn run_list_block(
                     .iter()
                     .any(|p| matches!(p, crate::precondition::Precondition::ModifiedAfter { .. }))
             {
-                run.ask_fingerprint(filled, item, &written_tables, &earlier_steps, progress)
+                run.ask_fingerprint(
+                    filled,
+                    item,
+                    &written_tables,
+                    &earlier_for_question,
+                    progress,
+                )
             } else {
                 None
             };
@@ -2678,14 +2685,29 @@ fn run_list_block(
                 .map(|f| (f.path.clone(), f.hash.clone()))
                 .collect();
             if step_res.error.is_none() {
-                match run.earlier_step_mark(
-                    filled,
-                    &item_step_keys[step_idx],
-                    &non_sidecar_hashes,
-                    !step_has_unhashed_declared_output(filled, &non_sidecar_hashes),
-                    progress,
-                ) {
-                    Ok(mark) => earlier_steps.push(mark),
+                let all_hashed = !step_has_unhashed_declared_output(filled, &non_sidecar_hashes);
+                let mark = |given: Option<&str>| {
+                    run.earlier_step_mark(
+                        filled,
+                        &item_step_keys[step_idx],
+                        &non_sidecar_hashes,
+                        all_hashed,
+                        given,
+                        progress,
+                    )
+                };
+                // A missing item's state rows are cleared, so its steps before the fetch run
+                // again each time. What they were given says whether the question changed.
+                let given = if list.not_found.is_empty() {
+                    None
+                } else {
+                    run.given_to_step(filled, item, &written_tables, progress)
+                };
+                match mark(None).and_then(|m| Ok((m, mark(given.as_deref())?))) {
+                    Ok((ran, given)) => {
+                        earlier_steps.push(ran);
+                        earlier_for_question.push(given);
+                    }
                     Err(err) => step_res.error = Some(run.scrubber.scrub_error(err)),
                 }
             }
@@ -4887,7 +4909,18 @@ pub(super) fn remade_by_another_condition(
                     .get(asset)
                     .copied()
                     .unwrap_or(AssetKind::Table);
+                // A list's tables are a pattern (`clean_*`) and a block's may be one name
+                // it covers, whichever side asks.
+                let bare = |name: &str| !name.contains(['/', '\\']);
                 theirs.feeds_read(asset, kind)
+                    || (bare(asset)
+                        && theirs.creates.iter().any(|made| {
+                            bare(made)
+                                && crate::asset_kind::component_patterns_meet(
+                                    asset.strip_prefix("main.").unwrap_or(asset),
+                                    made.strip_prefix("main.").unwrap_or(made),
+                                )
+                        }))
             }) || sa
                 .through_creates
                 .iter()
