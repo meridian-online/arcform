@@ -107,6 +107,16 @@ pub(super) fn dbx_key_literal(value: &str, ty: Option<&str>, duck_ty: &str) -> S
     }
 }
 
+/// Whether a write that fails leaves `kind` as it was. Delta and Iceberg tables keep the
+/// version before it; a table over files of another `format` does not. A view holds no
+/// rows to lose.
+fn undoes_a_failed_write(kind: TableKind, format: &str) -> bool {
+    kind == TableKind::View
+        || ["DELTA", "ICEBERG"]
+            .iter()
+            .any(|kept| format.eq_ignore_ascii_case(kept))
+}
+
 /// The columns Databricks fills when a row names none (a default, an identity or a
 /// generated column), read from a table's `SHOW CREATE TABLE` text. Its
 /// `information_schema` holds none of the three. `columns` are the table's own, in
@@ -402,12 +412,7 @@ impl Attached {
                 foreign_keys,
                 referenced_by,
                 triggers: sorted_names(&[]),
-                // Delta and Iceberg tables keep the version before a write that fails. A
-                // table over files of another format does not.
-                transactional: kind == TableKind::View
-                    || ["DELTA", "ICEBERG"]
-                        .iter()
-                        .any(|kept| format.eq_ignore_ascii_case(kept)),
+                transactional: undoes_a_failed_write(kind, &format),
             },
             kind,
             estimated_rows,
@@ -544,9 +549,22 @@ mod tests {
     }
 
     #[test]
+    fn only_delta_and_iceberg_tables_undo_a_failed_write() {
+        for (kind, format, undone) in [
+            (TableKind::Table, "DELTA", true),
+            (TableKind::Table, "iceberg", true),
+            (TableKind::Table, "PARQUET", false),
+            (TableKind::View, "", true),
+        ] {
+            assert_eq!(undoes_a_failed_write(kind, format), undone, "{format}");
+        }
+    }
+
+    #[test]
     fn a_key_is_written_as_its_columns_type() {
         for (value, ty, duck, written) in [
             ("42", "bigint", "BIGINT", "42"),
+            ("42", "string", "VARCHAR", "'42'"),
             ("a'b", "string", "VARCHAR", r"'a\'b'"),
             ("a", "string collate UTF8_LCASE", "VARCHAR", "'a'"),
             (

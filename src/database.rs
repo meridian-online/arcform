@@ -2045,6 +2045,14 @@ mod tests {
                 DatabaseErrorCode::NotFound,
             ),
             (
+                "IO Error: the file orders.csv was not found",
+                DatabaseErrorCode::Failed,
+            ),
+            (
+                "Binder Error: Databricks catalog \"sales\" is not one arc can read",
+                DatabaseErrorCode::Failed,
+            ),
+            (
                 "IO Error: Databricks error BAD_REQUEST: [TABLE_OR_VIEW_NOT_FOUND] The table or \
                  view `x` cannot be found. (HTTP 200)",
                 DatabaseErrorCode::NotFound,

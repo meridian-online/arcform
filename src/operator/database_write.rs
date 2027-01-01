@@ -1135,10 +1135,8 @@ impl Write<'_> {
         )
     }
 
-    /// Where the write takes the step's rows from. An `add_new`, or a write to BigQuery or
-    /// Databricks, reads them once, here, into a table of the write's own, and checks, compares, counts and
-    /// inserts that one reading: a view need not give the same rows twice. A local or
-    /// PostgreSQL/MySQL `replace` reads them once as it is, in its insert.
+    /// Where the write takes the step's rows from: a table of the write's own, filled
+    /// here, where it [`reads_rows_first`].
     fn rows(
         &self,
         conn: &duckdb::Connection,
@@ -1150,12 +1148,7 @@ impl Write<'_> {
             .collect::<Vec<_>>()
             .join(", ");
         let read = format!("SELECT {select} FROM ({})", preview_table(&self.cfg.table));
-        if self.cfg.mode != Mode::AddNew
-            && !matches!(
-                self.handed.connection.r#type,
-                ConnectionType::Bigquery | ConnectionType::Databricks
-            )
-        {
+        if !reads_rows_first(&self.cfg.mode, self.handed.connection.r#type) {
             return Ok(format!("({read})"));
         }
         conn.execute_batch(&format!("CREATE OR REPLACE TEMP TABLE {STAGED} AS {read};"))
@@ -2681,7 +2674,7 @@ impl Write<'_> {
                 "Databricks",
                 &plan.into.to_string(),
                 &altered,
-                uncertain_ddl.get() || (applying.get() && !rejected),
+                may_have_been_kept(uncertain_ddl.get(), applying.get(), rejected),
                 &message,
             )
             .leaving(left_staging.as_ref())
@@ -3136,9 +3129,28 @@ fn classify_bq_write_error(
         "BigQuery",
         into,
         altered_names,
-        uncertain_ddl || (applying_destination && !is_confirmed_bq_rejection(message)),
+        may_have_been_kept(
+            uncertain_ddl,
+            applying_destination,
+            is_confirmed_bq_rejection(message),
+        ),
         message,
     )
+}
+
+/// Whether a write reads the step's rows once into a table of its own, and checks,
+/// compares, counts and inserts that one reading, since a view need not give the same
+/// rows twice. An `add_new` does, and any write to BigQuery or Databricks. Any other
+/// `replace` reads them once as it is, in its insert.
+fn reads_rows_first(mode: &Mode, kind: ConnectionType) -> bool {
+    *mode == Mode::AddNew || matches!(kind, ConnectionType::Bigquery | ConnectionType::Databricks)
+}
+
+/// Whether a failed write may have been kept all the same: a column change could not be
+/// looked up (`uncertain_ddl`), or the statement applying the rows was sent and the
+/// service did not say it `rejected` it.
+fn may_have_been_kept(uncertain_ddl: bool, applying: bool, rejected: bool) -> bool {
+    uncertain_ddl || (applying && !rejected)
 }
 
 /// What a write that failed on its way through a staging table on `service` comes to:
@@ -4136,6 +4148,32 @@ mod tests {
                 assert!(said.contains("Databricks did not confirm"), "{said}");
             }
             other => panic!("expected Stop::Unsure, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rows_used_more_than_once_are_read_first() {
+        for (mode, kind, first) in [
+            (Mode::AddNew, ConnectionType::Postgres, true),
+            (Mode::AddNew, ConnectionType::Databricks, true),
+            (Mode::Replace, ConnectionType::Databricks, true),
+            (Mode::Replace, ConnectionType::Bigquery, true),
+            (Mode::Replace, ConnectionType::Postgres, false),
+        ] {
+            assert_eq!(reads_rows_first(&mode, kind), first, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn a_failed_write_may_have_been_kept_unless_it_was_refused_or_never_sent() {
+        for (uncertain_ddl, applying, rejected, kept) in [
+            (false, false, false, false),
+            (false, false, true, false),
+            (false, true, true, false),
+            (false, true, false, true),
+            (true, false, true, true),
+        ] {
+            assert_eq!(may_have_been_kept(uncertain_ddl, applying, rejected), kept);
         }
     }
 
