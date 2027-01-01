@@ -666,9 +666,25 @@ fn header_server() -> (Requests, String) {
 /// not before the run.
 #[test]
 fn a_step_runs_when_its_file_changes_while_the_run_waits() {
-    let manifest = protocol(
-        "  - name: w\n    wait:\n      for: { query: \"SELECT count(*) > 0 FROM read_csv('ready.csv')\" }\n      every_sec: 0.05\n      at_most_sec: 30\n  - name: load\n    sql: load.sql\n  - name: total\n    sql: total.sql\n",
+    runs_what_changed_during(
+        "  - name: w\n    wait:\n      for: { query: \"SELECT count(*) > 0 FROM read_csv('ready.csv')\" }\n      every_sec: 0.05\n      at_most_sec: 30\n",
     );
+}
+
+/// The same holds for a step after a list when an item of the list waited.
+#[test]
+fn a_step_after_a_list_runs_when_its_file_changes_while_an_item_waits() {
+    runs_what_changed_during(
+        "  - name: b\n    for_each: { values: [ready], key: part }\n    steps:\n      - name: w\n        wait:\n          for: { file: \"{{part}}.csv\" }\n          every_sec: 0.05\n          at_most_sec: 30\n",
+    );
+}
+
+/// Run `wait` and two steps after it that read a file: once, again with nothing changed, and
+/// again with the file changed while the run waits for `ready.csv`.
+fn runs_what_changed_during(wait: &str) {
+    let manifest = protocol(&format!(
+        "{wait}  - name: load\n    sql: load.sql\n  - name: total\n    sql: total.sql\n"
+    ));
     let dir = folder(&[
         ("arcform.yaml", &manifest),
         ("ready.csv", "day\n1\n"),
