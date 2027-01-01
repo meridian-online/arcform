@@ -494,7 +494,7 @@ pub(super) fn compute_staleness(inputs: &mut StalenessInputs<'_>) -> Result<Stal
     // be read now: a file its producer made that is gone makes the producer stale, and
     // Phase 2 reaches this step from there.
     for step in leaves.iter().copied() {
-        if settled(&step.name) || stale.contains(&step.name) {
+        if stale.contains(&step.name) {
             continue;
         }
         let Some(prior) = state.get_step_state(&step.name)? else {

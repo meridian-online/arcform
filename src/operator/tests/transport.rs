@@ -1297,6 +1297,13 @@ fn a_source_is_in_the_folder_or_in_an_input_arc_linked() {
     }
     let nowhere = dir.path().join("nowhere");
     assert!(crate::subflow::resolve_staged_input(&nowhere, &inputs, "given").is_err());
+    // A file may be yet to come into a given folder, but the folder itself must be there.
+    let place = |path: &str| crate::subflow::staged_place(dir.path(), &inputs, path);
+    let (slot, coming) = place("given/late.csv").unwrap().unwrap();
+    assert_eq!(slot, "given");
+    assert!(coming.ends_with("late.csv") && !coming.exists());
+    let said = place("gone").unwrap_err().to_string();
+    assert!(said.contains("the input `gone` cannot be read"), "{said}");
 }
 
 /// What a link names is outside the folder, so nothing is sent, and nothing written.

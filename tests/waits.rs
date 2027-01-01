@@ -867,3 +867,100 @@ fn a_file_is_waited_for_in_a_given_folder() {
         assert!(stderr.contains("the Protocol's folder"), "{stderr}");
     }
 }
+
+/// The steps to come are judged again after a wait and not otherwise, so a precondition's
+/// command is run once in a run that holds no wait, and once more after one.
+#[test]
+fn a_precondition_is_asked_again_only_after_a_wait() {
+    let gated = |name: &str| {
+        format!(
+            "  - name: {name}\n    command: \"touch build/{name}\"\n    preconditions:\n      - command: \"echo x >> build/{name}.asked && test -f build/{name}\"\n"
+        )
+    };
+    let wait = "  - name: w\n    wait:\n      for: { file: arcform.yaml }\n      at_most_sec: 20\n";
+    for (between, times) in [("", 1), (wait, 2)] {
+        let manifest = protocol(&format!(
+            "{}{between}{}{}",
+            gated("one"),
+            gated("two"),
+            gated("three")
+        ));
+        let dir = folder(&[
+            ("arcform.yaml", &manifest),
+            ("build/one", ""),
+            ("build/two", ""),
+            ("build/three", ""),
+        ]);
+        let (code, _, stderr) = run(dir.path());
+        assert_eq!(code, Some(0), "{stderr}");
+        let asked = |name: &str| {
+            std::fs::read_to_string(dir.path().join(format!("build/{name}.asked")))
+                .unwrap()
+                .lines()
+                .count()
+        };
+        assert_eq!(
+            [asked("one"), asked("two"), asked("three")],
+            [1, times, times],
+            "after `{between}`"
+        );
+    }
+}
+
+/// A step that becomes due only after the wait has its secrets checked then, as a step due
+/// from the start has before the run, and is recorded as failed when one is missing.
+#[test]
+fn a_late_step_whose_secret_is_missing_does_not_start() {
+    let manifest = protocol(
+        "  - name: w\n    wait:\n      for: { file: go.txt }\n      every_sec: 0.05\n      at_most_sec: 30\n  - name: send\n    command: \"touch build/sent\"\n    secrets: [ARC_TEST_NO_SUCH_SECRET]\n    preconditions:\n      - command: \"test ! -f go.txt\"\n",
+    );
+    let dir = folder(&[("arcform.yaml", &manifest)]);
+    let go = dir.path().join("go.txt");
+    let writer = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(1500));
+        std::fs::write(go, "x").unwrap();
+    });
+    let (code, _, stderr) = run(dir.path());
+    writer.join().unwrap();
+    assert_ne!(code, Some(0), "{stderr}");
+    assert!(stderr.contains("ARC_TEST_NO_SUCH_SECRET"), "{stderr}");
+    assert!(!dir.path().join("build/sent").exists());
+    let log = log(dir.path());
+    assert_eq!(entry(&log, "w")["status"]["state"], "success");
+    assert_eq!(entry(&log, "send")["status"]["state"], "failed");
+    assert_eq!(recorded(dir.path(), "send"), [["failed"]]);
+}
+
+/// A precondition judged again after a wait is given the step's own secrets, as it was
+/// before the run.
+#[test]
+fn a_precondition_asked_after_a_wait_has_the_steps_secrets() {
+    let manifest = protocol(
+        "  - name: w\n    wait:\n      for: { file: arcform.yaml }\n      at_most_sec: 20\n  - name: send\n    command: \"touch build/sent\"\n    secrets: [SEND_TOKEN]\n    preconditions:\n      - command: \"test -n \\\"$SEND_TOKEN\\\"\"\n",
+    );
+    let dir = folder(&[
+        ("arcform.yaml", &format!("{manifest}dotenv: [.env]\n")),
+        (".env", "SEND_TOKEN=not-a-real-token\n"),
+    ]);
+    let (code, _, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(
+        entry(&log(dir.path()), "send")["status"]["state"],
+        "skipped"
+    );
+}
+
+/// A wait is there for the steps after it, so one that follows a pause is no reason to take
+/// the pause.
+#[test]
+fn a_pause_with_only_a_wait_after_it_is_passed_over() {
+    let manifest = protocol(
+        "  - name: pause\n    wait:\n      for: { sec: 20 }\n  - name: w\n    wait:\n      for: { file: arcform.yaml }\n      at_most_sec: 20\n",
+    );
+    let dir = folder(&[("arcform.yaml", &manifest)]);
+    let (code, _, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "{stderr}");
+    let log = log(dir.path());
+    assert_eq!(entry(&log, "pause")["status"]["state"], "skipped");
+    assert_eq!(entry(&log, "w")["status"]["state"], "success");
+}
