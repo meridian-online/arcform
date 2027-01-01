@@ -459,6 +459,13 @@ pub trait Operator: Sync {
         false
     }
 
+    /// Whether a run of the step has to ask its source to know that what it holds is still
+    /// right. `false` for a fetch whose `with:` pins the bytes, which are then right or
+    /// wrong whatever the source says.
+    fn asks_source(&self, _with: &Value) -> bool {
+        self.ingress()
+    }
+
     /// Whether the operator says what its source answered when that was a refusal, as an
     /// [`Error::SourceAnswered`]. A list's `not_found` needs a step whose operator does.
     fn reports_answer(&self) -> bool {

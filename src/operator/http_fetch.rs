@@ -647,6 +647,12 @@ impl Operator for HttpFetch {
         true
     }
 
+    fn asks_source(&self, with: &Value) -> bool {
+        !HttpFetchConfig::parse(with)
+            .and_then(|cfg| cfg.pinned_digest())
+            .is_ok_and(|pin| pin.is_some())
+    }
+
     fn reports_answer(&self) -> bool {
         true
     }

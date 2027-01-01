@@ -65,7 +65,7 @@ pub struct ForEach {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub not_found: Vec<NotFound>,
 
-    /// Seconds to pause after an item that ran a step.
+    /// Seconds to pause after an item that ran a step or asked its source.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pause_sec: Option<f64>,
 }

@@ -24,6 +24,13 @@ Rationale for each change is recorded in the project's design notes and commit h
 
   `every_sec:` (30 unless set) is the time between looks. `at_most_sec:` is needed for all but a fixed pause, and reaching it fails the step, saying what was waited for and what was last seen. The steps after a wait run when what they read arrived during it. Inside a `for_each:` block, `{{column}}` fills in the file, the address and the value looked for, so a list of one can carry an export's id from the step that asked for it to the wait and the fetch. arc 0.3.0 and older refuse a Protocol that holds a wait; 0.4.0 reads one and refuses to run it.
 
+### Changed
+
+- **Running a list again does only the work that changed.** Each step of a `for_each:` block is now passed over for an item when its settings, inputs, the item's values it uses, its files and what the item's earlier steps left are all as they were. Until now only a step with `preconditions:` could be.
+  - **A fetch in a list asks its source on every run.** An `http_fetch` GET downloads only what changed, and so does `opendal_fetch` where the store tags its objects; an `http_fetch` with another `method`, and other operators that fetch, do their work again for each item. A `sha256` on `http_fetch` means it never asks again, and a `modified_after` precondition says how long any fetch's answer is good for. The period counts for an item that wasn't found, too.
+  - **A command in a list is passed over only when it has `depends_on:` or `preconditions:`.** One that doesn't say what it reads runs every time, as it does outside a list, and so does one that reads a remote address.
+  - **An item passed over keeps its `attempts` and `asked_at` in `<block>_items`** and takes no `pause_sec` unless its source was asked.
+
 ## [0.4.0] - 2027-01-01
 
 arc 0.4.0 turns a local DuckDB Protocol into a full end-to-end workbench for reading external data, connecting to databases, modelling, and publishing reports and outputs.

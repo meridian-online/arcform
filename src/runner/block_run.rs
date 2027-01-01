@@ -383,6 +383,49 @@ fn condition_block_info(sql_text: Option<&str>, answer: Option<bool>) -> Option<
     })
 }
 
+/// Record that a block whose condition said yes failed before any of its steps ran.
+fn fail_after_yes(
+    run: &mut StepRun<'_>,
+    block: &crate::manifest::Step,
+    progress: &mut Progress,
+    err: &Error,
+    notes: Vec<String>,
+    block_start: Instant,
+    start_sec: f64,
+) {
+    let elapsed = block_start.elapsed();
+    println!(
+        "{}",
+        terminal::format_verb_line(
+            run.stdout_style,
+            VerbTone::Fail,
+            "Failed",
+            &block.name,
+            None,
+            Some(elapsed),
+        )
+    );
+    run.stream.step(&block.name, "failed");
+    progress.step_outcomes.insert(
+        block.name.clone(),
+        StepOutcome {
+            state: "failed".to_string(),
+            attempts: 1,
+            skip_reason: None,
+            error: Some(step_error_text(err, run.scrubber)),
+            start_sec: Some(start_sec),
+            duration_sec: Some(elapsed.as_secs_f64()),
+            report: None,
+            check: None,
+            measure: None,
+            packs: Vec::new(),
+            child_run: None,
+            block_info: condition_block_info(block.only_if.as_deref(), Some(true)),
+            notes,
+        },
+    );
+}
+
 /// Ask the yes-or-no question `step` holds, a block's `only_if` or a wait's `query`, within
 /// `limit`. `notes` takes what the run log notes about the step.
 pub(super) fn ask_yes_or_no(
@@ -820,36 +863,14 @@ pub(super) fn run_block(
                         earlier.name, block.name
                     ),
                 };
-                let elapsed = block_start.elapsed();
-                println!(
-                    "{}",
-                    terminal::format_verb_line(
-                        run.stdout_style,
-                        VerbTone::Fail,
-                        "Failed",
-                        &block.name,
-                        None,
-                        Some(elapsed),
-                    )
-                );
-                run.stream.step(&block.name, "failed");
-                progress.step_outcomes.insert(
-                    block.name.clone(),
-                    StepOutcome {
-                        state: "failed".to_string(),
-                        attempts: 1,
-                        skip_reason: None,
-                        error: Some(step_error_text(&err, run.scrubber)),
-                        start_sec: Some(start_sec),
-                        duration_sec: Some(elapsed.as_secs_f64()),
-                        report: None,
-                        check: None,
-                        measure: None,
-                        packs: Vec::new(),
-                        child_run: None,
-                        block_info: condition_block_info(Some(sql_text), Some(true)),
-                        notes: block_notes,
-                    },
+                fail_after_yes(
+                    run,
+                    block,
+                    progress,
+                    &err,
+                    block_notes,
+                    block_start,
+                    start_sec,
                 );
                 return Err(err);
             }
@@ -867,6 +888,23 @@ pub(super) fn run_block(
             sql_text: sql_text.to_string(),
             answer: Some(true),
         });
+        // Before any step, so that a run which fails or is killed part-way still leaves word
+        // that this block may have written over another's results.
+        if let Err(err) =
+            record_block_run(run.state, &block_started_state_key(&block.name), progress)
+        {
+            let err = run.scrubber.scrub_error(err);
+            fail_after_yes(
+                run,
+                block,
+                progress,
+                &err,
+                block_notes,
+                block_start,
+                start_sec,
+            );
+            return Err(err);
+        }
     }
 
     if block.for_each.is_some() {
@@ -910,14 +948,20 @@ pub(super) fn run_block(
         }
     }
 
-    if let Err(err) = run.state.record_step(
-        &block.name,
-        RanWith {
-            sql_hash: CONDITION_YES,
-            ..RanWith::default()
-        },
-        StepStatus::Success,
-    ) {
+    let recorded = run
+        .state
+        .record_step(
+            &block.name,
+            RanWith {
+                sql_hash: CONDITION_YES,
+                ..RanWith::default()
+            },
+            StepStatus::Success,
+        )
+        .and_then(|()| {
+            record_block_run(run.state, &block_finished_state_key(&block.name), progress)
+        });
+    if let Err(err) = recorded {
         let err = run.scrubber.scrub_error(err);
         let elapsed = block_start.elapsed();
         run.stream.step(&block.name, "failed");
@@ -1978,6 +2022,7 @@ fn run_list_block(
     let mut item_states: Vec<ItemState> = Vec::with_capacity(total);
     let mut first_failure: Option<String> = None;
     let mut pipeline_timed_out: Option<Error> = None;
+    let mut asked_any_source = false;
 
     // Load prior recorded outputs per item fail-closed so items that become `not_found`,
     // move their output path, or leave the list have their earlier files (and `.arcmeta`
@@ -2090,6 +2135,61 @@ fn run_list_block(
         std::collections::BTreeSet::new();
     let static_roots = static_output_roots(inner_steps);
 
+    // What each item was asked and how it went last time, for the steps passed over now.
+    let held_answers = match load_item_answers(run.state, &block.name) {
+        Ok(held) => held,
+        Err(err) => {
+            return Err(fail_early(
+                run,
+                progress,
+                err,
+                Some(list_info),
+                condition_info,
+            ));
+        }
+    };
+    let mut next_answers: std::collections::BTreeMap<String, ItemAnswers> =
+        std::collections::BTreeMap::new();
+    // A conditional list that was skipped last time, or whose results another conditional
+    // block has made again since, runs every step: what is there may be the other block's
+    // work.
+    if block.only_if.is_some() {
+        let due = (|| -> Result<Vec<String>> {
+            let skipped_last = run
+                .state
+                .get_step_state(&block.name)?
+                .is_some_and(|prior| prior.sql_hash != CONDITION_YES);
+            let mut due = Vec::new();
+            for inner in inner_steps {
+                if skipped_last
+                    || remade_by_another_condition(
+                        run.manifest,
+                        run.asset_graph,
+                        run.state,
+                        block,
+                        &inner.name,
+                        this_run(progress),
+                    )?
+                {
+                    due.push(inner.name.clone());
+                }
+            }
+            Ok(due)
+        })();
+        match due {
+            Ok(due) => progress.forced_stale.extend(due),
+            Err(err) => {
+                return Err(fail_early(
+                    run,
+                    progress,
+                    err,
+                    Some(list_info),
+                    condition_info,
+                ));
+            }
+        }
+    }
+
     for (idx, (((item, filled_steps), declared_writes), step_tables_for_item)) in items
         .iter()
         .zip(filled_all.iter())
@@ -2098,6 +2198,7 @@ fn run_list_block(
         .enumerate()
     {
         let rec_key = super::step_run::item_state_key(&block.name, &item.key, run.scrubber);
+        let item_answers_key = rec_key.clone();
         let item_step_keys: Vec<String> = filled_steps
             .iter()
             .map(|f| super::step_run::item_state_key(&f.name, &item.key, run.scrubber))
@@ -2129,6 +2230,9 @@ fn run_list_block(
             }
         }
         if pipeline_timed_out.is_some() {
+            if let Some(held) = held_answers.get(&rec_key) {
+                next_answers.insert(rec_key.clone(), held.clone());
+            }
             if let Some(prev) = prior_outputs.remove(&rec_key) {
                 next_outputs.insert(rec_key, prev);
             }
@@ -2506,18 +2610,38 @@ fn run_list_block(
         let mut item_message: Option<String> = None;
         let mut item_asked_at: Option<String> = None;
         let mut item_ran_a_step = false;
+        let mut item_asked_a_source = false;
+        let held = held_answers.get(&rec_key).cloned().unwrap_or_default();
+        let mut answers = ItemAnswers::default();
+        let mut earlier_steps: Vec<(String, String)> = Vec::with_capacity(filled_steps.len());
+        let mut earlier_for_question: Vec<(String, String)> = Vec::new();
 
         for (step_idx, filled) in filled_steps.iter().enumerate() {
             let owned = super::step_run::ItemOwned {
                 prior_paths: &item_prior_owned,
                 preexisting_dirs: &item_preexisting_unowned_dirs,
                 table_producers: &written_tables,
+                earlier_steps: &earlier_steps,
             };
-            let mut step_res = if filled.wait.is_some() {
-                let later = &filled_steps[step_idx + 1..];
-                run.run_item_wait(filled, item, later, &owned, progress)
-            } else {
-                run.run_item_step(filled, item, &list.not_found, &owned, progress)
+            let question = super::step_run::ItemQuestion {
+                not_found: &list.not_found,
+                held: held.not_found.as_ref(),
+                earlier_steps: &earlier_for_question,
+            };
+            let asked_with = run.asks_with(filled, item, &owned, &question, progress);
+            let asking_at = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |now| now.as_secs());
+            let remembered =
+                run.remembered_not_found(filled, item, &question, asked_with.as_deref(), progress);
+            let from_memory = remembered.is_some();
+            let mut step_res = match remembered {
+                Some(res) => res,
+                None if filled.wait.is_some() => {
+                    let later = &filled_steps[step_idx + 1..];
+                    run.run_item_wait(filled, item, later, &owned, &question, progress)
+                }
+                None => run.run_item_step(filled, item, &list.not_found, &owned, progress),
             };
             if step_res.state_touched {
                 all_nf_touched_states.insert(item_step_keys[step_idx].clone());
@@ -2531,8 +2655,40 @@ fn run_list_block(
                     all_nf_touched_tables.insert((schema.to_lowercase(), name.to_lowercase()));
                 }
             }
+            // A step passed over keeps how many tries its last run took, and a fetch that
+            // didn't ask keeps when its source was last asked.
+            let passed_over = from_memory || step_res.entry.state == "skipped";
+            let step_attempts = if passed_over || step_res.entry.attempts == 0 {
+                held.attempts.get(&filled.name).copied().unwrap_or(0)
+            } else {
+                step_res.entry.attempts
+            };
+            answers.attempts.insert(filled.name.clone(), step_attempts);
             if step_res.asked {
                 item_asked_at = Some(contract::now_iso());
+                asked_any_source = true;
+                item_asked_a_source = true;
+            } else if item_asked_at.is_none() && step_fetches(filled) {
+                item_asked_at = held.asked_at.clone();
+            }
+            if from_memory {
+                answers.not_found = held.not_found.clone();
+            } else if step_res.not_found
+                && let Some(asked_with) = asked_with
+                && let Some(Error::SourceAnswered {
+                    answer, message, ..
+                }) = &step_res.error
+            {
+                answers.not_found = Some(super::step_run::NotFoundAnswer {
+                    step: filled.name.clone(),
+                    status: match answer {
+                        crate::error::Answer::Status { code, .. } => Some(*code),
+                        crate::error::Answer::Missing => None,
+                    },
+                    message: run.scrubber.scrub(message),
+                    asked_with,
+                    asked_unix: asking_at,
+                });
             }
             let non_sidecar_hashes: Vec<(String, String)> = step_res
                 .files
@@ -2540,6 +2696,22 @@ fn run_list_block(
                 .filter(|f| !f.is_sidecar)
                 .map(|f| (f.path.clone(), f.hash.clone()))
                 .collect();
+            if step_res.error.is_none() {
+                match run.item_marks(
+                    filled,
+                    item,
+                    &non_sidecar_hashes,
+                    &owned,
+                    &question,
+                    progress,
+                ) {
+                    Ok((ran, given)) => {
+                        earlier_steps.push(ran);
+                        earlier_for_question.push(given);
+                    }
+                    Err(err) => step_res.error = Some(run.scrubber.scrub_error(err)),
+                }
+            }
             if let Some(ref mut cr) = step_res.child_run {
                 for check in &mut cr.flagged_checks {
                     check.item = Some(match &check.item {
@@ -2777,11 +2949,26 @@ fn run_list_block(
         let scrubbed_key = run.scrubber.scrub(&item.key);
         let item_message = item_message.map(|m| run.scrubber.scrub(&m));
 
-        let max_step_attempts = this_item_steps
-            .iter()
-            .map(|s| s.attempts)
-            .max()
-            .unwrap_or(0);
+        let max_step_attempts = answers.attempts.values().copied().max().unwrap_or(0);
+        // A step this run didn't reach may be passed over next time, and what its source
+        // last said still holds.
+        if answers.not_found.is_none() {
+            answers.not_found = held
+                .not_found
+                .clone()
+                .filter(|answer| !answers.attempts.contains_key(&answer.step));
+        }
+        answers.asked_at = item_asked_at.clone().or_else(|| {
+            let fetch_reached = filled_steps
+                .iter()
+                .any(|s| step_fetches(s) && answers.attempts.contains_key(&s.name));
+            held.asked_at.clone().filter(|_| !fetch_reached)
+        });
+        for inner in inner_steps {
+            if let Some(tries) = held.attempts.get(&inner.name) {
+                answers.attempts.entry(inner.name.clone()).or_insert(*tries);
+            }
+        }
         let to_recorded = |f: &super::step_run::ProducedFile| RecordedOutput {
             path: crate::manifest::normalize_declared_path(&f.path),
             kind: if f.is_dir {
@@ -3202,6 +3389,8 @@ fn run_list_block(
             all_nf_backup_root = None;
         }
 
+        next_answers.insert(item_answers_key, answers);
+
         let item_state_files: Vec<(String, String)> = item_files
             .into_iter()
             .filter(|f| !f.is_sidecar)
@@ -3255,7 +3444,7 @@ fn run_list_block(
 
         if pipeline_timed_out.is_none()
             && idx + 1 < total
-            && item_ran_a_step
+            && (item_ran_a_step || item_asked_a_source)
             && let Some(pause) = list.pause_sec
             && pause > 0.0
             && let Ok(delay) = Duration::try_from_secs_f64(pause)
@@ -3290,6 +3479,19 @@ fn run_list_block(
     let rollback_not_found = all_not_found || undecided_not_found_timeout;
 
     let mut inner_state_err: Option<Error> = None;
+    // A list where nothing was found is a fault, so its answers aren't kept: the next run
+    // asks about every item again.
+    if rollback_not_found {
+        next_answers = held_answers.clone();
+        for held in next_answers.values_mut() {
+            held.not_found = None;
+        }
+    }
+    if next_answers != held_answers
+        && let Err(err) = save_item_answers(run.state, &block.name, &next_answers)
+    {
+        inner_state_err = Some(run.scrubber.scrub_error(err));
+    }
     let mut all_nf_restore_errors: Vec<String> = Vec::new();
     if rollback_not_found {
         // Attempt every restoration action independently (files, folders, local DuckDB
@@ -3974,7 +4176,9 @@ fn run_list_block(
             }
             Ok(())
         })();
-        if let Err(err) = cleanup_res {
+        if let Err(err) = cleanup_res
+            && inner_state_err.is_none()
+        {
             inner_state_err = Some(run.scrubber.scrub_error(err));
         }
         progress.list_active_files.extend(active_run_files);
@@ -4073,47 +4277,15 @@ fn run_list_block(
                 // `full`, even across a failed middle run), advance this step's summary
                 // row so downstream multi-producer readers rebuild against this block's
                 // files rather than keeping the other block's data.
-                let overwritten_since =
-                    block.only_if.is_some() && {
-                        let my_last_run = prior_state.as_ref().map(|p| p.last_run_at.as_str());
-                        let mut found = false;
-                        if let Some(sa) = run.asset_graph.steps.get(&inner.name) {
-                            'check_overwritten: for asset in &sa.creates {
-                                let kind = sa
-                                    .declared_kind
-                                    .get(asset)
-                                    .copied()
-                                    .unwrap_or(AssetKind::Table);
-                                for other in &leaves {
-                                    if other.name == inner.name {
-                                        continue;
-                                    }
-                                    if !run.manifest.block_of(&other.name).is_some_and(|ob| {
-                                        ob.name != block.name && ob.only_if.is_some()
-                                    }) {
-                                        continue;
-                                    }
-                                    let other_creates = run
-                                        .asset_graph
-                                        .steps
-                                        .get(&other.name)
-                                        .is_some_and(|osa| osa.feeds_read(asset, kind));
-                                    if other_creates
-                                        && let Some(other_state) =
-                                            run.state.get_step_state(&other.name)?
-                                        && my_last_run.is_none_or(|mine| {
-                                            pad_utc_timestamp(&other_state.last_run_at)
-                                                > pad_utc_timestamp(mine)
-                                        })
-                                    {
-                                        found = true;
-                                        break 'check_overwritten;
-                                    }
-                                }
-                            }
-                        }
-                        found
-                    };
+                let overwritten_since = block.only_if.is_some()
+                    && remade_by_another_condition(
+                        run.manifest,
+                        run.asset_graph,
+                        run.state,
+                        block,
+                        &inner.name,
+                        this_run(progress),
+                    )?;
                 let prior_same = !agg.has_non_file_outputs
                     && !agg.item_file_hashes.is_empty()
                     && !overwritten_since
@@ -4553,7 +4725,7 @@ fn run_list_block(
             && prev.sql_hash == block_sql_hash
             && prev.artifact_hash == items_hash
     });
-    let asked_at_changed = has_asked_at
+    let asked_at_changed = asked_any_source
         || prev_block_state
             .as_ref()
             .is_some_and(|prev| prev.param_hash != asked_at_fp);
@@ -4586,6 +4758,12 @@ fn run_list_block(
     } else {
         Ok(())
     };
+    let state_write_res = state_write_res.and_then(|()| {
+        if block.only_if.is_some() {
+            record_block_run(run.state, &block_finished_state_key(&block.name), progress)?;
+        }
+        Ok(())
+    });
     if let Err(err) = state_write_res {
         let err = run.scrubber.scrub_error(err);
         let elapsed = block_start.elapsed();
@@ -4698,6 +4876,117 @@ fn run_list_block(
         },
     );
     Ok(())
+}
+
+/// The id of the run under way.
+fn this_run(progress: &Progress) -> &str {
+    progress
+        .env_map
+        .get(super::RUN_ID_ENV)
+        .map_or("", String::as_str)
+}
+
+/// A conditional block's row for the last run in which it said yes and started its steps.
+fn block_started_state_key(block_name: &str) -> String {
+    format!(":block_started:{block_name}")
+}
+
+/// A conditional block's row for the last run in which it finished.
+fn block_finished_state_key(block_name: &str) -> String {
+    format!(":block_finished:{block_name}")
+}
+
+/// Record that a conditional block started or finished in this run.
+fn record_block_run(
+    state: &dyn crate::state::StateBackend,
+    key: &str,
+    progress: &Progress,
+) -> Result<()> {
+    state.record_step(
+        key,
+        RanWith {
+            artifact_hash: this_run(progress),
+            ..RanWith::default()
+        },
+        StepStatus::Success,
+    )
+}
+
+/// Whether another conditional block may have written over what `inner`, a step of `block`,
+/// made: the two make something in common, and the other has started in a run since the last
+/// one `block` finished.
+///
+/// Two blocks that both say yes in one run share nothing, or that run is refused, so a start
+/// in the run `block` last finished, or in `this_run`, is no sign of it. It stays true until
+/// `block` finishes, since a run that stops part-way may have reached some of its items and
+/// steps and not others. A start and a finish at the same instant count as written over,
+/// since running a step again is the safe side.
+pub(super) fn remade_by_another_condition(
+    manifest: &crate::manifest::Manifest,
+    asset_graph: &crate::asset::AssetGraph,
+    state: &dyn crate::state::StateBackend,
+    block: &crate::manifest::Step,
+    inner: &str,
+    this_run: &str,
+) -> Result<bool> {
+    let Some(sa) = asset_graph.steps.get(inner) else {
+        return Ok(false);
+    };
+    let makes_the_same = |other: &crate::manifest::Step| {
+        asset_graph.steps.get(&other.name).is_some_and(|theirs| {
+            sa.creates.iter().any(|asset| {
+                let kind = sa
+                    .declared_kind
+                    .get(asset)
+                    .copied()
+                    .unwrap_or(AssetKind::Table);
+                // A list's tables are a pattern (`clean_*`) and a block's may be one name
+                // it covers, whichever side asks.
+                let bare = |name: &str| !name.contains(['/', '\\']);
+                theirs.feeds_read(asset, kind)
+                    || (bare(asset)
+                        && theirs.creates.iter().any(|made| {
+                            bare(made)
+                                && crate::asset_kind::component_patterns_meet(
+                                    asset.strip_prefix("main.").unwrap_or(asset),
+                                    made.strip_prefix("main.").unwrap_or(made),
+                                )
+                        }))
+            }) || sa
+                .through_creates
+                .iter()
+                .any(|table| theirs.through_creates.contains(table))
+        })
+    };
+    let finished = state.get_step_state(&block_finished_state_key(&block.name))?;
+    // top level: a conditional block is always a top-level entry.
+    for other in manifest.top_level_steps() {
+        if other.only_if.is_none()
+            || other.name == block.name
+            || !other
+                .steps
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .any(makes_the_same)
+        {
+            continue;
+        }
+        let Some(started) = state.get_step_state(&block_started_state_key(&other.name))? else {
+            continue;
+        };
+        let started_in = started.artifact_hash.as_str();
+        if started_in != this_run
+            && finished.as_ref().is_none_or(|mine| {
+                started_in != mine.artifact_hash
+                    && pad_utc_timestamp(&started.last_run_at)
+                        >= pad_utc_timestamp(&mine.last_run_at)
+            })
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Whether a recorded list output is a regular file or a directory.
@@ -5448,11 +5737,69 @@ fn list_outputs_state_key(block_name: &str) -> String {
     format!(":list_outputs:{block_name}")
 }
 
+/// What a list block keeps about each item between runs beside its files, in
+/// `_arcform_state` under `:list_answers:<block>`, so that an item passed over reads in
+/// `<block>_items` as its last run left it.
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct ItemAnswers {
+    /// When the item's source was last asked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    asked_at: Option<String>,
+    /// How many tries each step took when it last ran.
+    #[serde(default)]
+    attempts: std::collections::BTreeMap<String, u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    not_found: Option<super::step_run::NotFoundAnswer>,
+}
+
+fn item_answers_state_key(block_name: &str) -> String {
+    format!(":list_answers:{block_name}")
+}
+
+fn load_item_answers(
+    state: &dyn crate::state::StateBackend,
+    block_name: &str,
+) -> Result<std::collections::BTreeMap<String, ItemAnswers>> {
+    // A row that can't be read costs a question to the source, never a wrong answer.
+    Ok(state
+        .get_step_state(&item_answers_state_key(block_name))?
+        .and_then(|row| serde_json::from_str(&row.artifact_hash).ok())
+        .unwrap_or_default())
+}
+
+fn save_item_answers(
+    state: &dyn crate::state::StateBackend,
+    block_name: &str,
+    answers: &std::collections::BTreeMap<String, ItemAnswers>,
+) -> Result<()> {
+    let json = serde_json::to_string(answers).map_err(|e| {
+        Error::StateBackend(format!(
+            "block '{block_name}': could not write what its items answered: {e}"
+        ))
+    })?;
+    state.record_step(
+        &item_answers_state_key(block_name),
+        RanWith {
+            sql_hash: "list:answers",
+            artifact_hash: &json,
+            ..RanWith::default()
+        },
+        StepStatus::Success,
+    )
+}
+
+/// Whether the step fetches from a source, whose asking `asked_at` records.
+fn step_fetches(step: &crate::manifest::Step) -> bool {
+    step.op
+        .as_deref()
+        .is_some_and(|op| crate::operator::resolve(op).is_ok_and(|o| o.ingress()))
+}
+
 /// Whether a filled inner step declares any output that is not represented in
 /// `non_sidecar_hashes` (for example a `command:` or carried script declaring both a bare
 /// DuckDB table `clean_{{part}}` and a real file `build/{{part}}.done`, or an operator
 /// declaring a `Table` or `Remote` output).
-fn step_has_unhashed_declared_output(
+pub(super) fn step_has_unhashed_declared_output(
     step: &crate::manifest::Step,
     non_sidecar_hashes: &[(String, String)],
 ) -> bool {

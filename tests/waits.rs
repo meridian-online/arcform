@@ -1038,3 +1038,188 @@ fn a_step_runs_for_a_file_that_changes_beside_an_earlier_steps_file() {
         assert_eq!(rows(dir.path(), "SELECT n FROM loaded"), [[sum]]);
     }
 }
+
+/// The states the newest run gives each step of each item of the list `b`.
+fn item_states(dir: &std::path::Path) -> Vec<Vec<String>> {
+    entry(&log(dir), "b")["block_info"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| {
+            let steps = item["steps"].as_array().unwrap();
+            steps
+                .iter()
+                .map(|step| step["state"].as_str().unwrap().to_string())
+                .collect()
+        })
+        .collect()
+}
+
+/// A wait leaves nothing behind, so looking again is no reason to run the item's later
+/// steps. A pause is passed over when they all are, and taken when one of them runs.
+#[test]
+fn a_wait_in_a_list_does_not_make_unchanged_steps_run() {
+    for (wait, when_nothing_runs) in [
+        ("for: { sec: 0.2 }", "skipped"),
+        (
+            "for: { file: raw.txt }\n          at_most_sec: 5",
+            "success",
+        ),
+    ] {
+        let manifest = protocol(&format!(
+            r#"  - name: b
+    for_each: {{ values: [a, c], key: part }}
+    steps:
+      - name: w
+        wait:
+          {wait}
+      - name: copy
+        command: cp raw.txt "build/$ARC_ITEM_PART.txt"
+        depends_on: [raw.txt]
+        produces: ["build/{{{{part}}}}.txt"]
+      - name: again
+        command: cp "build/$ARC_ITEM_PART.txt" "build/$ARC_ITEM_PART.2.txt"
+        depends_on: ["build/{{{{part}}}}.txt"]
+        produces: ["build/{{{{part}}}}.2.txt"]
+"#
+        ));
+        let dir = folder(&[("arcform.yaml", &manifest), ("raw.txt", "one\n")]);
+        let states_after_a_run = || {
+            let (code, _, stderr) = run(dir.path());
+            assert_eq!(code, Some(0), "{stderr}");
+            item_states(dir.path())
+        };
+        let all_ran = vec![["success"; 3]; 2];
+        assert_eq!(states_after_a_run(), all_ran, "{wait}");
+        let unchanged = vec![[when_nothing_runs, "skipped", "skipped"]; 2];
+        assert_eq!(states_after_a_run(), unchanged, "{wait}");
+        // Only the last step of the one item has work to do.
+        std::fs::remove_file(dir.path().join("build/c.2.txt")).unwrap();
+        assert_eq!(
+            states_after_a_run(),
+            [unchanged[0], ["success", "skipped", "success"]],
+            "{wait}"
+        );
+        std::fs::write(dir.path().join("raw.txt"), "two\n").unwrap();
+        assert_eq!(states_after_a_run(), all_ran, "{wait}");
+    }
+}
+
+/// A pause before a fetch is passed over for an item its source is known not to have, while
+/// that answer is still good, as the fetch is.
+#[test]
+fn a_pause_is_passed_over_for_an_item_known_not_to_be_there() {
+    let site = Site::start();
+    site.page("/a.csv", 200, "n\n1\n");
+    site.page("/c.csv", 404, "gone");
+    let manifest = protocol(&format!(
+        r#"  - name: b
+    for_each: {{ values: [a, c], key: part, not_found: [404] }}
+    steps:
+      - name: w
+        wait:
+          for: {{ sec: 0.2 }}
+      - name: get
+        op: http_fetch@1
+        with: {{ url: "{}/{{{{part}}}}.csv", out: "build/{{{{part}}}}.csv" }}
+        preconditions:
+          - modified_after: {{ path: "build/{{{{part}}}}.csv", period: 1d }}
+"#,
+        site.url
+    ));
+    let dir = folder(&[("arcform.yaml", &manifest)]);
+    let (code, _, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(
+        item_states(dir.path()),
+        [["success", "success"], ["success", "not_found"]]
+    );
+    site.asked();
+    let (code, _, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(
+        item_states(dir.path()),
+        [["skipped", "skipped"], ["skipped", "not_found"]]
+    );
+    assert!(site.asked().is_empty());
+}
+
+/// `pause_sec` comes after an item whose wait asked an address, even when its later steps
+/// were passed over, and not after one that looked at a file.
+#[test]
+fn pause_sec_follows_a_wait_that_asked_an_address() {
+    let site = Site::start();
+    site.page("/ready", 200, "yes");
+    let address = format!("url: \"{}/ready\"", site.url);
+    for (what, pauses) in [(address.as_str(), true), ("file: raw.txt", false)] {
+        let manifest = |pause: &str| {
+            protocol(&format!(
+                r#"  - name: b
+    for_each: {{ values: [a, c], key: part{pause} }}
+    steps:
+      - name: w
+        wait:
+          for: {{ {what} }}
+          at_most_sec: 5
+      - name: copy
+        command: cp raw.txt "build/$ARC_ITEM_PART.txt"
+        depends_on: [raw.txt]
+        produces: ["build/{{{{part}}}}.txt"]
+"#
+            ))
+        };
+        let dir = folder(&[("arcform.yaml", &manifest("")), ("raw.txt", "one\n")]);
+        let (code, _, stderr) = run(dir.path());
+        assert_eq!(code, Some(0), "{stderr}");
+        std::fs::write(dir.path().join("arcform.yaml"), manifest(", pause_sec: 4")).unwrap();
+        let start = Instant::now();
+        let (code, _, stderr) = run(dir.path());
+        assert_eq!(code, Some(0), "{stderr}");
+        assert_eq!(item_states(dir.path()), [["success", "skipped"]; 2]);
+        let paused = start.elapsed() >= Duration::from_secs(4);
+        assert_eq!(paused, pauses, "{what}: {:?}", start.elapsed());
+    }
+}
+
+/// Steps judged again after a wait still know which run is under way: a block that started
+/// earlier in this same run is no sign that it wrote over another's table.
+#[test]
+fn a_block_judged_again_after_a_wait_is_not_written_over_by_this_run() {
+    let manifest = protocol(
+        r#"  - name: raw
+    sql: raw.sql
+  - name: parts
+    only_if: "SELECT true"
+    for_each: { values: [a, b], key: k }
+    steps:
+      - name: fill
+        op: convert_charset@1
+        with: { input: raw, output: "clean_{{k}}", column: txt }
+  - name: w
+    wait:
+      for: { file: raw.sql }
+      at_most_sec: 5
+  - name: total
+    only_if: "SELECT true"
+    steps:
+      - name: sum
+        sql: sum.sql
+"#,
+    );
+    let dir = folder(&[
+        ("arcform.yaml", &manifest),
+        (
+            "raw.sql",
+            "CREATE OR REPLACE TABLE raw AS SELECT 'x' AS txt;",
+        ),
+        (
+            "sum.sql",
+            "CREATE OR REPLACE TABLE clean_total AS SELECT 1 AS n;",
+        ),
+    ]);
+    for state in ["success", "skipped", "skipped"] {
+        let (code, _, stderr) = run(dir.path());
+        assert_eq!(code, Some(0), "{stderr}");
+        assert_eq!(entry(&log(dir.path()), "sum")["status"]["state"], state);
+    }
+}

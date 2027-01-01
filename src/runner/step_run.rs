@@ -7,6 +7,7 @@ use super::staleness::{
     Staleness, earlier_steps_to_rebaseline, rebaselined_artifact_hash, rebaselined_input_hash,
 };
 use super::*;
+use crate::precondition::Precondition;
 
 /// What a run holds for each step.
 pub(super) struct StepRun<'a> {
@@ -426,6 +427,7 @@ impl StepRun<'_> {
         item: &crate::block::Item,
         later: &[crate::manifest::Step],
         owned: &ItemOwned<'_>,
+        question: &ItemQuestion<'_>,
         progress: &mut Progress,
     ) -> ItemStepRun {
         let ended = |state: &str, attempts: u32, error: Option<Error>| ItemStepRun {
@@ -448,16 +450,7 @@ impl StepRun<'_> {
         };
         if is_pause(step)
             && !self.force
-            && later
-                .iter()
-                .filter(|other| other.wait.is_none())
-                .all(|other| {
-                    let hashes = self.item_step_hashes(other, item, progress);
-                    matches!(
-                        self.item_freshness(other, item, &hashes, owned, progress),
-                        ItemFreshness::Fresh(_)
-                    )
-                })
+            && !self.item_work_follows(step, item, later, owned, question, progress)
         {
             return ended("skipped", 0, None);
         }
@@ -491,6 +484,59 @@ impl StepRun<'_> {
             done.entry.duration_sec = Some(started.elapsed().as_secs_f64());
         }
         done
+    }
+
+    /// Whether any of `later`, the item's steps after its fixed `pause`, would run as things
+    /// stand now. Waits don't count, and a source remembered not to have the item ends it.
+    fn item_work_follows(
+        &self,
+        pause: &crate::manifest::Step,
+        item: &crate::block::Item,
+        later: &[crate::manifest::Step],
+        owned: &ItemOwned<'_>,
+        question: &ItemQuestion<'_>,
+        progress: &Progress,
+    ) -> bool {
+        let mut left = owned.earlier_steps.to_vec();
+        let mut given = question.earlier_steps.to_vec();
+        for step in std::iter::once(pause).chain(later) {
+            let owned = ItemOwned {
+                earlier_steps: &left,
+                ..*owned
+            };
+            let question = ItemQuestion {
+                earlier_steps: &given,
+                ..*question
+            };
+            let mut files = Vec::new();
+            if step.wait.is_none() {
+                let asked_with = self.asks_with(step, item, &owned, &question, progress);
+                if self
+                    .remembered_not_found(step, item, &question, asked_with.as_deref(), progress)
+                    .is_some()
+                {
+                    return false;
+                }
+                let hashes = self.item_step_hashes(step, item, progress);
+                let ItemFreshness::Fresh(made) =
+                    self.item_freshness(step, item, &hashes, &owned, progress)
+                else {
+                    return true;
+                };
+                files.extend(
+                    made.into_iter()
+                        .filter(|f| !f.is_sidecar)
+                        .map(|f| (f.path, f.hash)),
+                );
+            }
+            let Ok((ran, asked)) = self.item_marks(step, item, &files, &owned, &question, progress)
+            else {
+                return true;
+            };
+            left.push(ran);
+            given.push(asked);
+        }
+        false
     }
 
     /// Runs `step`, or skips it when it is fresh, and records its state row, stream line,
@@ -2024,12 +2070,10 @@ impl StepRun<'_> {
         let is_prior_owned = |norm: &str, is_dir: bool| owned.has(self.dir, norm, is_dir);
         let is_prior_owned_file = |norm: &str| is_prior_owned(norm, false);
 
-        // Evaluate filled preconditions before executing this item step unless `--force`
-        // or an upstream `asked_at` refresh marked this step forced stale.
-        if !step.preconditions.is_empty()
-            && !self.force
-            && !progress.forced_stale.contains(&step.name)
-        {
+        // Decide whether this item's step is up to date, unless `--force` was given or the
+        // block or an upstream `asked_at` refresh marked the step forced stale. With no
+        // preconditions, `evaluate_all` passes and the hashes below decide alone.
+        if !self.force && !progress.forced_stale.contains(&step.name) {
             let eval_env_owned = step_uses_env_secrets(step).then(|| {
                 env_with_step_secrets(&progress.env_map, &step.secrets, self.secret_resolver)
             });
@@ -2042,22 +2086,25 @@ impl StepRun<'_> {
                 self.all_declared_secret_vars,
                 Some(&*self.scrubber),
             ) {
+                Ok(true) if !item_step_may_skip(step, self.dir, &self.manifest.inputs) => {}
                 Ok(true) => {
                     let current_files = collect_item_produced_files(step, self.dir);
-                    let (current_reads, has_uncacheable_read) = match collect_item_read_fingerprint(
-                        self.manifest,
-                        step,
-                        self.dir,
-                        self.asset_graph,
-                        self.state,
-                        self.scrubber,
-                        same_list_table_producers,
-                    ) {
-                        Ok(res) => res,
-                        Err(err) => {
-                            return ItemFreshness::Unread(err);
-                        }
-                    };
+                    let (mut current_reads, has_uncacheable_read) =
+                        match collect_item_read_fingerprint(
+                            self.manifest,
+                            step,
+                            self.dir,
+                            self.asset_graph,
+                            self.state,
+                            self.scrubber,
+                            same_list_table_producers,
+                        ) {
+                            Ok(res) => res,
+                            Err(err) => {
+                                return ItemFreshness::Unread(err);
+                            }
+                        };
+                    current_reads.extend_from_slice(owned.earlier_steps);
                     let current_artifact_hash = hash_item_state(&current_reads, &current_files);
                     let prior = match self.state.get_step_state(&state_key) {
                         Ok(prior) => prior,
@@ -2065,26 +2112,7 @@ impl StepRun<'_> {
                             return ItemFreshness::Unread(err);
                         }
                     };
-                    let step_is_ingress = step
-                        .op
-                        .as_deref()
-                        .is_some_and(|op| operator::resolve(op).is_ok_and(|o| o.ingress()));
-                    let op_stale_for_inputs = step.op.as_deref().is_some_and(|op| {
-                        let with = step.with.as_ref().unwrap_or(&serde_yaml::Value::Null);
-                        operator::resolve(op).is_ok_and(|o| {
-                            o.stale_for_inputs(with, self.dir, &self.manifest.inputs)
-                        })
-                    });
-                    // Never skip a step that declares `output:` (so later steps of the same
-                    // item always receive its captured `$ARC_PARAM_<NAME>` value), fetches
-                    // from an ingress source, or reads/writes an uncacheable remote/external
-                    // asset (since remote validators and untracked tables are not probed per item).
-                    let can_skip = if always_runs(step)
-                        || step_is_ingress
-                        || step.output.is_some()
-                        || op_stale_for_inputs
-                        || has_uncacheable_read
-                        || step_has_remote_produces(step)
+                    let can_skip = if has_uncacheable_read
                         || !missing_item_declared_produces(step, self.dir, self.db_path).is_empty()
                     {
                         false
@@ -2103,7 +2131,9 @@ impl StepRun<'_> {
                                         .staleness_reason(&step.name, &prev.pack_hash)
                                         .is_none()
                             }
-                            None => step.command.is_some(),
+                            // A command's own preconditions may vouch for work done before
+                            // arc kept a record of it; its hashes alone can't.
+                            None => step.command.is_some() && !step.preconditions.is_empty(),
                         }
                     };
                     if can_skip {
@@ -2224,7 +2254,7 @@ impl StepRun<'_> {
                         child_run: None,
                     },
                     files,
-                    asked: false,
+                    asked: asked_by_precondition(step),
                     not_found: false,
                     state_touched: false,
                     packs: Vec::new(),
@@ -2427,7 +2457,7 @@ impl StepRun<'_> {
                     write_held_stderr(&self.scrubber.scrub(&output.stderr));
                     let raw_files = collect_item_produced_files(step, self.dir);
                     let files = classify_outputs(raw_files.clone(), true);
-                    let (reads, _) = match collect_item_read_fingerprint(
+                    let (mut reads, _) = match collect_item_read_fingerprint(
                         self.manifest,
                         step,
                         self.dir,
@@ -2460,6 +2490,7 @@ impl StepRun<'_> {
                             };
                         }
                     };
+                    reads.extend_from_slice(owned.earlier_steps);
                     let artifact_hash = hash_item_state(&reads, &raw_files);
                     let (pack_usages, pack_hash) = self.pack_plan.usage_for_step(&step.name);
                     if step.output.is_some() {
@@ -2716,6 +2747,279 @@ impl StepRun<'_> {
     }
 }
 
+/// Whether a filled item step may be passed over at all when its preconditions pass and its
+/// hashes hold.
+///
+/// Never one that always runs; one that declares `output:`, since later steps of the item
+/// need its value; or one that writes a remote address, which isn't probed for each item.
+/// A fetch asks its source on every run unless its bytes are pinned or a `modified_after` or
+/// `fresh` says when to ask. A command with no preconditions has to say what it reads in
+/// `depends_on:`, since arc can't see what else would make it due.
+fn item_step_may_skip(
+    step: &crate::manifest::Step,
+    dir: &Path,
+    inputs: &IndexMap<String, crate::manifest::InputSpec>,
+) -> bool {
+    if always_runs(step) || step.output.is_some() || step_has_remote_produces(step) {
+        return false;
+    }
+    if step.command.is_some() {
+        return !step.preconditions.is_empty() || !step.depends_on.is_empty();
+    }
+    let with = step.with.as_ref().unwrap_or(&serde_yaml::Value::Null);
+    let Some(op) = step.op.as_deref().and_then(|op| operator::resolve(op).ok()) else {
+        return false;
+    };
+    let says_when_to_ask = step.preconditions.iter().any(|p| {
+        matches!(
+            p,
+            Precondition::ModifiedAfter { .. } | Precondition::Fresh { .. }
+        )
+    });
+    !op.stale_for_inputs(with, dir, inputs) && (!op.asks_source(with) || says_when_to_ask)
+}
+
+/// Whether passing the step's preconditions asked its source: a `fresh` does.
+fn asked_by_precondition(step: &crate::manifest::Step) -> bool {
+    step.preconditions
+        .iter()
+        .any(|p| matches!(p, Precondition::Fresh { .. }))
+}
+
+/// What a fetch of an item last answered when that was "not here", kept so that a
+/// `modified_after` period counts for an item with no file.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(super) struct NotFoundAnswer {
+    pub(super) step: String,
+    /// The status, or `None` for a store's "no such object".
+    pub(super) status: Option<u16>,
+    pub(super) message: String,
+    /// The step's settings and what it read when it asked ([`StepRun::ask_fingerprint`]).
+    pub(super) asked_with: String,
+    pub(super) asked_unix: u64,
+}
+
+impl StepRun<'_> {
+    /// A digest of everything that decides what a filled fetch asks for, so a remembered
+    /// answer is used only for the same question. `None` when that can't be told.
+    pub(super) fn ask_fingerprint(
+        &self,
+        step: &crate::manifest::Step,
+        item: &crate::block::Item,
+        same_list_table_producers: &HashMap<String, (String, String)>,
+        earlier_steps: &[(String, String)],
+        progress: &Progress,
+    ) -> Option<String> {
+        let config =
+            item_step_config_hash(step, item, self.effective_source_dir, always_runs(step))?;
+        let params = with_captures(
+            step_param_fingerprint(step, self.dir, &self.manifest.params, self.resolved_params),
+            step,
+            &self.manifest.leaves(),
+            self.dir,
+            &progress.captured_hashes,
+        );
+        let (mut reads, uncacheable) = collect_item_read_fingerprint(
+            self.manifest,
+            step,
+            self.dir,
+            self.asset_graph,
+            self.state,
+            self.scrubber,
+            same_list_table_producers,
+        )
+        .ok()?;
+        if uncacheable {
+            return None;
+        }
+        reads.extend_from_slice(earlier_steps);
+        let text = format!("{config}\n{params}\n{}", hash_item_state(&reads, &[]));
+        Some(crate::state::content_hash(text.as_bytes()))
+    }
+
+    /// A digest of what `step` asks for, when it is a fetch with a period in a list that
+    /// says what "not here" is. Only such a one can go without asking about an item that
+    /// wasn't there.
+    pub(super) fn asks_with(
+        &self,
+        step: &crate::manifest::Step,
+        item: &crate::block::Item,
+        owned: &ItemOwned<'_>,
+        question: &ItemQuestion<'_>,
+        progress: &Progress,
+    ) -> Option<String> {
+        let has_a_period = step
+            .preconditions
+            .iter()
+            .any(|p| matches!(p, Precondition::ModifiedAfter { .. }));
+        (!question.not_found.is_empty() && has_a_period)
+            .then(|| {
+                let earlier = question.earlier_steps;
+                self.ask_fingerprint(step, item, owned.table_producers, earlier, progress)
+            })
+            .flatten()
+    }
+
+    /// A digest of what a finished step was given, or `None` for one that runs every time,
+    /// since arc can't see all it depends on.
+    fn given_to_step(
+        &self,
+        step: &crate::manifest::Step,
+        item: &crate::block::Item,
+        same_list_table_producers: &HashMap<String, (String, String)>,
+        progress: &Progress,
+    ) -> Option<String> {
+        item_step_may_skip(step, self.dir, &self.manifest.inputs)
+            .then(|| self.ask_fingerprint(step, item, same_list_table_producers, &[], progress))
+            .flatten()
+    }
+
+    /// The outcome of `step` for an item its source said it doesn't have, without asking
+    /// again, while the step's `modified_after` period still runs. `None` when the step has
+    /// to run.
+    pub(super) fn remembered_not_found(
+        &self,
+        step: &crate::manifest::Step,
+        item: &crate::block::Item,
+        question: &ItemQuestion<'_>,
+        asked_with: Option<&str>,
+        progress: &Progress,
+    ) -> Option<ItemStepRun> {
+        let held = question.held?;
+        if self.force
+            || progress.forced_stale.contains(&step.name)
+            || held.step != step.name
+            || asked_with != Some(held.asked_with.as_str())
+        {
+            return None;
+        }
+        let answer = match held.status {
+            Some(code) => crate::error::Answer::Status {
+                code,
+                retry_after: None,
+            },
+            None => crate::error::Answer::Missing,
+        };
+        if !crate::block::is_not_found(question.not_found, &answer) {
+            return None;
+        }
+        let outputs = operator::assets_for(step.op.as_deref()?, step.with.as_ref())
+            .ok()?
+            .produces;
+        let state_key = item_state_key(&step.name, &item.key, self.scrubber);
+        let stands = precondition::missing_answer_stands(
+            &step.preconditions,
+            &outputs,
+            held.asked_unix,
+            |others| {
+                let env = step_uses_env_secrets(step).then(|| {
+                    env_with_step_secrets(&progress.env_map, &step.secrets, self.secret_resolver)
+                });
+                precondition::evaluate_all(
+                    others,
+                    self.dir,
+                    &state_key,
+                    env.as_ref().unwrap_or(&progress.env_map),
+                    self.all_declared_secret_vars,
+                    Some(&*self.scrubber),
+                )
+            },
+            self.dir,
+        );
+        // A precondition that can't be evaluated fails the step when it runs.
+        if !stands.unwrap_or(false) {
+            return None;
+        }
+        Some(ItemStepRun {
+            entry: contract::ItemStep {
+                step: step.name.clone(),
+                state: "not_found".to_string(),
+                attempts: 0,
+                start_sec: None,
+                duration_sec: None,
+                check: None,
+                child_run: None,
+            },
+            files: Vec::new(),
+            asked: false,
+            not_found: true,
+            state_touched: false,
+            packs: Vec::new(),
+            child_run: None,
+            error: Some(Error::SourceAnswered {
+                step: step.name.clone(),
+                answer,
+                message: held.message.clone(),
+            }),
+        })
+    }
+
+    /// The marks a finished step leaves for the item's later steps ([`earlier_step_mark`]),
+    /// `files` being what it made: one from what it left, and one for a later fetch's
+    /// question. A missing item's state rows are cleared, so its steps before the fetch run
+    /// again each time, and what they were given says whether the question changed.
+    pub(super) fn item_marks(
+        &self,
+        step: &crate::manifest::Step,
+        item: &crate::block::Item,
+        files: &[(String, String)],
+        owned: &ItemOwned<'_>,
+        question: &ItemQuestion<'_>,
+        progress: &Progress,
+    ) -> Result<((String, String), (String, String))> {
+        let state_key = item_state_key(&step.name, &item.key, self.scrubber);
+        let all_hashed = !super::block_run::step_has_unhashed_declared_output(step, files);
+        let mark = |given: &dyn Fn() -> Option<String>| {
+            self.earlier_step_mark(step, &state_key, files, all_hashed, given, progress)
+        };
+        let given = || {
+            (!question.not_found.is_empty())
+                .then(|| self.given_to_step(step, item, owned.table_producers, progress))
+                .flatten()
+        };
+        Ok((mark(&|| None)?, mark(&given)?))
+    }
+
+    /// What a finished step left for its item, as a later step of the item compares it: the
+    /// hashes of its files and the value it captured. A step that left something neither of
+    /// those shows, or declares nothing, is marked by `given`, or else by when it last ran.
+    /// One that declares nothing and runs every time is no sign that anything changed, so its
+    /// mark is always the same: a later step follows what it made by reading it. `given` reads
+    /// the step's inputs, so it is called only for a step it marks.
+    fn earlier_step_mark(
+        &self,
+        step: &crate::manifest::Step,
+        state_key: &str,
+        files: &[(String, String)],
+        all_outputs_hashed: bool,
+        given: &dyn Fn() -> Option<String>,
+        progress: &Progress,
+    ) -> Result<(String, String)> {
+        let captured = progress.captured_hashes.get(&step.name);
+        let mut text = String::new();
+        for (path, hash) in files {
+            text.push_str(&format!("{path}={hash}\n"));
+        }
+        if let Some(value) = captured {
+            text.push_str(&format!("captured={value}\n"));
+        }
+        if !all_outputs_hashed
+            || (text.is_empty() && item_step_may_skip(step, self.dir, &self.manifest.inputs))
+        {
+            if let Some(given) = given() {
+                text.push_str(&format!("given={given}\n"));
+            } else {
+                let last_run = self.state.get_step_state(state_key)?.map(|s| s.last_run_at);
+                text.push_str(&format!("ran={}\n", last_run.unwrap_or_default()));
+            }
+        }
+        Ok((
+            format!(":earlier:{}", step.name),
+            crate::state::content_hash(text.as_bytes()),
+        ))
+    }
+}
+
 /// The state row's hash for a wait. Nothing is decided from it: a wait asks on each run.
 const WAIT_HASH: &str = "wait";
 
@@ -2758,6 +3062,19 @@ pub(super) struct ItemOwned<'a> {
     pub(super) preexisting_dirs: &'a HashMap<String, HashMap<String, PreFileState>>,
     /// The item and step that make each table of the list.
     pub(super) table_producers: &'a HashMap<String, (String, String)>,
+    /// What each step before it left for this item ([`StepRun::item_marks`]): the step runs
+    /// again when any of them differs.
+    pub(super) earlier_steps: &'a [(String, String)],
+}
+
+/// What decides whether a fetch of an item that wasn't there asks its source again.
+pub(super) struct ItemQuestion<'a> {
+    /// The answers the list counts as "not here".
+    pub(super) not_found: &'a [crate::block::NotFound],
+    /// The last such answer for this item.
+    pub(super) held: Option<&'a NotFoundAnswer>,
+    /// What the steps before it were given, or left.
+    pub(super) earlier_steps: &'a [(String, String)],
 }
 
 impl ItemOwned<'_> {
@@ -3511,14 +3828,24 @@ fn collect_item_read_fingerprint(
         let fp = match kind {
             AssetKind::File => match std::fs::read(dir.join(&asset)) {
                 Ok(b) => crate::state::content_hash(&b),
-                Err(_) if may_be_table => match table_producer_stamps(&asset)? {
-                    Some(stamps) => stamps,
-                    None => {
-                        has_uncacheable_read = true;
-                        "<external>".to_string()
+                Err(_) => {
+                    let stamps = if may_be_table {
+                        table_producer_stamps(&asset)?
+                    } else {
+                        None
+                    };
+                    // A folder may be written without its trailing slash.
+                    match stamps
+                        .or_else(|| crate::state::hash_directory_contents(&dir.join(&asset)))
+                    {
+                        Some(fp) => fp,
+                        None if may_be_table => {
+                            has_uncacheable_read = true;
+                            "<external>".to_string()
+                        }
+                        None => "<missing>".to_string(),
                     }
-                },
-                Err(_) => "<missing>".to_string(),
+                }
             },
             AssetKind::Directory => crate::state::hash_directory_contents(&dir.join(&asset))
                 .unwrap_or_else(|| "<missing>".to_string()),
@@ -3540,6 +3867,11 @@ fn collect_item_read_fingerprint(
                 "<remote>".to_string()
             }
         };
+        // What can't be read looks the same every time, so it says nothing about whether the
+        // step is up to date. Only the step's own preconditions can vouch for it then.
+        if step.preconditions.is_empty() && (fp == "<missing>" || fp == "<unreadable>") {
+            has_uncacheable_read = true;
+        }
         out.push((asset, fp));
     }
     Ok((out, has_uncacheable_read))
@@ -3938,6 +4270,7 @@ mod tests {
                 prior_paths: &prior_owned,
                 preexisting_dirs: &HashMap::new(),
                 table_producers: &HashMap::new(),
+                earlier_steps: &[],
             },
             &mut progress,
         )

@@ -249,8 +249,8 @@ pub(super) fn compute_staleness(inputs: &mut StalenessInputs<'_>) -> Result<Stal
                 continue;
             }
             // A conditional block whose last answer wasn't yes runs all its steps when it
-            // next says yes, and a step inside one runs when another step that makes the
-            // same asset has run since it last did.
+            // next says yes, and a step inside one runs when another conditional block may
+            // have made the same asset since.
             let last_was_yes = state.get_step_state(&block.name)?.is_some_and(|prior| {
                 prior.status == StepStatus::Success
                     && prior.sql_hash == super::block_run::CONDITION_YES
@@ -259,58 +259,15 @@ pub(super) fn compute_staleness(inputs: &mut StalenessInputs<'_>) -> Result<Stal
                 stale.insert(step.name.clone());
                 continue;
             }
-            let my_last_run = state
-                .get_step_state(&step.name)?
-                .map(|prior| prior.last_run_at);
-            let mut overwritten_since = false;
-            if let Some(sa) = asset_graph.steps.get(&step.name) {
-                'check_overwritten: for (asset, is_through) in sa
-                    .creates
-                    .iter()
-                    .map(|a| (a, false))
-                    .chain(sa.through_creates.iter().map(|t| (t, true)))
-                {
-                    for other in &leaves {
-                        if other.name == step.name {
-                            continue;
-                        }
-                        // Only an alternative maker in a different conditional block can
-                        // overwrite this asset out of band; steps in the same block and
-                        // ordinary steps outside are already covered by upstream_inputs
-                        // and downstream propagation.
-                        let in_other_cond_block =
-                            manifest.block_of(&other.name).is_some_and(|other_block| {
-                                other_block.only_if.is_some() && other_block.name != block.name
-                            });
-                        if !in_other_cond_block {
-                            continue;
-                        }
-                        let other_creates =
-                            asset_graph.steps.get(&other.name).is_some_and(|other_sa| {
-                                if is_through {
-                                    other_sa.through_creates.contains(asset)
-                                } else {
-                                    let kind = sa
-                                        .declared_kind
-                                        .get(asset)
-                                        .copied()
-                                        .unwrap_or(AssetKind::Table);
-                                    other_sa.creates_matching(asset, kind)
-                                }
-                            });
-                        if other_creates
-                            && let Some(other_state) = state.get_step_state(&other.name)?
-                            && my_last_run
-                                .as_deref()
-                                .is_none_or(|mine| other_state.last_run_at.as_str() > mine)
-                        {
-                            overwritten_since = true;
-                            break 'check_overwritten;
-                        }
-                    }
-                }
-            }
-            if overwritten_since {
+            if super::block_run::remade_by_another_condition(
+                manifest,
+                asset_graph,
+                state,
+                block,
+                &step.name,
+                env.and_then(|env| env.get(super::RUN_ID_ENV))
+                    .map_or("", String::as_str),
+            )? {
                 stale.insert(step.name.clone());
                 continue;
             }

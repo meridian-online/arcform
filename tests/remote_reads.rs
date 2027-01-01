@@ -376,7 +376,9 @@ fn bucket(
                 continue;
             }
             let is_get = buf.starts_with(b"GET ");
-            let reply = match body.lock().unwrap().as_deref() {
+            let asked = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let held = body.lock().unwrap();
+            let reply = match held.as_deref().filter(|_| asked.contains("/a.csv")) {
                 Some(body) => {
                     let head = format!(
                         "HTTP/1.1 200 OK\r\nETag: \"v{0}\"\r\nContent-Length: {0}\r\n\
@@ -466,6 +468,53 @@ fn a_missing_object_is_reported_missing() {
         "{stderr}"
     );
     assert!(!dir.path().join("a.csv").exists());
+}
+
+#[cfg(feature = "opendal")]
+#[test]
+fn a_list_passes_over_an_object_the_store_doesnt_have() {
+    use std::sync::atomic::Ordering;
+
+    let (endpoint, _, sent) = bucket("id\n1\n");
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("arcform.yaml"),
+        r#"name: p
+db: p.duckdb
+steps:
+  - name: objects
+    for_each: { values: [a, b], key: k, not_found: [missing] }
+    steps:
+      - name: get
+        op: opendal_fetch@1
+        with: { from: "s3://test-bucket/{{k}}.csv", to: "got/{{k}}.csv" }
+      - name: note
+        command: echo "$ARC_ITEM_K" >> log.txt
+        depends_on: ["got/{{k}}.csv"]
+"#,
+    )
+    .unwrap();
+    for _ in 0..2 {
+        let run = Command::new(env!("CARGO_BIN_EXE_arc"))
+            .current_dir(dir.path())
+            .env("ARCFORM_DB_DIR", dir.path().join("db"))
+            .env("AWS_ENDPOINT_URL", &endpoint)
+            .env("AWS_REGION", "us-east-1")
+            .env("AWS_ACCESS_KEY_ID", "test")
+            .env("AWS_SECRET_ACCESS_KEY", "test")
+            .arg("run")
+            .output()
+            .expect("spawn arc");
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        assert!(run.status.success(), "{stderr}");
+        assert!(dir.path().join("got/a.csv").exists());
+        assert!(!dir.path().join("got/b.csv").exists());
+        assert_eq!(sent.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("log.txt")).unwrap(),
+            "a\n"
+        );
+    }
 }
 
 #[cfg(feature = "opendal")]
