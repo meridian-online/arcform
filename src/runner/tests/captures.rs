@@ -614,6 +614,7 @@ fn a_check_or_measure_brings_the_skipped_command_whose_value_it_names() {
         packs: &PackPlan::default(),
         step_needs: None,
         external_cache: None,
+        only: None,
     })
     .unwrap();
 
@@ -688,6 +689,7 @@ fn a_publishing_operator_pulls_its_capturer_unless_no_publish_skips_it() {
         packs: &PackPlan::default(),
         step_needs: None,
         external_cache: None,
+        only: None,
     })
     .unwrap();
     assert!(normal.stale.contains("publish"));
@@ -715,6 +717,7 @@ fn a_publishing_operator_pulls_its_capturer_unless_no_publish_skips_it() {
         packs: &PackPlan::default(),
         step_needs: None,
         external_cache: None,
+        only: None,
     })
     .unwrap();
     assert!(!skipped.stale.contains("get_tag"));

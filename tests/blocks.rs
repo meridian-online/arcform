@@ -181,6 +181,12 @@ fn a_block_that_breaks_a_rule_is_refused_by_name() {
         ),
         "step 'w': wait takes exactly one of file, url, query or sec",
     );
+    refused(
+        &protocol(
+            "  - name: w\n    wait:\n      for: { url: \"s3://bucket/done\" }\n      at_most_sec: 60\n",
+        ),
+        "step 'w': wait's url is an address that starts http:// or https://",
+    );
 
     // A step's name is its own across the Protocol, inside a block and out.
     refused(
@@ -221,10 +227,6 @@ fn a_block_setting_that_isnt_built_is_refused_at_run() {
             "  - name: again\n    retry: {{ max_attempts: 2 }}\n{inner}      - name: c\n        check: c.sql\n        risk: a wrong table\n"
         )),
         "block 'again': this version of arc reads retry but can't run it yet",
-    );
-    unbuilt(
-        &protocol("  - name: w\n    wait:\n      for: { sec: 1 }\n  - name: s\n    sql: s.sql\n"),
-        "step 'w': this version of arc reads wait but can't run it yet",
     );
 }
 

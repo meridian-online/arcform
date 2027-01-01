@@ -291,7 +291,7 @@ pub(super) fn request_failed(e: &ureq::Error, said: String) -> Error {
 
 /// How long `resp` asks for before the next request, in its `Retry-After` header.
 #[cfg(feature = "http-fetch")]
-fn retry_after(resp: &ureq::Response) -> Option<Duration> {
+pub(super) fn retry_after(resp: &ureq::Response) -> Option<Duration> {
     resp.header("Retry-After")
         .and_then(|asked| parse_retry_after(asked, std::time::SystemTime::now()))
 }
@@ -339,7 +339,7 @@ impl Deadline {
     /// A `verb` request to `url`, stopped at the deadline whether it is connecting, waiting
     /// or reading, and following no redirect. Each request has its own agent, since ureq
     /// takes the limit on connecting from the agent and not from the request.
-    fn request(self, verb: &str, url: &str) -> ureq::Request {
+    pub(super) fn request(self, verb: &str, url: &str) -> ureq::Request {
         let left = self
             .0
             .map(|at| at.saturating_duration_since(std::time::Instant::now()));

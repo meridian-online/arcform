@@ -10,9 +10,9 @@
 //! an item's value goes, and [`stand_in`] puts a value the step's operator accepts in its
 //! place so the step can be checked and its files named.
 //!
-//! This version of arc runs `only_if:` and `for_each:` blocks (for files, commands and
-//! operators; SQL inside a list is still refused), and reads and checks block `retry:` and
-//! `wait:`: [`refuse_unbuilt`] stops a run that holds an unbuilt setting, naming the
+//! This version of arc runs waits, and `only_if:` and `for_each:` blocks (for files,
+//! commands and operators; SQL inside a list is still refused), and reads and checks block
+//! `retry:`: [`refuse_unbuilt`] stops a run that holds an unbuilt setting, naming the
 //! setting it can't run yet.
 
 use std::collections::{BTreeSet, HashSet};
@@ -118,7 +118,8 @@ pub struct Wait {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub every_sec: Option<f64>,
 
-    /// The longest the wait may take, in seconds. Needed unless the wait is a fixed pause.
+    /// The longest the wait may take, in seconds: reaching it fails the step. Needed unless
+    /// the wait is a fixed pause.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub at_most_sec: Option<f64>,
 }
@@ -131,7 +132,7 @@ pub struct WaitFor {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file: Option<String>,
 
-    /// An address that answers 200.
+    /// An `http://` or `https://` address that answers 200.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
 
@@ -157,7 +158,8 @@ pub struct WaitFor {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct JsonMatch {
-    /// Where the value is, as keys joined by dots.
+    /// Where the value is, as keys joined by dots. A number names a place in a list,
+    /// counted from 0.
     pub path: String,
     /// The value that ends the wait.
     pub equals: serde_yaml::Value,
@@ -729,8 +731,8 @@ pub(crate) fn is_not_found(not_found: &[NotFound], answer: &crate::error::Answer
     }
 }
 
-/// Fill `step`'s `with:`, `produces:`, `depends_on:`, and precondition paths with `item`'s
-/// values. Reads `step`'s operator assets through [`stand_in`] first: any `with:` leaf
+/// Fill `step`'s `with:`, `produces:`, `depends_on:`, precondition paths and `wait:` with
+/// `item`'s values. Reads `step`'s operator assets through [`stand_in`] first: any `with:` leaf
 /// whose stand-in contributes to a reported local file, folder, or pattern asset (or a
 /// non-asset local path setting) gets [`path_safe`] values; any other string gets the value
 /// as written; a `with:` value that is only `{{column}}` and does not name a path keeps its
@@ -808,7 +810,33 @@ pub(crate) fn fill(step: &Step, item: &Item) -> Result<Step> {
         )?);
     }
 
+    if let Some(wait) = &mut filled.wait {
+        fill_wait(&step.name, wait, item)?;
+        // Checked again with the item's values in place, before the first item starts.
+        validate_wait(&filled)?;
+    }
+
     Ok(filled)
+}
+
+/// Fill `wait`'s file, address and the value it looks for with `item`'s values. A value in
+/// the file's path is made safe for one, and in the address is used as written. A query is
+/// left alone: [`refuse_unbuilt`] refuses one that holds a `{{column}}`.
+fn fill_wait(step_name: &str, wait: &mut Wait, item: &Item) -> Result<()> {
+    let what = &mut wait.r#for;
+    if let Some(file) = &mut what.file {
+        *file = fill_string(step_name, file, item, true)?;
+    }
+    if let Some(url) = &mut what.url {
+        *url = fill_string(step_name, url, item, false)?;
+    }
+    if let Some(json) = &mut what.json {
+        json.path = fill_string(step_name, &json.path, item, false)?;
+        if let serde_yaml::Value::String(text) = &json.equals {
+            json.equals = serde_yaml::Value::String(fill_string(step_name, text, item, false)?);
+        }
+    }
+    Ok(())
 }
 
 fn local_path_assets(op_ref: &str, with: Option<&serde_yaml::Value>) -> BTreeSet<String> {
@@ -1668,12 +1696,7 @@ pub(crate) fn validate_block(block: &Step) -> Result<()> {
                 }
             }
         }
-        if list.pause_sec.is_some_and(|pause| {
-            std::time::Duration::try_from_secs_f64(pause)
-                .ok()
-                .and_then(|d| std::time::Instant::now().checked_add(d))
-                .is_none()
-        }) {
+        if list.pause_sec.is_some_and(|pause| !a_clock_holds(pause)) {
             return refuse("pause_sec is a number of seconds, 0 or more".to_string());
         }
         if !list.not_found.is_empty() && !steps.iter().any(reports_answer) {
@@ -1747,6 +1770,14 @@ pub(crate) fn validate_block(block: &Step) -> Result<()> {
     Ok(())
 }
 
+/// Whether `sec` seconds is a time the clock can count to from now.
+fn a_clock_holds(sec: f64) -> bool {
+    std::time::Duration::try_from_secs_f64(sec)
+        .ok()
+        .and_then(|time| std::time::Instant::now().checked_add(time))
+        .is_some()
+}
+
 /// Refuse a wait that breaks a rule, naming its step. `step` holds a `wait:`.
 pub(crate) fn validate_wait(step: &Step) -> Result<()> {
     let Some(wait) = &step.wait else {
@@ -1780,6 +1811,17 @@ pub(crate) fn validate_wait(step: &Step) -> Result<()> {
             return refuse(&format!("wait's {name} is empty"));
         }
     }
+    // An address that starts with a `{{column}}` is read once its item is known.
+    if what.url.as_deref().is_some_and(|url| {
+        let url = url.trim_start();
+        !url.starts_with("{{")
+            && !["http://", "https://"].iter().any(|scheme| {
+                url.get(..scheme.len())
+                    .is_some_and(|start| start.eq_ignore_ascii_case(scheme))
+            })
+    }) {
+        return refuse("wait's url is an address that starts http:// or https://");
+    }
     if what.file.as_deref().is_some_and(leaves_the_folder) {
         return refuse(
             "wait's file is a path inside the Protocol's folder, with no leading / and no ..",
@@ -1812,6 +1854,9 @@ pub(crate) fn validate_wait(step: &Step) -> Result<()> {
         }
         if !positive(wait.at_most_sec) || !positive(wait.every_sec) {
             return refuse("wait's every_sec and at_most_sec are numbers of seconds above 0");
+        }
+        if !wait.at_most_sec.is_some_and(a_clock_holds) {
+            return refuse("wait's at_most_sec is longer than a run can last");
         }
     }
     for (set, field) in [
@@ -2170,8 +2215,21 @@ pub(crate) fn refuse_list_table_clashes(
     Ok(())
 }
 
-/// Refuse to run a Protocol that holds a block setting or wait this version of arc reads
-/// and can't run yet. It is the last check before a run is started, so a Protocol another
+/// The first column a wait's query inside a list asks to have filled in, which
+/// [`refuse_unbuilt`] refuses.
+pub(crate) fn column_in_wait_query<'a>(
+    manifest: &crate::manifest::Manifest,
+    step: &'a Step,
+) -> Option<&'a str> {
+    let query = step.wait.as_ref()?.r#for.query.as_deref()?;
+    if !manifest.in_a_list(&step.name) {
+        return None;
+    }
+    placeholders(query).first().map(|(_, column)| *column)
+}
+
+/// Refuse to run a Protocol that holds a block setting, or a value filled into SQL, that
+/// this version of arc reads and can't run yet. It is the last check before a run is started, so a Protocol another
 /// check refuses still gets that check's words.
 pub(crate) fn refuse_unbuilt(manifest: &Manifest) -> Result<()> {
     let unbuilt = |subject: String, setting: &str| {
@@ -2198,8 +2256,13 @@ pub(crate) fn refuse_unbuilt(manifest: &Manifest) -> Result<()> {
                 return unbuilt(format!("block '{}'", step.name), "retry");
             }
         }
-        if step.wait.is_some() {
-            return unbuilt(format!("step '{}'", step.name), "wait");
+        if let Some(column) = column_in_wait_query(manifest, step) {
+            return Err(Error::ManifestValidation(format!(
+                "step '{}': this version of arc can't fill {{{{{column}}}}} into a wait's query \
+                 yet; read it with getenv('ARC_ITEM_{}')",
+                step.name,
+                column.to_uppercase()
+            )));
         }
     }
     Ok(())
@@ -2580,6 +2643,10 @@ mod tests {
             (
                 "{ for: { query: \"SELECT true\" }, at_most_sec: 0 }",
                 "wait's every_sec and at_most_sec are numbers of seconds above 0",
+            ),
+            (
+                "{ for: { query: \"SELECT true\" }, at_most_sec: 1e30 }",
+                "wait's at_most_sec is longer than a run can last",
             ),
             (
                 "{ for: { query: \"SELECT true\" }, at_most_sec: 60, every_sec: 0 }",

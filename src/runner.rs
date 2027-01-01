@@ -29,6 +29,7 @@ mod block_run;
 mod run_log;
 mod staleness;
 mod step_run;
+mod wait_run;
 
 #[cfg(feature = "http-fetch")]
 use run_log::{correct_published_run_logs, published_contract, upload_run_logs};
@@ -2378,8 +2379,8 @@ pub(crate) fn run_with_request(
         _ => None,
     };
 
-    // Unbuilt block settings (`for_each`, block `retry`) and waits are read and checked,
-    // and not run yet. Refused here, after each check above has had its say and before
+    // Unbuilt block settings (SQL inside a list, block `retry`) are read and checked, and
+    // not run yet. Refused here, after each check above has had its say and before
     // anything is initialised, so the refusal leaves no run behind.
     crate::block::refuse_unbuilt(&manifest)?;
 
@@ -2461,6 +2462,7 @@ pub(crate) fn run_with_request(
             packs: &pack_plan,
             step_needs: Some(&planned_connections.steps),
             external_cache: Some(&mut external_cache),
+            only: None,
         })
         .map_err(refuse)?;
         will_run = if overrides.no_publish {
@@ -2630,6 +2632,8 @@ pub(crate) fn run_with_request(
         run_written: Vec::new(),
         live_stale: std::collections::HashSet::new(),
         forced_stale: std::collections::HashSet::new(),
+        rechecked: None,
+        recheck: false,
         yes_blocks: Vec::new(),
         list_active_files: Vec::new(),
         list_active_unowned_dirs: Vec::new(),
@@ -2659,7 +2663,7 @@ pub(crate) fn run_with_request(
                 descriptors: &descriptors,
                 step_needs: &planned_connections.steps,
                 session: &mut session,
-                pack_plan: &pack_plan,
+                pack_plan: &mut pack_plan,
                 fetch_cache: fetch_cache.as_ref(),
                 resolved_params: &resolved_params,
                 dotenv_vars: &dotenv_vars,
