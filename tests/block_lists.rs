@@ -2862,18 +2862,18 @@ steps:
   - name: work
     for_each: { values: [a], key: part }
     steps:
-      - name: bare_dep
-        command: 'echo ran >> "build/$ARC_ITEM_PART_FILE.bare"'
-        depends_on: [raw]
-        produces: ["build/{{part}}.bare"]
-        preconditions:
-          - command: 'test -f "build/$ARC_ITEM_PART_FILE.bare"'
       - name: path_dep
         command: 'echo ran >> "build/$ARC_ITEM_PART_FILE.path"'
         depends_on: ["./raw"]
         produces: ["build/{{part}}.path"]
         preconditions:
           - command: 'test -f "build/$ARC_ITEM_PART_FILE.path"'
+      - name: bare_dep
+        command: 'echo ran >> "build/$ARC_ITEM_PART_FILE.bare"'
+        depends_on: [raw]
+        produces: ["build/{{part}}.bare"]
+        preconditions:
+          - command: 'test -f "build/$ARC_ITEM_PART_FILE.bare"'
 "#;
     let dir = folder(&[
         ("arcform.yaml", yaml),
@@ -6986,7 +6986,7 @@ steps:
 }
 
 #[test]
-fn pinned_http_fetch_local_hit_leaves_asked_at_null_while_304_records_asked_at() {
+fn a_pinned_item_keeps_when_it_was_last_asked_while_a_304_moves_it() {
     let site = companies_site();
     let payload = format!("ticker,v\nACME,{}\n", site.url);
     let digest = {
@@ -7049,10 +7049,12 @@ steps:
         vec![vec!["true"]]
     );
     let _ = site.asked();
+    let pinned_at = rows(dir.path(), "SELECT asked_at FROM pinned_items");
+    let conditional_at = rows(dir.path(), "SELECT asked_at FROM conditional_items");
+    std::thread::sleep(std::time::Duration::from_millis(1100));
 
-    // Run 2: pinned hits local disk without contacting server (asked_at changes from
-    // timestamp -> NULL). `pin_all_reader` (`SELECT *`) must rebuild so `pin_all.asked_at`
-    // becomes NULL, while `pin_stable_reader` (stable columns only) skips.
+    // Run 2: the pinned bytes are on disk, so the server isn't asked, `asked_at` still says
+    // when it last was, and neither reader has anything to do.
     let (code, stdout, stderr) = run(dir.path());
     assert_eq!(code, Some(0), "run 2: stdout:\n{stdout}\nstderr:\n{stderr}");
     let asked_paths = site.asked();
@@ -7065,44 +7067,17 @@ steps:
         "conditional fetch must contact server: {asked_paths:?}"
     );
     assert_eq!(
-        rows(dir.path(), "SELECT asked_at IS NULL FROM pinned_items"),
-        vec![vec!["true"]],
-        "pinned local hit must leave asked_at NULL"
+        rows(dir.path(), "SELECT asked_at FROM pinned_items"),
+        pinned_at
     );
     let log2 = log(dir.path());
-    assert_eq!(
-        entry(&log2, "pin_all_reader")["status"]["state"],
-        "success",
-        "SELECT * reader must rebuild when asked_at transitions from timestamp to NULL"
-    );
-    assert_eq!(
-        entry(&log2, "pin_stable_reader")["status"]["state"],
-        "skipped",
-        "stable-column reader must still skip"
-    );
-    assert_eq!(
-        rows(dir.path(), "SELECT asked_at IS NULL FROM pin_all"),
-        vec![vec!["true"]],
-        "downstream SELECT * table must reflect NULL asked_at after local pin hit"
-    );
-    assert_eq!(
-        rows(
-            dir.path(),
-            "SELECT asked_at IS NOT NULL FROM conditional_items"
-        ),
-        vec![vec!["true"]],
+    for reader in ["pin_all_reader", "pin_stable_reader"] {
+        assert_eq!(entry(&log2, reader)["status"]["state"], "skipped");
+    }
+    assert_ne!(
+        rows(dir.path(), "SELECT asked_at FROM conditional_items"),
+        conditional_at,
         "304 revalidation must record asked_at"
-    );
-
-    // Run 3: pinned local hit again (`asked_at` stays NULL) — both downstream readers skip.
-    site.pages("/COND.csv", &[(304, "")]);
-    let (code, stdout, stderr) = run(dir.path());
-    assert_eq!(code, Some(0), "run 3: stdout:\n{stdout}\nstderr:\n{stderr}");
-    let log3 = log(dir.path());
-    assert_eq!(entry(&log3, "pin_all_reader")["status"]["state"], "skipped");
-    assert_eq!(
-        entry(&log3, "pin_stable_reader")["status"]["state"],
-        "skipped"
     );
 }
 
@@ -7573,22 +7548,22 @@ steps:
 }
 
 #[test]
-fn asked_at_transition_to_null_survives_failed_middle_run_and_failed_intermediate_step() {
-    // Part A: intermediate step `mid` fails on Run 2 after `pinned` transitions `asked_at`
-    // from timestamp -> NULL, preventing `pin_all_reader` from running on Run 2. Run 3
-    // fixes `mid` and `pin_all_reader` must still rebuild (`asked_at IS NULL`) while
-    // `pin_stable_reader` skips; Run 4 must skip both.
+fn a_moved_asked_at_survives_a_failed_middle_run_and_a_failed_intermediate_step() {
+    // Each part moves `asked_at` on Run 2, which asks the source again, and stops before
+    // `pin_all_reader`. Run 3 has a period, so it asks nothing and moves nothing itself, and
+    // `pin_all_reader` must still rebuild for what Run 2 moved.
+    const PERIOD: &str = r#"
+        preconditions:
+          - modified_after: { path: "build/pin_{{ticker}}.csv", period: 12h }"#;
+    let wait = || std::thread::sleep(std::time::Duration::from_millis(1100));
+
+    // Part A: an unrelated step `gate` fails on Run 2.
     let site = companies_site();
-    let payload = format!("ticker,v\nACME,{}\n", site.url);
-    let digest = {
-        use sha2::{Digest, Sha256};
-        let mut h = Sha256::new();
-        h.update(payload.as_bytes());
-        format!("{:x}", h.finalize())
-    };
-    site.pages("/ACME.csv", &[(200, &payload)]);
-    let manifest_a = format!(
-        r#"name: p
+    let payload = "ticker,v\nACME,1\n";
+    site.pages("/ACME.csv", &[(200, payload)]);
+    let manifest_a = |period: &str| {
+        format!(
+            r#"name: p
 db: build/p.duckdb
 steps:
   - name: pinned
@@ -7598,8 +7573,7 @@ steps:
         op: http_fetch@1
         with:
           url: "{}/{{{{ticker}}}}.csv"
-          out: "build/pin_{{{{ticker}}}}.csv"
-          sha256: "{digest}"
+          out: "build/pin_{{{{ticker}}}}.csv"{period}
   - name: gate
     sql: gate.sql
   - name: pin_all_reader
@@ -7607,8 +7581,9 @@ steps:
   - name: pin_stable_reader
     sql: pin_stable.sql
 "#,
-        site.url
-    );
+            site.url
+        )
+    };
     let dir = folder(&[
         (
             "gate.sql",
@@ -7622,7 +7597,7 @@ steps:
             "pin_stable.sql",
             "CREATE OR REPLACE TABLE pin_stable AS SELECT ticker, outcome FROM pinned_items;",
         ),
-        ("arcform.yaml", &manifest_a),
+        ("arcform.yaml", &manifest_a("")),
     ]);
     let (code, stdout, stderr) = run(dir.path());
     assert_eq!(
@@ -7635,8 +7610,9 @@ steps:
         vec![vec!["true"]]
     );
 
-    // Run 2: `pinned` succeeds with local pin hit (`asked_at = NULL`), then unrelated
-    // earlier step `gate` fails so `pin_all_reader` never runs on Run 2.
+    // Run 2: `pinned` asks again, then `gate` fails so `pin_all_reader` never runs.
+    let first = rows(dir.path(), "SELECT asked_at FROM pin_all");
+    wait();
     std::fs::write(
         dir.path().join("gate.sql"),
         "SELECT * FROM no_such_table_for_gate;",
@@ -7645,10 +7621,14 @@ steps:
     let (code, _stdout, _stderr) = run(dir.path());
     assert_ne!(code, Some(0), "part A run 2 must fail at gate");
     assert_eq!(
-        rows(dir.path(), "SELECT asked_at IS NOT NULL FROM pin_all"),
-        vec![vec!["true"]],
+        rows(dir.path(), "SELECT asked_at FROM pin_all"),
+        first,
         "pin_all did not run on failed run 2"
     );
+    let second = rows(dir.path(), "SELECT asked_at FROM pinned_items");
+    assert_ne!(second, first);
+    std::fs::write(dir.path().join("arcform.yaml"), manifest_a(PERIOD)).unwrap();
+    site.asked();
 
     // Run 3: restore `gate`. `pin_all_reader` (which does NOT depend on `gate`) must still
     // rebuild because `pinned`'s `asked_at` changed after `pin_all_reader` last ran, while
@@ -7671,10 +7651,11 @@ steps:
         "skipped"
     );
     assert_eq!(
-        rows(dir.path(), "SELECT asked_at IS NULL FROM pin_all"),
-        vec![vec!["true"]],
-        "pin_all must reflect NULL asked_at after recovery run"
+        rows(dir.path(), "SELECT asked_at FROM pin_all"),
+        second,
+        "pin_all must hold what run 2 recorded"
     );
+    assert!(site.asked().is_empty());
 
     // Run 4: steady state — both downstream readers skip.
     let (code, stdout, stderr) = run(dir.path());
@@ -7690,19 +7671,11 @@ steps:
         "skipped"
     );
 
-    // Part B: `pinned` block itself fails on Run 2 (overwriting `pinned_items` with
-    // `asked_at = NULL`), then recovers on Run 3 -> `pin_all_reader` must rebuild while
-    // `pin_stable_reader` skips.
+    // Part B: `pinned` itself fails on Run 2, after its fetch has asked again.
     let site2 = companies_site();
-    let payload2 = format!("ticker,v\nBETA,{}\n", site2.url);
-    let digest2 = {
-        use sha2::{Digest, Sha256};
-        let mut h = Sha256::new();
-        h.update(payload2.as_bytes());
-        format!("{:x}", h.finalize())
-    };
-    site2.pages("/BETA.csv", &[(200, &payload2)]);
-    let manifest_b = |inner_cmd: &str| {
+    let payload2 = "ticker,v\nBETA,1\n";
+    site2.pages("/BETA.csv", &[(200, payload2)]);
+    let manifest_b = |inner_cmd: &str, period: &str| {
         format!(
             r#"name: p
 db: build/p.duckdb
@@ -7714,8 +7687,7 @@ steps:
         op: http_fetch@1
         with:
           url: "{}/{{{{ticker}}}}.csv"
-          out: "build/pin_{{{{ticker}}}}.csv"
-          sha256: "{digest2}"
+          out: "build/pin_{{{{ticker}}}}.csv"{period}
       - name: post
         command: '{inner_cmd}'
         produces: ["build/post_{{{{ticker}}}}.txt"]
@@ -7738,7 +7710,7 @@ steps:
         ),
         (
             "arcform.yaml",
-            &manifest_b(r#"echo ok > "build/post_$ARC_ITEM_TICKER_FILE.txt""#),
+            &manifest_b(r#"echo ok > "build/post_$ARC_ITEM_TICKER_FILE.txt""#, ""),
         ),
     ]);
     let (code, stdout, stderr) = run(dir2.path());
@@ -7752,17 +7724,24 @@ steps:
         vec![vec!["true"]]
     );
 
-    // Run 2: inner step `post` fails after `fetch_pin` hits local pin, overwriting
-    // `pinned_items` with `asked_at = NULL` while leaving `pinned`'s state row untouched.
-    std::fs::write(dir2.path().join("arcform.yaml"), manifest_b("exit 1")).unwrap();
+    let first = rows(dir2.path(), "SELECT asked_at FROM pin_all");
+    wait();
+
+    // Run 2: `post` fails, so `pinned_items` is written but `pinned`'s state row isn't.
+    std::fs::write(dir2.path().join("arcform.yaml"), manifest_b("exit 1", "")).unwrap();
     let (code, _stdout, _stderr) = run(dir2.path());
     assert_ne!(code, Some(0), "part B run 2 must fail inside pinned");
 
-    // Run 3: fix `post`. `pin_all_reader` must rebuild to reflect NULL `asked_at`, while
-    // `pin_stable_reader` skips!
+    let second = rows(dir2.path(), "SELECT asked_at FROM pinned_items");
+    assert_ne!(second, first);
+
+    // Run 3: fix `post`.
     std::fs::write(
         dir2.path().join("arcform.yaml"),
-        manifest_b(r#"echo ok > "build/post_$ARC_ITEM_TICKER_FILE.txt""#),
+        manifest_b(
+            r#"echo ok > "build/post_$ARC_ITEM_TICKER_FILE.txt""#,
+            PERIOD,
+        ),
     )
     .unwrap();
     let (code, stdout, stderr) = run(dir2.path());
@@ -7778,9 +7757,9 @@ steps:
         "skipped"
     );
     assert_eq!(
-        rows(dir2.path(), "SELECT asked_at IS NULL FROM pin_all"),
-        vec![vec!["true"]],
-        "pin_all must reflect NULL asked_at even after failed middle run overwrote pinned_items"
+        rows(dir2.path(), "SELECT asked_at FROM pin_all"),
+        second,
+        "pin_all must hold what run 2 recorded"
     );
 }
 
@@ -11457,5 +11436,390 @@ steps:
     assert!(
         !old_y.exists(),
         "stale child build/p_Y/sub/old.csv inside active unowned dir must still be deleted"
+    );
+}
+
+/// [`COMPANIES`] with a second step in the block that appends its item to `log.txt`, and
+/// `settings` added to the list and `fetch` to the fetch.
+fn logged_companies(site: &Site, values: &str, settings: &str, fetch: &str) -> String {
+    format!(
+        r#"name: p
+db: build/p.duckdb
+steps:
+  - name: company_files
+    for_each: {{ values: {values}, key: ticker, not_found: [404]{settings} }}
+    steps:
+      - name: fetch_company
+        op: http_fetch@1
+        with: {{ url: "{}/{{{{ticker}}}}.csv", out: "build/companies/{{{{ticker}}}}.csv" }}
+{fetch}
+      - name: write
+        command: echo "$ARC_ITEM_TICKER" >> log.txt
+        depends_on: ["build/companies/{{{{ticker}}}}.csv"]
+  - name: all_companies
+    sql: all.sql
+"#,
+        site.url
+    )
+}
+
+fn logged(dir: &Path) -> Vec<String> {
+    std::fs::read_to_string(dir.join("log.txt"))
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+#[track_caller]
+fn run_ok(dir: &Path) {
+    let (code, stdout, stderr) = run(dir);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+}
+
+fn state_of(dir: &Path, step: &str) -> String {
+    entry(&log(dir), step)["status"]["state"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+#[test]
+fn an_unchanged_item_is_asked_about_and_not_downloaded() {
+    let site = companies_site();
+    let manifest = logged_companies(&site, "[ACME, APEX, ZETA]", "", "");
+    let dir = folder(&[("arcform.yaml", &manifest), ("all.sql", ALL_COMPANIES_SQL)]);
+    run_ok(dir.path());
+    assert_eq!(logged(dir.path()), ["ACME", "APEX", "ZETA"]);
+    site.asked();
+    site.sent();
+
+    run_ok(dir.path());
+    assert_eq!(site.asked(), ["/ACME.csv", "/APEX.csv", "/ZETA.csv"]);
+    assert!(site.sent().is_empty());
+    assert_eq!(logged(dir.path()), ["ACME", "APEX", "ZETA"]);
+    assert_eq!(state_of(dir.path(), "write"), "skipped");
+    assert_eq!(state_of(dir.path(), "all_companies"), "skipped");
+
+    // Only the item whose source changed is downloaded and worked through again.
+    site.page("/APEX.csv", 200, "ticker,price\nAPEX,21\n");
+    run_ok(dir.path());
+    assert_eq!(site.sent(), ["/APEX.csv"]);
+    assert_eq!(logged(dir.path()), ["ACME", "APEX", "ZETA", "APEX"]);
+    assert_eq!(state_of(dir.path(), "all_companies"), "success");
+}
+
+#[test]
+fn what_follows_a_list_runs_only_when_it_changed() {
+    let site = companies_site();
+    let manifest = logged_companies(&site, "[ACME, APEX, ZETA]", "", "")
+        + r#"  - name: one_company
+    sql: one.sql
+  - name: outcomes
+    sql: outcomes.sql
+"#;
+    let dir = folder(&[
+        ("arcform.yaml", &manifest),
+        ("all.sql", ALL_COMPANIES_SQL),
+        (
+            "one.sql",
+            "CREATE OR REPLACE TABLE one_company AS SELECT * FROM read_csv('build/companies/ACME.csv')",
+        ),
+        (
+            "outcomes.sql",
+            "CREATE OR REPLACE TABLE outcomes AS SELECT ticker, outcome, attempts FROM company_files_items",
+        ),
+    ]);
+    run_ok(dir.path());
+    run_ok(dir.path());
+    for step in ["all_companies", "one_company", "outcomes"] {
+        assert_eq!(state_of(dir.path(), step), "skipped", "{step}");
+    }
+    site.page("/APEX.csv", 200, "ticker,price\nAPEX,21\n");
+    run_ok(dir.path());
+    assert_eq!(state_of(dir.path(), "all_companies"), "success");
+    assert_eq!(state_of(dir.path(), "one_company"), "success");
+    assert_eq!(state_of(dir.path(), "outcomes"), "skipped");
+}
+
+#[test]
+fn a_delisted_company_leaves_the_table() {
+    let site = companies_site();
+    let manifest = logged_companies(
+        &site,
+        "[ACME, APEX, ZETA]",
+        "",
+        "        retry: { max_attempts: 3, backoff_sec: 0.01 }",
+    );
+    let dir = folder(&[("arcform.yaml", &manifest), ("all.sql", ALL_COMPANIES_SQL)]);
+    run_ok(dir.path());
+    site.asked();
+    site.page("/APEX.csv", 404, "gone");
+    run_ok(dir.path());
+    assert_eq!(site.asked(), ["/ACME.csv", "/APEX.csv", "/ZETA.csv"]);
+    assert!(!dir.path().join("build/companies/APEX.csv").exists());
+    assert!(!dir.path().join("build/companies/APEX.csv.arcmeta").exists());
+    assert_eq!(
+        rows(dir.path(), "SELECT ticker FROM all_companies ORDER BY 1"),
+        [["ACME"], ["ZETA"]]
+    );
+    let found = rows(
+        dir.path(),
+        "SELECT outcome, message FROM company_files_items WHERE ticker = 'APEX'",
+    );
+    assert_eq!(found[0][0], "not_found");
+    assert!(found[0][1].contains("404"), "{found:?}");
+}
+
+#[test]
+fn publishing_goes_on_without_a_company_that_has_gone_and_not_past_a_fault() {
+    let site = companies_site();
+    let manifest = logged_companies(&site, "[ACME, APEX, ZETA]", "", "")
+        + "  - name: publish\n    command: cp build/companies/*.csv published/\n    depends_on: [all_companies]\n";
+    let dir = folder(&[
+        ("arcform.yaml", &manifest),
+        ("all.sql", ALL_COMPANIES_SQL),
+        ("published/.keep", ""),
+    ]);
+    site.page("/APEX.csv", 500, "fault");
+    let (code, _, _) = run(dir.path());
+    assert_ne!(code, Some(0));
+    assert!(!dir.path().join("published/ACME.csv").exists());
+    site.page("/APEX.csv", 404, "gone");
+    run_ok(dir.path());
+    assert!(dir.path().join("published/ACME.csv").exists());
+    assert!(!dir.path().join("published/APEX.csv").exists());
+}
+
+const GOOD_FOR_12H: &str = r#"        preconditions:
+          - modified_after: { path: "build/companies/{{ticker}}.csv", period: 12h }"#;
+
+#[test]
+fn a_period_says_when_to_ask_even_about_a_company_that_has_gone() {
+    let site = companies_site();
+    site.page("/APEX.csv", 404, "gone");
+    let pausing =
+        |fetch: &str| logged_companies(&site, "[ACME, APEX, ZETA]", ", pause_sec: 5", fetch);
+    let quick = logged_companies(&site, "[ACME, APEX, ZETA]", "", GOOD_FOR_12H);
+    let dir = folder(&[("arcform.yaml", &quick), ("all.sql", ALL_COMPANIES_SQL)]);
+    let items = "SELECT * FROM company_files_items ORDER BY ticker";
+    run_ok(dir.path());
+    let first = rows(dir.path(), items);
+    site.asked();
+
+    std::fs::write(dir.path().join("arcform.yaml"), pausing(GOOD_FOR_12H)).unwrap();
+    let start = Instant::now();
+    run_ok(dir.path());
+    assert!(start.elapsed().as_secs_f64() < 5.0, "no item took a pause");
+    assert!(site.asked().is_empty());
+    // Each item reads as its last run left it, `asked_at` and `attempts` included.
+    assert_eq!(rows(dir.path(), items), first);
+    assert_eq!(state_of(dir.path(), "all_companies"), "skipped");
+
+    // The answer is good for the question that was asked, and for nothing else.
+    std::fs::write(
+        dir.path().join("arcform.yaml"),
+        quick.replace(".csv\", out", ".csv?v=2\", out"),
+    )
+    .unwrap();
+    for ticker in ["ACME", "APEX", "ZETA"] {
+        site.page(&format!("/{ticker}.csv?v=2"), 200, "ticker,price\nX,1\n");
+    }
+    run_ok(dir.path());
+    assert_eq!(site.asked().len(), 3);
+    assert!(dir.path().join("build/companies/APEX.csv").exists());
+}
+
+#[test]
+fn a_missing_company_is_asked_about_again_when_its_period_ends_or_404_counts_no_more() {
+    let site = companies_site();
+    site.page("/APEX.csv", 404, "gone");
+    let short = GOOD_FOR_12H.replace("12h", "2s");
+    let manifest = logged_companies(&site, "[ACME, APEX]", "", &short);
+    let dir = folder(&[("arcform.yaml", &manifest), ("all.sql", ALL_COMPANIES_SQL)]);
+    run_ok(dir.path());
+    std::thread::sleep(std::time::Duration::from_millis(3100));
+    site.asked();
+    run_ok(dir.path());
+    assert_eq!(site.asked(), ["/ACME.csv", "/APEX.csv"]);
+
+    let long = logged_companies(&site, "[ACME, APEX]", "", GOOD_FOR_12H);
+    std::fs::write(dir.path().join("arcform.yaml"), &long).unwrap();
+    run_ok(dir.path());
+    site.asked();
+    std::fs::write(
+        dir.path().join("arcform.yaml"),
+        long.replace("not_found: [404]", "not_found: [410]"),
+    )
+    .unwrap();
+    let (code, _, stderr) = run(dir.path());
+    assert_ne!(code, Some(0));
+    assert!(stderr.contains("1 of 2 items failed: APEX"), "{stderr}");
+    assert_eq!(site.asked(), ["/APEX.csv"]);
+}
+
+#[test]
+fn a_list_where_nothing_was_found_is_asked_about_again() {
+    let site = Site::start();
+    let manifest = logged_companies(&site, "[ACME, APEX]", "", GOOD_FOR_12H);
+    let dir = folder(&[("arcform.yaml", &manifest), ("all.sql", ALL_COMPANIES_SQL)]);
+    let (code, _, stderr) = run(dir.path());
+    assert_ne!(code, Some(0));
+    assert!(stderr.contains("none of the 2 items was found"), "{stderr}");
+    site.page("/ACME.csv", 200, "ticker,price\nACME,10\n");
+    site.page("/APEX.csv", 200, "ticker,price\nAPEX,20\n");
+    run_ok(dir.path());
+}
+
+#[test]
+fn a_pinned_item_is_never_asked_about_again() {
+    use sha2::{Digest, Sha256};
+    let site = companies_site();
+    let values: Vec<String> = [("ACME", 10), ("APEX", 20)]
+        .iter()
+        .map(|(ticker, price)| {
+            let body = format!("ticker,price\n{ticker},{price}\n");
+            format!(
+                "{{ ticker: {ticker}, sha: \"{:x}\" }}",
+                Sha256::digest(body.as_bytes())
+            )
+        })
+        .collect();
+    let manifest = logged_companies(&site, &format!("[{}]", values.join(", ")), "", "")
+        .replace("}}.csv\" }", "}}.csv\", sha256: \"{{sha}}\" }");
+    let dir = folder(&[("arcform.yaml", &manifest), ("all.sql", ALL_COMPANIES_SQL)]);
+    run_ok(dir.path());
+    site.asked();
+    run_ok(dir.path());
+    assert!(site.asked().is_empty());
+    assert_eq!(state_of(dir.path(), "fetch_company"), "skipped");
+
+    // A file changed by hand no longer holds the pinned bytes.
+    std::fs::write(dir.path().join("build/companies/ACME.csv"), "x\n1\n").unwrap();
+    run_ok(dir.path());
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("build/companies/ACME.csv")).unwrap(),
+        "ticker,price\nACME,10\n"
+    );
+}
+
+#[test]
+fn a_failed_item_is_picked_up_next_time() {
+    let site = companies_site();
+    site.pages("/APEX.csv", &[(500, "x"), (200, "ticker,price\nAPEX,20\n")]);
+    let manifest = logged_companies(&site, "[ACME, APEX, ZETA]", "", "");
+    let dir = folder(&[("arcform.yaml", &manifest), ("all.sql", ALL_COMPANIES_SQL)]);
+    let (code, _, _) = run(dir.path());
+    assert_ne!(code, Some(0));
+    assert_eq!(logged(dir.path()), ["ACME", "ZETA"]);
+    site.sent();
+    run_ok(dir.path());
+    assert_eq!(site.sent(), ["/APEX.csv"]);
+    assert_eq!(logged(dir.path()), ["ACME", "ZETA", "APEX"]);
+}
+
+#[test]
+fn a_changed_step_runs_again_for_each_item_and_force_runs_everything() {
+    let site = companies_site();
+    let manifest = logged_companies(&site, "[ACME, APEX, ZETA]", "", "");
+    let dir = folder(&[("arcform.yaml", &manifest), ("all.sql", ALL_COMPANIES_SQL)]);
+    run_ok(dir.path());
+    site.sent();
+    std::fs::write(
+        dir.path().join("arcform.yaml"),
+        manifest.replace("echo \"$ARC", "echo \"2$ARC"),
+    )
+    .unwrap();
+    run_ok(dir.path());
+    assert!(site.sent().is_empty());
+    assert_eq!(logged(dir.path())[3..], ["2ACME", "2APEX", "2ZETA"]);
+
+    site.asked();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_arc"))
+        .current_dir(dir.path())
+        .args(["run", "--force"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(site.asked().len(), 3);
+    assert_eq!(logged(dir.path()).len(), 9);
+}
+
+/// A step that arc can't see reading an earlier step's file still follows it, and goes on
+/// being due when the run that changed the file stopped before reaching it.
+#[test]
+fn a_later_step_follows_an_earlier_one_it_doesnt_name() {
+    let site = companies_site();
+    let manifest = format!(
+        r#"name: p
+db: build/p.duckdb
+steps:
+  - name: companies
+    for_each: {{ values: [ACME, APEX], key: ticker }}
+    steps:
+      - name: fetch
+        op: http_fetch@1
+        with: {{ url: "{}/{{{{ticker}}}}.csv", out: "build/{{{{ticker}}}}.csv" }}
+      - name: gate
+        command: test ! -f stop
+      - name: note
+        command: echo "$ARC_ITEM_TICKER" >> log.txt
+        depends_on: [settings.txt]
+"#,
+        site.url
+    )
+    // `gate` says what it reads, so it is passed over while nothing changed.
+    .replace(
+        "test ! -f stop",
+        "test ! -f stop\n        depends_on: [settings.txt]",
+    );
+    let dir = folder(&[("arcform.yaml", &manifest), ("settings.txt", "1")]);
+    run_ok(dir.path());
+    run_ok(dir.path());
+    assert_eq!(logged(dir.path()).len(), 2);
+
+    site.page("/APEX.csv", 200, "ticker,price\nAPEX,21\n");
+    std::fs::write(dir.path().join("stop"), "").unwrap();
+    let (code, _, _) = run(dir.path());
+    assert_ne!(code, Some(0));
+    std::fs::remove_file(dir.path().join("stop")).unwrap();
+    run_ok(dir.path());
+    assert_eq!(logged(dir.path())[2..], ["APEX"]);
+}
+
+/// A command that doesn't say what it reads runs for each item on every run, as it does
+/// outside a list.
+#[test]
+fn a_command_that_names_no_reads_runs_every_time() {
+    let manifest = r#"name: p
+db: build/p.duckdb
+steps:
+  - name: b
+    for_each: { values: [x], key: k }
+    steps:
+      - name: note
+        command: cat hidden.txt >> log.txt
+"#;
+    let dir = folder(&[("arcform.yaml", manifest), ("hidden.txt", "1\n")]);
+    run_ok(dir.path());
+    run_ok(dir.path());
+    assert_eq!(logged(dir.path()).len(), 2);
+}
+
+#[test]
+fn a_fetch_outside_a_list_still_isnt_asked_again() {
+    let site = companies_site();
+    let manifest = format!(
+        "name: p\ndb: build/p.duckdb\nsteps:\n  - name: fetch\n    op: http_fetch@1\n    with: {{ url: \"{}/ACME.csv\", out: build/a.csv }}\n",
+        site.url
+    );
+    let dir = folder(&[("arcform.yaml", &manifest)]);
+    run_ok(dir.path());
+    site.asked();
+    run_ok(dir.path());
+    assert!(site.asked().is_empty());
+    assert_eq!(
+        entry(&log(dir.path()), "fetch")["status"],
+        json!({"state": "skipped", "skip_reason": "hash_clean"})
     );
 }

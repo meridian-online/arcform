@@ -862,6 +862,50 @@ pub(crate) fn evaluate_all(
     Ok(true)
 }
 
+/// Whether an answer of "not here", given when the source was asked at `asked_unix`, still
+/// stands: each of `preconditions` passes, with the period of a `modified_after` on one of
+/// the step's own `outputs` counted from then. Such an answer leaves no file to take a date
+/// from. With no such `modified_after`, or with its file there after all, the source has to
+/// be asked again.
+pub(crate) fn missing_answer_stands(
+    preconditions: &[Precondition],
+    outputs: &[String],
+    asked_unix: u64,
+    evaluate_others: impl FnOnce(&[Precondition]) -> Result<bool>,
+    manifest_dir: &Path,
+) -> Result<bool> {
+    let is_own_output = |path: &str| {
+        let path = crate::manifest::normalize_declared_path(path);
+        outputs
+            .iter()
+            .any(|out| crate::manifest::normalize_declared_path(out) == path)
+    };
+    let Some(age) = SystemTime::UNIX_EPOCH
+        .checked_add(std::time::Duration::from_secs(asked_unix))
+        .and_then(|asked| SystemTime::now().duration_since(asked).ok())
+    else {
+        return Ok(false);
+    };
+    let mut periods = 0;
+    let mut others = Vec::new();
+    for p in preconditions {
+        match p {
+            Precondition::ModifiedAfter { modified_after }
+                if is_own_output(&modified_after.path) =>
+            {
+                let here = std::fs::symlink_metadata(manifest_dir.join(&modified_after.path));
+                let period = humantime::parse_duration(&modified_after.period);
+                if here.is_ok() || !period.is_ok_and(|period| age < period) {
+                    return Ok(false);
+                }
+                periods += 1;
+            }
+            other => others.push(other.clone()),
+        }
+    }
+    Ok(periods > 0 && (others.is_empty() || evaluate_others(&others)?))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
