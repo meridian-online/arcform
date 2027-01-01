@@ -167,6 +167,23 @@ pub(crate) fn wait_headers_env_requirements(
     headers_env_requirements(&read)
 }
 
+/// A wait's `headers_env:` as the headers it sends, each value read with `secret`.
+#[cfg(feature = "http-fetch")]
+pub(super) fn resolve_wait_headers_env(
+    headers_env: &indexmap::IndexMap<String, serde_yaml::Value>,
+    secret: impl Fn(&str) -> Option<String>,
+) -> std::result::Result<Vec<(String, String)>, String> {
+    let mut resolved = Vec::with_capacity(headers_env.len());
+    for (header, value) in headers_env {
+        let read = serde_yaml::from_value::<HeaderSecret>(value.clone())
+            .map_err(|_| format!("the header {header} names no environment variable"))?;
+        let held = secret(read.env_var())
+            .ok_or_else(|| format!("the environment variable {} isn't set", read.env_var()))?;
+        resolved.push((header.clone(), read.format_value(&held)));
+    }
+    Ok(resolved)
+}
+
 pub(super) fn headers_env_requirements(
     headers_env: &BTreeMap<String, HeaderSecret>,
 ) -> Vec<crate::secrets::SecretRequirement> {

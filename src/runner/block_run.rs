@@ -201,11 +201,11 @@ pub(super) fn is_upstream_skipped(
             return Ok(true);
         }
     }
-    // A check, measure, or conditional block that reads `measures` or `measure_history`
+    // A check, measure, wait, or conditional block that reads `measures` or `measure_history`
     // and names a measure taken by earlier steps whose takers were all condition-skipped
     // must be skipped as `upstream_skipped` rather than silently reading an empty row.
     if assets.reads_measures {
-        let sql_text = if let Some(cond) = step.only_if.as_deref() {
+        let sql_text = if let Some(cond) = check::question(step) {
             Some(cond.to_lowercase())
         } else {
             step.sql_file()
@@ -383,6 +383,72 @@ fn condition_block_info(sql_text: Option<&str>, answer: Option<bool>) -> Option<
     })
 }
 
+/// Ask the yes-or-no question `step` holds, a block's `only_if` or a wait's `query`, within
+/// `limit`. `notes` takes what the run log notes about the step.
+pub(super) fn ask_yes_or_no(
+    run: &mut StepRun,
+    step: &crate::manifest::Step,
+    limit: Option<std::time::Duration>,
+    progress: &Progress,
+    notes: &mut Vec<String>,
+) -> Result<bool> {
+    let source = ProtocolSql::condition(step)
+        .or_else(|| ProtocolSql::wait_query(step))
+        .expect("the step asks a question");
+    let sql_text = source.inline.as_deref().unwrap_or_default();
+    let context = StepContext {
+        manifest: run.manifest,
+        engine: run.engine,
+        resolver: run.secret_resolver,
+        strip_env: run.all_declared_secret_vars,
+        scrubber: run.scrubber,
+    };
+    check_again(run.extensions, run.engine, &source)?;
+    let step_session =
+        StepSqlSession::for_inline_sql(step, sql_text, &context, run.session, run.extensions)?;
+    let mut query = check::condition_query(run.manifest, step)?;
+    let probe_start = Instant::now();
+    if let Some(rewritten) = super::step_run::rewrite_bigquery_views_in_sql(
+        &super::step_run::BqViewRewriteContext {
+            manifest: run.manifest,
+            dir: run.dir,
+            secret_resolver: run.secret_resolver,
+            scrubber: run.scrubber,
+            step_name: &step.name,
+            timeout: limit,
+            offline: run.assets.offline || crate::local_assets::run_plan::offline_from_env(),
+        },
+        step_session.needs.as_ref(),
+        &query.query.sql,
+        notes,
+    )? {
+        query.query.sql = rewritten;
+    }
+    let remaining_timeout =
+        super::step_run::remaining_after_probe(limit, probe_start.elapsed(), &step.name)?;
+    let extra = step_session.extra();
+    let mut ctx = check::QueryContext {
+        engine: run.engine,
+        db_path: run.db_path,
+        env: &progress.env_map,
+        timeout: remaining_timeout,
+        source: &source,
+        loaded: run.extensions.loaded_mut(),
+        measures: &progress.run_measures,
+        history: &progress.run_history,
+        extra,
+    };
+    let include_reserved = run
+        .manifest
+        .leaves()
+        .into_iter()
+        .any(|s| s.is_check() || s.is_measure());
+    check::run_condition(step, &query, &mut ctx, include_reserved).map_err(|e| {
+        let e = crate::engine::scrub_error(e, extra.secrets_to_scrub);
+        run.scrubber.scrub_error(e)
+    })
+}
+
 /// Run a block: evaluate any `only_if` condition, and either skip its steps with
 /// `condition_no` or run its `for_each` list or inner steps in order.
 pub(super) fn run_block(
@@ -551,74 +617,7 @@ pub(super) fn run_block(
         let step_timeout = run
             .pipeline_timeout
             .map(|pt| pt.saturating_sub(run.pipeline_start.elapsed()));
-        let source = ProtocolSql::condition(block).expect("only_if present");
-
-        let answer = {
-            let context = StepContext {
-                manifest: run.manifest,
-                engine: run.engine,
-                resolver: run.secret_resolver,
-                strip_env: run.all_declared_secret_vars,
-                scrubber: run.scrubber,
-            };
-            check_again(run.extensions, run.engine, &source)
-                .and_then(|()| {
-                    StepSqlSession::for_inline_sql(
-                        block,
-                        sql_text,
-                        &context,
-                        run.session,
-                        run.extensions,
-                    )
-                })
-                .and_then(|step_session| {
-                    let mut query = check::condition_query(run.manifest, block)?;
-                    let probe_start = Instant::now();
-                    if let Some(rewritten) = super::step_run::rewrite_bigquery_views_in_sql(
-                        &super::step_run::BqViewRewriteContext {
-                            manifest: run.manifest,
-                            dir: run.dir,
-                            secret_resolver: run.secret_resolver,
-                            scrubber: run.scrubber,
-                            step_name: &block.name,
-                            timeout: step_timeout,
-                            offline: run.assets.offline
-                                || crate::local_assets::run_plan::offline_from_env(),
-                        },
-                        step_session.needs.as_ref(),
-                        &query.query.sql,
-                        &mut block_notes,
-                    )? {
-                        query.query.sql = rewritten;
-                    }
-                    let remaining_timeout = super::step_run::remaining_after_probe(
-                        step_timeout,
-                        probe_start.elapsed(),
-                        &block.name,
-                    )?;
-                    let extra = step_session.extra();
-                    let mut ctx = check::QueryContext {
-                        engine: run.engine,
-                        db_path: run.db_path,
-                        env: &progress.env_map,
-                        timeout: remaining_timeout,
-                        source: &source,
-                        loaded: run.extensions.loaded_mut(),
-                        measures: &progress.run_measures,
-                        history: &progress.run_history,
-                        extra,
-                    };
-                    let include_reserved = run
-                        .manifest
-                        .leaves()
-                        .into_iter()
-                        .any(|s| s.is_check() || s.is_measure());
-                    check::run_condition(block, &query, &mut ctx, include_reserved).map_err(|e| {
-                        let e = crate::engine::scrub_error(e, extra.secrets_to_scrub);
-                        run.scrubber.scrub_error(e)
-                    })
-                })
-        };
+        let answer = ask_yes_or_no(run, block, step_timeout, progress, &mut block_notes);
 
         let said_yes = match answer {
             Ok(yes) => yes,
@@ -1506,6 +1505,9 @@ fn run_list_block(
                     | crate::precondition::Precondition::Tool { .. } => {}
                 }
             }
+            if let Some(file) = filled.wait.as_ref().and_then(|w| w.r#for.file.as_ref()) {
+                step_local_paths.push((file.clone(), true, false, false));
+            }
             for (path, from_source) in crate::block::filled_non_asset_local_paths(inner, &filled) {
                 step_local_paths.push((path, true, from_source, false));
             }
@@ -1530,7 +1532,8 @@ fn run_list_block(
             }
             // Defense-in-depth: refuse any filled local read or write path that escapes
             // the Protocol (or source) folder, either lexically or via a symlinked
-            // existing component, before item 1 starts. Preserve recorded staged inputs.
+            // existing component, before item 1 starts. Preserve recorded staged inputs, whose
+            // files may come only while an item waits for them.
             for (path, is_read, from_source, is_pattern) in &step_local_paths {
                 let root = if *from_source {
                     run.effective_source_dir
@@ -1540,7 +1543,7 @@ fn run_list_block(
                 let is_staged_input = *is_read
                     && !*from_source
                     && matches!(
-                        crate::subflow::resolve_staged_input(
+                        crate::subflow::staged_place(
                             run.dir,
                             &run.manifest.inputs,
                             &crate::manifest::normalize_declared_path(path),
@@ -2505,20 +2508,24 @@ fn run_list_block(
         let mut item_ran_a_step = false;
 
         for (step_idx, filled) in filled_steps.iter().enumerate() {
-            let mut step_res = run.run_item_step(
-                filled,
-                item,
-                &list.not_found,
-                &item_prior_owned,
-                &item_preexisting_unowned_dirs,
-                &written_tables,
-                progress,
-            );
+            let owned = super::step_run::ItemOwned {
+                prior_paths: &item_prior_owned,
+                preexisting_dirs: &item_preexisting_unowned_dirs,
+                table_producers: &written_tables,
+            };
+            let mut step_res = if filled.wait.is_some() {
+                let later = &filled_steps[step_idx + 1..];
+                run.run_item_wait(filled, item, later, &owned, progress)
+            } else {
+                run.run_item_step(filled, item, &list.not_found, &owned, progress)
+            };
             if step_res.state_touched {
                 all_nf_touched_states.insert(item_step_keys[step_idx].clone());
             }
             if step_res.entry.attempts > 0 {
-                item_ran_a_step = true;
+                // A look at a file or a query asks nobody outside for anything, so it
+                // earns no `pause_sec`.
+                item_ran_a_step |= filled.wait.as_ref().is_none_or(|w| w.r#for.url.is_some());
                 for tbl in &step_tables_for_item[step_idx] {
                     let (schema, name) = split_local_table_schema_and_name(tbl);
                     all_nf_touched_tables.insert((schema.to_lowercase(), name.to_lowercase()));
@@ -6337,7 +6344,11 @@ fn sql_may_read_asked_at(sql: &str) -> bool {
 /// canonicalised `root`). When `stop_at_glob` is true (for `AssetKind::Pattern` paths),
 /// stops before the first component carrying a glob wildcard (`*`, `?`, `[`); concrete
 /// paths check every component including names containing `{`, `}`, or `]`.
-fn escapes_root_via_symlink(root: &Path, rel: &str, stop_at_glob: bool) -> std::io::Result<bool> {
+pub(super) fn escapes_root_via_symlink(
+    root: &Path,
+    rel: &str,
+    stop_at_glob: bool,
+) -> std::io::Result<bool> {
     let canon_root = std::fs::canonicalize(root)?;
     let norm = crate::manifest::normalize_declared_path(rel);
     let mut prefix = std::path::PathBuf::new();
@@ -7097,7 +7108,7 @@ steps:
         let resolved_params = HashMap::new();
         let all_produced = std::collections::HashSet::new();
         let all_declared_secret_vars = std::collections::BTreeSet::new();
-        let pack_plan = crate::local_assets::run_plan::PackPlan::default();
+        let mut pack_plan = crate::local_assets::run_plan::PackPlan::default();
         let mut stream = contract::RunStream::create(dir.path(), "test-run");
         let staleness = super::staleness::Staleness {
             stale: std::collections::HashSet::new(),
@@ -7147,7 +7158,7 @@ steps:
             synced_forwarded_len: &mut synced_forwarded_len,
             fetch_cache: None,
             assets,
-            pack_plan: &pack_plan,
+            pack_plan: &mut pack_plan,
             session: &mut session,
             extensions: &mut extensions,
             pipeline_start: Instant::now(),
@@ -7164,6 +7175,8 @@ steps:
             run_written: Vec::new(),
             live_stale: std::collections::HashSet::new(),
             forced_stale: std::collections::HashSet::new(),
+            rechecked: None,
+            recheck: false,
             yes_blocks: Vec::new(),
             list_active_files: Vec::new(),
             list_active_unowned_dirs: Vec::new(),
