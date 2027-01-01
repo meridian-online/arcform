@@ -802,7 +802,8 @@ pub(super) fn prepare(into: &Path) -> Result<PathBuf, DatabaseError> {
 
 /// What a parent that could not be fetched means for the sample: carry on without it
 /// where the database says the reader may not read it, as PostgreSQL ("permission
-/// denied for table") and MySQL ("SELECT command denied to user") do, or that it is not
+/// denied for table"), MySQL ("SELECT command denied to user") and Databricks (by the
+/// class of its error, in square brackets) do, or that it is not
 /// there ("does not exist", MySQL's "doesn't exist"), and fail otherwise.
 fn without_parent(error: DatabaseError) -> Result<(), DatabaseError> {
     let lower = error.message.to_lowercase();
@@ -812,8 +813,11 @@ fn without_parent(error: DatabaseError) -> Result<(), DatabaseError> {
         "command denied",
         "permission was denied",
         "access denied",
+        "[insufficient_permissions]",
     ]);
     let gone = says(&[
+        "[table_or_view_not_found]",
+        "[schema_not_found]",
         "not found: table",
         "not found: dataset",
         "invalid object name",
@@ -953,6 +957,13 @@ mod tests {
             "Catalog Error: Table with name gone does not exist!",
             "ERROR:  relation \"sales.gone\" does not exist",
             "Failed to execute MySQL query: Table 'shop.gone' doesn't exist",
+            "IO Error: Databricks error BAD_REQUEST: [INSUFFICIENT_PERMISSIONS] Insufficient \
+             privileges:\nPrincipal 'arc' does not have USE SCHEMA on Schema 'sales.shop'. \
+             SQLSTATE: 42501 (HTTP 200)",
+            "IO Error: Databricks error BAD_REQUEST: [TABLE_OR_VIEW_NOT_FOUND] The table or \
+             view `shop`.`gone` cannot be found. SQLSTATE: 42P01; line 1 pos 14 (HTTP 200)",
+            "IO Error: Databricks error BAD_REQUEST: [SCHEMA_NOT_FOUND] The schema `shop` \
+             cannot be found. (HTTP 200)",
         ] {
             assert_eq!(without_parent(failed(message)), Ok(()), "{message}");
         }
@@ -961,6 +972,9 @@ mod tests {
             "server closed the connection unexpectedly",
             "IO Error: Cannot open file \"out/main.customers.parquet\": Is a directory",
             "ERROR:  column \"customer_id\" does not exist",
+            "IO Error: Databricks error BAD_REQUEST: [UNRESOLVED_COLUMN.WITH_SUGGESTION] A \
+             column with name `nope` cannot be resolved. SQLSTATE: 42703 (HTTP 200)",
+            "IO Error: Databricks transport error during submit: Timeout was reached",
         ] {
             assert_eq!(
                 without_parent(failed(message)),

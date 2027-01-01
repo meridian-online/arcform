@@ -3075,10 +3075,14 @@ fn dbx_key_match(theirs: &str, ours: &str, ty: Option<&String>) -> (String, Stri
 
 /// Whether `message` says Databricks ran the statement and refused it, so that nothing of
 /// it was kept. Any other failure (a timeout, an interrupt, a lost connection, a refusal
-/// while asking how a statement is getting on) may hide one that went on to finish.
+/// while asking how a statement is getting on) may hide one that went on to finish. So may
+/// a refusal because what it makes is already there: the extension sends a statement again
+/// when the service answers that it is busy, and the first may have made it.
 fn is_confirmed_dbx_rejection(message: &str) -> bool {
     let lower = message.to_lowercase();
-    lower.contains("databricks error bad_request:") && lower.contains("(http 200)")
+    lower.contains("databricks error bad_request:")
+        && lower.contains("(http 200)")
+        && !lower.contains("already_exists]")
 }
 
 /// Whether `message` says a statement was cut off before Databricks answered it, by an
@@ -4162,6 +4166,9 @@ mod tests {
             "IO Error: Databricks error HTTP: Invalid access token. (HTTP 403)",
             "IO Error: Databricks error TEMPORARILY_UNAVAILABLE: try again (HTTP 503)",
             "IO Error: Databricks error HTTP: statement did not succeed: CANCELED (HTTP 200)",
+            // Sent twice, the first having made it.
+            "IO Error: Databricks error BAD_REQUEST: [TABLE_OR_VIEW_ALREADY_EXISTS] Cannot \
+             create table or view `shop`.`orders` because it already exists. (HTTP 200)",
         ] {
             assert!(!is_confirmed_dbx_rejection(unconfirmed), "{unconfirmed}");
         }
