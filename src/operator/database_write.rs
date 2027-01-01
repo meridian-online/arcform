@@ -2486,6 +2486,7 @@ impl Write<'_> {
             .map_err(|e| e.to_string())?;
 
         let applying = std::cell::Cell::new(false);
+        let stage_may_appear = std::cell::Cell::new(false);
         let uncertain_ddl = std::cell::Cell::new(false);
         let mut altered: Vec<(String, String)> = Vec::new();
         let outcome = (|| -> std::result::Result<(usize, usize), String> {
@@ -2494,7 +2495,11 @@ impl Write<'_> {
             conn.execute_batch(&format!(
                 "CREATE TABLE {stage_duckdb} AS SELECT {select} FROM {rows} s LIMIT 0;"
             ))
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| {
+                let message = e.to_string();
+                stage_may_appear.set(dbx_answer_was_lost(&message));
+                message
+            })?;
             if offered > 0 {
                 self.in_time()?;
                 conn.execute_batch(&format!(
@@ -2648,18 +2653,21 @@ impl Write<'_> {
                     ))
                 );
                 conn.execute_batch(&call).map_err(|e| e.to_string())?;
-                applying.set(false);
+                // The rows are kept now, so the time limit may not stop the count of them,
+                // and a count that fails is never reported as a write undone.
+                self.settling.store(true, Ordering::SeqCst);
                 let inserted = conn
                     .query_row("SELECT n FROM temp.main.__arc_merged", [], |row| row.get(0))
                     .map_err(|e| e.to_string())?;
+                applying.set(false);
                 Ok((0, inserted))
             }
         })();
 
         self.settling.store(true, Ordering::SeqCst);
-        let left_staging = execute(&format!("DROP TABLE IF EXISTS {stage}"))
-            .err()
-            .map(|_| format!("{schema}.{stage_name}"));
+        let dropped = execute(&format!("DROP TABLE IF EXISTS {stage}")).is_ok();
+        let left_staging =
+            (!dropped || stage_may_appear.get()).then(|| format!("{schema}.{stage_name}"));
 
         let (deleted, inserted) = outcome.map_err(|mut message| {
             if !altered.is_empty() {
@@ -2667,7 +2675,14 @@ impl Write<'_> {
             }
             let rejected = is_confirmed_dbx_rejection(&message);
             if let Some(table) = &left_staging {
-                message.push_str(&format!(". {}", left_staging_note(table)));
+                message.push_str(&if dropped {
+                    format!(
+                        ". Databricks did not say whether the staging table {table} was made, \
+                         so look for it, and drop it by hand if it is there"
+                    )
+                } else {
+                    format!(". {}", left_staging_note(table))
+                });
             }
             let altered: Vec<&str> = altered.iter().map(|(column, _)| column.as_str()).collect();
             classify_staged_write_error(
@@ -3064,6 +3079,13 @@ fn dbx_key_match(theirs: &str, ours: &str, ty: Option<&String>) -> (String, Stri
 fn is_confirmed_dbx_rejection(message: &str) -> bool {
     let lower = message.to_lowercase();
     lower.contains("databricks error bad_request:") && lower.contains("(http 200)")
+}
+
+/// Whether `message` says a statement was cut off before Databricks answered it, by an
+/// interrupt or a lost connection, so that it may run there yet.
+fn dbx_answer_was_lost(message: &str) -> bool {
+    let lower = message.to_lowercase();
+    lower.contains("interrupted") || lower.contains("databricks transport error")
 }
 
 /// Whether `message` is an authoritative BigQuery SQL/job error confirming the statement
@@ -4148,6 +4170,23 @@ mod tests {
                 assert!(said.contains("Databricks did not confirm"), "{said}");
             }
             other => panic!("expected Stop::Unsure, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_databricks_statement_cut_off_may_run_yet() {
+        for lost in [
+            "INTERRUPT Error: Interrupted!",
+            "IO Error: Databricks transport error during submit: Timeout was reached",
+        ] {
+            assert!(dbx_answer_was_lost(lost), "{lost}");
+        }
+        for answered in [
+            "IO Error: Databricks error BAD_REQUEST: [SCHEMA_NOT_FOUND] no such schema (HTTP 200)",
+            "Not implemented Error: Databricks has no type for TIME",
+            OUT_OF_TIME,
+        ] {
+            assert!(!dbx_answer_was_lost(answered), "{answered}");
         }
     }
 
