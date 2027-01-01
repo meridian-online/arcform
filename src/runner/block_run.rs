@@ -4929,7 +4929,6 @@ fn record_block_run(
     state.record_step(
         key,
         RanWith {
-            sql_hash: "block:run",
             artifact_hash: this_run(progress),
             ..RanWith::default()
         },
@@ -4944,7 +4943,8 @@ fn record_block_run(
 /// Two blocks that both say yes in one run share nothing, or that run is refused, so a start
 /// in the run `block` last finished, or in `this_run`, is no sign of it. It stays true until
 /// `block` finishes, since a run that stops part-way may have reached some of its items and
-/// steps and not others.
+/// steps and not others. A start and a finish at the same instant count as written over,
+/// since running a step again is the safe side.
 pub(super) fn remade_by_another_condition(
     manifest: &crate::manifest::Manifest,
     asset_graph: &crate::asset::AssetGraph,
@@ -5004,7 +5004,7 @@ pub(super) fn remade_by_another_condition(
             && finished.as_ref().is_none_or(|mine| {
                 started_in != mine.artifact_hash
                     && pad_utc_timestamp(&started.last_run_at)
-                        > pad_utc_timestamp(&mine.last_run_at)
+                        >= pad_utc_timestamp(&mine.last_run_at)
             })
         {
             return Ok(true);

@@ -1294,16 +1294,19 @@ fn starting_to_read_an_older_file_does_not_run_an_unchanged_step() {
     assert!(sql_run(&engine).is_empty(), "{:?}", sql_run(&engine));
 }
 
-/// A backend that can't record that a conditional block started.
-struct RefusesBlockStart(MockStateBackend);
+/// A backend that can't write the rows whose key starts with `refuses`.
+struct RefusesRows {
+    inner: MockStateBackend,
+    refuses: &'static str,
+}
 
-impl StateBackend for RefusesBlockStart {
+impl StateBackend for RefusesRows {
     fn init(&self) -> Result<()> {
-        self.0.init()
+        self.inner.init()
     }
 
     fn get_step_state(&self, step_name: &str) -> Result<Option<crate::state::StepState>> {
-        self.0.get_step_state(step_name)
+        self.inner.get_step_state(step_name)
     }
 
     fn record_step(
@@ -1312,14 +1315,14 @@ impl StateBackend for RefusesBlockStart {
         ran_with: RanWith<'_>,
         status: StepStatus,
     ) -> Result<()> {
-        if step_name.starts_with(":block_started:") {
+        if step_name.starts_with(self.refuses) {
             return Err(Error::StateBackend("the state is locked".to_string()));
         }
-        self.0.record_step(step_name, ran_with, status)
+        self.inner.record_step(step_name, ran_with, status)
     }
 
     fn start_run(&self) -> Result<String> {
-        self.0.start_run()
+        self.inner.start_run()
     }
 
     fn finish_run(
@@ -1329,43 +1332,186 @@ impl StateBackend for RefusesBlockStart {
         outcome: &str,
         total_retries: usize,
     ) -> Result<()> {
-        self.0
+        self.inner
             .finish_run(run_id, steps_executed, outcome, total_retries)
     }
 }
 
-/// A conditional block whose start can't be recorded runs nothing, and reads as failed in
-/// the run log and the status stream alike.
+/// A conditional block whose start or finish can't be recorded reads as failed in the run
+/// log and the status stream alike, with the reason. Without its start, it runs nothing.
 #[test]
-fn a_block_whose_start_cant_be_recorded_reads_as_failed_everywhere() {
+fn a_block_whose_start_or_finish_cant_be_recorded_reads_as_failed_everywhere() {
+    for (refuses, inner_runs) in [(":block_started:", false), (":block_finished:", true)] {
+        let dir = tempfile::tempdir().unwrap();
+        setup_project(
+            dir.path(),
+            "name: t\ndb: t.duckdb\nsteps:\n  - name: gate\n    only_if: \"SELECT true\"\n    \
+             steps:\n      - name: inner\n        sql: inner.sql\n",
+            &[("inner.sql", "CREATE OR REPLACE TABLE t AS SELECT 1 AS n;")],
+        );
+        let state = RefusesRows {
+            inner: MockStateBackend::new(),
+            refuses,
+        };
+        let err = run(dir.path(), &crate::engine::DuckDbEngine, &state, false).unwrap_err();
+        assert!(err.to_string().contains("the state is locked"), "{err}");
+
+        let log = dir.path().join("build/.arcform/runs");
+        let record: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(log.join("run-1.json")).unwrap()).unwrap();
+        let step = |name: &str| {
+            record["steps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|s| s["name"] == name)
+                .unwrap()
+        };
+        let inner = step("inner");
+        assert_eq!(inner["status"]["state"] == "success", inner_runs, "{inner}");
+        let gate = step("gate");
+        assert_eq!(gate["status"]["state"], "failed", "{gate}");
+        assert!(
+            gate["status"]["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("the state is locked")),
+            "{gate}"
+        );
+        assert_eq!(gate["attempts"], 1, "{gate}");
+        assert!(gate["start_sec"].as_f64().is_some(), "{gate}");
+        assert!(
+            gate["duration_sec"].as_f64().is_some_and(|d| d > 0.0),
+            "{gate}"
+        );
+        let condition = &gate["block_info"]["condition"];
+        assert_eq!(condition["sql_text"], "SELECT true", "{gate}");
+        assert_eq!(condition["answer"], true, "{gate}");
+        let stream = fs::read_to_string(log.join("run-1.jsonl")).unwrap();
+        assert!(
+            stream
+                .lines()
+                .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+                .any(|l| l["step"] == "gate" && l["state"] == "failed"),
+            "{stream}"
+        );
+    }
+}
+
+/// When a step of one conditional block is due because another may have written over what it
+/// made, for each way the two blocks' last runs can stand.
+#[test]
+fn a_block_is_written_over_only_by_one_that_shares_its_output_and_started_later() {
+    use crate::runner::block_run::remade_by_another_condition;
+
     let dir = tempfile::tempdir().unwrap();
+    let plain = |name: &str, step: &str, condition: &str| {
+        format!(
+            "  - name: {name}\n{condition}    steps:\n      - name: {step}\n        sql: {step}.sql\n"
+        )
+    };
+    let when = "    only_if: \"SELECT true\"\n";
+    let list = "  - name: parts\n    only_if: \"SELECT true\"\n    for_each: { values: [a, b], key: k }\n    \
+                steps:\n      - name: fill\n        op: convert_charset@1\n        \
+                with: { input: raw, output: \"clean_{{k}}\", column: txt }\n";
+    let manifest_text = format!(
+        "name: t\ndb: t.duckdb\nsteps:\n{}{}{}{}{list}",
+        plain("mine", "total", when),
+        plain("same", "total_again", when),
+        plain("apart", "other", when),
+        plain(
+            "always",
+            "total_always",
+            "    retry: { max_attempts: 2, backoff_sec: 1 }\n"
+        ),
+    );
     setup_project(
         dir.path(),
-        "name: t\ndb: t.duckdb\nsteps:\n  - name: gate\n    only_if: \"SELECT true\"\n    \
-         steps:\n      - name: inner\n        command: echo ran > ran.txt\n",
-        &[],
+        &manifest_text,
+        &[
+            (
+                "total.sql",
+                "CREATE OR REPLACE TABLE clean_total AS SELECT 1 AS n;",
+            ),
+            (
+                "total_again.sql",
+                "CREATE OR REPLACE TABLE clean_total AS SELECT 2 AS n;",
+            ),
+            (
+                "total_always.sql",
+                "CREATE OR REPLACE TABLE clean_total AS SELECT 3 AS n;",
+            ),
+            (
+                "other.sql",
+                "CREATE OR REPLACE TABLE other AS SELECT 1 AS n;",
+            ),
+        ],
     );
-    let state = RefusesBlockStart(MockStateBackend::new());
-    let err = run(dir.path(), &crate::engine::DuckDbEngine, &state, false).unwrap_err();
-    assert!(err.to_string().contains("the state is locked"), "{err}");
-    assert!(!dir.path().join("ran.txt").exists());
+    let manifest = Manifest::load(dir.path()).unwrap();
+    let graph = AssetGraph::build(&manifest, dir.path());
+    let at = |hour: u32| format!("2026-01-01 {hour:02}:00:00");
+    // Whether `step` of `block`, which finished in run-5 at 05:00 unless `finished` says it
+    // never did, is due once `other` started in `run` at `hour`, seen from run-9.
+    let asks = |block: &str, step: &str, finished: bool, other: &str, run: &str, hour: u32| {
+        let state = MockStateBackend::new();
+        let row = |key: String, run: &str, hour: u32| {
+            let ran_with = RanWith {
+                artifact_hash: run,
+                ..RanWith::default()
+            };
+            state
+                .record_step(&key, ran_with, StepStatus::Success)
+                .unwrap();
+            state.states.borrow_mut().get_mut(&key).unwrap().last_run_at = at(hour);
+        };
+        if finished {
+            row(format!(":block_finished:{block}"), "run-5", 5);
+        }
+        row(format!(":block_started:{other}"), run, hour);
+        let block = manifest.blocks().find(|b| b.name == block).unwrap();
+        remade_by_another_condition(&manifest, &graph, &state, block, step, "run-9").unwrap()
+    };
 
-    let log = dir.path().join("build/.arcform/runs");
-    let record: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(log.join("run-1.json")).unwrap()).unwrap();
-    let gate = record["steps"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|s| s["name"] == "gate")
-        .unwrap();
-    assert_eq!(gate["status"]["state"], "failed", "{gate}");
-    let stream = fs::read_to_string(log.join("run-1.jsonl")).unwrap();
+    assert!(asks("mine", "total", true, "same", "run-6", 6), "later");
+    assert!(asks("mine", "total", true, "same", "run-6", 5), "a tie");
     assert!(
-        stream
-            .lines()
-            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
-            .any(|l| l["step"] == "gate" && l["state"] == "failed"),
-        "{stream}"
+        asks("mine", "total", false, "same", "run-1", 1),
+        "mine never finished"
     );
+    assert!(
+        asks("mine", "total", true, "parts", "run-6", 6),
+        "a list covers it"
+    );
+    assert!(
+        asks("parts", "fill", true, "mine", "run-6", 6),
+        "the list asks"
+    );
+
+    assert!(!asks("mine", "total", true, "same", "run-4", 4), "earlier");
+    assert!(
+        !asks("mine", "total", true, "same", "run-5", 6),
+        "the same run"
+    );
+    assert!(!asks("mine", "total", true, "same", "run-9", 9), "this run");
+    assert!(
+        !asks("mine", "total", false, "same", "run-9", 9),
+        "this run, never finished"
+    );
+    assert!(
+        !asks("mine", "total", true, "apart", "run-6", 6),
+        "nothing shared"
+    );
+    assert!(!asks("mine", "total", true, "mine", "run-6", 6), "itself");
+    assert!(
+        !asks("mine", "total", true, "always", "run-6", 6),
+        "no condition"
+    );
+
+    // A row that can't be read is an error, not an answer.
+    for reads in 0..2 {
+        let state = MockStateBackend::new();
+        state.reads_before_failure.set(Some(reads));
+        let block = manifest.blocks().find(|b| b.name == "mine").unwrap();
+        remade_by_another_condition(&manifest, &graph, &state, block, "total", "run-9")
+            .expect_err("a failed read");
+    }
 }
