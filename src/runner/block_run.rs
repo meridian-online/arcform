@@ -1377,6 +1377,38 @@ fn run_list_block(
         active_other_index.insert(&mut preflight_resolver, active_other);
     }
 
+    // Preload each inner SQL/check file once and map each SQL-created table (lowercased)
+    // to the inner step that produces it for stacked-table diagnostics.
+    let has_any_sql_inner = inner_steps.iter().any(|s| s.sql_file().is_some());
+    let mut raw_sql_files: HashMap<String, String> = HashMap::new();
+    let mut sql_table_producers: HashMap<String, String> = HashMap::new();
+    for inner in inner_steps {
+        if let Some(sql_file) = inner.sql_file()
+            && let Ok(text) = std::fs::read_to_string(run.dir.join(sql_file))
+                .or_else(|_| std::fs::read_to_string(run.effective_source_dir.join(sql_file)))
+        {
+            raw_sql_files.insert(inner.name.clone(), text);
+        }
+        if inner.sql.is_some()
+            && let Some(sa) = run.asset_graph.steps.get(&inner.name)
+        {
+            for created in &sa.creates {
+                if sa
+                    .declared_kind
+                    .get(created)
+                    .copied()
+                    .unwrap_or(AssetKind::Table)
+                    == AssetKind::Table
+                {
+                    let norm = crate::block::normalize_local_table_ident(created);
+                    sql_table_producers
+                        .entry(norm)
+                        .or_insert_with(|| inner.name.clone());
+                }
+            }
+        }
+    }
+
     let mut filled_writes: Vec<Vec<(String, AssetKind)>> = Vec::with_capacity(total);
     let mut filled_step_tables: Vec<Vec<Vec<String>>> = Vec::with_capacity(total);
     for item in &items {
@@ -1409,6 +1441,45 @@ fn run_list_block(
                 .and_then(|op| op.split('@').next())
                 .map(str::trim)
                 .is_some_and(crate::operator::pinned_script::runs_a_carried_script);
+            if let Some(raw_sql) = raw_sql_files.get(&inner.name) {
+                let default_sa = crate::asset::StepAssets::default();
+                let sa = run
+                    .asset_graph
+                    .steps
+                    .get(&inner.name)
+                    .unwrap_or(&default_sa);
+                let filled_sql = match crate::block::fill_sql_detailed(
+                    &inner.name,
+                    raw_sql,
+                    item,
+                    sa,
+                    Some(run.engine),
+                ) {
+                    Ok(f) => f,
+                    Err(err) => {
+                        return Err(fail_early(
+                            run,
+                            progress,
+                            err,
+                            Some(list_info),
+                            condition_info,
+                        ));
+                    }
+                };
+                for (path, kind) in filled_sql.local_read_paths {
+                    step_local_paths.push((path, true, false, kind == AssetKind::Pattern));
+                }
+                for (path, kind) in filled_sql.local_write_paths {
+                    step_local_paths.push((path.clone(), false, false, kind == AssetKind::Pattern));
+                    if matches!(kind, AssetKind::File | AssetKind::Directory)
+                        && !step_writes
+                            .iter()
+                            .any(|(existing, _, is_sc)| !is_sc && existing == &path)
+                    {
+                        step_writes.push((path, kind, false));
+                    }
+                }
+            }
             if let Some(op_ref) = &filled.op {
                 let op_impl = crate::operator::resolve(op_ref).ok();
                 let op_writes_sidecar = op_impl.is_some_and(|op| op.writes_sidecar());
@@ -2000,6 +2071,7 @@ fn run_list_block(
         first_error: Option<String>,
         first_not_found_error: Option<String>,
         packs: Vec<contract::PackUsage>,
+        check_agg: Option<contract::CheckSection>,
         child_run: Option<contract::ChildRunInfo>,
         item_file_hashes: Vec<(String, Vec<(String, String)>)>,
         has_non_file_outputs: bool,
@@ -2189,6 +2261,38 @@ fn run_list_block(
             }
         }
     }
+
+    // Crash-recovery marker for an item whose SQL ran before the process was stopped: if
+    // a previous run died mid-item before `keep_item` committed, force that item's SQL
+    // steps to run again and clear any leftover scratch tables before item 1 starts.
+    let inflight_state_key = item_sql_inflight_key(&block.name);
+    let prev_inflight_key: Option<String> = if has_any_sql_inner {
+        match run.state.get_step_state(&inflight_state_key) {
+            Ok(Some(st)) if !st.artifact_hash.is_empty() => Some(st.artifact_hash),
+            Ok(_) => None,
+            Err(err) => {
+                return Err(fail_early(
+                    run,
+                    progress,
+                    err,
+                    Some(list_info),
+                    condition_info,
+                ));
+            }
+        }
+    } else {
+        None
+    };
+    if has_any_sql_inner && let Err(err) = crate::block_tables::clear_item(run.db_path) {
+        return Err(fail_early(
+            run,
+            progress,
+            err,
+            Some(list_info),
+            condition_info,
+        ));
+    }
+    let mut any_item_kept_tables = false;
 
     for (idx, (((item, filled_steps), declared_writes), step_tables_for_item)) in items
         .iter()
@@ -2615,6 +2719,9 @@ fn run_list_block(
         let mut answers = ItemAnswers::default();
         let mut earlier_steps: Vec<(String, String)> = Vec::with_capacity(filled_steps.len());
         let mut earlier_for_question: Vec<(String, String)> = Vec::new();
+        let mut item_sql_due = prev_inflight_key.as_deref() == Some(rec_key.as_str());
+        let mut item_sql_started = false;
+        let mut item_sql_step_indices: Vec<usize> = Vec::new();
 
         for (step_idx, filled) in filled_steps.iter().enumerate() {
             let owned = super::step_run::ItemOwned {
@@ -2628,6 +2735,54 @@ fn run_list_block(
                 held: held.not_found.as_ref(),
                 earlier_steps: &earlier_for_question,
             };
+            if filled.sql_file().is_some() {
+                if !item_sql_started {
+                    if !item_sql_due {
+                        item_sql_due = run.item_sql_chain_due(
+                            item,
+                            &filled_steps[step_idx..],
+                            &owned,
+                            &question,
+                            progress,
+                        );
+                    }
+                    if item_sql_due {
+                        item_sql_started = true;
+                        let prep_err =
+                            crate::block_tables::clear_item(run.db_path).and_then(|()| {
+                                run.state.record_step(
+                                    &inflight_state_key,
+                                    RanWith {
+                                        sql_hash: "list:inflight",
+                                        artifact_hash: &rec_key,
+                                        ..RanWith::default()
+                                    },
+                                    StepStatus::Success,
+                                )
+                            });
+                        if let Err(err) = prep_err {
+                            let err = run.scrubber.scrub_error(err);
+                            let msg = concise_item_error(&err, run.scrubber);
+                            item_failed_step = Some(filled.name.clone());
+                            item_message = Some(msg.clone());
+                            if first_failure.is_none() {
+                                first_failure =
+                                    Some(format!("{} ({}: {})", scrubbed_key, filled.name, msg));
+                            }
+                            if let Some(agg) = inner_aggs.get_mut(&filled.name) {
+                                agg.failed += 1;
+                                if agg.first_error.is_none() {
+                                    agg.first_error = Some(step_error_text(&err, run.scrubber));
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+                if item_sql_due {
+                    item_sql_step_indices.push(step_idx);
+                }
+            }
             let asked_with = run.asks_with(filled, item, &owned, &question, progress);
             let asking_at = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -2641,7 +2796,14 @@ fn run_list_block(
                     let later = &filled_steps[step_idx + 1..];
                     run.run_item_wait(filled, item, later, &owned, &question, progress)
                 }
-                None => run.run_item_step(filled, item, &list.not_found, &owned, progress),
+                None => run.run_item_step(
+                    filled,
+                    item,
+                    &list.not_found,
+                    &owned,
+                    item_sql_due,
+                    progress,
+                ),
             };
             if step_res.state_touched {
                 all_nf_touched_states.insert(item_step_keys[step_idx].clone());
@@ -2763,6 +2925,9 @@ fn run_list_block(
                     if !agg.packs.iter().any(|p| p.pack_id == pack.pack_id) {
                         agg.packs.push(pack);
                     }
+                }
+                if let Some(check_sec) = step_res.check {
+                    fold_item_check(&mut agg.check_agg, check_sec);
                 }
                 if let Some(cr) = step_res.child_run {
                     match agg.child_run.as_mut() {
@@ -2925,6 +3090,57 @@ fn run_list_block(
 
         progress.env_map = saved_env;
         progress.captured_hashes = saved_captured;
+
+        // If SQL ran for this item, either commit its `_arcform_item` tables into
+        // `_arcform_blocks` (when every step of the item succeeded) or discard them and
+        // invalidate its SQL per-item state rows (so a failed or timed-out item rebuilds
+        // `_arcform_item` on the next run).
+        if item_sql_started {
+            let item_ok =
+                pipeline_timed_out.is_none() && item_failed_step.is_none() && !item_not_found;
+            if item_ok {
+                match crate::block_tables::keep_item(run.db_path, block, item, &sql_table_producers)
+                {
+                    Ok(kept) => {
+                        any_item_kept_tables |= kept;
+                    }
+                    Err(err) => {
+                        let err = run.scrubber.scrub_error(err);
+                        let producer = match &err {
+                            Error::BlockFailed { step, .. } => step.clone(),
+                            _ => block.name.clone(),
+                        };
+                        let msg = concise_item_error(&err, run.scrubber);
+                        item_failed_step = Some(producer.clone());
+                        item_message = Some(msg.clone());
+                        if first_failure.is_none() {
+                            first_failure =
+                                Some(format!("{} ({}: {})", scrubbed_key, producer, msg));
+                        }
+                        if let Some(agg) = inner_aggs.get_mut(&producer) {
+                            agg.failed += 1;
+                            if agg.first_error.is_none() {
+                                agg.first_error = Some(step_error_text(&err, run.scrubber));
+                            }
+                        }
+                        if let Some(step_entry) =
+                            this_item_steps.iter_mut().find(|s| s.step == producer)
+                        {
+                            step_entry.state = "failed".to_string();
+                        }
+                        for &si in &item_sql_step_indices {
+                            let _ = run.state.clear_step_state(&item_step_keys[si]);
+                        }
+                    }
+                }
+            } else {
+                for &si in &item_sql_step_indices {
+                    let _ = run.state.clear_step_state(&item_step_keys[si]);
+                }
+            }
+            let _ = run.state.clear_step_state(&inflight_state_key);
+            let _ = crate::block_tables::clear_item(run.db_path);
+        }
 
         // Re-hash every owned directory and regular file now that all inner steps of this
         // item have finished, so modifications by a later step of the same item are covered
@@ -3461,6 +3677,10 @@ fn run_list_block(
                 std::thread::sleep(delay);
             }
         }
+    }
+
+    if has_any_sql_inner {
+        let _ = crate::block_tables::clear_item(run.db_path);
     }
 
     // Determine whether every item returned `not_found`, or a pipeline timeout interrupted
@@ -4192,6 +4412,77 @@ fn run_list_block(
         }
     }
 
+    // Stack every `done` item's tables from `_arcform_blocks` into `main` in one
+    // transaction when the block has no failed items and was not rolled back or timed out.
+    let mut tables_republished = false;
+    if has_any_sql_inner
+        && pipeline_timed_out.is_none()
+        && counts.failed == 0
+        && !rollback_not_found
+        && inner_state_err.is_none()
+        && crate::block_tables::block_has_staged_tables(run.db_path, &block.name)
+    {
+        let done_keys: Vec<String> = items
+            .iter()
+            .zip(&item_states)
+            .filter(|(_, st)| st.outcome == "done")
+            .map(|(it, _)| it.key.clone())
+            .collect();
+        let pub_state_key = list_tables_published_key(&block.name);
+        let pub_sig =
+            crate::state::content_hash(&serde_json::to_vec(&done_keys).unwrap_or_default());
+        let prior_pub_sig = run
+            .state
+            .get_step_state(&pub_state_key)
+            .ok()
+            .flatten()
+            .filter(|s| s.status == StepStatus::Success)
+            .map(|s| s.artifact_hash);
+        let overwritten_any_sql = block.only_if.is_some()
+            && inner_steps.iter().any(|inner| {
+                inner.sql.is_some()
+                    && remade_by_another_condition(
+                        run.manifest,
+                        run.asset_graph,
+                        run.state,
+                        block,
+                        &inner.name,
+                        this_run(progress),
+                    )
+                    .unwrap_or(true)
+            });
+        let need_publish = any_item_kept_tables
+            || run.force
+            || prior_pub_sig.as_deref() != Some(pub_sig.as_str())
+            || overwritten_any_sql;
+        if need_publish {
+            match crate::block_tables::publish_tables(
+                run.db_path,
+                block,
+                &done_keys,
+                &sql_table_producers,
+            ) {
+                Ok(_published) => {
+                    tables_republished = true;
+                    if let Err(err) = run.state.record_step(
+                        &pub_state_key,
+                        RanWith {
+                            sql_hash: "list:tables",
+                            artifact_hash: &pub_sig,
+                            ..RanWith::default()
+                        },
+                        StepStatus::Success,
+                    ) {
+                        inner_state_err = Some(run.scrubber.scrub_error(err));
+                    }
+                }
+                Err(err) => {
+                    inner_state_err = Some(run.scrubber.scrub_error(err));
+                }
+            }
+        }
+    }
+
     // Record summary outcomes and state rows for each inner step.
     let leaves = run.manifest.leaves();
     for inner in inner_steps {
@@ -4256,7 +4547,11 @@ fn run_list_block(
         // "skipped" but a per-item Success row is newer than the plain summary row (or
         // the summary row is missing) after an earlier partial failure or timeout.
         let mut summary_caught_up = false;
-        if !rollback_not_found && (state_str == "success" || state_str == "skipped") {
+        let step_republished = tables_republished && inner.sql.is_some();
+        if !rollback_not_found
+            && inner_state_err.is_none()
+            && (state_str == "success" || state_str == "skipped")
+        {
             let mut summary_buf = String::new();
             for (k, files) in &agg.item_file_hashes {
                 summary_buf.push_str(k);
@@ -4293,13 +4588,13 @@ fn run_list_block(
                         prev.status == StepStatus::Success && prev.artifact_hash == summary_hash
                     });
                 if state_str == "skipped" {
-                    if prior_same && !removed_any_output {
+                    if prior_same && !removed_any_output && !step_republished {
                         return Ok(false);
                     }
                     let summary_ts = prior_state
                         .filter(|s| s.status == StepStatus::Success)
                         .map(|s| s.last_run_at);
-                    let mut behind = removed_any_output || overwritten_since;
+                    let mut behind = removed_any_output || overwritten_since || step_republished;
                     for key in &agg.skipped_state_keys {
                         if let Some(prev) = run.state.get_step_state(key)?
                             && prev.status == StepStatus::Success
@@ -4324,7 +4619,7 @@ fn run_list_block(
                     }
                     return Ok(behind);
                 }
-                if !prior_same || removed_any_output || run.force {
+                if !prior_same || removed_any_output || step_republished || run.force {
                     run.state.record_step(
                         &inner.name,
                         RanWith {
@@ -4377,12 +4672,12 @@ fn run_list_block(
             StepOutcome {
                 state: state_str.to_string(),
                 attempts: agg.attempts,
-                skip_reason: None,
+                skip_reason: (state_str == "skipped").then_some(SkipReason::HashClean),
                 error: step_error,
                 start_sec: agg.first_start,
                 duration_sec: (agg.ran > 0).then_some(agg.total_duration),
                 report: None,
-                check: None,
+                check: agg.check_agg.clone(),
                 measure: None,
                 packs: agg.packs.clone(),
                 child_run: agg.child_run.clone(),
@@ -5735,6 +6030,49 @@ struct RecordedItemOutputs {
 /// and contains no `:`).
 fn list_outputs_state_key(block_name: &str) -> String {
     format!(":list_outputs:{block_name}")
+}
+
+/// `_arcform_state` key tracking the item whose SQL is currently running in `_arcform_item`,
+/// cleared once `keep_item` commits so a killed run re-runs that item's SQL next time.
+fn item_sql_inflight_key(block_name: &str) -> String {
+    format!(":item_sql_inflight:{block_name}")
+}
+
+/// `_arcform_state` key recording the last published `done`-items digest for a list block's
+/// stacked tables in `main`.
+fn list_tables_published_key(block_name: &str) -> String {
+    format!(":list_tables_published:{block_name}")
+}
+
+/// Fold one item's check execution into the check step's own aggregated [`CheckSection`].
+/// Sums `rows_returned` across every item that ran and collects up to 20 flagged sample rows.
+fn fold_item_check(agg: &mut Option<contract::CheckSection>, mut section: contract::CheckSection) {
+    const MAX_SAMPLE_ROWS: usize = 20;
+    section.item = None;
+    match agg {
+        None => {
+            if section.sample.len() > MAX_SAMPLE_ROWS {
+                section.sample.truncate(MAX_SAMPLE_ROWS);
+            }
+            *agg = Some(section);
+        }
+        Some(existing) => {
+            existing.success &= section.success;
+            existing.rows_returned = existing.rows_returned.saturating_add(section.rows_returned);
+            if existing.sample_columns.is_empty() && !section.sample_columns.is_empty() {
+                existing.sample_columns = section.sample_columns;
+            }
+            if existing.sample.len() < MAX_SAMPLE_ROWS && !section.sample.is_empty() {
+                let take = MAX_SAMPLE_ROWS - existing.sample.len();
+                existing
+                    .sample
+                    .extend(section.sample.into_iter().take(take));
+            }
+            if existing.error.is_none() && section.error.is_some() {
+                existing.error = section.error;
+            }
+        }
+    }
 }
 
 /// What a list block keeps about each item between runs beside its files, in

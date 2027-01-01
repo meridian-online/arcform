@@ -251,7 +251,8 @@ fn load_database_entries(db_path: &Path) -> std::result::Result<Vec<RawDef>, duc
     {
         let mut stmt = conn.prepare(
             "SELECT schema_name, view_name, sql FROM duckdb_views() \
-             WHERE NOT internal AND NOT temporary AND sql IS NOT NULL",
+             WHERE NOT internal AND NOT temporary AND sql IS NOT NULL \
+             AND NOT starts_with(schema_name, '_arcform_')",
         )?;
         let rows = stmt.query_map([], |row| {
             match (
@@ -275,7 +276,8 @@ fn load_database_entries(db_path: &Path) -> std::result::Result<Vec<RawDef>, duc
     {
         let mut stmt = conn.prepare(
             "SELECT schema_name, function_name, macro_definition FROM duckdb_functions() \
-             WHERE NOT internal AND database_name != 'temp' AND macro_definition IS NOT NULL",
+             WHERE NOT internal AND database_name != 'temp' AND macro_definition IS NOT NULL \
+             AND NOT starts_with(schema_name, '_arcform_')",
         )?;
         let rows = stmt.query_map([], |row| {
             match (

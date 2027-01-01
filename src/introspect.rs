@@ -104,6 +104,8 @@ pub struct SqlAssets {
     /// Unquoted lowercased identifier parts for each non-scratch table input, preserved so
     /// passthrough queries and stored-view expansion never need to split dot-joined names.
     pub(crate) table_input_parts: BTreeSet<Vec<String>>,
+    /// Table writes or drops that name a schema or database (`main.x`, `other.t`), lowercased.
+    pub(crate) qualified_writes: BTreeSet<String>,
     /// How this statement acts on the database and filesystem.
     pub(crate) form: StatementForm,
     /// Case-preserved literal file or directory destination for `CopyTo` and
@@ -156,6 +158,7 @@ impl Default for SqlAssets {
             through_write_keys: BTreeSet::new(),
             has_ambiguous_through_table: false,
             table_input_parts: BTreeSet::new(),
+            qualified_writes: BTreeSet::new(),
             form: StatementForm::Other,
             file_destination: None,
             dynamic_table_calls: false,
@@ -431,6 +434,9 @@ impl SqlAssets {
             self.internal.insert(table.name);
             return;
         }
+        if table.parts.len() >= 2 {
+            self.qualified_writes.insert(table.parts.join("."));
+        }
         if let Some(key) = &table.through_key {
             self.through_write_keys.insert(key.clone());
         }
@@ -454,19 +460,24 @@ impl SqlAssets {
     fn record_table_destroyed(&mut self, table: TableAsset) {
         if table.is_scratch() {
             self.internal.insert(table.name);
-        } else if table.kind == AssetKind::File {
-            if let Some(key) = &table.through_key {
-                self.through_write_keys.insert(key.clone());
-            }
-            self.has_ambiguous_through_table |= table.ambiguous_through;
-            Self::note_through(
-                &mut self.through_destroys,
-                &mut self.through_connections,
-                &table,
-            );
-            self.record_output(table.name, table.kind, OutputVerb::Change);
         } else {
-            self.destroys.insert(table.name);
+            if table.parts.len() >= 2 {
+                self.qualified_writes.insert(table.parts.join("."));
+            }
+            if table.kind == AssetKind::File {
+                if let Some(key) = &table.through_key {
+                    self.through_write_keys.insert(key.clone());
+                }
+                self.has_ambiguous_through_table |= table.ambiguous_through;
+                Self::note_through(
+                    &mut self.through_destroys,
+                    &mut self.through_connections,
+                    &table,
+                );
+                self.record_output(table.name, table.kind, OutputVerb::Change);
+            } else {
+                self.destroys.insert(table.name);
+            }
         }
     }
 }
@@ -753,6 +764,7 @@ fn merge(into: &mut SqlAssets, from: SqlAssets) {
     into.through_write_keys.extend(from.through_write_keys);
     into.has_ambiguous_through_table |= from.has_ambiguous_through_table;
     into.table_input_parts.extend(from.table_input_parts);
+    into.qualified_writes.extend(from.qualified_writes);
     if into.form == StatementForm::Other && from.form != StatementForm::Other {
         into.form = from.form;
     }

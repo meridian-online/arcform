@@ -919,30 +919,6 @@ steps:
 }
 
 #[test]
-fn sql_inside_a_list_is_still_refused() {
-    let manifest = r#"name: p
-db: build/p.duckdb
-steps:
-  - name: b
-    for_each: { values: [ACME], key: ticker }
-    steps:
-      - name: load
-        sql: load.sql
-"#;
-    let dir = folder(&[
-        ("arcform.yaml", manifest),
-        ("load.sql", "CREATE OR REPLACE TABLE t AS SELECT 1 AS n"),
-    ]);
-    let (code, stdout, stderr) = run(dir.path());
-    assert_eq!(code, Some(1), "stdout:\n{stdout}\nstderr:\n{stderr}");
-    assert!(
-        stderr.contains("block 'b': this version of arc can't run SQL inside a list yet"),
-        "stderr:\n{stderr}"
-    );
-    assert!(!has_log(dir.path()));
-}
-
-#[test]
 fn secrets_in_list_items_are_scrubbed() {
     let secret = "super-secret-token-value-998877";
     let manifest = format!(
@@ -12311,4 +12287,985 @@ steps:
         run_ok(dir.path());
         assert_eq!(state_of(dir.path(), "fill"), "success");
     }
+}
+
+// =========================================================================
+// Task 8: An item's tables, stacked
+// =========================================================================
+
+fn stacked_companies_manifest(site: &Site, values: &str, extra_inner: &str, after: &str) -> String {
+    format!(
+        r#"name: p
+db: build/p.duckdb
+steps:
+  - name: company_files
+    for_each: {{ values: {values}, key: ticker, not_found: [404] }}
+    steps:
+      - name: fetch_company
+        op: http_fetch@1
+        with: {{ url: "{url}/{{{{ticker}}}}.csv", out: "build/companies/{{{{ticker}}}}.csv" }}
+      - name: read_company
+        sql: read_company.sql
+{extra_inner}{after}"#,
+        url = site.url
+    )
+}
+
+const READ_COMPANY_SQL: &str =
+    "CREATE OR REPLACE TABLE prices AS SELECT * FROM read_csv('build/companies/{{ticker}}.csv')";
+
+#[test]
+fn each_items_rows_land_in_one_table() {
+    let site = Site::start();
+    site.page("/ACME.csv", 200, "price,volume\n10,7\n");
+    site.page("/APEX.csv", 200, "price\n20\n");
+    site.page("/ZETA.csv", 200, "price\n30\n");
+    let manifest = stacked_companies_manifest(&site, "[ACME, APEX, ZETA]", "", "");
+    let dir = folder(&[
+        ("arcform.yaml", &manifest),
+        ("read_company.sql", READ_COMPANY_SQL),
+    ]);
+
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(
+        rows(
+            dir.path(),
+            "SELECT ticker, price, volume FROM prices ORDER BY 1"
+        ),
+        [
+            ["ACME", "10", "7"],
+            ["APEX", "20", "NULL"],
+            ["ZETA", "30", "NULL"]
+        ]
+    );
+    assert_eq!(
+        rows(
+            dir.path(),
+            "SELECT column_name FROM (DESCRIBE prices) LIMIT 1"
+        ),
+        [["ticker"]]
+    );
+}
+
+#[test]
+fn a_column_that_changes_type_is_named() {
+    let site = Site::start();
+    site.page("/ACME.csv", 200, "price\n10\n");
+    site.page("/APEX.csv", 200, "price\nn/a\n");
+    site.page("/ZETA.csv", 200, "price\n30\n");
+    let manifest = stacked_companies_manifest(&site, "[ACME, APEX, ZETA]", "", "");
+    let dir = folder(&[
+        ("arcform.yaml", &manifest),
+        ("read_company.sql", READ_COMPANY_SQL),
+    ]);
+
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(1), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        stderr.contains(
+            "block 'company_files': column 'price' of 'prices' is BIGINT for ACME and VARCHAR \
+             for APEX; cast it in read_company so each item gives one type"
+        ),
+        "stderr:\n{stderr}"
+    );
+}
+
+#[test]
+fn a_clash_is_fixed_by_editing_the_step() {
+    let site = Site::start();
+    site.page("/ACME.csv", 200, "price,volume\n10,7\n");
+    site.page("/APEX.csv", 200, "price\nn/a\n");
+    site.page("/ZETA.csv", 200, "price\n30\n");
+    let manifest = stacked_companies_manifest(&site, "[ACME, APEX, ZETA]", "", "");
+    let dir = folder(&[
+        ("arcform.yaml", &manifest),
+        ("read_company.sql", READ_COMPANY_SQL),
+    ]);
+
+    // First run fails on BIGINT vs VARCHAR.
+    let (code, _, _) = run(dir.path());
+    assert_eq!(code, Some(1));
+
+    // Cast price to VARCHAR in read_company -> next run succeeds with VARCHAR.
+    std::fs::write(
+        dir.path().join("read_company.sql"),
+        "CREATE OR REPLACE TABLE prices AS \
+         SELECT CAST(price AS VARCHAR) AS price, * EXCLUDE (price) \
+         FROM read_csv('build/companies/{{ticker}}.csv')",
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(
+        rows(
+            dir.path(),
+            "SELECT column_type FROM (DESCRIBE prices) WHERE column_name = 'price'"
+        ),
+        [["VARCHAR"]]
+    );
+    assert_eq!(
+        rows(
+            dir.path(),
+            "SELECT ticker, price, volume FROM prices ORDER BY 1"
+        ),
+        [
+            ["ACME", "10", "7"],
+            ["APEX", "n/a", "NULL"],
+            ["ZETA", "30", "NULL"]
+        ]
+    );
+
+    // Dropping volume in read_company removes it from prices.
+    std::fs::write(
+        dir.path().join("read_company.sql"),
+        "CREATE OR REPLACE TABLE prices AS \
+         SELECT CAST(price AS VARCHAR) AS price \
+         FROM read_csv('build/companies/{{ticker}}.csv')",
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(
+        rows(
+            dir.path(),
+            "SELECT column_name FROM (DESCRIBE prices) WHERE column_name = 'volume'"
+        ),
+        Vec::<Vec<String>>::new()
+    );
+
+    // Overnight change: all files start numeric (no cast), then all change to text without editing SQL.
+    let site2 = Site::start();
+    site2.page("/ACME.csv", 200, "price\n10\n");
+    site2.page("/APEX.csv", 200, "price\n20\n");
+    site2.page("/ZETA.csv", 200, "price\n30\n");
+    let manifest2 = stacked_companies_manifest(&site2, "[ACME, APEX, ZETA]", "", "");
+    let dir2 = folder(&[
+        ("arcform.yaml", &manifest2),
+        ("read_company.sql", READ_COMPANY_SQL),
+    ]);
+    run_ok(dir2.path());
+    assert_eq!(
+        rows(
+            dir2.path(),
+            "SELECT column_type FROM (DESCRIBE prices) WHERE column_name = 'price'"
+        ),
+        [["BIGINT"]]
+    );
+    site2.page("/ACME.csv", 200, "price\nten\n");
+    site2.page("/APEX.csv", 200, "price\ntwenty\n");
+    site2.page("/ZETA.csv", 200, "price\nthirty\n");
+    run_ok(dir2.path());
+    assert_eq!(
+        rows(
+            dir2.path(),
+            "SELECT column_type FROM (DESCRIBE prices) WHERE column_name = 'price'"
+        ),
+        [["VARCHAR"]]
+    );
+    assert_eq!(
+        rows(dir2.path(), "SELECT ticker, price FROM prices ORDER BY 1"),
+        [["ACME", "ten"], ["APEX", "twenty"], ["ZETA", "thirty"]]
+    );
+}
+
+#[test]
+fn types_come_through_whole() {
+    let manifest = r#"name: p
+db: build/p.duckdb
+steps:
+  - name: typed_list
+    for_each: { values: [A, B], key: id }
+    steps:
+      - name: make_typed
+        sql: make_typed.sql
+"#;
+    let sql = r#"CREATE OR REPLACE TABLE typed_out AS
+SELECT
+  123456789012345678901234567890::HUGEINT AS h,
+  123.4567::DECIMAL(18,4) AS d,
+  TIMESTAMPTZ '2026-01-02 03:04:05+00' AS ts,
+  {'a': 1, 'b': '{{id}}'} AS st"#;
+    let dir = folder(&[("arcform.yaml", manifest), ("make_typed.sql", sql)]);
+    run_ok(dir.path());
+    assert_eq!(
+        rows(
+            dir.path(),
+            "SELECT typeof(h), typeof(d), typeof(ts), typeof(st) FROM typed_out LIMIT 1"
+        ),
+        [[
+            "HUGEINT",
+            "DECIMAL(18,4)",
+            "TIMESTAMP WITH TIME ZONE",
+            "STRUCT(a INTEGER, b VARCHAR)"
+        ]]
+    );
+    assert_eq!(
+        rows(dir.path(), "SELECT id, st.b FROM typed_out ORDER BY 1"),
+        [["A", "A"], ["B", "B"]]
+    );
+}
+
+#[test]
+fn an_items_own_column_named_as_the_key() {
+    // 1. Values equal to the item's key are kept once as the first column.
+    let site = Site::start();
+    site.page("/ACME.csv", 200, "price,ticker\n10,ACME\n");
+    site.page("/APEX.csv", 200, "price,ticker\n20,APEX\n");
+    let manifest = stacked_companies_manifest(&site, "[ACME, APEX]", "", "");
+    let dir = folder(&[
+        ("arcform.yaml", &manifest),
+        ("read_company.sql", READ_COMPANY_SQL),
+    ]);
+    run_ok(dir.path());
+    assert_eq!(
+        rows(dir.path(), "SELECT column_name FROM (DESCRIBE prices)"),
+        [["ticker"], ["price"]]
+    );
+    assert_eq!(
+        rows(dir.path(), "SELECT ticker, price FROM prices ORDER BY 1"),
+        [["ACME", "10"], ["APEX", "20"]]
+    );
+
+    // 2. A row whose `ticker` doesn't match the item's key fails naming the table and step.
+    site.page("/APEX.csv", 200, "price,ticker\n20,WRONG\n");
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(2), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        stderr.contains(
+            "'prices' already has a column 'ticker' that doesn't hold the item's key: \
+             rename it in read_company"
+        ),
+        "stderr:\n{stderr}"
+    );
+}
+
+#[test]
+fn one_item_never_reads_another() {
+    let site = Site::start();
+    site.page("/A*B.csv", 200, "price\n10\n");
+    site.page("/AxB.csv", 200, "price\n20\n");
+    let manifest = stacked_companies_manifest(&site, r#"["A*B", "AxB"]"#, "", "");
+    let dir = folder(&[
+        ("arcform.yaml", &manifest),
+        ("read_company.sql", READ_COMPANY_SQL),
+    ]);
+    run_ok(dir.path());
+    assert_eq!(
+        rows(dir.path(), "SELECT ticker, price FROM prices ORDER BY 1, 2"),
+        [["A*B", "10"], ["AxB", "20"]]
+    );
+}
+
+#[test]
+fn a_value_is_only_filled_in_inside_quotes() {
+    // 1. Unquoted `{{ticker}}` is refused before the run, naming the step.
+    let bad_manifest = r#"name: p
+db: build/p.duckdb
+steps:
+  - name: company_files
+    for_each: { values: [ACME], key: ticker }
+    steps:
+      - name: read_company
+        sql: read_company.sql
+"#;
+    let dir = folder(&[
+        ("arcform.yaml", bad_manifest),
+        (
+            "read_company.sql",
+            "CREATE OR REPLACE TABLE prices AS SELECT {{ticker}} AS t",
+        ),
+    ]);
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(1), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        stderr.contains("step 'read_company'"),
+        "expected refusal to name step 'read_company':\n{stderr}"
+    );
+    assert!(!has_log(dir.path()));
+
+    // 2. A value holding `'` comes back whole from `SELECT '{{name}}'`.
+    let good_manifest = r#"name: p
+db: build/p.duckdb
+steps:
+  - name: company_files
+    for_each:
+      key: ticker
+      values:
+        - { ticker: OB, name: "O'Brien's Co." }
+    steps:
+      - name: read_company
+        sql: read_company.sql
+"#;
+    let dir2 = folder(&[
+        ("arcform.yaml", good_manifest),
+        (
+            "read_company.sql",
+            "CREATE OR REPLACE TABLE names AS SELECT '{{name}}' AS company_name",
+        ),
+    ]);
+    run_ok(dir2.path());
+    assert_eq!(
+        rows(dir2.path(), "SELECT ticker, company_name FROM names"),
+        [["OB", "O'Brien's Co."]]
+    );
+}
+
+#[test]
+fn an_item_cant_write_a_shared_table() {
+    for (sql, target) in [
+        ("CREATE TABLE main.x AS SELECT 1 AS n", "main.x"),
+        ("INSERT INTO listed VALUES ('NEW')", "listed"),
+    ] {
+        let manifest = r#"name: p
+db: build/p.duckdb
+steps:
+  - name: make_listed
+    sql: make_listed.sql
+  - name: company_files
+    for_each: { table: listed, key: ticker }
+    steps:
+      - name: read_company
+        sql: read_company.sql
+"#;
+        let dir = folder(&[
+            ("arcform.yaml", manifest),
+            (
+                "make_listed.sql",
+                "CREATE OR REPLACE TABLE listed AS SELECT 'ACME' AS ticker",
+            ),
+            ("read_company.sql", sql),
+        ]);
+        let (code, stdout, stderr) = run(dir.path());
+        assert_eq!(
+            code,
+            Some(1),
+            "sql={sql}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        let expected = format!(
+            "step 'read_company' writes '{target}', which each item shares: write a table \
+             without a schema, and arc stacks them"
+        );
+        assert!(
+            stderr.contains(&expected),
+            "sql={sql}\nexpected `{expected}`:\n{stderr}"
+        );
+        assert!(!has_log(dir.path()));
+    }
+}
+
+#[test]
+fn an_item_never_reaches_last_runs_table() {
+    let cases: &[(&str, &str)] = &[
+        (
+            "DROP TABLE IF EXISTS prices; CREATE TABLE prices AS SELECT 1 AS price",
+            "use CREATE OR REPLACE TABLE",
+        ),
+        ("TRUNCATE TABLE prices", "read_company"),
+        ("ALTER TABLE prices ADD COLUMN x INT", "read_company"),
+        ("INSERT INTO prices VALUES (1)", "read_company"),
+        ("UPDATE prices SET price = 2", "read_company"),
+        ("DELETE FROM prices", "read_company"),
+        (
+            "CREATE OR REPLACE TABLE prices AS SELECT * FROM prices",
+            "read_company",
+        ),
+    ];
+    for (sql, expect_substr) in cases {
+        let manifest = r#"name: p
+db: build/p.duckdb
+steps:
+  - name: company_files
+    for_each: { values: [ACME], key: ticker }
+    steps:
+      - name: read_company
+        sql: read_company.sql
+"#;
+        let dir = folder(&[("arcform.yaml", manifest), ("read_company.sql", sql)]);
+        let (code, stdout, stderr) = run(dir.path());
+        assert_eq!(
+            code,
+            Some(1),
+            "sql={sql}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        assert!(
+            stderr.contains("step 'read_company'") && stderr.contains(expect_substr),
+            "sql={sql}\nexpected step 'read_company' and `{expect_substr}`:\n{stderr}"
+        );
+        assert!(!has_log(dir.path()));
+    }
+
+    // Also: a second step reading a table a third step makes (before the item has made it).
+    let manifest_order = r#"name: p
+db: build/p.duckdb
+steps:
+  - name: company_files
+    for_each: { values: [ACME], key: ticker }
+    steps:
+      - name: peek_early
+        sql: peek_early.sql
+      - name: read_company
+        sql: read_company.sql
+"#;
+    let dir = folder(&[
+        ("arcform.yaml", manifest_order),
+        (
+            "peek_early.sql",
+            "CREATE OR REPLACE TABLE peeked AS SELECT * FROM prices",
+        ),
+        (
+            "read_company.sql",
+            "CREATE OR REPLACE TABLE prices AS SELECT 1 AS price",
+        ),
+    ]);
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(1), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        stderr.contains("peek_early") || stderr.contains("dependency order"),
+        "stderr:\n{stderr}"
+    );
+    assert!(!has_log(dir.path()));
+}
+
+#[test]
+fn an_operator_on_an_items_table_is_refused() {
+    // 1. parquet_export reading an item's private table `prices` is refused by name.
+    let bad = r#"name: p
+db: build/p.duckdb
+steps:
+  - name: company_files
+    for_each: { values: [ACME], key: ticker }
+    steps:
+      - name: read_company
+        sql: read_company.sql
+      - name: export_prices
+        op: parquet_export@1
+        with: { input: prices, dest: "build/{{ticker}}.parquet" }
+"#;
+    let dir = folder(&[
+        ("arcform.yaml", bad),
+        (
+            "read_company.sql",
+            "CREATE OR REPLACE TABLE prices AS SELECT 10 AS price",
+        ),
+    ]);
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(1), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        stderr.contains("export_prices") && stderr.contains("parquet_export"),
+        "stderr:\n{stderr}"
+    );
+    assert!(!has_log(dir.path()));
+
+    // 2. parquet_export reading a table made OUTSIDE the block runs cleanly.
+    let good = r#"name: p
+db: build/p.duckdb
+steps:
+  - name: seed
+    sql: seed.sql
+  - name: company_files
+    for_each: { values: [ACME, APEX], key: ticker }
+    steps:
+      - name: export_seed
+        op: parquet_export@1
+        with: { input: shared_ref, dest: "build/{{ticker}}.parquet" }
+"#;
+    let dir2 = folder(&[
+        ("arcform.yaml", good),
+        (
+            "seed.sql",
+            "CREATE OR REPLACE TABLE shared_ref AS SELECT 1 AS v",
+        ),
+    ]);
+    run_ok(dir2.path());
+    assert!(dir2.path().join("build/ACME.parquet").is_file());
+    assert!(dir2.path().join("build/APEX.parquet").is_file());
+}
+
+#[test]
+fn a_failed_check_ends_that_item_only() {
+    let site = Site::start();
+    site.page("/ACME.csv", 200, "price\n10\n");
+    site.page("/APEX.csv", 200, "price\n20\n");
+    site.page("/ZETA.csv", 200, "price\n30\n");
+    let check_step = r#"      - name: positive_price
+        check: positive_price.sql
+        risk: "non-positive price"
+"#;
+    let manifest = stacked_companies_manifest(&site, "[ACME, APEX, ZETA]", check_step, "");
+    let dir = folder(&[
+        ("arcform.yaml", &manifest),
+        ("read_company.sql", READ_COMPANY_SQL),
+        (
+            "positive_price.sql",
+            "SELECT price FROM prices WHERE price <= 0",
+        ),
+    ]);
+
+    // First good run populates `prices`.
+    run_ok(dir.path());
+    assert_eq!(
+        rows(dir.path(), "SELECT ticker, price FROM prices ORDER BY 1"),
+        [["ACME", "10"], ["APEX", "20"], ["ZETA", "30"]]
+    );
+
+    // Second run: APEX has bad price (-5); ACME and ZETA still succeed, block fails,
+    // and published `prices` still holds the last good run's rows.
+    site.page("/ACME.csv", 200, "price\n11\n");
+    site.page("/APEX.csv", 200, "price\n-5\n");
+    site.page("/ZETA.csv", 200, "price\n33\n");
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(2), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let run_log = log(dir.path());
+    assert_eq!(
+        entry(&run_log, "company_files")["block_info"]["counts"],
+        json!({"done": 2, "not_found": 0, "failed": 1, "not_run": 0})
+    );
+    assert_eq!(
+        rows(dir.path(), "SELECT ticker, price FROM prices ORDER BY 1"),
+        [["ACME", "10"], ["APEX", "20"], ["ZETA", "30"]]
+    );
+}
+
+#[test]
+fn a_warning_names_its_items() {
+    let site = Site::start();
+    site.page("/ACME.csv", 200, "price\n10\n");
+    site.page("/APEX.csv", 200, "price\n-5\n");
+    site.page("/ZETA.csv", 200, "price\n30\n");
+    let check_step = r#"      - name: positive_price
+        check: positive_price.sql
+        severity: warn
+        risk: "non-positive price"
+"#;
+    let manifest = stacked_companies_manifest(&site, "[ACME, APEX, ZETA]", check_step, "");
+    let dir = folder(&[
+        ("arcform.yaml", &manifest),
+        ("read_company.sql", READ_COMPANY_SQL),
+        (
+            "positive_price.sql",
+            "SELECT price FROM prices WHERE price <= 0",
+        ),
+    ]);
+
+    run_ok(dir.path());
+    assert_eq!(
+        rows(dir.path(), "SELECT ticker, price FROM prices ORDER BY 1"),
+        [["ACME", "10"], ["APEX", "-5"], ["ZETA", "30"]]
+    );
+    let run_log = log(dir.path());
+    assert_eq!(
+        entry(&run_log, "company_files")["block_info"]["counts"],
+        json!({"done": 3, "not_found": 0, "failed": 0, "not_run": 0})
+    );
+    let items = entry(&run_log, "company_files")["block_info"]["items"]
+        .as_array()
+        .unwrap();
+    let apex = items.iter().find(|it| it["key"] == "APEX").unwrap();
+    let apex_check = apex["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["step"] == "positive_price")
+        .unwrap();
+    assert_eq!(apex_check["check"]["rows_returned"], 1);
+    assert_eq!(apex_check["check"]["sample"], json!([["-5"]]));
+
+    // The check's own entry aggregates all items that ran and shows APEX's sample.
+    let check_entry = entry(&run_log, "positive_price");
+    assert_eq!(check_entry["check"]["success"], false);
+    assert_eq!(check_entry["check"]["severity"], "warn");
+    assert_eq!(check_entry["check"]["rows_returned"], 1);
+    assert_eq!(check_entry["check"]["sample"], json!([["-5"]]));
+    assert_eq!(run_log["run"]["checks"]["warned"], 1);
+}
+
+#[test]
+fn an_unchanged_items_check_isnt_run_or_called_passed() {
+    let site = Site::start();
+    site.page("/ACME.csv", 200, "price\n10\n");
+    site.page("/APEX.csv", 200, "price\n20\n");
+    site.page("/ZETA.csv", 200, "price\n30\n");
+    let check_step = r#"      - name: positive_price
+        check: positive_price.sql
+        risk: "non-positive price"
+"#;
+    let manifest = stacked_companies_manifest(&site, "[ACME, APEX, ZETA]", check_step, "");
+    let dir = folder(&[
+        ("arcform.yaml", &manifest),
+        ("read_company.sql", READ_COMPANY_SQL),
+        (
+            "positive_price.sql",
+            "SELECT price FROM prices WHERE price <= 0",
+        ),
+    ]);
+
+    // 1. Run 1: all three run and pass.
+    run_ok(dir.path());
+    let log1 = log(dir.path());
+    assert_eq!(log1["run"]["checks"]["passed"], 1);
+    site.sent();
+
+    // 2. Run 2: nothing changed -> all three skip, check is skipped with hash_clean,
+    // and run.checks.passed is 0.
+    run_ok(dir.path());
+    assert!(site.sent().is_empty());
+    let log2 = log(dir.path());
+    assert_eq!(entry(&log2, "read_company")["status"]["state"], "skipped");
+    assert_eq!(entry(&log2, "positive_price")["status"]["state"], "skipped");
+    assert_eq!(
+        entry(&log2, "positive_price")["status"]["skip_reason"],
+        "hash_clean"
+    );
+    assert!(entry(&log2, "positive_price").get("check").is_none());
+    assert_eq!(log2["run"]["checks"]["passed"], 0);
+
+    // 3. Editing the check's SQL runs read_company and the check for all three, and downloads nothing.
+    std::fs::write(
+        dir.path().join("positive_price.sql"),
+        "SELECT price FROM prices WHERE price < 5",
+    )
+    .unwrap();
+    site.sent();
+    run_ok(dir.path());
+    assert!(site.sent().is_empty(), "check edit must not re-download");
+    let log3 = log(dir.path());
+    assert_eq!(entry(&log3, "read_company")["status"]["state"], "success");
+    assert_eq!(entry(&log3, "positive_price")["status"]["state"], "success");
+    assert_eq!(log3["run"]["checks"]["passed"], 1);
+
+    // 4. After a run where APEX warned, the next run checks APEX again and warns again.
+    let warn_manifest = stacked_companies_manifest(
+        &site,
+        "[ACME, APEX, ZETA]",
+        r#"      - name: positive_price
+        check: positive_price.sql
+        severity: warn
+        risk: "non-positive price"
+"#,
+        "",
+    );
+    let site_w = Site::start();
+    site_w.page("/ACME.csv", 200, "price\n10\n");
+    site_w.page("/APEX.csv", 200, "price\n-5\n");
+    site_w.page("/ZETA.csv", 200, "price\n30\n");
+    let warn_manifest = warn_manifest.replace(&site.url, &site_w.url);
+    let dir_w = folder(&[
+        ("arcform.yaml", &warn_manifest),
+        ("read_company.sql", READ_COMPANY_SQL),
+        (
+            "positive_price.sql",
+            "SELECT price FROM prices WHERE price <= 0",
+        ),
+    ]);
+    run_ok(dir_w.path());
+    let lw1 = log(dir_w.path());
+    assert_eq!(lw1["run"]["checks"]["warned"], 1);
+    site_w.sent();
+    run_ok(dir_w.path());
+    assert!(site_w.sent().is_empty());
+    let lw2 = log(dir_w.path());
+    assert_eq!(lw2["run"]["checks"]["warned"], 1);
+    let items_w2 = entry(&lw2, "company_files")["block_info"]["items"]
+        .as_array()
+        .unwrap();
+    let acme_check = items_w2.iter().find(|it| it["key"] == "ACME").unwrap()["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["step"] == "positive_price")
+        .unwrap();
+    assert_eq!(acme_check["state"], "skipped");
+    let apex_check = items_w2.iter().find(|it| it["key"] == "APEX").unwrap()["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["step"] == "positive_price")
+        .unwrap();
+    assert_eq!(apex_check["state"], "success");
+    assert_eq!(apex_check["check"]["rows_returned"], 1);
+
+    // 5. After a first run that failed before `prices` was published, the second gives the 3-row table.
+    let site_f = Site::start();
+    site_f.page("/ACME.csv", 200, "price\n10\n");
+    site_f.page("/APEX.csv", 200, "price\n-5\n");
+    site_f.page("/ZETA.csv", 200, "price\n30\n");
+    let fail_manifest = stacked_companies_manifest(&site_f, "[ACME, APEX, ZETA]", check_step, "");
+    let dir_f = folder(&[
+        ("arcform.yaml", &fail_manifest),
+        ("read_company.sql", READ_COMPANY_SQL),
+        (
+            "positive_price.sql",
+            "SELECT price FROM prices WHERE price <= 0",
+        ),
+    ]);
+    let (code, _, _) = run(dir_f.path());
+    assert_eq!(code, Some(2));
+    site_f.page("/APEX.csv", 200, "price\n20\n");
+    run_ok(dir_f.path());
+    assert_eq!(
+        rows(dir_f.path(), "SELECT ticker, price FROM prices ORDER BY 1"),
+        [["ACME", "10"], ["APEX", "20"], ["ZETA", "30"]]
+    );
+}
+
+#[test]
+fn a_run_that_was_stopped_leaves_no_half_item() {
+    let site = Site::start();
+    site.page("/ACME.csv", 200, "price\n10\n");
+    site.page("/APEX.csv", 200, "price\n20\n");
+    site.page("/ZETA.csv", 200, "price\n30\n");
+
+    let gate = r#"      - name: signal_apex
+        command: 'if [ "$ARC_ITEM_TICKER" = "APEX" ] && [ -f kill_apex ]; then echo 1 > at_apex; fi'
+      - name: hold_apex
+        wait:
+          for: { file: "go_{{ticker}}" }
+          every_sec: 0.05
+          at_most_sec: 30
+"#;
+    let manifest = stacked_companies_manifest(&site, "[ACME, APEX, ZETA]", gate, "");
+    let dir = folder(&[
+        ("arcform.yaml", &manifest),
+        ("read_company.sql", READ_COMPANY_SQL),
+        ("go_ACME", "1"),
+        ("go_APEX", "1"),
+        ("go_ZETA", "1"),
+    ]);
+
+    // First good run populates `prices` with initial values.
+    run_ok(dir.path());
+    assert_eq!(
+        rows(dir.path(), "SELECT ticker, price FROM prices ORDER BY 1"),
+        [["ACME", "10"], ["APEX", "20"], ["ZETA", "30"]]
+    );
+
+    // Update all three items, arm the kill marker on APEX after read_company has already run
+    // for APEX and before `keep_item` commits APEX into `_arcform_blocks`.
+    site.page("/ACME.csv", 200, "price\n100\n");
+    site.page("/APEX.csv", 200, "price\n200\n");
+    site.page("/ZETA.csv", 200, "price\n300\n");
+    std::fs::remove_file(dir.path().join("go_APEX")).unwrap();
+    std::fs::write(dir.path().join("kill_apex"), "1").unwrap();
+
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_arc"))
+        .arg("run")
+        .current_dir(dir.path())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn arc run");
+
+    let marker = dir.path().join("at_apex");
+    let deadline = Instant::now() + std::time::Duration::from_secs(30);
+    while !marker.exists() && Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(marker.exists(), "child never reached APEX's post-SQL step");
+    child.kill().expect("kill child arc run");
+    let _ = child.wait();
+
+    // `prices` is still completely unchanged (last good run's rows).
+    assert_eq!(
+        rows(dir.path(), "SELECT ticker, price FROM prices ORDER BY 1"),
+        [["ACME", "10"], ["APEX", "20"], ["ZETA", "30"]]
+    );
+
+    // Remove the kill trigger and restore `go_APEX`: next run skips ACME (already committed
+    // in `_arcform_blocks`), re-runs APEX's SQL from scratch, runs ZETA, and publishes all three.
+    std::fs::remove_file(dir.path().join("kill_apex")).unwrap();
+    std::fs::write(dir.path().join("go_APEX"), "1").unwrap();
+    site.sent();
+    run_ok(dir.path());
+    assert_eq!(site.sent(), ["/ZETA.csv"]);
+    assert_eq!(
+        rows(dir.path(), "SELECT ticker, price FROM prices ORDER BY 1"),
+        [["ACME", "100"], ["APEX", "200"], ["ZETA", "300"]]
+    );
+}
+
+#[test]
+fn a_table_from_a_connection_lands_with_its_item() {
+    let dir = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+connections:
+  ext:
+    type: duckdb
+    path: data/ext.duckdb
+steps:
+  - name: by_ticker
+    for_each: { values: [ACME, APEX], key: ticker }
+    steps:
+      - name: pull_one
+        connection: ext
+        sql: pull_one.sql
+      - name: double_it
+        sql: double_it.sql
+"#,
+        ),
+        (
+            "pull_one.sql",
+            "CREATE OR REPLACE TABLE raw_one AS SELECT price FROM source_prices WHERE ticker = '{{ticker}}'",
+        ),
+        (
+            "double_it.sql",
+            "CREATE OR REPLACE TABLE doubled AS SELECT price * 2 AS price2 FROM raw_one",
+        ),
+    ]);
+
+    std::fs::create_dir_all(dir.path().join("data")).unwrap();
+    let ext = duckdb::Connection::open(dir.path().join("data/ext.duckdb")).unwrap();
+    ext.execute_batch(
+        "CREATE TABLE source_prices (ticker VARCHAR, price BIGINT);
+         INSERT INTO source_prices VALUES ('ACME', 10), ('APEX', 25);",
+    )
+    .unwrap();
+    drop(ext);
+
+    run_ok(dir.path());
+    assert_eq!(
+        rows(dir.path(), "SELECT ticker, price FROM raw_one ORDER BY 1"),
+        [["ACME", "10"], ["APEX", "25"]]
+    );
+    assert_eq!(
+        rows(dir.path(), "SELECT ticker, price2 FROM doubled ORDER BY 1"),
+        [["ACME", "20"], ["APEX", "50"]]
+    );
+}
+
+#[test]
+fn a_reader_of_the_stacked_table_skips_when_nothing_changed() {
+    let site = Site::start();
+    site.page("/ACME.csv", 200, "price\n10\n");
+    site.page("/APEX.csv", 200, "price\n20\n");
+    let after = r#"  - name: total_prices
+    sql: total.sql
+"#;
+    let manifest = stacked_companies_manifest(&site, "[ACME, APEX]", "", after);
+    let dir = folder(&[
+        ("arcform.yaml", &manifest),
+        ("read_company.sql", READ_COMPANY_SQL),
+        (
+            "total.sql",
+            "CREATE OR REPLACE TABLE totals AS SELECT sum(price) AS total FROM prices",
+        ),
+    ]);
+
+    run_ok(dir.path());
+    assert_eq!(rows(dir.path(), "SELECT total FROM totals"), [["30"]]);
+
+    // Second run: nothing changed -> downstream reader skips.
+    run_ok(dir.path());
+    assert_eq!(state_of(dir.path(), "total_prices"), "skipped");
+
+    // Third run: APEX's price changes -> downstream reader runs and updates.
+    site.page("/APEX.csv", 200, "price\n25\n");
+    run_ok(dir.path());
+    assert_eq!(state_of(dir.path(), "total_prices"), "success");
+    assert_eq!(rows(dir.path(), "SELECT total FROM totals"), [["35"]]);
+}
+
+#[test]
+fn an_item_that_leaves_takes_its_rows() {
+    let site = Site::start();
+    site.page("/ACME.csv", 200, "price\n10\n");
+    site.page("/APEX.csv", 200, "price\n20\n");
+    site.page("/ZETA.csv", 200, "price\n30\n");
+    let after = r#"  - name: total_prices
+    sql: total.sql
+"#;
+    let manifest = stacked_companies_manifest(&site, "[ACME, APEX, ZETA]", "", after);
+    let dir = folder(&[
+        ("arcform.yaml", &manifest),
+        ("read_company.sql", READ_COMPANY_SQL),
+        (
+            "total.sql",
+            "CREATE OR REPLACE TABLE totals AS SELECT sum(price) AS total FROM prices",
+        ),
+    ]);
+
+    run_ok(dir.path());
+    assert_eq!(
+        rows(dir.path(), "SELECT ticker, price FROM prices ORDER BY 1"),
+        [["ACME", "10"], ["APEX", "20"], ["ZETA", "30"]]
+    );
+    assert_eq!(rows(dir.path(), "SELECT total FROM totals"), [["60"]]);
+
+    // APEX returns 404 (not_found) and ZETA leaves the list.
+    site.page("/APEX.csv", 404, "gone");
+    let shorter = stacked_companies_manifest(&site, "[ACME, APEX]", "", after);
+    std::fs::write(dir.path().join("arcform.yaml"), shorter).unwrap();
+    run_ok(dir.path());
+    assert_eq!(
+        rows(dir.path(), "SELECT ticker, price FROM prices ORDER BY 1"),
+        [["ACME", "10"]]
+    );
+    assert_eq!(rows(dir.path(), "SELECT total FROM totals"), [["10"]]);
+}
+
+#[test]
+fn internal_arcform_schemas_stay_hidden_from_table_describe() {
+    let site = Site::start();
+    site.page("/ACME.csv", 200, "price\n10\n");
+    let manifest = stacked_companies_manifest(&site, "[ACME]", "", "");
+    let dir = folder(&[
+        ("arcform.yaml", &manifest),
+        ("read_company.sql", READ_COMPANY_SQL),
+    ]);
+    run_ok(dir.path());
+
+    // Asking for a nonexistent table lists only user tables, never `_arcform_blocks.*` or `_arcform_item.*`.
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_arc"))
+        .args(["table", "describe", "no_such_table"])
+        .current_dir(dir.path())
+        .output()
+        .expect("run arc table describe");
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr.contains("_arcform_blocks") && !stderr.contains("_arcform_item"),
+        "internal schemas leaked into table list:\n{stderr}"
+    );
+}
+
+#[test]
+fn secrets_in_list_sql_check_warnings_are_scrubbed() {
+    let secret = "super-secret-sql-item-value-774411";
+    let manifest = format!(
+        r#"name: p
+db: build/p.duckdb
+dotenv: [.env]
+steps:
+  - name: items
+    for_each:
+      key: ticker
+      values:
+        - {{ ticker: "ACME", note: "{secret}" }}
+    steps:
+      - name: read_note
+        sql: read_note.sql
+      - name: check_note
+        check: check_note.sql
+        severity: warn
+        risk: "note check"
+"#
+    );
+    let dir = folder(&[
+        ("arcform.yaml", &manifest),
+        (".env", &format!("API_KEY={secret}\n")),
+        (
+            "read_note.sql",
+            "CREATE OR REPLACE TABLE notes AS SELECT '{{note}}' AS note",
+        ),
+        ("check_note.sql", "SELECT note FROM notes"),
+    ]);
+    run_ok(dir.path());
+    let log_str = serde_json::to_string(&log(dir.path())).unwrap();
+    assert!(
+        !log_str.contains(secret),
+        "secret leaked into run log:\n{log_str}"
+    );
 }

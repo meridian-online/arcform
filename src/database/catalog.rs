@@ -1248,16 +1248,19 @@ impl Attached {
                 "SELECT schema_name AS s, table_name AS t, 'table' AS kind, \
                  NULL AS row_count, NULL AS bytes FROM duckdb_tables() \
                  WHERE database_name = {alias} AND NOT internal AND NOT temporary \
+                 AND NOT starts_with(schema_name, '_arcform_') \
                  UNION ALL \
                  SELECT schema_name, view_name, 'view', NULL, NULL FROM duckdb_views() \
-                 WHERE database_name = {alias} AND NOT internal AND NOT temporary"
+                 WHERE database_name = {alias} AND NOT internal AND NOT temporary \
+                 AND NOT starts_with(schema_name, '_arcform_')"
             ),
         )?;
         let columns = self.local_rows(
             clock,
             &format!(
                 "SELECT schema_name, table_name, column_index, column_name \
-                 FROM duckdb_columns() WHERE database_name = {alias} AND NOT internal"
+                 FROM duckdb_columns() WHERE database_name = {alias} AND NOT internal \
+                 AND NOT starts_with(schema_name, '_arcform_')"
             ),
         )?;
         Ok((tables, columns))

@@ -1464,7 +1464,8 @@ impl TableBackend {
                         .conn
                         .prepare(
                             "SELECT table_schema, table_name, table_type FROM information_schema.tables \
-                             WHERE table_schema NOT IN ('information_schema', 'pg_catalog')",
+                             WHERE table_schema NOT IN ('information_schema', 'pg_catalog') \
+                             AND NOT starts_with(table_schema, '_arcform_')",
                         )
                         .map_err(|e| format!("database error listing tables: {e}"))?;
                     let rows = stmt

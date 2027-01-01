@@ -1220,14 +1220,36 @@ pub(crate) fn render_passthrough_sql(
     query: &PassthroughQuery,
     local_catalog: Option<&str>,
 ) -> Result<String> {
+    render_passthrough_sql_in_schema(conn_alias, conn_type, query, local_catalog, "main")
+}
+
+/// Like [`render_passthrough_sql`], landing the result table in `target_schema` of the
+/// Protocol's own database (`"main"` outside a list, `"_arcform_item"` inside a list).
+pub(crate) fn render_passthrough_sql_in_schema(
+    conn_alias: &str,
+    conn_type: ConnectionType,
+    query: &PassthroughQuery,
+    local_catalog: Option<&str>,
+    target_schema: &str,
+) -> Result<String> {
     let target = sql_ident(&query.target_table);
+    let schema = if target_schema == "main" {
+        "main".to_string()
+    } else {
+        sql_ident(target_schema)
+    };
     Ok(
         match passthrough_call(conn_alias, conn_type, &query.remote_sql) {
-            Some(call) => format!("CREATE OR REPLACE TABLE {target} AS SELECT * FROM {call};"),
+            Some(call) if target_schema == "main" => {
+                format!("CREATE OR REPLACE TABLE {target} AS SELECT * FROM {call};")
+            }
+            Some(call) => {
+                format!("CREATE OR REPLACE TABLE {schema}.{target} AS SELECT * FROM {call};")
+            }
             None => {
                 let local = local_catalog_for(conn_alias, conn_type, local_catalog)?;
                 format!(
-                    "USE {}; CREATE OR REPLACE TABLE {local}.main.{target} AS {}; USE {local};",
+                    "USE {}; CREATE OR REPLACE TABLE {local}.{schema}.{target} AS {}; USE {local};",
                     sql_ident(conn_alias),
                     query.remote_sql
                 )
