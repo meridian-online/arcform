@@ -635,7 +635,8 @@ enum Stop {
     /// The reason says which, and is never set aside for the time limit.
     Unsure(String),
     /// It failed and its rows were undone, and it left something that was not there
-    /// before, which the reason names: an empty table MySQL kept. The next run can go
+    /// before, which the reason names: an empty table MySQL kept, or a staging table
+    /// Databricks could not be asked to drop. The next run can go
     /// on from it, and the reason is never set aside for the time limit.
     Left(String),
     /// The step's time limit ran out, and nothing was written.
@@ -654,6 +655,15 @@ impl Stop {
     fn once(self, expired: bool) -> Self {
         match self {
             Stop::Failed(_) if expired => Stop::TimedOut,
+            other => other,
+        }
+    }
+
+    /// The same, where a staging table was left behind that only its reason names, so
+    /// that the time limit does not hide it.
+    fn leaving(self, table: Option<&String>) -> Self {
+        match self {
+            Stop::Failed(message) if table.is_some() => Stop::Left(message),
             other => other,
         }
     }
@@ -2674,6 +2684,7 @@ impl Write<'_> {
                 uncertain_ddl.get() || (applying.get() && !rejected),
                 &message,
             )
+            .leaving(left_staging.as_ref())
         })?;
 
         Ok(Report {
@@ -4126,6 +4137,24 @@ mod tests {
             }
             other => panic!("expected Stop::Unsure, got {other:?}"),
         }
+    }
+
+    /// A staging table nothing else will drop is named even once the time limit has run
+    /// out, which a plain failure is set aside for.
+    #[test]
+    fn a_staging_table_left_behind_outlasts_the_time_limit() {
+        let table = "shop._arcform_stage_1".to_string();
+        let message = left_staging_note(&table);
+        let failed = || Stop::Failed(message.clone());
+        assert_eq!(failed().leaving(None).once(true), Stop::TimedOut);
+        assert_eq!(
+            failed().leaving(Some(&table)).once(true),
+            Stop::Left(message.clone())
+        );
+        assert_eq!(
+            Stop::Unsure("sent".into()).leaving(Some(&table)),
+            Stop::Unsure("sent".into())
+        );
     }
 
     #[test]
