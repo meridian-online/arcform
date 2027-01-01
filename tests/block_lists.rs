@@ -11880,6 +11880,9 @@ fn a_list_fills_its_table_again_after_another_condition_stopped_part_way() {
     only_if: "SELECT '{mode}' = '{name}'"
     for_each: {{ values: [x, y], key: k }}
     steps:
+      - name: gate_{name}
+        command: test ! -f "stop_$ARC_ITEM_K" && echo ok > "build/{name}_$ARC_ITEM_K_FILE.gate"
+        produces: ["build/{name}_{{{{k}}}}.gate"]
       - name: fill_{name}
         op: convert_charset@1
         with: {{ input: "raw_{name}_{{{{k}}}}", output: "clean_{{{{k}}}}", column: txt }}
@@ -11901,6 +11904,7 @@ fn a_list_fills_its_table_again_after_another_condition_stopped_part_way() {
              CREATE OR REPLACE TABLE raw_incr_y AS SELECT 1 AS other;",
         ),
         ("arcform.yaml", &manifest_for("full")),
+        ("build/.keep", ""),
     ]);
     run_ok(dir.path());
     std::fs::write(dir.path().join("arcform.yaml"), manifest_for("incr")).unwrap();
@@ -11909,7 +11913,13 @@ fn a_list_fills_its_table_again_after_another_condition_stopped_part_way() {
     assert!(stderr.contains("1 of 2 items failed: y"), "{stderr}");
     assert_eq!(rows(dir.path(), "SELECT txt FROM clean_x"), [["incr"]]);
 
+    // `full` takes over, and stops before it has filled `clean_x`. It still owes that.
     std::fs::write(dir.path().join("arcform.yaml"), manifest_for("full")).unwrap();
+    std::fs::write(dir.path().join("stop_x"), "").unwrap();
+    let (code, _, stderr) = run(dir.path());
+    assert_ne!(code, Some(0));
+    assert!(stderr.contains("1 of 2 items failed: x"), "{stderr}");
+    std::fs::remove_file(dir.path().join("stop_x")).unwrap();
     run_ok(dir.path());
     assert_eq!(rows(dir.path(), "SELECT txt FROM clean_x"), [["full"]]);
     run_ok(dir.path());

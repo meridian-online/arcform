@@ -2112,18 +2112,30 @@ fn run_list_block(
                 .state
                 .get_step_state(&block.name)?
                 .is_some_and(|prior| prior.sql_hash != CONDITION_YES);
+            let unfinished_key = list_unfinished_state_key(&block.name);
+            // What an unfinished run was due to make again is still due: it may have
+            // reached some items and not others.
+            let owed: Vec<String> = run
+                .state
+                .get_step_state(&unfinished_key)?
+                .and_then(|row| serde_json::from_str(&row.artifact_hash).ok())
+                .unwrap_or_default();
             let mut due = Vec::new();
             for inner in inner_steps {
-                if skipped_last || remade_by_another_condition(run, block, &inner.name)? {
+                if skipped_last
+                    || owed.contains(&inner.name)
+                    || remade_by_another_condition(run, block, &inner.name)?
+                {
                     due.push(inner.name.clone());
                 }
             }
             // Cleared once the block finishes, so a run that fails or is killed part-way
             // leaves word that this list may have written over another's results.
             run.state.record_step(
-                &list_unfinished_state_key(&block.name),
+                &unfinished_key,
                 RanWith {
                     sql_hash: "list:unfinished",
+                    artifact_hash: &serde_json::json!(due).to_string(),
                     ..RanWith::default()
                 },
                 StepStatus::Success,
@@ -5647,7 +5659,8 @@ struct ItemAnswers {
     not_found: Option<super::step_run::NotFoundAnswer>,
 }
 
-/// A conditional list's row while it runs, gone once it finishes.
+/// A conditional list's row while it runs, gone once it finishes. It names the steps the
+/// run was to do again for every item.
 fn list_unfinished_state_key(block_name: &str) -> String {
     format!(":list_unfinished:{block_name}")
 }
