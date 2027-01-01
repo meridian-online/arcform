@@ -138,7 +138,7 @@ enum FixtureTarget<'a> {
 /// fixture at that slot's declared path without removing any step. A fixture stands in for
 /// a file, so a step that makes a table, a directory input, and a publishing step (which
 /// never runs in a test) cannot have one. What is left must not reach the network: a fetch
-/// step with no fixture, a SQL step reading or writing a URL, a wait for an address, a
+/// step with no fixture, a SQL step reading or writing a URL, a wait of any kind, a
 /// block's list or condition or a wait's query that reads a URL or a remote connection
 /// (nothing can stand in for those), or an unfixtured
 /// `run_protocol` step whose local child (recursively) fails those invariants or is a
@@ -816,6 +816,12 @@ pub(super) fn inspect_protocol(
                 a.produces.iter().map(|p| (declared_case(a, p), kind(p))),
             )?;
         }
+        // A wait left in the copy would hold the test for as long as it holds a run.
+        if step.wait.is_some() {
+            return Err(format!(
+                "{who} is a wait, which this version of arc can't pass over in a test"
+            ));
+        }
         // A path a step arc runs writes must stay in the copy. A `command:` step's writes
         // are its own: arc cannot see them, so what it declares is not held to this.
         if step.sql.is_some() || step.is_check() || step.is_measure() || step.op.is_some() {
@@ -1401,6 +1407,28 @@ mod tests {
         assert!(err.contains("step 'fetch'"), "{err}");
         assert!(err.contains("fetches data"), "{err}");
         assert!(err.contains("http_fetch"), "{err}");
+    }
+
+    #[test]
+    fn a_wait_that_would_hold_the_test_refuses_it() {
+        for what in [
+            "for: { sec: 600 }",
+            "for: { file: ready.txt }\n      at_most_sec: 600",
+            "for: { query: \"SELECT false\" }\n      at_most_sec: 600",
+        ] {
+            let manifest = Manifest::from_yaml_str(&format!(
+                "name: t\nsteps:\n  - name: w\n    wait:\n      {what}\n"
+            ))
+            .unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let graph = AssetGraph::build(&manifest, dir.path());
+            let err = plan_test(&manifest, &graph, dir.path(), &test_with(&[], &[]))
+                .expect_err("a test doesn't wait");
+            assert_eq!(
+                err,
+                "step 'w' is a wait, which this version of arc can't pass over in a test"
+            );
+        }
     }
 
     #[test]

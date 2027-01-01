@@ -682,6 +682,7 @@ fn without_an_environment_a_precondition_leaves_a_step_undecided_unless_it_is_st
         packs: &PackPlan::default(),
         step_needs: None,
         external_cache: None,
+        only: None,
     })
     .unwrap();
     let sorted = |set: &std::collections::HashSet<String>| {
@@ -727,6 +728,7 @@ fn project_is_stale(dir: &Path, state: &MockStateBackend) -> bool {
         packs: &PackPlan::default(),
         step_needs: None,
         external_cache: None,
+        only: None,
     })
     .unwrap()
     .stale

@@ -89,6 +89,8 @@ pub(crate) use table_cells::preview_table;
 mod table_load;
 mod umap_project;
 mod uv;
+mod wait_address;
+pub(crate) use wait_address::ask_address;
 mod ydf;
 mod ydf_analyze;
 mod ydf_apply;
@@ -765,6 +767,11 @@ pub(crate) fn transport_missing(step: &str, op: &str, feature: &str) -> Error {
 /// refused.
 pub(crate) fn refuse_unrunnable(manifest: &crate::manifest::Manifest) -> Result<()> {
     for step in manifest.leaves() {
+        if cfg!(not(feature = "http-fetch"))
+            && step.wait.as_ref().is_some_and(|w| w.r#for.url.is_some())
+        {
+            return Err(transport_missing(&step.name, "wait", "http-fetch"));
+        }
         let Some(op) = step.op.as_deref().and_then(|op| resolve(op).ok()) else {
             continue;
         };

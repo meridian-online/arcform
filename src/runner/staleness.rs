@@ -111,6 +111,8 @@ pub(super) struct StalenessInputs<'a> {
     pub(super) step_needs: Option<&'a HashMap<String, crate::connection::Needs>>,
     /// Optional cross-pass cache for command preconditions and remote freshness probes.
     pub(super) external_cache: Option<&'a mut ExternalStalenessCache>,
+    /// The only steps to judge, when the run is under way and the others are settled.
+    pub(super) only: Option<&'a std::collections::HashSet<String>>,
 }
 
 /// Determine which steps are stale and need to execute.
@@ -171,7 +173,10 @@ pub(super) fn compute_staleness(inputs: &mut StalenessInputs<'_>) -> Result<Stal
         packs,
         step_needs,
         external_cache,
+        only,
     } = inputs;
+    let only = *only;
+    let settled = |name: &str| only.is_some_and(|only| !only.contains(name));
     let protocol = *protocol;
     let force = *force;
     let no_publish = *no_publish;
@@ -220,6 +225,9 @@ pub(super) fn compute_staleness(inputs: &mut StalenessInputs<'_>) -> Result<Stal
     let in_order = manifest.in_run_order();
     let leaves = manifest.leaves();
     for step in in_order.iter().copied() {
+        if settled(&step.name) {
+            continue;
+        }
         // A block's list and its condition are read when the run reaches the block.
         // Without an environment (`would_run`), a block and its steps stay undecided;
         // a wait asks on each run.
@@ -746,6 +754,7 @@ pub(super) fn would_run_with_plan(
             packs,
             step_needs: Some(&planned.steps),
             external_cache: None,
+            only: None,
         })?;
         let mut active = st.stale.clone();
         active.extend(st.undecided.iter().cloned());
@@ -858,7 +867,7 @@ fn step_env_texts(step: &crate::manifest::Step, dir: &Path) -> Option<Vec<String
     if let Some(sql) = step.sql_file() {
         let bytes = std::fs::read(dir.join(sql)).ok()?;
         texts.push(sql_file_outside_comments(&bytes));
-    } else if let Some(query) = &step.only_if {
+    } else if let Some(query) = crate::check::question(step) {
         texts.push(sql_file_outside_comments(query.as_bytes()));
     } else if let Some(cmd) = &step.command {
         texts.push(cmd.clone());

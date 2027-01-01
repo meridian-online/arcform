@@ -513,9 +513,26 @@ const CONDITION_ANSWER: &str = "SELECT\n  \
      (SELECT coalesce(list(r), []) FROM (SELECT [*COLUMNS(*)] AS r FROM \
      (SELECT left(COLUMNS(*)::VARCHAR, 201) FROM __arc_rows LIMIT 1))) AS first\n";
 
-/// Run the `only_if` condition of `block`, whose one query is `query`, and return its
-/// boolean answer. An answer other than one row of one non-null BOOLEAN fails the block
-/// with [`Error::BlockFailed`] (exit 1), never taken as yes or no.
+/// The text of the yes-or-no question `step` asks, a block's `only_if` or a wait's `query`,
+/// when it asks one.
+pub(crate) fn question(step: &Step) -> Option<&str> {
+    let wait = step.wait.as_ref().and_then(|w| w.r#for.query.as_deref());
+    step.only_if.as_deref().or(wait)
+}
+
+/// Who asks `step`'s question, and the setting that holds it, as a refusal names them.
+fn asker(step: &Step) -> (String, &'static str) {
+    if step.wait.is_some() {
+        (format!("step '{}'", step.name), "wait's query")
+    } else {
+        (format!("block '{}'", step.name), "only_if")
+    }
+}
+
+/// Run the question `block` asks, its `only_if` condition or a wait's `query`, whose one
+/// query is `query`, and return its boolean answer. An answer other than one row of one
+/// non-null BOOLEAN fails the block or wait with [`Error::BlockFailed`] (exit 1), never
+/// taken as yes or no.
 pub(crate) fn run_condition(
     block: &Step,
     query: &CheckQuery,
@@ -526,7 +543,7 @@ pub(crate) fn run_condition(
     let answer: MeasureAnswer = serde_json::from_str(text.trim()).map_err(|e| {
         step_failed(
             block,
-            format!("arc could not read the condition's answer: {e}"),
+            format!("arc could not read {}'s answer: {e}", what_step(block)),
         )
     })?;
     condition_value(block, answer)
@@ -536,12 +553,10 @@ pub(crate) fn run_condition(
 /// the block and what the query gave.
 fn condition_value(block: &Step, answer: MeasureAnswer) -> Result<bool> {
     let refuse = |why: String| {
+        let (who, setting) = asker(block);
         Err(Error::BlockFailed {
             step: block.name.clone(),
-            reason: format!(
-                "block '{}': only_if must answer yes or no in one row; {why}",
-                block.name
-            ),
+            reason: format!("{who}: {setting} must answer yes or no in one row; {why}"),
         })
     };
     if answer.rows_returned == 0 {
@@ -572,9 +587,10 @@ fn condition_value(block: &Step, answer: MeasureAnswer) -> Result<bool> {
     refuse(format!("it gave {}", truncate_cell(raw)))
 }
 
-/// Read and validate `block`'s `only_if` query as one read-only SQL query.
+/// Read and validate the question `block` asks, its `only_if` or a wait's `query`, as one
+/// read-only SQL query.
 pub(crate) fn condition_query(manifest: &Manifest, block: &Step) -> Result<CheckQuery> {
-    let sql = block.only_if.as_deref().unwrap_or_default();
+    let sql = question(block).unwrap_or_default();
     let catalog = crate::connection::connection_catalog(manifest);
     let read = if crate::connection::engine_is_runnable(&manifest.engine) {
         crate::introspect::read_sql_with_connections(sql, "duckdb", None, &catalog)
@@ -594,9 +610,9 @@ fn check_condition_shape(
     read: &crate::introspect::StepSql,
 ) -> Result<(usize, usize)> {
     let refuse = |why: String| {
+        let (who, setting) = asker(block);
         Err(Error::ManifestValidation(format!(
-            "block '{}': only_if {why}; only_if holds exactly one query",
-            block.name
+            "{who}: {setting} {why}; {setting} holds exactly one query"
         )))
     };
     let count = read.statements.len();
@@ -781,6 +797,8 @@ fn what(step: &Step) -> &'static str {
 fn what_step(step: &Step) -> &'static str {
     if step.is_block() {
         "the condition"
+    } else if step.wait.is_some() {
+        "the wait"
     } else if step.is_measure() {
         "the measure"
     } else {
@@ -843,6 +861,14 @@ pub(crate) fn refuse_check_shapes_with_sql(
             } else {
                 condition_query(manifest, block)?;
             }
+        }
+    }
+    for step in manifest.leaves() {
+        // A query that holds a `{{column}}` isn't SQL yet; `refuse_unbuilt` says what to write.
+        if step.wait.as_ref().is_some_and(|w| w.r#for.query.is_some())
+            && crate::block::column_in_wait_query(manifest, step).is_none()
+        {
+            condition_query(manifest, step)?;
         }
     }
     Ok(())
