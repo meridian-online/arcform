@@ -28,6 +28,7 @@ use std::path::{Path, PathBuf};
 
 use super::bigquery::{bq_ident, bq_parent_literal, bq_table};
 use super::catalog::{Facts, my_ident, my_literal, only_schema, pg_literal};
+use super::databricks::{dbx_ident, dbx_key_literal, dbx_table};
 use super::mssql::{format_tsql_temporal, mssql_ident, mssql_literal};
 use super::{
     Attached, Clock, DatabaseError, DatabaseErrorCode, Kind, Limit, Limits, Sample, SampleFile,
@@ -145,7 +146,7 @@ impl Attached {
 
         for link in links {
             let parent_schema = link.parent.schema.as_deref().unwrap_or(facts.schema());
-            if matches!(self.kind, Kind::Mssql | Kind::Bigquery)
+            if matches!(self.kind, Kind::Mssql | Kind::Bigquery | Kind::Databricks)
                 && only_schema(self.kind, self.connection.schema.as_deref(), parent_schema)
                     .is_some()
             {
@@ -239,6 +240,7 @@ impl Attached {
             }
             Kind::Mysql => self.take_mysql(clock, facts, rows, path),
             Kind::Mssql => self.take_mssql(clock, facts, rows, path),
+            Kind::Databricks => self.take_databricks(clock, facts, rows, path),
             Kind::Bigquery => self.take_bigquery(clock, facts, limits, path, bytes_used),
         }
     }
@@ -362,7 +364,7 @@ impl Attached {
                 )?
             }
             // The server is sent the keys themselves, so that it reads only their rows.
-            Kind::Postgres | Kind::Mysql | Kind::Mssql | Kind::Bigquery => {
+            Kind::Postgres | Kind::Mysql | Kind::Mssql | Kind::Bigquery | Kind::Databricks => {
                 // Which keys the sample holds as bytes. Those are read as hexadecimal,
                 // since their text form is not what a server reads back; `hex` takes no
                 // UUID, date or decimal, so it is written for those columns alone.
@@ -431,6 +433,15 @@ impl Attached {
                                 .map(|c| c.r#type.as_str());
                             let is_whole = facts.whole_numbers.contains(column) && whole(value);
                             bq_parent_literal(value, bq_type, duck_ty, is_whole)
+                        }
+                        Kind::Databricks => {
+                            let held = facts
+                                .description
+                                .columns
+                                .iter()
+                                .find(|c| c.name == column)
+                                .map(|c| c.r#type.as_str());
+                            dbx_key_literal(value, held, duck_ty)
                         }
                         Kind::Mssql => {
                             if is_bytes {
@@ -509,7 +520,7 @@ impl Attached {
                     } else {
                         let mut first = true;
                         for pred in &predicates {
-                            self.refresh_mssql_timeout(clock)?;
+                            self.refresh_statement_timeout(clock)?;
                             let query = format!("SELECT * FROM {table} WHERE {pred}");
                             let call = self.remote_call(&query);
                             let stmt = if first {
@@ -572,6 +583,11 @@ impl Attached {
                             bq_table(project, schema, &link.parent.name),
                             link.references.iter().map(|c| bq_ident(c)).collect(),
                         )
+                    } else if kind == Kind::Databricks {
+                        (
+                            dbx_table(self.dbx_catalogue(), schema, &link.parent.name),
+                            link.references.iter().map(|c| dbx_ident(c)).collect(),
+                        )
                     } else {
                         (
                             format!("{}.{}", ident(schema), ident(&link.parent.name)),
@@ -601,7 +617,7 @@ impl Attached {
         sql: &str,
         path: &Path,
     ) -> Result<u64, DatabaseError> {
-        self.refresh_mssql_timeout(clock)?;
+        self.refresh_statement_timeout(clock)?;
         let sql = self.stoppable(clock, sql);
         self.copy(
             clock,

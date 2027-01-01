@@ -185,7 +185,7 @@ fn unsupported_engine_with_sql_is_refused_before_step_one() {
             format!(
                 "invalid manifest: engine '{named}': arc cannot run SQL on this engine, only \
                      read it. Set engine: to one arc runs (duckdb, postgres, mysql, mssql, sqlite, \
-                     ducklake, motherduck, bigquery, snowflake, athena, redshift), or reach the \
+                     ducklake, motherduck, bigquery, databricks, snowflake, athena, redshift), or reach the \
                      database through connections:"
             )
         );

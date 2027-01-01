@@ -72,7 +72,8 @@ pub(crate) struct Destination {
     /// The columns the database fills when a row names none: one with a default, a
     /// serial or identity column, a generated one.
     pub(crate) fills_itself: BTreeSet<String>,
-    /// MySQL's storage engine for the table, where it has one.
+    /// MySQL's storage engine for the table, or the format Databricks stores it in, where
+    /// it has one.
     pub(crate) engine: Option<String>,
     /// It is one partition of a PostgreSQL table. A foreign key to the whole table
     /// reaches its rows, and is not among the keys read for the partition itself.
@@ -103,6 +104,7 @@ pub(crate) fn resolved_name(
         ConnectionType::Sqlite => Kind::Sqlite,
         ConnectionType::Duckdb => Kind::Duckdb,
         ConnectionType::Bigquery => Kind::Bigquery,
+        ConnectionType::Databricks => Kind::Databricks,
         _ => return None,
     };
     Some(resolve(kind, connection, table).map(|(schema, name)| TableRef::new(Some(&schema), &name)))
@@ -168,6 +170,13 @@ fn resolve(
         // SQLite has one schema, always spelt `main`; accept any case here so
         // `into: MAIN.orders` resolves to the catalogue's spelling.
         (Some(schema), Kind::Sqlite) if schema.eq_ignore_ascii_case("main") => "main".to_string(),
+        // Unity Catalog keeps every name in lower case, and matches one in any.
+        (Some(schema), Kind::Databricks) => schema.to_lowercase(),
+        (None, Kind::Databricks) => connection
+            .schema
+            .as_deref()
+            .unwrap_or("default")
+            .to_lowercase(),
         (Some(schema), _) => schema.clone(),
         (None, Kind::Sqlite | Kind::Duckdb) => "main".to_string(),
         (None, Kind::Postgres) => connection
@@ -206,15 +215,21 @@ fn resolve(
             ),
         ));
     }
-    Ok((schema, table.name.clone()))
+    let name = match kind {
+        Kind::Databricks => table.name.to_lowercase(),
+        _ => table.name.clone(),
+    };
+    Ok((schema, name))
 }
 
 /// The one schema a connection can see, when `asked` is another: a PostgreSQL, SQL
-/// Server or BigQuery connection that sets `schema:` is attached to that schema or
+/// Server, BigQuery or Databricks connection that sets `schema:` is attached to that schema or
 /// dataset alone. `None` when `asked` can be seen.
 pub(super) fn only_schema<'a>(kind: Kind, set: Option<&'a str>, asked: &str) -> Option<&'a str> {
-    set.filter(|only| {
-        matches!(kind, Kind::Postgres | Kind::Mssql | Kind::Bigquery) && *only != asked
+    set.filter(|only| match kind {
+        Kind::Postgres | Kind::Mssql | Kind::Bigquery => *only != asked,
+        Kind::Databricks => only.to_lowercase() != asked.to_lowercase(),
+        _ => false,
     })
 }
 
@@ -252,6 +267,7 @@ impl Attached {
             Kind::Sqlite => self.sqlite_list(clock)?,
             Kind::Duckdb => self.duckdb_list(clock)?,
             Kind::Bigquery => self.bq_list(clock)?,
+            Kind::Databricks => self.databricks_list(clock)?,
         };
         let mut by_table: BTreeMap<(String, String), Vec<(u64, String)>> = BTreeMap::new();
         for row in &columns {
@@ -330,8 +346,13 @@ impl Attached {
             Kind::Sqlite => self.sqlite_facts(clock, &schema, &name)?,
             Kind::Duckdb => self.duckdb_facts(clock, &schema, &name)?,
             Kind::Bigquery => self.bq_facts(clock, &schema, &name)?,
+            Kind::Databricks => self.databricks_facts(clock, &schema, &name)?,
         };
-        if self.kind != Kind::Duckdb && (self.kind != Kind::Bigquery || facts.block_sample) {
+        // Databricks' types say which of them land as text, without reading the schema
+        // through DuckDB, which would load every table in it.
+        if !matches!(self.kind, Kind::Duckdb | Kind::Databricks)
+            && (self.kind != Kind::Bigquery || facts.block_sample)
+        {
             self.mark_as_text(clock, &mut facts)?;
         }
         Ok(facts)
@@ -475,6 +496,18 @@ impl Attached {
                 ),
             )?),
             Kind::Bigquery => self.bq_fills_itself(&clock, &schema, &name)?,
+            Kind::Databricks if facts.kind == TableKind::Table => {
+                let columns: Vec<String> = facts
+                    .description
+                    .columns
+                    .iter()
+                    .map(|column| column.name.clone())
+                    .collect();
+                let (format, filled) = self.databricks_storage(&clock, &schema, &name, &columns)?;
+                engine = format;
+                filled
+            }
+            Kind::Databricks => BTreeSet::new(),
         };
         let unverified_references = (self.kind == Kind::Mssql
             && !self.mssql_can_see_all_references(&clock)?)
@@ -500,7 +533,7 @@ impl Attached {
     /// text: a type DuckDB lacks. DuckDB is asked what it would read each column as,
     /// which reads the table's definition and none of its rows.
     fn mark_as_text(&self, clock: &Clock, facts: &mut Facts) -> Result<(), DatabaseError> {
-        self.refresh_mssql_timeout(clock)?;
+        self.refresh_statement_timeout(clock)?;
         let landing = match self.local_rows(
             clock,
             &format!(
@@ -571,7 +604,7 @@ impl Attached {
                 .iter()
                 .any(|word| ty.contains(word)),
             Kind::Bigquery => ty == "string" || ty.starts_with("string("),
-            Kind::Duckdb => true,
+            Kind::Duckdb | Kind::Databricks => true,
         }
     }
 

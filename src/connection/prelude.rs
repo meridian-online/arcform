@@ -224,10 +224,60 @@ fn extension_for(kind: ConnectionType) -> Option<ExtensionSpec> {
         ConnectionType::Ducklake => ext("ducklake", "core", None, &["ducklake"]),
         ConnectionType::Motherduck => ext("motherduck", "core", None, &["motherduck"]),
         ConnectionType::Bigquery => ext("bigquery", "community", None, &["bigquery"]),
+        ConnectionType::Databricks => ext("databricks", "community", None, &["databricks"]),
         ConnectionType::Snowflake => ext("snowflake", "community", None, &["snowflake"]),
         ConnectionType::Athena => ext("athena", "aws", Some("2.0.1"), &["athena"]),
         ConnectionType::Redshift => ext("redshift", "aws", Some("2.0.1"), &["redshift"]),
     })
+}
+
+/// Where Linux distributions keep the certificates a program trusts: Debian and Ubuntu,
+/// Fedora and Red Hat, openSUSE, then Alpine.
+const LINUX_CA_BUNDLES: [&str; 4] = [
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/pki/tls/certs/ca-bundle.crt",
+    "/etc/ssl/ca-bundle.pem",
+    "/etc/ssl/cert.pem",
+];
+
+/// The file of trusted certificates to give Databricks' extension: the one
+/// `SSL_CERT_FILE` names, else the system's own on Linux. The HTTP client built into the
+/// extension looks in one place alone, which Debian and Ubuntu do not use, and there it
+/// reaches no server at all. `None` leaves it to look for itself.
+fn ca_bundle(
+    env: &HashMap<String, String>,
+    linux: bool,
+    exists: impl Fn(&Path) -> bool,
+) -> Option<String> {
+    env.get("SSL_CERT_FILE")
+        .filter(|path| !path.trim().is_empty())
+        .cloned()
+        .or_else(|| {
+            LINUX_CA_BUNDLES
+                .iter()
+                .find(|path| linux && exists(Path::new(path)))
+                .map(|path| path.to_string())
+        })
+}
+
+/// How long Databricks holds the request that starts a statement before it answers that
+/// the statement is still running. DuckDB's extension fixes it at ten seconds, and counts
+/// `dbx_statement_timeout_ms` only from then.
+pub(crate) const DATABRICKS_SUBMIT_MS: u64 = 10_000;
+
+/// The limit `arc database` gives one HTTP request to Databricks: longer than
+/// [`DATABRICKS_SUBMIT_MS`], so that a statement still running is not taken for a server
+/// that does not answer.
+const DATABRICKS_HTTP_MS: u64 = 20_000;
+
+/// The setting that has Databricks' extension cancel, in the warehouse, a statement still
+/// running `left_ms` from now. Time the first request may take is taken off it; never
+/// zero, which means no limit.
+pub(crate) fn databricks_statement_timeout(left_ms: u64) -> String {
+    format!(
+        "SET dbx_statement_timeout_ms = {};",
+        left_ms.saturating_sub(DATABRICKS_SUBMIT_MS).max(1)
+    )
 }
 
 /// The credential slot an ambient secret variable stands in for: a connection that declares
@@ -273,6 +323,7 @@ pub(crate) fn ambient_secret_env_vars(conn_type: ConnectionType) -> &'static [&'
         ConnectionType::Sqlite
         | ConnectionType::Duckdb
         | ConnectionType::Bigquery
+        | ConnectionType::Databricks
         | ConnectionType::Mssql
         | ConnectionType::Mongodb => &[],
     }
@@ -576,6 +627,7 @@ fn implicit_engine_connection(
         | ConnectionType::Ducklake
         | ConnectionType::Motherduck
         | ConnectionType::Mssql
+        | ConnectionType::Databricks
         | ConnectionType::Mongodb => Some(format!(
             "engine: {engine} has no settings arc can take from the environment; \
                  declare connections.{engine}"
@@ -628,7 +680,7 @@ fn attach(
                 creds.insert(slot.as_str(), value.clone());
             }
             None => {
-                let advice = if kind == ConnectionType::Mssql {
+                let advice = if matches!(kind, ConnectionType::Mssql | ConnectionType::Databricks) {
                     "set it".to_string()
                 } else {
                     format!(
@@ -966,6 +1018,60 @@ fn attach(
             let existing = bigquery_scopes_from_prelude(so_far);
             check_bigquery_scope_clash(&existing, name, project, cred_clause.as_deref())?;
         }
+        ConnectionType::Databricks => {
+            let Some(host) = conn.host.as_deref().filter(|v| !v.trim().is_empty()) else {
+                return Err("a databricks connection needs host: the workspace's host name".into());
+            };
+            let host = super::databricks_host(host).map_err(|why| format!("host: {why}"))?;
+            let Some(catalogue) = conn
+                .database
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+            else {
+                return Err(
+                    "a databricks connection needs database: the catalogue to attach".into(),
+                );
+            };
+            let Some(warehouse) = option("warehouse_id")
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+            else {
+                return Err(
+                    "a databricks connection needs options.warehouse_id: the SQL \
+                            warehouse that runs its queries"
+                        .into(),
+                );
+            };
+            secret.push("TYPE databricks".into());
+            push_param(&mut secret, "HOST", Some(&host));
+            push_param(&mut secret, "WAREHOUSE_ID", Some(warehouse));
+            match (
+                creds.get("token"),
+                creds.get("client_id"),
+                creds.get("client_secret"),
+            ) {
+                (Some(token), None, None) => push_param(&mut secret, "TOKEN", Some(token)),
+                (None, Some(id), Some(key)) => {
+                    push_param(&mut secret, "CLIENT_ID", Some(id));
+                    push_param(&mut secret, "CLIENT_SECRET", Some(key));
+                }
+                _ => {
+                    return Err(
+                        "a databricks connection needs either credentials.token, or \
+                                both credentials.client_id and credentials.client_secret"
+                            .into(),
+                    );
+                }
+            }
+            for slot in ["token", "client_secret"] {
+                secrets.extend(creds.get(slot).cloned());
+            }
+            attach_target = catalogue.to_string();
+            attach_options.push("TYPE databricks".into());
+            attach_options.push(format!("SECRET {secret_name}"));
+            push_param(&mut attach_options, "SCHEMA", conn.schema.as_deref());
+        }
         ConnectionType::Snowflake => {
             let Some(account) = conn.host.as_deref() else {
                 return Err("a snowflake connection needs host: the account identifier".into());
@@ -1130,6 +1236,20 @@ fn attach(
         } else {
             statements.push("SET mssql_query_timeout = 0;".to_string());
         }
+    }
+    if kind == ConnectionType::Databricks
+        && let Some(bundle) = ca_bundle(env, cfg!(target_os = "linux"), |path| path.is_file())
+    {
+        statements.push(format!("SET dbx_ca_cert = {};", sql_lit(&bundle)));
+    }
+    // `arc database` bounds each Databricks statement and each HTTP request behind it. A
+    // run sets no limit here, so that its step's `timeout_sec:` is the one there is.
+    if kind == ConnectionType::Databricks
+        && let Some(ms) = pg.statement_timeout_ms
+    {
+        statements.push(databricks_statement_timeout(ms));
+        statements.push(format!("SET dbx_http_timeout_ms = {DATABRICKS_HTTP_MS};"));
+        statements.push("SET dbx_http_retries = 1;".to_string());
     }
     if !secret.is_empty() {
         statements.push(format!(
@@ -2957,5 +3077,113 @@ steps:
             err.contains("credentials.user") && err.contains("credentials.password"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn databricks_prelude_takes_one_way_to_sign_in_and_drops_its_secret() {
+        let with = |credentials: &str| {
+            with_connection(&format!(
+                "  dbx:\n    type: databricks\n    host: https://shop.cloud.databricks.com\n    \
+                 database: sales\n    schema: shop\n    options:\n      warehouse_id: abc123\n{credentials}"
+            ))
+        };
+        let token = with("    credentials:\n      token: DBX_TOKEN\n");
+        let vars = [
+            ("DBX_TOKEN", "t'ok"),
+            ("DBX_ID", "app-id"),
+            ("DBX_SECRET", "s3cret"),
+        ];
+        if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+            let err = prelude(&token, &vars, &strict()).unwrap_err().to_string();
+            assert!(err.contains("Apple silicon"), "{err}");
+            return;
+        }
+        let p = prelude(&token, &vars, &strict()).expect("builds");
+        assert_eq!(p.install_statements, ["INSTALL databricks FROM community;"]);
+        // Linux also names its file of trusted certificates.
+        let but_certificates = |p: &ConnectionPrelude| -> Vec<String> {
+            p.attach_statements
+                .iter()
+                .filter(|statement| !statement.starts_with("SET dbx_ca_cert"))
+                .cloned()
+                .collect()
+        };
+        assert_eq!(
+            but_certificates(&p),
+            [
+                "LOAD databricks;",
+                "CREATE TEMP SECRET __arc_conn_dbx (TYPE databricks, \
+                 HOST 'shop.cloud.databricks.com', WAREHOUSE_ID 'abc123', TOKEN 't''ok');",
+                "ATTACH 'sales' AS \"dbx\" (TYPE databricks, SECRET __arc_conn_dbx, \
+                 SCHEMA 'shop', READ_ONLY);",
+                "DROP TEMP SECRET __arc_conn_dbx;",
+            ]
+        );
+        assert_eq!(p.secret_values, ["t'ok"]);
+
+        let client =
+            with("    credentials:\n      client_id: DBX_ID\n      client_secret: DBX_SECRET\n");
+        let p = prelude(&client, &vars, &strict()).expect("builds");
+        assert!(
+            but_certificates(&p)[1].contains("CLIENT_ID 'app-id', CLIENT_SECRET 's3cret'"),
+            "{:?}",
+            p.attach_statements
+        );
+        assert_eq!(p.secret_values, ["s3cret"]);
+
+        // Browsing bounds each statement; a run leaves that to the step's own limit.
+        let bounded = connection_prelude_within(
+            &load(&token).unwrap(),
+            Path::new(PROTOCOL_DIR),
+            &env(&vars),
+            &strict(),
+            PostgresSession {
+                statement_timeout_ms: Some(14_000),
+                application_name: None,
+            },
+        )
+        .expect("builds");
+        assert_eq!(
+            but_certificates(&bounded)[1],
+            "SET dbx_statement_timeout_ms = 4000;"
+        );
+        assert_eq!(
+            databricks_statement_timeout(3_000),
+            "SET dbx_statement_timeout_ms = 1;",
+            "nought would be no limit at all"
+        );
+
+        for credentials in [
+            "",
+            "    credentials:\n      client_id: DBX_ID\n",
+            "    credentials:\n      token: DBX_TOKEN\n      client_id: DBX_ID\n      \
+             client_secret: DBX_SECRET\n",
+        ] {
+            let err = prelude(&with(credentials), &vars, &strict())
+                .expect_err("refused")
+                .to_string();
+            assert!(err.contains("credentials."), "{credentials}: {err}");
+        }
+        let unset = prelude(&token, &[], &strict()).unwrap_err().to_string();
+        assert!(
+            unset.contains("DBX_TOKEN") && !unset.contains("ambient auth"),
+            "{unset}"
+        );
+    }
+
+    #[test]
+    fn databricks_is_given_the_systems_certificates_on_linux() {
+        let named = env(&[("SSL_CERT_FILE", "/work/corp.pem")]);
+        let none = env(&[]);
+        let red_hat = |path: &Path| path == Path::new("/etc/pki/tls/certs/ca-bundle.crt");
+        for (env, linux, found) in [
+            (&none, true, Some("/etc/pki/tls/certs/ca-bundle.crt")),
+            (&none, false, None),
+            (&named, true, Some("/work/corp.pem")),
+            (&named, false, Some("/work/corp.pem")),
+        ] {
+            assert_eq!(ca_bundle(env, linux, red_hat).as_deref(), found);
+        }
+        assert_eq!(ca_bundle(&none, true, |_| false), None);
     }
 }

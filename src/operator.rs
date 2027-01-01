@@ -1987,8 +1987,8 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
         "database_write" => object(
             json!({
                 "table": { "type": "string", "description": "Table or view in the pipeline database (`table` or `schema.table`) whose rows are written." },
-                "connection": { "type": "string", "pattern": "^[a-z][a-z0-9_]*$", "description": "The connection to write to, declared under `connections:` with `read_only: false`: a `postgres`, `mysql`, `mssql`, `sqlite`, `duckdb`, `bigquery` or `mongodb` one." },
-                "into": { "type": "string", "description": "The table or collection to write, as `name` or `schema.name`; a part that holds anything but letters, digits and `_` goes in double quotes. With no schema it is the connection's own: its `schema:`, else `public` in PostgreSQL, `dbo` in SQL Server, the connection's `database:` in MySQL, `main` in a file, or the collection name in MongoDB. A table or collection that is not there is created." },
+                "connection": { "type": "string", "pattern": "^[a-z][a-z0-9_]*$", "description": "The connection to write to, declared under `connections:` with `read_only: false`: a `postgres`, `mysql`, `mssql`, `sqlite`, `duckdb`, `bigquery`, `databricks` or `mongodb` one." },
+                "into": { "type": "string", "description": "The table or collection to write, as `name` or `schema.name`; a part that holds anything but letters, digits and `_` goes in double quotes. With no schema it is the connection's own: its `schema:`, else `public` in PostgreSQL, `dbo` in SQL Server, `default` in Databricks, the connection's `database:` in MySQL, `main` in a file, or the collection name in MongoDB. A table or collection that is not there is created." },
                 "mode": { "type": "string", "enum": ["replace", "add_new"], "description": "`replace` makes the destination hold exactly the step's rows: SQL rows are deleted and inserted in one transaction without dropping the table; a MongoDB collection this step made is loaded to a staging collection with the same indexes and swapped, and one made elsewhere is replaced in a replica-set transaction. `add_new` inserts the rows whose `key` is not there yet and leaves every row already there as it is." },
                 "key": { "type": "array", "items": { "type": "string" }, "x-required-for": "add_new", "description": "With `mode: add_new` only, and required there: the columns that say whether a row is already in the table. No row of the step may hold NULL in one, and no two rows may share a key." },
                 "existing": { "type": "boolean", "default": false, "description": "Set `true` to write to a table or collection that was there before this step: one someone else made, or one this step made on another computer. Left `false`, the step writes only to one it created itself, as arc's record of its runs on this computer shows." }
@@ -4466,7 +4466,7 @@ const DESCRIBED: &[Described] = &[
                 id: "duckdb",
                 name: "DuckDB",
                 url: "https://duckdb.org",
-                use_: "Reads the table and, through its postgres, mysql, mssql, sqlite and bigquery extensions, writes it to SQL databases in one transaction.",
+                use_: "Reads the table and, through its postgres, mysql, mssql, sqlite, bigquery and databricks extensions, writes it to SQL databases in one transaction.",
             },
             Wraps {
                 id: "pymongo",

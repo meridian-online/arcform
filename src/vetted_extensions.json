@@ -1,6 +1,6 @@
 {
-  "registry_commit": "e13b63f7cbed",
-  "probed": "2026-12-29",
+  "registry_commit": "2bd7a4b4aadd",
+  "probed": "2027-01-01",
   "platforms": ["linux_amd64", "osx_arm64"],
   "extensions": [
     {
@@ -10,6 +10,14 @@
       "repository": "hafenkran/duckdb-bigquery",
       "duckdb_versions": ["v2.0.1"],
       "proof": "browse, estimate, sample, join and transactionally write tables in Google BigQuery"
+    },
+    {
+      "name": "databricks",
+      "source": "community",
+      "licence": "MIT",
+      "repository": "altertable-ai/duckdb-databricks",
+      "duckdb_versions": ["v2.0.1"],
+      "proof": "browse, sample, join, query and write tables in Databricks"
     },
     {
       "name": "finetype",

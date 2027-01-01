@@ -31,8 +31,8 @@ use sqlparser::ast::{
     UtilityOption, Value, visit_expressions,
 };
 use sqlparser::dialect::{
-    BigQueryDialect, Dialect, DuckDbDialect, GenericDialect, MsSqlDialect, MySqlDialect,
-    PostgreSqlDialect, RedshiftSqlDialect, SQLiteDialect, SnowflakeDialect,
+    BigQueryDialect, DatabricksDialect, Dialect, DuckDbDialect, GenericDialect, MsSqlDialect,
+    MySqlDialect, PostgreSqlDialect, RedshiftSqlDialect, SQLiteDialect, SnowflakeDialect,
 };
 use sqlparser::keywords::Keyword;
 use sqlparser::parser::Parser;
@@ -276,7 +276,7 @@ impl<'a> Naming<'a> {
     fn passthrough_call(self, call: &FunctionCall) -> Option<&'a str> {
         let (position, prefix) = match call.function.as_str() {
             "postgres_query" | "mysql_query" | "mssql_scan" | "bigquery_query"
-            | "redshift_query" | "athena_query" => (0, ""),
+            | "databricks_query" | "redshift_query" | "athena_query" => (0, ""),
             "snowflake_query" => (1, "__arc_conn_"),
             _ => return None,
         };
@@ -1172,6 +1172,7 @@ pub(crate) fn dialect_for_engine(engine: &str) -> Box<dyn Dialect> {
         "duckdb" => Box::new(DuckDbDialect {}),
         "postgres" | "postgresql" => Box::new(PostgreSqlDialect {}),
         "bigquery" => Box::new(BigQueryDialect {}),
+        "databricks" => Box::new(DatabricksDialect {}),
         "redshift" => Box::new(RedshiftSqlDialect {}),
         "sqlite" | "sqlite3" => Box::new(SQLiteDialect {}),
         "snowflake" => Box::new(SnowflakeDialect {}),

@@ -1172,6 +1172,7 @@ where
                 crate::connection::ConnectionType::Mongodb => "mongodb",
                 crate::connection::ConnectionType::Snowflake => "snowflake",
                 crate::connection::ConnectionType::Bigquery => "bigquery",
+                crate::connection::ConnectionType::Databricks => "databricks",
                 crate::connection::ConnectionType::Ducklake
                 | crate::connection::ConnectionType::Athena
                 | crate::connection::ConnectionType::Redshift => "s3_r2",
@@ -1180,7 +1181,8 @@ where
                 | crate::connection::ConnectionType::Duckdb => "single",
             };
             for (slot, env_var) in &conn.credentials {
-                let sensitive = !matches!(slot.as_str(), "user" | "service_account_path");
+                let sensitive =
+                    !matches!(slot.as_str(), "user" | "service_account_path" | "client_id");
                 record(
                     env_var.clone(),
                     true,

@@ -1,10 +1,19 @@
-//! Live BigQuery tests, run by hand against a real project rather than in CI.
+//! Live BigQuery and Databricks tests, run by hand against a real project or workspace
+//! rather than in CI.
 //!
 //! For BigQuery, export `ARC_TEST_BIGQUERY_PROJECT`, `ARC_TEST_BIGQUERY_DATASET`, and
 //! `GOOGLE_APPLICATION_CREDENTIALS` (path to a service-account JSON file), then run:
 //!
 //! ```sh
 //! cargo test --test cloud_databases -- --ignored bigquery
+//! ```
+//!
+//! For Databricks, export `ARC_TEST_DATABRICKS_HOST`, `ARC_TEST_DATABRICKS_WAREHOUSE`,
+//! `ARC_TEST_DATABRICKS_CATALOG` (a catalogue the tests may make and drop schemas in) and
+//! `ARC_TEST_DATABRICKS_TOKEN`, then run:
+//!
+//! ```sh
+//! cargo test --test cloud_databases -- --ignored databricks
 //! ```
 
 use std::io::{BufRead, BufReader, Write};
@@ -844,4 +853,519 @@ fn bigquery_is_browsed_joined_and_written() {
         vec![(1, "old1".into()), (2, "old2".into())],
         "failed replace must leave old rows untouched"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Databricks
+// ---------------------------------------------------------------------------
+
+/// A Databricks workspace the tests may write to, and a schema of this test's own in it,
+/// dropped with all it holds when the test ends, whether or not it passed.
+struct Workspace {
+    host: String,
+    warehouse: String,
+    catalogue: String,
+    token: String,
+    schema: String,
+    conn: duckdb::Connection,
+}
+
+impl Workspace {
+    fn with_schema(purpose: &str) -> Self {
+        let lit = |s: &str| format!("'{}'", s.replace('\'', "''"));
+        let workspace = Self {
+            host: required_env("ARC_TEST_DATABRICKS_HOST"),
+            warehouse: required_env("ARC_TEST_DATABRICKS_WAREHOUSE"),
+            catalogue: required_env("ARC_TEST_DATABRICKS_CATALOG"),
+            token: required_env("ARC_TEST_DATABRICKS_TOKEN"),
+            schema: format!(
+                "arc_test_{purpose}_{}_{}",
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs(),
+                std::process::id()
+            ),
+            conn: duckdb::Connection::open_in_memory().expect("open duckdb"),
+        };
+        workspace.local(&format!(
+            "INSTALL databricks FROM community; LOAD databricks; \
+             CREATE TEMP SECRET s (TYPE databricks, HOST {}, WAREHOUSE_ID {}, TOKEN {}); \
+             ATTACH {} AS dbx (TYPE databricks, SECRET s);",
+            lit(&workspace.host),
+            lit(&workspace.warehouse),
+            lit(&workspace.token),
+            lit(&workspace.catalogue)
+        ));
+        workspace.exec(&format!("CREATE SCHEMA {}", workspace.schema));
+        workspace
+    }
+
+    /// `text` with nothing in it that says which workspace this is.
+    fn redact(&self, text: &str) -> String {
+        [&self.token, &self.host, &self.warehouse]
+            .iter()
+            .fold(text.to_string(), |text, value| {
+                text.replace(value.as_str(), "<redacted>")
+            })
+    }
+
+    fn local(&self, sql: &str) {
+        self.conn
+            .execute_batch(sql)
+            .unwrap_or_else(|e| panic!("{}", self.redact(&e.to_string())));
+    }
+
+    /// Run one statement in the workspace, `{s}` in it standing for this test's schema.
+    fn exec(&self, sql: &str) {
+        let sql = sql.replace("{s}", &format!("{}.{}", self.catalogue, self.schema));
+        self.local(&format!(
+            "CALL databricks_execute('dbx', '{}');",
+            sql.replace('\'', "''")
+        ));
+    }
+
+    /// The rows of a query, each as text, its columns joined by `|`.
+    fn rows(&self, sql: &str) -> Vec<String> {
+        let sql = sql.replace("{s}", &format!("{}.{}", self.catalogue, self.schema));
+        self.local(&format!(
+            "CREATE OR REPLACE TEMP TABLE answer AS \
+             SELECT concat_ws('|', *COLUMNS(*)) AS line FROM databricks_query('dbx', '{}');",
+            sql.replace('\'', "''")
+        ));
+        self.conn
+            .prepare("SELECT line FROM answer ORDER BY line")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    }
+
+    /// A connection to `catalogue`, as JSON, which is YAML too.
+    fn connection(&self, catalogue: &str, schema: &str, read_only: bool) -> Value {
+        json!({
+            "type": "databricks",
+            "host": self.host,
+            "database": catalogue,
+            "schema": schema,
+            "read_only": read_only,
+            "options": { "warehouse_id": self.warehouse },
+            "credentials": { "token": "DBX_TOKEN" }
+        })
+    }
+
+    fn arc(&self, dir: &Path, args: &[&str]) -> CmdOut {
+        let mut out = run_arc(dir, args, &[("DBX_TOKEN", &self.token)], None);
+        for text in [&out.stdout, &out.stderr] {
+            assert!(!text.contains(&self.token), "arc printed the access token");
+        }
+        out.stdout = self.redact(&out.stdout);
+        out.stderr = self.redact(&out.stderr);
+        out
+    }
+
+    fn arc_json(&self, dir: &Path, args: &[&str]) -> Value {
+        let out = self.arc(dir, args);
+        out.ok("");
+        out.json("")
+    }
+
+    /// `arc database <args>` on a connection, with a limit a warehouse that has to start
+    /// first still meets.
+    fn database(&self, dir: &Path, connection: &Value, args: &[&str]) -> Value {
+        let connection = connection.to_string();
+        let mut all = vec!["database"];
+        all.extend(args);
+        all.extend(["--connection-json", &connection, "--json"]);
+        self.arc_json(dir, &all)
+    }
+
+    /// Write a Protocol of `steps`, each a name and its settings as YAML, with a
+    /// read-only connection to the samples every workspace has and one to write to.
+    fn protocol(&self, dir: &Path, steps: &[(&str, &str)], models: &[(&str, &str)]) {
+        std::fs::create_dir_all(dir.join("models")).unwrap();
+        let mut yaml = format!(
+            "name: dbx_cloud_test\nconnections:\n  samples: {}\n  dbx: {}\n  guarded: {}\nsteps:\n",
+            self.connection("samples", "nyctaxi", true),
+            self.connection(&self.catalogue, &self.schema, false),
+            self.connection(&self.catalogue, &self.schema, true),
+        );
+        for (name, settings) in steps {
+            yaml.push_str(&format!("  - name: {name}\n"));
+            for line in settings.lines() {
+                yaml.push_str(&format!("    {line}\n"));
+            }
+        }
+        std::fs::write(dir.join("arcform.yaml"), yaml).unwrap();
+        for (name, sql) in models {
+            let sql = sql.replace("{s}", &self.schema);
+            std::fs::write(dir.join("models").join(format!("{name}.sql")), sql).unwrap();
+        }
+    }
+
+    /// Run the Protocol, which succeeds, and give what its step `name` reports.
+    fn run_step(&self, dir: &Path, name: &str) -> Value {
+        self.arc(dir, &["run"]).ok("");
+        let record = newest_run_record(dir);
+        record["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|step| step["name"] == name)
+            .unwrap_or_else(|| panic!("no step {name}"))["report"]
+            .clone()
+    }
+
+    /// The tables the schema holds, which no write leaves a staging table among.
+    fn staging_tables(&self) -> Vec<String> {
+        self.rows("SHOW TABLES IN {s}")
+            .into_iter()
+            .filter(|line| line.contains("_arcform_stage_"))
+            .collect()
+    }
+}
+
+impl Drop for Workspace {
+    fn drop(&mut self) {
+        let _ = self.conn.execute_batch(&format!(
+            "CALL databricks_execute('dbx', 'DROP SCHEMA IF EXISTS {}.{} CASCADE');",
+            self.catalogue, self.schema
+        ));
+    }
+}
+
+const SEND: &str = "op: database_write@1\nwith:\n  table: local_rows\n  connection: dbx\n  into: ";
+
+#[test]
+#[ignore = "not run by CI: needs a real Databricks workspace (ARC_TEST_DATABRICKS_HOST, ARC_TEST_DATABRICKS_WAREHOUSE, ARC_TEST_DATABRICKS_CATALOG, ARC_TEST_DATABRICKS_TOKEN)"]
+fn databricks_is_browsed_joined_and_written() {
+    let workspace = Workspace::with_schema("browse");
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    workspace.exec(
+        "CREATE TABLE {s}.sellers (id BIGINT NOT NULL, name STRING, \
+         CONSTRAINT sellers_pk PRIMARY KEY (id))",
+    );
+    workspace.exec("INSERT INTO {s}.sellers VALUES (1, 'it\\'s \\\\ one'), (2, 'two'), (3, 'x')");
+    workspace.exec(
+        "CREATE TABLE {s}.sales (n BIGINT GENERATED ALWAYS AS IDENTITY, seller BIGINT, \
+         amount DECIMAL(18,2), CONSTRAINT sales_fk FOREIGN KEY (seller) REFERENCES {s}.sellers (id))",
+    );
+    workspace.exec("INSERT INTO {s}.sales (seller, amount) VALUES (1, 1.50), (2, 2.25)");
+    workspace.exec("CREATE VIEW {s}.seller_names AS SELECT id, name AS label FROM {s}.sellers");
+
+    // 1. List and describe, in the samples catalogue and in one with keys.
+    let samples = workspace.connection("samples", "nyctaxi", true);
+    let listed = workspace.database(dir, &samples, &["tables"]);
+    assert!(
+        listed["tables"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|table| table["name"] == "trips" && table["schema"] == "nyctaxi"),
+        "{listed}"
+    );
+    let trips = workspace.database(dir, &samples, &["describe", "NycTaxi.Trips"]);
+    let columns: Vec<(&str, &str)> = trips["columns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| (c["name"].as_str().unwrap(), c["type"].as_str().unwrap()))
+        .collect();
+    assert!(columns.contains(&("trip_distance", "double")), "{trips}");
+    assert!(
+        columns.contains(&("tpep_pickup_datetime", "timestamp")),
+        "{trips}"
+    );
+
+    let own = workspace.connection(&workspace.catalogue, &workspace.schema, true);
+    let sales = workspace.database(dir, &own, &["describe", "sales"]);
+    assert_eq!(
+        sales["foreign_keys"][0]["columns"],
+        json!(["seller"]),
+        "{sales}"
+    );
+    let sellers = workspace.database(dir, &own, &["describe", "sellers"]);
+    assert_eq!(sellers["primary_key"], json!(["id"]), "{sellers}");
+    assert_eq!(sellers["columns"][0]["nullable"], json!(false), "{sellers}");
+    assert_eq!(
+        sellers["referenced_by"][0]["references"],
+        json!(["id"]),
+        "{sellers}"
+    );
+
+    // 2. Sample a table with the parent rows its keys name, a large table and a view.
+    let sample = |connection: &Value, table: &str, into: &str| {
+        let into = dir.join(into);
+        workspace.database(
+            dir,
+            connection,
+            &[
+                "sample",
+                table,
+                "--into",
+                into.to_str().unwrap(),
+                "--rows",
+                "50",
+                "--seconds",
+                "60",
+            ],
+        )
+    };
+    let sampled = sample(&own, "sales", "sales");
+    let parents = sampled["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|file| !file["parents_of"].is_null())
+        .unwrap_or_else(|| panic!("no parents: {sampled}"));
+    assert_eq!(parents["rows"], json!(2), "{sampled}");
+    let sampled = sample(&samples, "trips", "trips");
+    assert_eq!(sampled["method"], json!("tablesample"), "{sampled}");
+    assert_eq!(sampled["files"][0]["rows"], json!(50), "{sampled}");
+    let sampled = sample(&own, "seller_names", "view");
+    assert_eq!(sampled["method"], json!("limit"), "{sampled}");
+    assert_eq!(sampled["files"][0]["rows"], json!(3), "{sampled}");
+
+    // 3. Query it in its own SQL and in DuckDB's.
+    let ask = |sql: &str, place: &str| {
+        let into = dir.join("asked");
+        workspace.database(
+            dir,
+            &own,
+            &[
+                "query",
+                sql,
+                "--in",
+                place,
+                "--into",
+                into.to_str().unwrap(),
+                "--seconds",
+                "60",
+            ],
+        )
+    };
+    let answer = ask(
+        "WITH a AS (SELECT * FROM seller_names) SELECT * FROM a WHERE label = 'it\\'s \\\\ one'",
+        "database",
+    );
+    assert_eq!(answer["files"][0]["rows"], json!(1), "{answer}");
+    let answer = ask(
+        &format!(
+            "SELECT * FROM db.{}.seller_names WHERE id >= 2",
+            workspace.schema
+        ),
+        "duckdb",
+    );
+    assert_eq!(answer["files"][0]["rows"], json!(2), "{answer}");
+
+    // 4. Nothing read-only writes, though `databricks_query` would: Databricks ends the
+    //    raw string at its second quote, so this is an INSERT to it and a query to arc.
+    let bypass = format!(
+        "WITH x AS (SELECT r'\\') SELECT ') INSERT INTO {}.{}.sellers SELECT 9, 'z' --'",
+        workspace.catalogue, workspace.schema
+    );
+    let connection = own.to_string();
+    let refused = workspace.arc(
+        dir,
+        &[
+            "database",
+            "query",
+            &bypass,
+            "--into",
+            dir.join("bypass").to_str().unwrap(),
+            "--connection-json",
+            &connection,
+            "--seconds",
+            "60",
+        ],
+    );
+    assert_ne!(refused.code, Some(0), "{}", refused.stdout);
+    let guarded = dir.join("guarded");
+    workspace.protocol(
+        &guarded,
+        &[("written", "sql: models/written.sql\nconnection: guarded")],
+        &[("written", &bypass)],
+    );
+    let refused = workspace.arc(&guarded, &["run"]);
+    assert_ne!(refused.code, Some(0), "{}", refused.stderr);
+    assert_eq!(
+        workspace.rows("SELECT count(*) FROM {s}.sellers"),
+        ["3"],
+        "a read-only connection wrote a row"
+    );
+
+    // 5. Join to a local table, pass a query through, read a view, and make a table.
+    let project = dir.join("project");
+    let send = format!("{SEND}{}.Sent\n  mode: replace", workspace.schema);
+    let steps = [
+        ("wanted", "sql: models/wanted.sql"),
+        ("joined", "sql: models/joined.sql"),
+        ("busiest", "sql: models/busiest.sql\nconnection: samples"),
+        ("from_view", "sql: models/from_view.sql"),
+        ("local_rows", "sql: models/local_rows.sql"),
+        ("send", send.as_str()),
+    ];
+    let typed = |rows: &str| {
+        format!(
+            "CREATE OR REPLACE TABLE local_rows AS SELECT id::BIGINT AS id, label, \
+             (id / 4)::DECIMAL(18,4) AS part, TIMESTAMP '2026-01-02 03:04:05.678' AS at, \
+             [id, NULL] AS list, {{'a': label}} AS nested FROM (VALUES {rows}) v(id, label);"
+        )
+    };
+    workspace.protocol(
+        &project,
+        &steps,
+        &[
+            (
+                "wanted",
+                "CREATE OR REPLACE TABLE wanted AS SELECT 10001 AS zip;",
+            ),
+            (
+                "joined",
+                "CREATE OR REPLACE TABLE joined AS SELECT count(*) AS n \
+                 FROM samples.nyctaxi.trips t JOIN wanted w ON t.pickup_zip = w.zip;",
+            ),
+            (
+                "busiest",
+                "WITH z AS (SELECT pickup_zip, count(*) AS n FROM trips GROUP BY ALL) \
+                 SELECT * FROM z ORDER BY n DESC LIMIT 5;",
+            ),
+            (
+                "from_view",
+                "CREATE OR REPLACE TABLE from_view AS \
+                 SELECT * FROM dbx.{s}.seller_names WHERE id >= 2;",
+            ),
+            ("local_rows", &typed("(1, 'it''s \\ one'), (2, '')")),
+        ],
+    );
+    let report = workspace.run_step(&project, "send");
+    assert_eq!(report["created"], json!(true), "{report}");
+    assert_eq!(report["inserted"], json!(2), "{report}");
+    let counted = workspace.arc_json(
+        &project,
+        &[
+            "sql",
+            "query",
+            "SELECT (SELECT n > 0 FROM joined), (SELECT count(*) FROM busiest), \
+             (SELECT count(*) FROM from_view)",
+        ],
+    );
+    assert_eq!(counted["results"][0]["rows"], json!([[true, 5, 2]]));
+    assert_eq!(
+        workspace.rows("SELECT id, label, part, at, to_json(list), nested.a FROM {s}.sent"),
+        [
+            "1|it's \\ one|0.2500|2026-01-02 03:04:05.678|[1,null]|it's \\ one",
+            "2||0.5000|2026-01-02 03:04:05.678|[2,null]|",
+        ]
+    );
+
+    // 6. Replace its rows, with a new column this time.
+    workspace.protocol(
+        &project,
+        &steps,
+        &[(
+            "local_rows",
+            &typed("(1, 'one'), (2, 'two'), (3, 'three')").replace("label,", "label, 7 AS extra,"),
+        )],
+    );
+    let report = workspace.run_step(&project, "send");
+    assert_eq!(report["created"], json!(false), "{report}");
+    assert_eq!(report["deleted"], json!(2), "{report}");
+    assert_eq!(report["inserted"], json!(3), "{report}");
+    assert_eq!(report["added_columns"], json!(["extra"]), "{report}");
+    assert_eq!(
+        workspace.rows("SELECT id, label, extra FROM {s}.sent"),
+        ["1|one|7", "2|two|7", "3|three|7"]
+    );
+
+    // 7. Add new rows twice, to a table whose key ignores case: the second adds none.
+    workspace.exec(
+        "CREATE TABLE {s}.coded (code STRING COLLATE UTF8_LCASE NOT NULL, n INT, \
+         made BIGINT GENERATED ALWAYS AS IDENTITY)",
+    );
+    workspace.exec("INSERT INTO {s}.coded (code, n) VALUES ('ab', 1)");
+    let add = format!(
+        "{SEND}{}.coded\n  mode: add_new\n  key: [code]\n  existing: true",
+        workspace.schema
+    );
+    workspace.protocol(
+        &project,
+        &[("local_rows", "sql: models/local_rows.sql"), ("add", &add)],
+        &[(
+            "local_rows",
+            "CREATE OR REPLACE TABLE local_rows AS \
+             SELECT * FROM (VALUES ('AB', 5), ('cd', 6)) v(code, n);",
+        )],
+    );
+    for (inserted, already) in [(1, 1), (0, 2)] {
+        let report = workspace.run_step(&project, "add");
+        assert_eq!(report["inserted"], json!(inserted), "{report}");
+        assert_eq!(report["already_present"], json!(already), "{report}");
+    }
+    assert_eq!(
+        workspace.rows("SELECT code, n FROM {s}.coded"),
+        ["ab|1", "cd|6"]
+    );
+    assert_eq!(workspace.staging_tables(), Vec::<String>::new());
+}
+
+#[test]
+#[ignore = "not run by CI: needs a real Databricks workspace (ARC_TEST_DATABRICKS_HOST, ARC_TEST_DATABRICKS_WAREHOUSE, ARC_TEST_DATABRICKS_CATALOG, ARC_TEST_DATABRICKS_TOKEN)"]
+fn databricks_keeps_its_rows_when_a_write_fails() {
+    let workspace = Workspace::with_schema("failed");
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    workspace.exec("CREATE TABLE {s}.kept (id BIGINT NOT NULL, label STRING NOT NULL)");
+    workspace.exec("INSERT INTO {s}.kept VALUES (1, 'old1'), (2, 'old2')");
+    workspace.exec("CREATE TABLE {s}.folded (id STRING COLLATE UTF8_LCASE, label STRING)");
+
+    let replace = format!(
+        "{SEND}{}.kept\n  mode: replace\n  existing: true",
+        workspace.schema
+    );
+    let add = format!(
+        "{SEND}{}.folded\n  mode: add_new\n  key: [id]\n  existing: true",
+        workspace.schema
+    );
+    // What fails, the write, its rows, and what arc says.
+    for (send, rows, said) in [
+        // Databricks refuses the statement that applies the staging table.
+        (
+            &replace,
+            "SELECT 1 AS id, 'new1' AS label UNION ALL SELECT 2, NULL",
+            "was undone",
+        ),
+        // DuckDB's extension sends at most 12 MB of rows in one statement. The first two
+        // rows are more, so one is sent before the third, too long for any, stops the load.
+        (
+            &replace,
+            "SELECT id, repeat('x', 1000000 * CASE id WHEN 3 THEN 13 ELSE 7 END) AS label \
+             FROM range(1, 4) r(id)",
+            "larger than dbx_insert_max_statement_bytes",
+        ),
+        // Two keys to DuckDB are one to the table.
+        (
+            &add,
+            "SELECT 'a' AS id, 'x' AS label UNION ALL SELECT 'A', 'y'",
+            "appear more than once",
+        ),
+    ] {
+        let sql = format!("CREATE OR REPLACE TABLE local_rows AS {rows};");
+        workspace.protocol(
+            dir,
+            &[("local_rows", "sql: models/local_rows.sql"), ("send", send)],
+            &[("local_rows", &sql)],
+        );
+        let run = workspace.arc(dir, &["run"]);
+        assert_ne!(run.code, Some(0), "{}", run.stderr);
+        assert!(run.stderr.contains(said), "{said}: {}", run.stderr);
+        assert_eq!(
+            workspace.rows("SELECT id, label FROM {s}.kept"),
+            ["1|old1", "2|old2"]
+        );
+        assert_eq!(workspace.rows("SELECT count(*) FROM {s}.folded"), ["0"]);
+        assert_eq!(workspace.staging_tables(), Vec::<String>::new());
+    }
 }

@@ -3,8 +3,8 @@
 //! `arc database`.
 //!
 //! One interface, [`Remote`], sits over every kind of database, so a caller does not
-//! know which route reaches it. PostgreSQL, MySQL, SQL Server, BigQuery, SQLite and
-//! DuckDB files are attached to a DuckDB that lives in memory inside arc's own process
+//! know which route reaches it. PostgreSQL, MySQL, SQL Server, BigQuery, Databricks,
+//! SQLite and DuckDB files are attached to a DuckDB that lives in memory inside arc's own process
 //! ([`Attached`]), under the connection's name and always `READ_ONLY`, whatever the
 //! connection's `read_only:` says. Nothing here writes to the database it reads.
 //!
@@ -13,7 +13,9 @@
 //! which runs over is stopped there: PostgreSQL as its `statement_timeout`, MySQL as a
 //! `MAX_EXECUTION_TIME` hint on every query arc writes (the MySQL extension's own
 //! catalogue reads carry none), SQL Server via `mssql_query_timeout`, refreshed before
-//! each statement, and BigQuery via `timeout_ms` on each `bigquery_query` call. DuckDB
+//! each statement, BigQuery via `timeout_ms` on each `bigquery_query` call, and
+//! Databricks via `dbx_statement_timeout_ms`, which cancels the statement in the
+//! warehouse (see [`Attached::patience`]). DuckDB
 //! is interrupted at the limit too, which is all that stops a read of a SQLite or DuckDB
 //! file. A message from the database is scrubbed of every credential the connection was
 //! given before it leaves this module.
@@ -25,11 +27,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
-use crate::connection::{Connection, ConnectionType, PostgresSession, mongodb_sql_refusal};
+use crate::connection::{
+    Connection, ConnectionType, DATABRICKS_SUBMIT_MS, PostgresSession,
+    databricks_statement_timeout, mongodb_sql_refusal,
+};
 use crate::secrets::SecretResolver;
 
 mod bigquery;
 mod catalog;
+mod databricks;
 pub(crate) mod mongodb;
 mod mssql;
 mod sample;
@@ -40,6 +46,7 @@ pub(crate) use bigquery::{
     bq_ident, bq_literal, bq_table, find_bigquery_refs, rewrite_bigquery_views,
 };
 pub(crate) use catalog::{Destination, resolved_name};
+pub(crate) use databricks::{dbx_ident, dbx_literal, dbx_table};
 pub(crate) use mssql::{MssqlColumnInfo, format_tsql_temporal, mssql_ident, mssql_literal};
 pub(crate) use types::{
     DatabaseError, DatabaseErrorCode, Limit, Limits, QueryIn, Sample, SampleFile, TableDescription,
@@ -87,6 +94,10 @@ const CONNECT_TIMEOUT: u64 = 10;
 /// before the connection is attached again with a shorter one.
 const TIMEOUT_SLACK_MS: u64 = 1_000;
 
+/// How long Databricks' extension is given to cancel a statement that ran over, past the
+/// time it is allowed, before DuckDB is interrupted whatever it is doing.
+const DATABRICKS_CANCEL: Duration = Duration::from_secs(5);
+
 /// The DuckDB settings a type's extension is given once it is loaded, so that values
 /// reach a sample as the server holds them. MySQL's would otherwise read a `TINYINT(1)`
 /// or `BIT(1)` column as true or false, which loses every value but 0 and 1 and gives
@@ -117,7 +128,7 @@ fn ambient_port(kind: Kind) -> Option<&'static str> {
     match kind {
         Kind::Postgres => Some("PGPORT"),
         Kind::Mysql => Some("MYSQL_TCP_PORT"),
-        Kind::Mssql | Kind::Sqlite | Kind::Duckdb | Kind::Bigquery => None,
+        Kind::Mssql | Kind::Sqlite | Kind::Duckdb | Kind::Bigquery | Kind::Databricks => None,
     }
 }
 
@@ -169,7 +180,12 @@ fn answers_until(
     // named instance (`server\INSTANCE`) with no explicit port resolves its port via SQL
     // Server Browser (UDP 1434), so skip the TCP probe there; with an explicit port,
     // probe the server host part.
-    if host.contains(',') || (kind == Kind::Mysql && host == "localhost") {
+    // Databricks is reached over HTTPS, through a proxy where the environment names one,
+    // and its extension gives up on a host that does not answer.
+    if host.contains(',')
+        || (kind == Kind::Mysql && host == "localhost")
+        || kind == Kind::Databricks
+    {
         return Ok(());
     }
     let host = if kind == Kind::Mssql
@@ -532,6 +548,7 @@ fn open_attached_with_probe(
         ConnectionType::Sqlite => Kind::Sqlite,
         ConnectionType::Duckdb => Kind::Duckdb,
         ConnectionType::Bigquery => Kind::Bigquery,
+        ConnectionType::Databricks => Kind::Databricks,
         other => {
             return Err(DatabaseError::new(
                 DatabaseErrorCode::Refused,
@@ -718,6 +735,7 @@ pub(super) enum Kind {
     Sqlite,
     Duckdb,
     Bigquery,
+    Databricks,
 }
 
 /// Everything a second short-lived connection needs to cancel a running PostgreSQL
@@ -801,7 +819,7 @@ pub(super) type Row = Vec<Option<String>>;
 impl Attached {
     /// Attach the connection.
     fn attach(&self) -> Result<(), DatabaseError> {
-        let timeout = matches!(self.kind, Kind::Postgres | Kind::Mssql)
+        let timeout = matches!(self.kind, Kind::Postgres | Kind::Mssql | Kind::Databricks)
             .then(|| self.statement_timeout_ms.get());
         match crate::inspect::attach_one_read_only(
             &self.conn,
@@ -841,11 +859,26 @@ impl Attached {
         }
     }
 
-    /// Refresh DuckDB's `mssql_query_timeout` to the whole seconds left on `clock`
-    /// before each SQL Server remote statement, so sequential catalogue or sample
-    /// queries cannot each run for the initial full limit.
-    pub(super) fn refresh_mssql_timeout(&self, clock: &Clock) -> Result<(), DatabaseError> {
-        if self.kind != Kind::Mssql {
+    /// How long DuckDB is given to answer a statement with `left` on the clock before it
+    /// is interrupted. Databricks gets longer than `left`, for a statement interrupted
+    /// while the request that starts it is open has no id yet to cancel it by, and would
+    /// run on in the warehouse: that request may take [`DATABRICKS_SUBMIT_MS`], after
+    /// which the extension cancels the statement itself.
+    fn patience(kind: Kind, left: Duration) -> Duration {
+        match kind {
+            Kind::Databricks => {
+                left.max(Duration::from_millis(DATABRICKS_SUBMIT_MS)) + DATABRICKS_CANCEL
+            }
+            _ => left,
+        }
+    }
+
+    /// Set the limit SQL Server's (`mssql_query_timeout`, in whole seconds) or
+    /// Databricks' (`dbx_statement_timeout_ms`) extension gives a statement to what is
+    /// left on `clock`, before each one, so sequential catalogue or sample queries cannot
+    /// each run for the initial full limit.
+    pub(super) fn refresh_statement_timeout(&self, clock: &Clock) -> Result<(), DatabaseError> {
+        if !matches!(self.kind, Kind::Mssql | Kind::Databricks) {
             return Ok(());
         }
         if clock.is_cancelled() {
@@ -854,10 +887,14 @@ impl Attached {
         let Some(left) = clock.left() else {
             return Err(time_limit());
         };
-        let secs = u64::try_from(left.as_millis())
-            .unwrap_or(u64::MAX)
-            .div_ceil(1_000)
-            .clamp(1, i32::MAX as u64);
+        let left_ms = u64::try_from(left.as_millis()).unwrap_or(u64::MAX);
+        if self.kind == Kind::Databricks {
+            return self
+                .conn
+                .execute_batch(&databricks_statement_timeout(left_ms))
+                .map_err(|e| map_cancel(clock, self.failure(&e.to_string())));
+        }
+        let secs = left_ms.div_ceil(1_000).clamp(1, i32::MAX as u64);
         self.statement_timeout_ms.set(secs.saturating_mul(1_000));
         self.conn
             .execute_batch(&format!("SET mssql_query_timeout = {secs};"))
@@ -900,7 +937,7 @@ impl Attached {
     pub(super) fn is_network(&self) -> bool {
         matches!(
             self.kind,
-            Kind::Postgres | Kind::Mysql | Kind::Mssql | Kind::Bigquery
+            Kind::Postgres | Kind::Mysql | Kind::Mssql | Kind::Bigquery | Kind::Databricks
         )
     }
 
@@ -924,8 +961,8 @@ impl Attached {
         if clock.is_cancelled() {
             return Err(cancelled_error());
         }
-        if self.kind == Kind::Mssql {
-            return self.refresh_mssql_timeout(clock);
+        if matches!(self.kind, Kind::Mssql | Kind::Databricks) {
+            return self.refresh_statement_timeout(clock);
         }
         if self.kind != Kind::Postgres {
             return Ok(());
@@ -965,6 +1002,7 @@ impl Attached {
         let Some(left) = clock.left() else {
             return Err(time_limit());
         };
+        let left = Self::patience(self.kind, left);
         let handle = self.conn.interrupt_handle();
         let fired = Arc::new(AtomicBool::new(false));
         let (done, wait) = mpsc::channel::<()>();
@@ -1033,7 +1071,10 @@ impl Attached {
     /// extension's query function for PostgreSQL, MySQL and SQLite. A DuckDB file has no
     /// SQL of its own, so this is not called for one.
     pub(super) fn remote_rows(&self, clock: &Clock, sql: &str) -> Result<Vec<Row>, DatabaseError> {
-        self.refresh_mssql_timeout(clock)?;
+        if self.kind == Kind::Databricks {
+            return self.databricks_rows(clock, sql);
+        }
+        self.refresh_statement_timeout(clock)?;
         let sql = self.stoppable(clock, sql);
         self.local_rows(clock, &format!("SELECT * FROM {}", self.remote_call(&sql)))
     }
@@ -1059,6 +1100,7 @@ impl Attached {
             Kind::Mysql => "mysql_query",
             Kind::Mssql => "mssql_scan",
             Kind::Bigquery => "bigquery_query",
+            Kind::Databricks => "databricks_query",
             Kind::Sqlite | Kind::Duckdb => "sqlite_query",
         };
         format!("{function}({}, {})", literal(&self.alias), literal(sql))
@@ -1085,7 +1127,7 @@ impl Attached {
                     )
                 })
             }
-            Kind::Postgres | Kind::Mysql | Kind::Mssql | Kind::Bigquery => {
+            Kind::Postgres | Kind::Mysql | Kind::Mssql | Kind::Bigquery | Kind::Databricks => {
                 crate::connection::extract_single_select(sql, self.connection.r#type)
                     .map_err(|reason| DatabaseError::new(DatabaseErrorCode::Refused, reason))
             }
@@ -1350,6 +1392,7 @@ pub(super) fn query_duckdb_many(
     }
     let mut all_secrets = Vec::new();
     let mut has_mssql = false;
+    let mut has_databricks = false;
     let no_pins = crate::engine::ExtensionPins::new();
     for (name, connection) in req.connections {
         if connection.r#type == ConnectionType::Mongodb {
@@ -1371,6 +1414,7 @@ pub(super) fn query_duckdb_many(
             ConnectionType::Sqlite => Kind::Sqlite,
             ConnectionType::Duckdb => Kind::Duckdb,
             ConnectionType::Bigquery => Kind::Bigquery,
+            ConnectionType::Databricks => Kind::Databricks,
             other => {
                 return Err(DatabaseError::new(
                     DatabaseErrorCode::Refused,
@@ -1447,6 +1491,7 @@ pub(super) fn query_duckdb_many(
         if kind == Kind::Mssql {
             has_mssql = true;
         }
+        has_databricks |= kind == Kind::Databricks;
     }
     // Enforce the byte cap, inspect Protocol views/macros on a separate local-only
     // connection, and rewrite any referenced BigQuery views/external tables before
@@ -1517,6 +1562,15 @@ pub(super) fn query_duckdb_many(
             return Err(err);
         }
     }
+    let left = if has_databricks {
+        let left_ms = u64::try_from(left.as_millis()).unwrap_or(u64::MAX);
+        if let Err(e) = conn.execute_batch(&databricks_statement_timeout(left_ms)) {
+            return Err(map_cancel(&clock, failed(&e.to_string(), &all_secrets)));
+        }
+        Attached::patience(Kind::Databricks, left)
+    } else {
+        left
+    };
     let handle = conn.interrupt_handle();
     let fired = Arc::new(AtomicBool::new(false));
     let (done, wait) = mpsc::channel::<()>();
@@ -1660,7 +1714,14 @@ impl Remote for Attached {
         let into = sample::prepare(into)?;
         let path = into.join("query.parquet");
         let rows_limit = limits.rows.max(1);
-        let wrapped = format!("SELECT * FROM ({validated}) AS __arc_q LIMIT {rows_limit}");
+        // On a line of its own, so that a comment Databricks reads to the end of the query's
+        // last line does not take the bracket with it.
+        let wrapped = match self.kind {
+            Kind::Databricks => {
+                format!("SELECT * FROM (\n{validated}\n) AS __arc_q LIMIT {rows_limit}")
+            }
+            _ => format!("SELECT * FROM ({validated}) AS __arc_q LIMIT {rows_limit}"),
+        };
         let result = match self.kind {
             Kind::Sqlite | Kind::Duckdb => {
                 let _guard =
@@ -1668,7 +1729,7 @@ impl Remote for Attached {
                         .map_err(|e| map_cancel(&clock, e))?;
                 self.copy(&clock, &wrapped, &path)
             }
-            Kind::Postgres | Kind::Mysql => self
+            Kind::Postgres | Kind::Mysql | Kind::Databricks => self
                 .within(&clock)
                 .and_then(|()| self.copy_remote(&clock, &wrapped, &path))
                 .map_err(clarify_duplicate_column),
@@ -1778,6 +1839,7 @@ fn says_timed_out(message: &str) -> bool {
         "interrupted!",
         "deadline exceeded",
         "bigquery query timed out",
+        "databricks statement timed out",
     ]
     .iter()
     .any(|sign| lower.contains(sign))
@@ -1803,7 +1865,10 @@ fn classify(message: &str) -> DatabaseErrorCode {
         "cannot open database",
         "not found: dataset",
         "not found: table",
+        "[table_or_view_not_found]",
+        "[schema_not_found]",
     ]) || (says(&["database \""]) && says(&["does not exist"]))
+        || (says(&["databricks catalog \""]) && says(&["was not found"]))
     {
         // The server answered, and holds no such database: DuckDB still opens its
         // message with "unable to connect", and SQL Server's error 4063 opens with
@@ -1818,6 +1883,8 @@ fn classify(message: &str) -> DatabaseErrorCode {
         "bigquery authentication failed",
         "invalid_grant",
         "unauthenticated",
+        "invalid access token",
+        "databricks error http: token request failed",
         "no password supplied",
         "access denied for user",
         "which is set in neither",
@@ -1851,6 +1918,7 @@ fn classify(message: &str) -> DatabaseErrorCode {
         "eof detected",
         "broken pipe",
         "ssl connection has been closed",
+        "databricks transport error",
     ]) {
         DatabaseErrorCode::Unreachable
     } else {
@@ -1955,6 +2023,31 @@ mod tests {
             (
                 "Invalid object name 'Query timed out'.",
                 DatabaseErrorCode::Failed,
+            ),
+            (
+                "IO Error: Databricks statement timed out after 1 ms and was canceled",
+                DatabaseErrorCode::TimeLimit,
+            ),
+            (
+                "IO Error: Databricks error HTTP: Invalid access token. [ReqId: 0] (HTTP 403)",
+                DatabaseErrorCode::SignIn,
+            ),
+            (
+                "IO Error: Databricks error HTTP: token request failed (HTTP 401)",
+                DatabaseErrorCode::SignIn,
+            ),
+            (
+                "IO Error: Databricks transport error during submit: Could not resolve hostname",
+                DatabaseErrorCode::Unreachable,
+            ),
+            (
+                "Binder Error: Databricks catalog \"sales\" was not found",
+                DatabaseErrorCode::NotFound,
+            ),
+            (
+                "IO Error: Databricks error BAD_REQUEST: [TABLE_OR_VIEW_NOT_FOUND] The table or \
+                 view `x` cannot be found. (HTTP 200)",
+                DatabaseErrorCode::NotFound,
             ),
             (
                 "IO Error: MSSQL query timed out after 2 seconds",

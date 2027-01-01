@@ -24,7 +24,9 @@ use serde_yaml::Value;
 
 use crate::asset_kind::AssetKind;
 use crate::connection::{Connection, ConnectionType};
-use crate::database::{Destination, TableRef, bq_ident, bq_literal, bq_table};
+use crate::database::{
+    Destination, TableRef, bq_ident, bq_literal, bq_table, dbx_ident, dbx_literal, dbx_table,
+};
 use crate::engine::StepOutput;
 use crate::error::{Error, Result};
 use crate::operator::column_transform::{validate_column_name, validate_table_ref};
@@ -221,6 +223,9 @@ impl Operator for DatabaseWrite {
                 ctx.step_name
             ));
         }
+        if let Some(table) = &report.left_staging {
+            stderr.push_str(&format!("{NAME}: {}\n", left_staging_note(table)));
+        }
         if report.created && !report.recorded_address {
             let mysql_localhost = handed.connection.r#type == ConnectionType::Mysql
                 && handed
@@ -326,6 +331,15 @@ pub(crate) fn address(
                 .as_deref()
                 .filter(|v| !v.trim().is_empty())?;
             return Some(format!("bigquery:///{project}"));
+        }
+        ConnectionType::Databricks => {
+            let host = crate::connection::databricks_host(connection.host.as_deref()?).ok()?;
+            let catalogue = connection
+                .database
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())?;
+            return Some(format!("databricks://{host}/{}", catalogue.to_lowercase()));
         }
         _ => return None,
     };
@@ -687,6 +701,8 @@ struct Report {
     added_columns: Vec<String>,
     /// Whether the connection had an address arc could record the made table under.
     recorded_address: bool,
+    /// A staging table the write could not take away again, which nothing else will.
+    left_staging: Option<String>,
 }
 
 /// What a write will do, settled before anything is written.
@@ -714,6 +730,9 @@ struct Plan {
     /// SQL Server column types and collations (keyed by lowercased column name) read
     /// from the existing destination before writing. Empty for other databases or new tables.
     mssql_columns: BTreeMap<String, crate::database::MssqlColumnInfo>,
+    /// The database's own type of each column of an existing destination, keyed by
+    /// lowercased name.
+    their_types: BTreeMap<String, String>,
 }
 
 /// How one key column value read from DuckDB is formatted as a T-SQL literal inside
@@ -815,7 +834,8 @@ impl Write<'_> {
         let Some(resolved) = crate::database::resolved_name(connection, &asked) else {
             return Err(Stop::Failed(format!(
                 "connection '{name}' is a {} database, which {NAME} cannot write to: it \
-                 writes to postgres, mysql, mssql, sqlite, duckdb, bigquery and mongodb connections",
+                 writes to postgres, mysql, mssql, sqlite, duckdb, bigquery, databricks and \
+                 mongodb connections",
                 connection.r#type.canonical_name()
             )));
         };
@@ -994,6 +1014,7 @@ impl Write<'_> {
             already_present,
             added_columns: Vec::new(),
             recorded_address: here.is_some(),
+            left_staging: None,
         })
     }
 
@@ -1104,8 +1125,8 @@ impl Write<'_> {
         )
     }
 
-    /// Where the write takes the step's rows from. An `add_new` or a BigQuery write reads
-    /// them once, here, into a table of the write's own, and checks, compares, counts and
+    /// Where the write takes the step's rows from. An `add_new`, or a write to BigQuery or
+    /// Databricks, reads them once, here, into a table of the write's own, and checks, compares, counts and
     /// inserts that one reading: a view need not give the same rows twice. A local or
     /// PostgreSQL/MySQL `replace` reads them once as it is, in its insert.
     fn rows(
@@ -1120,7 +1141,10 @@ impl Write<'_> {
             .join(", ");
         let read = format!("SELECT {select} FROM ({})", preview_table(&self.cfg.table));
         if self.cfg.mode != Mode::AddNew
-            && self.handed.connection.r#type != ConnectionType::Bigquery
+            && !matches!(
+                self.handed.connection.r#type,
+                ConnectionType::Bigquery | ConnectionType::Databricks
+            )
         {
             return Ok(format!("({read})"));
         }
@@ -1260,6 +1284,7 @@ impl Write<'_> {
                 has_triggers: false,
                 trim_key_columns: BTreeSet::new(),
                 mssql_columns: BTreeMap::new(),
+                their_types: BTreeMap::new(),
             });
         };
         let description = &destination.description;
@@ -1279,6 +1304,14 @@ impl Write<'_> {
             return Err(format!(
                 "{into} already exists in {name}, and this Protocol did not make it. If \
                  you mean to use it, add existing: true to step '{step}'"
+            ));
+        }
+        if !description.transactional && self.handed.connection.r#type == ConnectionType::Databricks
+        {
+            return Err(format!(
+                "{into} is stored as {}, and Databricks can undo a failed write only in a \
+                 Delta or Iceberg table",
+                destination.engine.as_deref().unwrap_or("files")
             ));
         }
         if !description.transactional {
@@ -1433,6 +1466,11 @@ impl Write<'_> {
         } else {
             BTreeSet::new()
         };
+        let their_types = description
+            .columns
+            .iter()
+            .map(|column| (column.name.to_lowercase(), column.r#type.clone()))
+            .collect();
         Ok(Plan {
             into,
             create: false,
@@ -1444,6 +1482,7 @@ impl Write<'_> {
             has_triggers: !description.triggers.is_empty(),
             trim_key_columns,
             mssql_columns: destination.mssql_columns,
+            their_types,
         })
     }
 
@@ -1945,6 +1984,9 @@ impl Write<'_> {
         if self.handed.connection.r#type == ConnectionType::Bigquery {
             return self.write_bigquery(conn, plan, rows);
         }
+        if self.handed.connection.r#type == ConnectionType::Databricks {
+            return self.write_databricks(conn, plan, target, rows);
+        }
         let mysql = self.handed.connection.r#type == ConnectionType::Mysql;
         let sqlite = self.handed.connection.r#type == ConnectionType::Sqlite;
         // Verify row counts before COMMIT whenever the destination has triggers (which
@@ -2332,6 +2374,321 @@ impl Write<'_> {
             already_present: offered.map_or(0, |offered: usize| offered.saturating_sub(inserted)),
             added_columns: plan.add.iter().map(|(column, _)| column.clone()).collect(),
             recorded_address: plan.address.is_some(),
+            left_staging: None,
+        })
+    }
+
+    /// Write to Databricks through a staging table (`_arcform_stage_<nonce>`) in the
+    /// destination's schema, then apply it in one statement: `CREATE TABLE ... AS`,
+    /// `INSERT OVERWRITE`, or an insert-only `MERGE`. Databricks applies a statement to a
+    /// Delta table whole or not at all, where DuckDB's extension loads rows in several.
+    /// The staging table is dropped whether or not the write worked.
+    fn write_databricks(
+        &self,
+        conn: &duckdb::Connection,
+        plan: &Plan,
+        target: &str,
+        rows: &str,
+    ) -> std::result::Result<Report, Stop> {
+        static STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+        let catalogue = self
+            .handed
+            .connection
+            .database
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or_default();
+        let schema = plan.into.schema.as_deref().unwrap_or_default();
+        let alias = &self.handed.name;
+        let dest = dbx_table(catalogue, schema, &plan.into.name);
+        let unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let stage_name = format!("_arcform_stage_{unix}_{}_{seq}", std::process::id());
+        let stage_duckdb = format!("{}.{}.{}", ident(alias), ident(schema), ident(&stage_name));
+        let stage = dbx_table(catalogue, schema, &stage_name);
+
+        let sql_lit = |value: &str| format!("'{}'", value.replace('\'', "''"));
+        // Each statement goes through `execute_batch`, which plans it once. A prepared
+        // `databricks_query` would run its statement again when it is executed.
+        let execute = |sql: &str| {
+            conn.execute_batch(&format!(
+                "CALL databricks_execute({}, {});",
+                sql_lit(alias),
+                sql_lit(sql)
+            ))
+            .map_err(|e| e.to_string())
+        };
+        let fetch = |sql: &str| -> std::result::Result<Vec<(String, String)>, String> {
+            conn.execute_batch(&format!(
+                "CREATE OR REPLACE TEMP TABLE temp.main.__arc_answer AS \
+                 SELECT * FROM databricks_query({}, {});",
+                sql_lit(alias),
+                sql_lit(sql)
+            ))
+            .map_err(|e| e.to_string())?;
+            conn.prepare("SELECT a::VARCHAR, b::VARCHAR FROM temp.main.__arc_answer")
+                .and_then(|mut stmt| {
+                    stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                        .collect::<duckdb::Result<_>>()
+                })
+                .map_err(|e| e.to_string())
+        };
+        // The first row of an answer of two counts.
+        let counts = |sql: &str| -> std::result::Result<(usize, usize), String> {
+            let rows = fetch(sql)?;
+            let (a, b) = rows.first().ok_or("Databricks answered no row")?;
+            let number = |value: &str| {
+                value
+                    .parse::<usize>()
+                    .map_err(|_| format!("Databricks answered {value} for a count"))
+            };
+            Ok((number(a)?, number(b)?))
+        };
+
+        // What DuckDB calls the type of each column of an existing destination: a row is
+        // staged as the destination holds it, as DuckDB casts a row it inserts.
+        let held: BTreeMap<String, String> = if plan.create {
+            BTreeMap::new()
+        } else {
+            conn.prepare(&format!("DESCRIBE {target}"))
+                .and_then(|mut stmt| {
+                    stmt.query_map([], |row| {
+                        Ok((row.get::<_, String>(0)?.to_lowercase(), row.get(1)?))
+                    })?
+                    .collect::<duckdb::Result<_>>()
+                })
+                .map_err(|e| format!("read the columns of {}: {e}", plan.into))?
+        };
+        let select = plan
+            .source
+            .iter()
+            .zip(&plan.columns)
+            .map(
+                |((ours, _), theirs)| match held.get(&theirs.to_lowercase()) {
+                    Some(ty) => format!("CAST({0} AS {ty}) AS {0}", ident(ours)),
+                    None => ident(ours),
+                },
+            )
+            .collect::<Vec<_>>()
+            .join(", ");
+
+        self.in_time()?;
+        let offered: usize = conn
+            .query_row(&format!("SELECT count(*) FROM {rows}"), [], |row| {
+                row.get(0)
+            })
+            .map_err(|e| e.to_string())?;
+
+        let applying = std::cell::Cell::new(false);
+        let uncertain_ddl = std::cell::Cell::new(false);
+        let mut altered: Vec<(String, String)> = Vec::new();
+        let outcome = (|| -> std::result::Result<(usize, usize), String> {
+            // 1. Load the staging table. Made empty first, so that every batch of rows
+            //    goes in by an insert and a failure leaves one table to drop.
+            conn.execute_batch(&format!(
+                "CREATE TABLE {stage_duckdb} AS SELECT {select} FROM {rows} s LIMIT 0;"
+            ))
+            .map_err(|e| e.to_string())?;
+            if offered > 0 {
+                self.in_time()?;
+                conn.execute_batch(&format!(
+                    "INSERT INTO {stage_duckdb} SELECT {select} FROM {rows} s;"
+                ))
+                .map_err(|e| e.to_string())?;
+            }
+
+            // 2. Count what landed: the extension sends a batch again when the service
+            //    says it is busy, and has no way to tell whether the first one was kept.
+            //    The destination's collation can also make one key of two that DuckDB
+            //    holds apart.
+            let adds = self.cfg.mode == Mode::AddNew && !plan.create;
+            let keys: Vec<(String, String)> = self
+                .cfg
+                .key
+                .iter()
+                .map(|key| {
+                    let theirs = plan.their_name(key);
+                    let ours = plan
+                        .source
+                        .iter()
+                        .find(|(ours, _)| same_name(ours, key))
+                        .map_or(key.as_str(), |(ours, _)| ours.as_str());
+                    dbx_key_match(
+                        &format!("T.{}", dbx_ident(theirs)),
+                        &format!("S.{}", dbx_ident(ours)),
+                        plan.their_types.get(&theirs.to_lowercase()),
+                    )
+                })
+                .collect();
+            let repeated = if adds {
+                let grouped: Vec<&str> = keys.iter().map(|(_, ours)| ours.as_str()).collect();
+                format!(
+                    "(SELECT count(*) FROM (SELECT 1 FROM {stage} AS S GROUP BY {} \
+                     HAVING count(*) > 1))",
+                    grouped.join(", ")
+                )
+            } else {
+                "0".to_string()
+            };
+            self.in_time()?;
+            let (staged, repeated) = counts(&format!(
+                "SELECT (SELECT count(*) FROM {stage}) AS a, {repeated} AS b"
+            ))?;
+            if staged != offered {
+                return Err(format!(
+                    "{staged} rows reached Databricks of the {offered} sent"
+                ));
+            }
+            if repeated > 0 {
+                return Err(format!(
+                    "{repeated} values of {} appear more than once in {}, as {} compares them",
+                    list(&self.cfg.key),
+                    self.step(),
+                    plan.into
+                ));
+            }
+
+            // 3. Add new columns to a table this step made, as the staging table types
+            //    them.
+            if !plan.add.is_empty() {
+                self.in_time()?;
+                let columns_of = |table: &str| {
+                    format!(
+                        "SELECT lower(column_name) AS a, full_data_type AS b FROM {} \
+                         WHERE table_schema = {} AND table_name = {}",
+                        dbx_table(catalogue, "information_schema", "columns"),
+                        dbx_literal(schema),
+                        dbx_literal(table)
+                    )
+                };
+                let types: BTreeMap<String, String> =
+                    fetch(&columns_of(&stage_name))?.into_iter().collect();
+                for (column, ty) in &plan.add {
+                    let theirs = types.get(&column.to_lowercase()).ok_or_else(|| {
+                        format!("could not tell the Databricks type of added column '{column}'")
+                    })?;
+                    self.in_time()?;
+                    if let Err(message) = execute(&format!(
+                        "ALTER TABLE {dest} ADD COLUMN {} {theirs}",
+                        dbx_ident(column)
+                    )) {
+                        if !is_confirmed_dbx_rejection(&message) {
+                            // It may have been added all the same, so look.
+                            self.settling.store(true, Ordering::SeqCst);
+                            match fetch(&columns_of(&plan.into.name)) {
+                                Ok(now) => {
+                                    if now.iter().any(|(name, _)| *name == column.to_lowercase()) {
+                                        altered.push((column.clone(), ty.clone()));
+                                    }
+                                }
+                                Err(_) => {
+                                    uncertain_ddl.set(true);
+                                    return Err(format!(
+                                        "while adding column '{column}': {message}"
+                                    ));
+                                }
+                            }
+                        }
+                        return Err(message);
+                    }
+                    altered.push((column.clone(), ty.clone()));
+                }
+            }
+
+            // 4. Apply the staging table to the destination in one statement.
+            let names = |columns: &mut dyn Iterator<Item = &String>, prefix: &str| {
+                columns
+                    .map(|column| format!("{prefix}{}", dbx_ident(column)))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let theirs = names(&mut plan.columns.iter(), "");
+            let ours = names(&mut plan.source.iter().map(|(column, _)| column), "");
+            self.in_time()?;
+            if plan.create {
+                applying.set(true);
+                execute(&format!(
+                    "CREATE TABLE {dest} AS SELECT {ours} FROM {stage}"
+                ))?;
+                applying.set(false);
+                Ok((0, staged))
+            } else if self.cfg.mode == Mode::Replace {
+                let (before, _) = counts(&format!("SELECT count(*) AS a, 0 AS b FROM {dest}"))?;
+                self.in_time()?;
+                applying.set(true);
+                execute(&format!(
+                    "INSERT OVERWRITE {dest} ({theirs}) SELECT {ours} FROM {stage}"
+                ))?;
+                applying.set(false);
+                Ok((before, staged))
+            } else if staged == 0 {
+                Ok((0, 0))
+            } else {
+                let on: Vec<String> = keys
+                    .iter()
+                    .map(|(theirs, ours)| format!("{theirs} = {ours}"))
+                    .collect();
+                let values = names(&mut plan.source.iter().map(|(column, _)| column), "S.");
+                applying.set(true);
+                // Sent as a query, whose answer is the rows it added.
+                let call = format!(
+                    "CREATE OR REPLACE TEMP TABLE temp.main.__arc_merged AS \
+                     SELECT num_inserted_rows::BIGINT AS n FROM databricks_query({}, {});",
+                    sql_lit(alias),
+                    sql_lit(&format!(
+                        "MERGE INTO {dest} AS T USING {stage} AS S ON {} \
+                         WHEN NOT MATCHED THEN INSERT ({theirs}) VALUES ({values})",
+                        on.join(" AND ")
+                    ))
+                );
+                conn.execute_batch(&call).map_err(|e| e.to_string())?;
+                applying.set(false);
+                let inserted = conn
+                    .query_row("SELECT n FROM temp.main.__arc_merged", [], |row| row.get(0))
+                    .map_err(|e| e.to_string())?;
+                Ok((0, inserted))
+            }
+        })();
+
+        self.settling.store(true, Ordering::SeqCst);
+        let left_staging = execute(&format!("DROP TABLE IF EXISTS {stage}"))
+            .err()
+            .map(|_| format!("{schema}.{stage_name}"));
+
+        let (deleted, inserted) = outcome.map_err(|mut message| {
+            if !altered.is_empty() {
+                self.remember_added_columns(plan, &plan.into, &altered);
+            }
+            let rejected = is_confirmed_dbx_rejection(&message);
+            if let Some(table) = &left_staging {
+                message.push_str(&format!(". {}", left_staging_note(table)));
+            }
+            let altered: Vec<&str> = altered.iter().map(|(column, _)| column.as_str()).collect();
+            classify_staged_write_error(
+                "Databricks",
+                &plan.into.to_string(),
+                &altered,
+                uncertain_ddl.get() || (applying.get() && !rejected),
+                &message,
+            )
+        })?;
+
+        Ok(Report {
+            into: plan.into.clone(),
+            created: plan.create,
+            deleted,
+            inserted,
+            already_present: if self.cfg.mode == Mode::AddNew && !plan.create {
+                offered.saturating_sub(inserted)
+            } else {
+                0
+            },
+            added_columns: plan.add.iter().map(|(column, _)| column.clone()).collect(),
+            recorded_address: plan.address.is_some(),
+            left_staging,
         })
     }
 
@@ -2671,8 +3028,38 @@ impl Write<'_> {
             },
             added_columns: plan.add.iter().map(|(column, _)| column.clone()).collect(),
             recorded_address: plan.address.is_some(),
+            left_staging: None,
         })
     }
+}
+
+/// What to tell the author of a staging table Databricks still holds.
+fn left_staging_note(table: &str) -> String {
+    format!("The staging table {table} could not be dropped, and can be by hand")
+}
+
+/// A key column of a Databricks destination (`theirs`) and of the staging table (`ours`),
+/// each as the two are compared, where the destination's column is a `ty`. Databricks
+/// refuses to compare two collations, and pads a `CHAR` to its length when it is read.
+fn dbx_key_match(theirs: &str, ours: &str, ty: Option<&String>) -> (String, String) {
+    match ty.map(|ty| ty.to_ascii_lowercase()) {
+        Some(ty) if ty.starts_with("char(") => {
+            (format!("rtrim({theirs})"), format!("rtrim({ours})"))
+        }
+        Some(lower) if lower.contains(" collate ") => (
+            theirs.to_string(),
+            format!("CAST({ours} AS {})", ty.map_or("string", String::as_str)),
+        ),
+        _ => (theirs.to_string(), ours.to_string()),
+    }
+}
+
+/// Whether `message` says Databricks ran the statement and refused it, so that nothing of
+/// it was kept. Any other failure (a timeout, an interrupt, a lost connection, a refusal
+/// while asking how a statement is getting on) may hide one that went on to finish.
+fn is_confirmed_dbx_rejection(message: &str) -> bool {
+    let lower = message.to_lowercase();
+    lower.contains("databricks error bad_request:") && lower.contains("(http 200)")
 }
 
 /// Whether `message` is an authoritative BigQuery SQL/job error confirming the statement
@@ -2734,7 +3121,25 @@ fn classify_bq_write_error(
     uncertain_ddl: bool,
     message: &str,
 ) -> Stop {
-    if uncertain_ddl || (applying_destination && !is_confirmed_bq_rejection(message)) {
+    classify_staged_write_error(
+        "BigQuery",
+        into,
+        altered_names,
+        uncertain_ddl || (applying_destination && !is_confirmed_bq_rejection(message)),
+        message,
+    )
+}
+
+/// What a write that failed on its way through a staging table on `service` comes to:
+/// `unconfirmed` where the statement that applies it may have been kept all the same.
+fn classify_staged_write_error(
+    service: &str,
+    into: &str,
+    altered_names: &[&str],
+    unconfirmed: bool,
+    message: &str,
+) -> Stop {
+    if unconfirmed {
         let suffix = if altered_names.is_empty() {
             String::new()
         } else {
@@ -2744,7 +3149,7 @@ fn classify_bq_write_error(
             )
         };
         return Stop::Unsure(format!(
-            "the write to {into} was sent, and BigQuery did not confirm it kept it, \
+            "the write to {into} was sent, and {service} did not confirm it kept it, \
              so look at {into} before running this again{suffix}: {message}"
         ));
     }
@@ -3058,6 +3463,13 @@ mod tests {
             at("type: bigquery\ndatabase: proj-a\n"),
             at("type: bigquery\ndatabase: proj-b\n")
         );
+        // Databricks by its workspace and catalogue, however the host is written. The
+        // warehouse only runs the statement.
+        assert_eq!(
+            at("type: databricks\nhost: https://Shop.example/\ndatabase: Sales\n").as_deref(),
+            Some("databricks://shop.example/sales")
+        );
+        assert_eq!(at("type: databricks\nhost: shop.example\n"), None);
     }
 
     /// What the connection leaves to the client's environment is part of where it
@@ -3689,5 +4101,43 @@ mod tests {
             Stop::Failed(_) => {}
             other => panic!("expected Stop::Failed, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_databricks_write_is_undone_only_where_the_warehouse_refused_it() {
+        assert!(is_confirmed_dbx_rejection(
+            "IO Error: Databricks error BAD_REQUEST: [DELTA_NOT_NULL_CONSTRAINT_VIOLATED] NOT \
+             NULL constraint violated for column: label. SQLSTATE: 23502 (HTTP 200)"
+        ));
+        for unconfirmed in [
+            "INTERRUPT Error: Interrupted!",
+            "IO Error: Databricks statement timed out after 3000 ms and was canceled",
+            "IO Error: Databricks transport error during poll: Timeout was reached",
+            // Said while asking how a statement already sent is getting on.
+            "IO Error: Databricks error HTTP: Invalid access token. (HTTP 403)",
+            "IO Error: Databricks error TEMPORARILY_UNAVAILABLE: try again (HTTP 503)",
+            "IO Error: Databricks error HTTP: statement did not succeed: CANCELED (HTTP 200)",
+        ] {
+            assert!(!is_confirmed_dbx_rejection(unconfirmed), "{unconfirmed}");
+        }
+        match classify_staged_write_error("Databricks", "shop.orders", &[], true, "lost") {
+            Stop::Unsure(said) => {
+                assert!(said.contains("Databricks did not confirm"), "{said}");
+            }
+            other => panic!("expected Stop::Unsure, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_databricks_key_is_compared_as_its_column_compares() {
+        let of = |ty: &str| dbx_key_match("T.`k`", "S.`k`", Some(&ty.to_string()));
+        let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
+        assert_eq!(of("bigint"), pair("T.`k`", "S.`k`"));
+        assert_eq!(of("string"), pair("T.`k`", "S.`k`"));
+        assert_eq!(of("char(3)"), pair("rtrim(T.`k`)", "rtrim(S.`k`)"));
+        assert_eq!(
+            of("string collate UTF8_LCASE"),
+            pair("T.`k`", "CAST(S.`k` AS string collate UTF8_LCASE)")
+        );
     }
 }
