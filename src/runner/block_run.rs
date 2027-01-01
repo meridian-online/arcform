@@ -2124,7 +2124,13 @@ fn run_list_block(
             for inner in inner_steps {
                 if skipped_last
                     || owed.contains(&inner.name)
-                    || remade_by_another_condition(run, block, &inner.name)?
+                    || remade_by_another_condition(
+                        run.manifest,
+                        run.asset_graph,
+                        run.state,
+                        block,
+                        &inner.name,
+                    )?
                 {
                     due.push(inner.name.clone());
                 }
@@ -4249,7 +4255,13 @@ fn run_list_block(
                 // row so downstream multi-producer readers rebuild against this block's
                 // files rather than keeping the other block's data.
                 let overwritten_since = block.only_if.is_some()
-                    && remade_by_another_condition(run, block, &inner.name)?;
+                    && remade_by_another_condition(
+                        run.manifest,
+                        run.asset_graph,
+                        run.state,
+                        block,
+                        &inner.name,
+                    )?;
                 let prior_same = !agg.has_non_file_outputs
                     && !agg.item_file_hashes.is_empty()
                     && !overwritten_since
@@ -4846,52 +4858,54 @@ fn run_list_block(
 /// Whether another conditional block that makes something `inner` makes has run since
 /// `inner` last left a summary row, or started to: a list that stops part-way leaves its
 /// steps' summary rows as they were.
-fn remade_by_another_condition(
-    run: &StepRun<'_>,
+pub(super) fn remade_by_another_condition(
+    manifest: &crate::manifest::Manifest,
+    asset_graph: &crate::asset::AssetGraph,
+    state: &dyn crate::state::StateBackend,
     block: &crate::manifest::Step,
     inner: &str,
 ) -> Result<bool> {
-    let Some(sa) = run.asset_graph.steps.get(inner) else {
+    let Some(sa) = asset_graph.steps.get(inner) else {
         return Ok(false);
     };
-    let mine = run
-        .state
+    let mine = state
         .get_step_state(inner)?
         .map(|prior| pad_utc_timestamp(&prior.last_run_at));
-    for asset in &sa.creates {
-        let kind = sa
-            .declared_kind
-            .get(asset)
-            .copied()
-            .unwrap_or(AssetKind::Table);
-        for other in run.manifest.leaves() {
-            let Some(other_block) = run
-                .manifest
-                .block_of(&other.name)
-                .filter(|ob| ob.name != block.name && ob.only_if.is_some())
-            else {
-                continue;
-            };
-            let makes_it = || {
-                run.asset_graph
-                    .steps
-                    .get(&other.name)
-                    .is_some_and(|osa| osa.feeds_read(asset, kind))
-            };
-            if other.name == inner || !makes_it() {
-                continue;
-            }
-            for key in [
-                other.name.clone(),
-                list_unfinished_state_key(&other_block.name),
-            ] {
-                if let Some(theirs) = run.state.get_step_state(&key)?
-                    && mine
-                        .as_ref()
-                        .is_none_or(|mine| pad_utc_timestamp(&theirs.last_run_at) > *mine)
-                {
-                    return Ok(true);
-                }
+    for other in manifest.leaves() {
+        // Steps of the same block, and steps outside any condition, are followed through
+        // what each step reads.
+        let Some(other_block) = manifest
+            .block_of(&other.name)
+            .filter(|ob| ob.name != block.name && ob.only_if.is_some())
+        else {
+            continue;
+        };
+        let makes_the_same = asset_graph.steps.get(&other.name).is_some_and(|theirs| {
+            sa.creates.iter().any(|asset| {
+                let kind = sa
+                    .declared_kind
+                    .get(asset)
+                    .copied()
+                    .unwrap_or(AssetKind::Table);
+                theirs.feeds_read(asset, kind)
+            }) || sa
+                .through_creates
+                .iter()
+                .any(|table| theirs.through_creates.contains(table))
+        });
+        if !makes_the_same {
+            continue;
+        }
+        for key in [
+            other.name.clone(),
+            list_unfinished_state_key(&other_block.name),
+        ] {
+            if let Some(theirs) = state.get_step_state(&key)?
+                && mine
+                    .as_ref()
+                    .is_none_or(|mine| pad_utc_timestamp(&theirs.last_run_at) > *mine)
+            {
+                return Ok(true);
             }
         }
     }

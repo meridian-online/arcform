@@ -12077,3 +12077,55 @@ fn an_item_passed_over_by_asking_its_source_still_takes_the_pause() {
     assert_eq!(site.asked(), ["/ACME.csv", "/APEX.csv"]);
     assert!(start.elapsed().as_secs_f64() >= 3.0, "no pause was taken");
 }
+
+/// The other taker of a list's table may be a plain conditional block, which names one of the
+/// tables the list fills.
+#[test]
+fn a_conditional_block_fills_its_table_again_after_a_list_stopped_part_way() {
+    let manifest_for = |mode: &str| {
+        format!(
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: raw
+    sql: raw.sql
+  - name: incr
+    only_if: "SELECT '{mode}' = 'incr'"
+    for_each: {{ values: [x, y], key: k }}
+    steps:
+      - name: fill_incr
+        op: convert_charset@1
+        with: {{ input: "raw_{{{{k}}}}", output: "clean_{{{{k}}}}", column: txt }}
+  - name: full
+    only_if: "SELECT '{mode}' = 'full'"
+    steps:
+      - name: fill_full
+        sql: full.sql
+"#
+        )
+    };
+    let dir = folder(&[
+        (
+            "raw.sql",
+            "CREATE OR REPLACE TABLE raw_x AS SELECT 'incr' AS txt; \
+             CREATE OR REPLACE TABLE raw_y AS SELECT 1 AS other;",
+        ),
+        (
+            "full.sql",
+            "CREATE OR REPLACE TABLE clean_x AS SELECT 'full' AS txt;",
+        ),
+        ("arcform.yaml", &manifest_for("full")),
+    ]);
+    run_ok(dir.path());
+    std::fs::write(dir.path().join("arcform.yaml"), manifest_for("incr")).unwrap();
+    let (code, _, stderr) = run(dir.path());
+    assert_ne!(code, Some(0));
+    assert!(stderr.contains("1 of 2 items failed: y"), "{stderr}");
+    assert_eq!(rows(dir.path(), "SELECT txt FROM clean_x"), [["incr"]]);
+
+    std::fs::write(dir.path().join("arcform.yaml"), manifest_for("full")).unwrap();
+    run_ok(dir.path());
+    assert_eq!(rows(dir.path(), "SELECT txt FROM clean_x"), [["full"]]);
+    run_ok(dir.path());
+    assert_eq!(state_of(dir.path(), "fill_full"), "skipped");
+}
