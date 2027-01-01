@@ -1079,8 +1079,23 @@ fn attach(
             let Some(account) = conn.host.as_deref() else {
                 return Err("a snowflake connection needs host: the account identifier".into());
             };
-            one_of(&["password", "private_key", "token"])?;
+            one_of(&["password", "private_key", "token", "refresh_token"])?;
             let cred = |slot: &str| creds.get(slot).map(String::as_str);
+            if cred("refresh_token").is_some() {
+                for slot in [
+                    "password",
+                    "private_key",
+                    "private_key_password",
+                    "token",
+                    "refresh_token",
+                ] {
+                    secrets.extend(creds.get(slot).cloned());
+                }
+                return Err(
+                    "a snowflake refresh_token must be exchanged for an access token before attaching"
+                        .into(),
+                );
+            }
             secret.push("TYPE snowflake".into());
             push_param(&mut secret, "ACCOUNT", Some(account));
             push_param(&mut secret, "USER", cred("user"));

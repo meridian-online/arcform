@@ -2350,3 +2350,253 @@ fn generated_sql_step_and_provisionally_skipped_view_record_and_detect_live_need
     assert_eq!(rec_use.sql_hash, expected_other_sh);
     assert_eq!(rec_use.artifact_hash, expected_other_ah);
 }
+
+fn spawn_snowflake_oauth_server(
+    responses: Vec<(u16, &'static str)>,
+) -> (
+    String,
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    std::thread::JoinHandle<()>,
+) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_clone = Arc::clone(&hits);
+    let handle = std::thread::spawn(move || {
+        for (status, body) in responses {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            hits_clone.fetch_add(1, Ordering::SeqCst);
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut content_len = 0usize;
+            loop {
+                let mut line = String::new();
+                let n = reader.read_line(&mut line).unwrap_or(0);
+                if n == 0 || line == "\r\n" || line == "\n" {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':')
+                    && k.trim().eq_ignore_ascii_case("content-length")
+                {
+                    content_len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            if content_len > 0 {
+                let mut sink = vec![0u8; content_len];
+                let _ = reader.read_exact(&mut sink);
+            }
+            let reason = if status == 200 { "OK" } else { "Bad Request" };
+            let resp = format!(
+                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+    (format!("http://{addr}"), hits, handle)
+}
+
+#[test]
+fn a_replaced_refresh_token_is_reported_by_secret_updates_and_reused_in_run() {
+    use std::sync::atomic::Ordering;
+
+    let dir = tempfile::tempdir().unwrap();
+    setup_project(
+        dir.path(),
+        "name: sf_run\n\
+         dotenv: [.env]\n\
+         connections:\n\
+         \x20 warehouse:\n\
+         \x20   type: snowflake\n\
+         \x20   host: acme-prod\n\
+         \x20   database: ANALYTICS\n\
+         \x20   credentials:\n\
+         \x20     refresh_token: ARC_TEST_SF_RT\n\
+         steps:\n\
+         \x20 - name: s1\n\
+         \x20   sql: s1.sql\n\
+         \x20   connection: warehouse\n\
+         \x20 - name: s2\n\
+         \x20   sql: s2.sql\n\
+         \x20   connection: warehouse\n",
+        &[
+            ("s1.sql", RECENT_ORDERS),
+            ("s2.sql", RECENT_ORDERS),
+            (".env", "ARC_TEST_SF_RT=rt_original_12345\n"),
+        ],
+    );
+
+    let (base, hits, srv) = spawn_snowflake_oauth_server(vec![(
+        200,
+        r#"{"access_token":"at_run_99999","refresh_token":"rt_rotated_67890","expires_in":600}"#,
+    )]);
+
+    let updates_path = dir.path().join("updates.json");
+    let engine = MockEngine::new();
+    let state = MockStateBackend::new();
+
+    // Even when the run fails afterwards (here because the snowflake extension is not yet
+    // vetted), preflight still exchanged the refresh token and persisted the rotated token
+    // to `--secret-updates` at mode 0600.
+    let run_res = run_with_request(
+        dir.path(),
+        &engine,
+        &state,
+        RunRequest {
+            overrides: RunOverrides {
+                secret_updates: Some(updates_path.clone()),
+                ..Default::default()
+            },
+            snowflake_oauth_base: Some(base.clone()),
+            ..Default::default()
+        },
+    );
+    srv.join().unwrap();
+    assert!(
+        matches!(run_res, Err(Error::ExtensionRefused { .. })),
+        "expected unvetted snowflake extension refusal after token exchange, got: {run_res:?}"
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // `--secret-updates` wrote the rotated refresh token as JSON at mode 0600.
+    let raw = std::fs::read_to_string(&updates_path).unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(parsed["ARC_TEST_SF_RT"], "rt_rotated_67890");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&updates_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "mode was {mode:o}");
+    }
+
+    // Within a single ConnectionSession, the access token is reused across multiple steps
+    // (one HTTP exchange total) and injected into the DuckDB prelude as `AUTH_TYPE 'oauth'`,
+    // never exposing the refresh token. Without `--secret-updates`, the variable name is
+    // recorded for a terminal warning without exposing the rotated value.
+    let (reuse_base, reuse_hits, reuse_srv) = spawn_snowflake_oauth_server(vec![(
+        200,
+        r#"{"access_token":"at_run_99999","refresh_token":"rt_rotated_terminal_2","expires_in":600}"#,
+    )]);
+    let manifest = Manifest::load(dir.path()).unwrap();
+    let dotenv = load_dotenv_files(dir.path(), &manifest.dotenv);
+    let resolver = crate::secrets::SecretResolver::new(None, dotenv);
+    let mut session = ConnectionSession::new_with_updates(
+        &manifest,
+        dir.path(),
+        &dir.path().join("db.duckdb"),
+        &resolver,
+        None,
+        None,
+    );
+    session.set_snowflake_oauth_base(Some(reuse_base));
+    let mut needs = crate::connection::Needs::none();
+    needs.insert("warehouse");
+
+    for _ in 0..2 {
+        let (eff_manifest, eff_lookup) = session
+            .resolve_snowflake_oauth(&manifest, &needs)
+            .unwrap()
+            .expect("snowflake refresh_token resolved");
+        let prelude = crate::connection::prelude_for(
+            &eff_manifest,
+            &needs,
+            dir.path(),
+            &eff_lookup,
+            &crate::connection::PreludeOptions {
+                mode: crate::connection::PreludeMode::Strict,
+                force_read_only: false,
+                include_install: true,
+                statically_linked: std::collections::BTreeSet::new(),
+                installed_extensions: None,
+            },
+        )
+        .unwrap();
+        let joined = prelude.attach_statements.join("\n");
+        assert!(joined.contains("AUTH_TYPE 'oauth'"), "{joined}");
+        assert!(joined.contains("TOKEN 'at_run_99999'"), "{joined}");
+        assert!(!joined.contains("rt_original_12345"), "{joined}");
+        assert!(!joined.contains("rt_rotated_terminal_2"), "{joined}");
+    }
+    reuse_srv.join().unwrap();
+    assert_eq!(reuse_hits.load(Ordering::SeqCst), 1);
+    assert!(session.warned_replaced.contains("ARC_TEST_SF_RT"));
+
+    // Terminal warning names only the variable, never the rotated secret value.
+    let warn = snowflake_replaced_warning("ARC_TEST_SF_RT");
+    assert!(warn.contains("ARC_TEST_SF_RT"), "{warn}");
+    assert!(!warn.contains("rt_rotated_terminal_2"), "{warn}");
+}
+
+#[test]
+fn an_expired_snowflake_sign_in_stops_run_before_step_1() {
+    let dir = tempfile::tempdir().unwrap();
+    setup_project(
+        dir.path(),
+        "name: sf_expired\n\
+         dotenv: [.env]\n\
+         connections:\n\
+         \x20 warehouse:\n\
+         \x20   type: snowflake\n\
+         \x20   host: acme-prod\n\
+         \x20   credentials:\n\
+         \x20     refresh_token: ARC_TEST_SF_RT\n\
+         steps:\n\
+         \x20 - name: s1\n\
+         \x20   sql: s1.sql\n\
+         \x20   connection: warehouse\n",
+        &[
+            ("s1.sql", RECENT_ORDERS),
+            (".env", "ARC_TEST_SF_RT=rt_dead_token_12345\n"),
+        ],
+    );
+
+    let (base, _, srv) = spawn_snowflake_oauth_server(vec![(
+        400,
+        r#"{"error":"invalid_grant","message":"Refresh token expired"}"#,
+    )]);
+
+    let engine = MockEngine::new();
+    engine
+        .statically_linked
+        .borrow_mut()
+        .insert("snowflake".into());
+    let state = MockStateBackend::new();
+
+    let err = run_with_request(
+        dir.path(),
+        &engine,
+        &state,
+        RunRequest {
+            snowflake_oauth_base: Some(base),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    srv.join().unwrap();
+
+    let msg = err.to_string();
+    assert!(msg.contains("Sign in to 'warehouse' again"), "{msg}");
+    assert!(!msg.contains("rt_dead_token_12345"), "{msg}");
+    // Refused before step 1: zero SQL steps executed.
+    assert!(
+        !engine
+            .calls
+            .borrow()
+            .iter()
+            .any(|c| matches!(c, MockCall::Sql { .. })),
+        "no SQL step may run after expired Snowflake sign-in: {:?}",
+        engine.calls.borrow()
+    );
+}

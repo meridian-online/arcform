@@ -90,6 +90,7 @@ pub(super) fn resolve_run_overrides_at(
         // Not paths to resolve: the caller keeps the ones it was given.
         read_only_connections: Vec::new(),
         reference: None,
+        secret_updates: None,
     })
 }
 
@@ -176,6 +177,13 @@ pub(super) fn run_pipeline_with_scrubber(
     overrides.source_dir = cli_overrides.source_dir;
     overrides.db_override = cli_overrides.db_override;
     overrides.forwarded_secret_names = cli_overrides.forwarded_secret_names;
+    overrides.secret_updates = overrides.secret_updates.map(|p| {
+        if p.is_relative() {
+            startup_cwd.join(p)
+        } else {
+            p
+        }
+    });
 
     enter_protocol_dir(dir)?;
     let dir = std::env::current_dir()?;
@@ -198,6 +206,8 @@ pub(super) fn run_pipeline_with_scrubber(
             overrides,
             secrets_input,
             scrubber_out,
+            #[cfg(test)]
+            snowflake_oauth_base: None,
         },
     )
 }

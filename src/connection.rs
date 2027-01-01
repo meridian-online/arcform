@@ -21,6 +21,7 @@ use crate::manifest::{Manifest, Step, check_protocol_name};
 mod needs;
 mod passthrough;
 mod prelude;
+pub(crate) mod snowflake_signin;
 
 pub(crate) use needs::{
     Definitions, Needs, all_connection_names, mongodb_connections_named, needed, prelude_for,
@@ -206,6 +207,7 @@ impl ConnectionType {
                 "private_key",
                 "private_key_password",
                 "token",
+                "refresh_token",
             ],
             Self::Mongodb => &["user", "password"],
         }

@@ -246,6 +246,11 @@ pub enum Commands {
         #[arg(long, value_name = "PATH", conflicts_with = "secrets_stdin")]
         secrets_file: Option<PathBuf>,
 
+        /// Write rotated credentials (such as a replaced Snowflake refresh token) as a JSON
+        /// object to this file at mode 0600 on Unix.
+        #[arg(long = "secret-updates", value_name = "FILE")]
+        secret_updates: Option<PathBuf>,
+
         /// Internal: names of secrets forwarded by a parent `run_protocol` step via
         /// `--secrets-stdin` (carries only variable names, never values).
         #[arg(long = "forwarded-secret", hide = true, value_name = "NAME")]

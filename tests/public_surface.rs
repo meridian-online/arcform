@@ -281,7 +281,7 @@ const WORDS_EXPORTED: [(&str, &str); 8] = [
 
 /// Every module file in the crate. Frozen so a new one cannot be added without
 /// passing under the checks below.
-const MODULE_FILES: [&str; 246] = [
+const MODULE_FILES: [&str; 247] = [
     "asset.rs",
     "asset_kind.rs",
     // Who made a version, and the configuration file that names the explorer.
@@ -317,6 +317,9 @@ const MODULE_FILES: [&str; 246] = [
     "connection/passthrough.rs",
     // The pure session prelude that attaches those connections in a DuckDB process.
     "connection/prelude.rs",
+    // Snowflake browser OAuth (`SNOWFLAKE$LOCAL_APPLICATION`) sign-in and token refresh.
+    // Private to the crate.
+    "connection/snowflake_signin.rs",
     "contract.rs",
     // `arc database`: opens a database other than the Protocol's own, read-only, behind
     // one interface. Private to the crate.

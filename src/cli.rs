@@ -850,6 +850,7 @@ fn dispatch_inner(
             db,
             secrets_stdin,
             secrets_file,
+            secret_updates,
             forwarded_secrets,
             read_only,
             protocol_ref,
@@ -896,6 +897,7 @@ fn dispatch_inner(
                     forwarded_secret_names: forwarded_secrets,
                     read_only_connections: read_only,
                     reference: protocol_ref,
+                    secret_updates,
                 };
                 run_pipeline_with_scrubber(
                     &dir,
