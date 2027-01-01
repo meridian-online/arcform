@@ -993,3 +993,48 @@ fn braces_in_a_query_outside_a_list_are_its_own_text() {
     let (code, _, stderr) = run(dir.path());
     assert_eq!(code, Some(0), "{stderr}");
 }
+
+/// A step that reads a pattern an earlier step writes into, too, runs when another file of
+/// the pattern changes during the wait, though the earlier step is passed over.
+#[test]
+fn a_step_runs_for_a_file_that_changes_beside_an_earlier_steps_file() {
+    let manifest = protocol(
+        "  - name: ref\n    sql: ref.sql\n  - name: w\n    wait:\n      for: { file: go.txt }\n      every_sec: 0.05\n      at_most_sec: 30\n  - name: load\n    sql: load.sql\n",
+    );
+    let dir = folder(&[
+        ("arcform.yaml", &manifest),
+        ("go.txt", ""),
+        ("in/today.csv", "n\n1\n"),
+        ("ref.sql", "COPY (SELECT 10 AS n) TO 'in/ref.csv' (HEADER)"),
+        (
+            "load.sql",
+            "CREATE OR REPLACE TABLE loaded AS SELECT sum(n)::INTEGER AS n FROM read_csv('in/*.csv')",
+        ),
+    ]);
+    let states = || {
+        let log = log(dir.path());
+        ["ref", "load"].map(|step| entry(&log, step)["status"]["state"].to_string())
+    };
+    let (code, _, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(rows(dir.path(), "SELECT n FROM loaded"), [["11"]]);
+
+    // Unchanged when the run starts. The same file written again leaves the step passed over, and a changed one runs it.
+    for (text, state, sum) in [("n\n1\n", "skipped", "11"), ("n\n5\n", "success", "15")] {
+        let (today, go) = (dir.path().join("in/today.csv"), dir.path().join("go.txt"));
+        std::fs::remove_file(&go).unwrap();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(1500));
+            std::fs::write(today, text).unwrap();
+            std::fs::write(go, "").unwrap();
+        });
+        let (code, _, stderr) = run(dir.path());
+        writer.join().unwrap();
+        assert_eq!(code, Some(0), "{stderr}");
+        assert_eq!(
+            states(),
+            ["\"skipped\"".to_string(), format!("\"{state}\"")]
+        );
+        assert_eq!(rows(dir.path(), "SELECT n FROM loaded"), [[sum]]);
+    }
+}

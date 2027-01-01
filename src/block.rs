@@ -1696,12 +1696,7 @@ pub(crate) fn validate_block(block: &Step) -> Result<()> {
                 }
             }
         }
-        if list.pause_sec.is_some_and(|pause| {
-            std::time::Duration::try_from_secs_f64(pause)
-                .ok()
-                .and_then(|d| std::time::Instant::now().checked_add(d))
-                .is_none()
-        }) {
+        if list.pause_sec.is_some_and(|pause| !a_clock_holds(pause)) {
             return refuse("pause_sec is a number of seconds, 0 or more".to_string());
         }
         if !list.not_found.is_empty() && !steps.iter().any(reports_answer) {
@@ -1773,6 +1768,14 @@ pub(crate) fn validate_block(block: &Step) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Whether `sec` seconds is a time the clock can count to from now.
+fn a_clock_holds(sec: f64) -> bool {
+    std::time::Duration::try_from_secs_f64(sec)
+        .ok()
+        .and_then(|time| std::time::Instant::now().checked_add(time))
+        .is_some()
 }
 
 /// Refuse a wait that breaks a rule, naming its step. `step` holds a `wait:`.
@@ -1851,6 +1854,9 @@ pub(crate) fn validate_wait(step: &Step) -> Result<()> {
         }
         if !positive(wait.at_most_sec) || !positive(wait.every_sec) {
             return refuse("wait's every_sec and at_most_sec are numbers of seconds above 0");
+        }
+        if !wait.at_most_sec.is_some_and(a_clock_holds) {
+            return refuse("wait's at_most_sec is longer than a run can last");
         }
     }
     for (set, field) in [
@@ -2637,6 +2643,10 @@ mod tests {
             (
                 "{ for: { query: \"SELECT true\" }, at_most_sec: 0 }",
                 "wait's every_sec and at_most_sec are numbers of seconds above 0",
+            ),
+            (
+                "{ for: { query: \"SELECT true\" }, at_most_sec: 1e30 }",
+                "wait's at_most_sec is longer than a run can last",
             ),
             (
                 "{ for: { query: \"SELECT true\" }, at_most_sec: 60, every_sec: 0 }",
