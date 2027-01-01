@@ -234,9 +234,10 @@ fn look(
 
 fn look_for_file(run: &StepRun, step: &Step, file: &str) -> Result<Look> {
     let norm = crate::manifest::normalize_declared_path(file);
-    // A given input is a link arc made itself, out of the folder on purpose.
+    // A given input is a link arc made itself, out of the folder on purpose, and a file in
+    // a given folder may not be there yet.
     let given = matches!(
-        crate::subflow::resolve_staged_input(run.dir, &run.manifest.inputs, &norm),
+        crate::subflow::staged_place(run.dir, &run.manifest.inputs, &norm),
         Ok(Some(_))
     );
     let unreadable = |e: std::io::Error| {

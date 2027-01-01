@@ -1532,7 +1532,8 @@ fn run_list_block(
             }
             // Defense-in-depth: refuse any filled local read or write path that escapes
             // the Protocol (or source) folder, either lexically or via a symlinked
-            // existing component, before item 1 starts. Preserve recorded staged inputs.
+            // existing component, before item 1 starts. Preserve recorded staged inputs, whose
+            // files may come only while an item waits for them.
             for (path, is_read, from_source, is_pattern) in &step_local_paths {
                 let root = if *from_source {
                     run.effective_source_dir
@@ -1542,7 +1543,7 @@ fn run_list_block(
                 let is_staged_input = *is_read
                     && !*from_source
                     && matches!(
-                        crate::subflow::resolve_staged_input(
+                        crate::subflow::staged_place(
                             run.dir,
                             &run.manifest.inputs,
                             &crate::manifest::normalize_declared_path(path),

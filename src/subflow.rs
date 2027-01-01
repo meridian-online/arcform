@@ -635,6 +635,24 @@ pub(crate) fn resolve_staged_input(
     inputs: &indexmap::IndexMap<String, InputSpec>,
     rel: &str,
 ) -> Result<Option<PathBuf>> {
+    let Some((slot, resolved)) = staged_place(dir, inputs, rel)? else {
+        return Ok(None);
+    };
+    std::fs::metadata(&resolved).map_err(|e| unreadable_input(slot, rel, e))?;
+    Ok(Some(resolved))
+}
+
+fn unreadable_input(slot: &str, rel: &str, e: std::io::Error) -> Error {
+    Error::ManifestValidation(format!("the input `{slot}` cannot be read at '{rel}': {e}"))
+}
+
+/// Where `rel` leads as [`resolve_staged_input`] says, with the input it belongs to, whether
+/// or not a file is there yet.
+pub(crate) fn staged_place<'a>(
+    dir: &Path,
+    inputs: &'a indexmap::IndexMap<String, InputSpec>,
+    rel: &str,
+) -> Result<Option<(&'a str, PathBuf)>> {
     let Some((slot, slot_rel)) = inputs.iter().find_map(|(slot, spec)| {
         let slot_rel = normalize_declared_path(&spec.path);
         let named = !slot_rel.is_empty()
@@ -651,16 +669,12 @@ pub(crate) fn resolve_staged_input(
     {
         return Ok(None);
     }
-    let unreadable = |e: std::io::Error| {
-        Error::ManifestValidation(format!("the input `{slot}` cannot be read at '{rel}': {e}"))
-    };
-    let target = std::fs::canonicalize(&slot_path).map_err(unreadable)?;
+    let target = std::fs::canonicalize(&slot_path).map_err(|e| unreadable_input(slot, rel, e))?;
     if rel == slot_rel {
-        return Ok(Some(target));
+        return Ok(Some((slot, target)));
     }
     let resolved = canonicalize_inside(&target, &target.join(&rel[slot_rel.len() + 1..]))?;
-    std::fs::metadata(&resolved).map_err(unreadable)?;
-    Ok(Some(resolved))
+    Ok(Some((slot, resolved)))
 }
 
 /// Return the set of normalised relative paths for declared `manifest.inputs` slots

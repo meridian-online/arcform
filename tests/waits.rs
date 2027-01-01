@@ -795,3 +795,57 @@ fn a_long_secret_an_answer_repeats_is_not_shown_in_part() {
         assert!(!said.contains(&token[..40]), "{said}");
     }
 }
+
+/// A folder given with `--input` is a link arc makes out of the Protocol's folder. A file
+/// that has not come into it yet is waited for, and not taken for a link out.
+#[cfg(unix)]
+#[test]
+fn a_file_is_waited_for_in_a_given_folder() {
+    let alone = "  - name: w\n    wait:\n      for: { file: build/drop/a.txt }\n      every_sec: 0.05\n      at_most_sec: LIMIT\n";
+    let listed = "  - name: b\n    for_each: { values: [a], key: part }\n    steps:\n      - name: w\n        wait:\n          for: { file: \"build/drop/{{part}}.txt\" }\n          every_sec: 0.05\n          at_most_sec: LIMIT\n      - name: s\n        command: \"cp build/drop/a.txt build/copied.txt\"\n";
+    let given_run = |dir: &std::path::Path, given: &std::path::Path| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_arc"))
+            .args(["run", "--input"])
+            .arg(format!("drop={}", given.display()))
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        (out.status.code(), stderr)
+    };
+    for (steps, missed) in [(alone, 1), (listed, 2)] {
+        let with_limit = |limit: &str| {
+            let steps = protocol(&steps.replace("LIMIT", limit));
+            format!("{steps}inputs:\n  drop: {{ path: build/drop, kind: directory }}\n")
+        };
+        // It never comes.
+        let given = tempfile::tempdir().unwrap();
+        let dir = folder(&[("arcform.yaml", &with_limit("0.2"))]);
+        let (code, stderr) = given_run(dir.path(), given.path());
+        assert_eq!(code, Some(missed), "{stderr}");
+        assert!(
+            stderr.contains("for the file build/drop/a.txt; at the last look it was not there"),
+            "{stderr}"
+        );
+
+        // It comes while the run waits.
+        let dir = folder(&[("arcform.yaml", &with_limit("30"))]);
+        let coming = given.path().join("a.txt");
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(1500));
+            std::fs::write(coming, "x").unwrap();
+        });
+        let (code, stderr) = given_run(dir.path(), given.path());
+        writer.join().unwrap();
+        assert_eq!(code, Some(0), "{stderr}");
+
+        // A link in the given folder may not lead out of it.
+        std::fs::remove_file(given.path().join("a.txt")).unwrap();
+        let outside = tempfile::NamedTempFile::new().unwrap();
+        std::os::unix::fs::symlink(outside.path(), given.path().join("a.txt")).unwrap();
+        let dir = folder(&[("arcform.yaml", &with_limit("30"))]);
+        let (code, stderr) = given_run(dir.path(), given.path());
+        assert_eq!(code, Some(1), "{stderr}");
+        assert!(stderr.contains("the Protocol's folder"), "{stderr}");
+    }
+}
