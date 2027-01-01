@@ -201,11 +201,11 @@ pub(super) fn is_upstream_skipped(
             return Ok(true);
         }
     }
-    // A check, measure, or conditional block that reads `measures` or `measure_history`
+    // A check, measure, wait, or conditional block that reads `measures` or `measure_history`
     // and names a measure taken by earlier steps whose takers were all condition-skipped
     // must be skipped as `upstream_skipped` rather than silently reading an empty row.
     if assets.reads_measures {
-        let sql_text = if let Some(cond) = step.only_if.as_deref() {
+        let sql_text = if let Some(cond) = check::question(step) {
             Some(cond.to_lowercase())
         } else {
             step.sql_file()
@@ -7107,7 +7107,7 @@ steps:
         let resolved_params = HashMap::new();
         let all_produced = std::collections::HashSet::new();
         let all_declared_secret_vars = std::collections::BTreeSet::new();
-        let pack_plan = crate::local_assets::run_plan::PackPlan::default();
+        let mut pack_plan = crate::local_assets::run_plan::PackPlan::default();
         let mut stream = contract::RunStream::create(dir.path(), "test-run");
         let staleness = super::staleness::Staleness {
             stale: std::collections::HashSet::new(),
@@ -7157,7 +7157,7 @@ steps:
             synced_forwarded_len: &mut synced_forwarded_len,
             fetch_cache: None,
             assets,
-            pack_plan: &pack_plan,
+            pack_plan: &mut pack_plan,
             session: &mut session,
             extensions: &mut extensions,
             pipeline_start: Instant::now(),
@@ -7174,6 +7174,8 @@ steps:
             run_written: Vec::new(),
             live_stale: std::collections::HashSet::new(),
             forced_stale: std::collections::HashSet::new(),
+            rechecked: None,
+            recheck: false,
             yes_blocks: Vec::new(),
             list_active_files: Vec::new(),
             list_active_unowned_dirs: Vec::new(),

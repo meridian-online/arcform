@@ -659,3 +659,139 @@ fn header_server() -> (Requests, String) {
     });
     (seen, url)
 }
+
+/// What the wait was for is what the next step reads: the step is judged after the wait,
+/// not before the run.
+#[test]
+fn a_step_runs_when_its_file_changes_while_the_run_waits() {
+    let manifest = protocol(
+        "  - name: w\n    wait:\n      for: { query: \"SELECT count(*) > 0 FROM read_csv('ready.csv')\" }\n      every_sec: 0.05\n      at_most_sec: 30\n  - name: load\n    sql: load.sql\n  - name: total\n    sql: total.sql\n",
+    );
+    let dir = folder(&[
+        ("arcform.yaml", &manifest),
+        ("ready.csv", "day\n1\n"),
+        ("in.csv", "n\n1\n"),
+        (
+            "load.sql",
+            "CREATE OR REPLACE TABLE loaded AS SELECT * FROM read_csv('in.csv')",
+        ),
+        (
+            "total.sql",
+            "CREATE OR REPLACE TABLE total AS SELECT sum(n)::INTEGER AS n FROM loaded",
+        ),
+    ]);
+    let states = || {
+        let log = log(dir.path());
+        ["load", "total"].map(|step| entry(&log, step)["status"]["state"].to_string())
+    };
+    let (code, _, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(rows(dir.path(), "SELECT n FROM total"), [["1"]]);
+
+    // Nothing changed while it waited, so nothing after it runs.
+    let (code, _, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(states(), ["\"skipped\"", "\"skipped\""]);
+
+    std::fs::remove_file(dir.path().join("ready.csv")).unwrap();
+    let folder = dir.path().to_path_buf();
+    let writer = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(1500));
+        std::fs::write(folder.join("in.csv"), "n\n1\n2\n").unwrap();
+        std::fs::write(folder.join("ready.csv"), "day\n2\n").unwrap();
+    });
+    let (code, _, stderr) = run(dir.path());
+    writer.join().unwrap();
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(states(), ["\"success\"", "\"success\""]);
+    assert_eq!(rows(dir.path(), "SELECT n FROM total"), [["3"]]);
+}
+
+/// A step due only after the wait can't have a value captured before it by a step that was
+/// passed over, so it says so, and the next run runs both.
+#[test]
+fn a_late_step_that_needs_a_skipped_steps_value_says_to_run_again() {
+    let manifest = protocol(
+        "  - name: job\n    command: \"echo 42 && echo x > build/job.txt\"\n    output: job\n    preconditions:\n      - command: \"test -f build/job.txt\"\n  - name: change\n    command: \"cp next.csv in.csv\"\n  - name: w\n    wait:\n      for: { file: in.csv }\n      at_most_sec: 20\n  - name: load\n    sql: load.sql\n",
+    );
+    let dir = folder(&[
+        ("arcform.yaml", &manifest),
+        ("in.csv", "n\n1\n"),
+        ("next.csv", "n\n1\n"),
+        (
+            "load.sql",
+            "CREATE OR REPLACE TABLE loaded AS SELECT n, getenv('ARC_PARAM_JOB') AS job FROM read_csv('in.csv')",
+        ),
+    ]);
+    for _ in 0..2 {
+        let (code, _, stderr) = run(dir.path());
+        assert_eq!(code, Some(0), "{stderr}");
+    }
+    assert_eq!(entry(&log(dir.path()), "job")["status"]["state"], "skipped");
+
+    std::fs::write(dir.path().join("next.csv"), "n\n2\n").unwrap();
+    let (code, _, stderr) = run(dir.path());
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(
+        stderr.contains(
+            "step 'load': what it reads changed while the run waited, and it needs ARC_PARAM_JOB, which step 'job' captures and was skipped; run again"
+        ),
+        "{stderr}"
+    );
+    assert_eq!(recorded(dir.path(), "load"), [["failed"]]);
+
+    let (code, _, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(rows(dir.path(), "SELECT n, job FROM loaded"), [["2", "42"]]);
+}
+
+/// A wait's query reads a captured value as a block's condition does: the step that captures
+/// it runs again, and the wait is passed over with it when a condition says no.
+#[test]
+fn a_waits_query_brings_in_the_step_whose_value_it_names() {
+    let start = "command: \"echo 42 && echo x > build/job.txt\"\n";
+    let wait = "  - name: w\n    wait:\n      for: { query: \"SELECT getenv('ARC_PARAM_JOB') = '42'\" }\n      every_sec: 0.05\n      at_most_sec: 1\n";
+    let manifest = protocol(&format!(
+        "  - name: job\n    {start}    output: job\n    preconditions:\n      - command: \"test -f build/job.txt\"\n{wait}"
+    ));
+    let dir = folder(&[("arcform.yaml", &manifest)]);
+    for _ in 0..2 {
+        let (code, _, stderr) = run(dir.path());
+        assert_eq!(code, Some(0), "{stderr}");
+    }
+
+    let manifest = protocol(&format!(
+        "  - name: b\n    only_if: \"SELECT false\"\n    steps:\n      - name: job\n        {start}        output: job\n{wait}"
+    ));
+    let dir = folder(&[("arcform.yaml", &manifest)]);
+    let (code, _, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "{stderr}");
+    let w = entry(&log(dir.path()), "w")["status"].clone();
+    assert_eq!(w["skip_reason"], "upstream_skipped", "{w}");
+}
+
+/// A secret longer than what a message quotes is taken out before the value is cut.
+#[test]
+fn a_long_secret_an_answer_repeats_is_not_shown_in_part() {
+    let site = Site::start();
+    let token = "q7Zt".repeat(100);
+    site.page("/job", 200, &format!("{{\"token\":\"{token}\"}}"));
+    let manifest = format!(
+        "{}dotenv: [.env]\n",
+        protocol(&format!(
+            "  - name: w\n    wait:\n      for:\n        url: \"{}/job\"\n        json: {{ path: token, equals: done }}\n        headers_env:\n          X-Token: {{ env: WAIT_TOKEN }}\n      every_sec: 0.05\n      at_most_sec: 0.2\n",
+            site.url
+        ))
+    );
+    let dir = folder(&[
+        ("arcform.yaml", &manifest),
+        (".env", &format!("WAIT_TOKEN={token}\n")),
+    ]);
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stderr.contains("with token = "), "{stderr}");
+    let log = log(dir.path()).to_string();
+    for said in [&stdout, &stderr, &log] {
+        assert!(!said.contains(&token[..40]), "{said}");
+    }
+}

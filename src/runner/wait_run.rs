@@ -114,7 +114,7 @@ fn wait_for(
     let at_most = wait.at_most_sec.unwrap_or_default();
     let limit = seconds(at_most);
     let every = wait.every_sec.map_or(EVERY, seconds).max(SOONEST);
-    let goal = goal(what);
+    let goal = goal(what, run.scrubber);
     let started = Instant::now();
     loop {
         refuse_past_the_deadline(run, step)?;
@@ -198,12 +198,16 @@ fn announce(run: &StepRun, step: &Step, goal: &str, at_most: f64) {
 }
 
 /// What the wait is for, in words that follow "waited 1 second for".
-fn goal(what: &WaitFor) -> String {
+fn goal(what: &WaitFor, scrubber: &crate::secrets::SecretScrubber) -> String {
     if let Some(file) = &what.file {
         format!("the file {file}")
     } else if let Some(url) = &what.url {
         match &what.json {
-            Some(json) => format!("{url} to have {} = {}", json.path, shown_yaml(&json.equals)),
+            Some(json) => format!(
+                "{url} to have {} = {}",
+                json.path,
+                shown_yaml(&json.equals, scrubber)
+            ),
             None => format!("{url} to answer 200"),
         }
     } else {
@@ -285,7 +289,7 @@ fn look_at_address(
     };
     let seen = match (&what.json, answer.status) {
         (None, 200) => return Ok(Look::Ready),
-        (Some(json), 200) => match read_json(json, &answer.body) {
+        (Some(json), 200) => match read_json(json, &answer.body, run.scrubber) {
             Ok(()) => return Ok(Look::Ready),
             Err(found) => format!("the last answer was 200 {found}"),
         },
@@ -298,7 +302,11 @@ fn look_at_address(
 }
 
 /// Whether the JSON answer `body` holds `json`'s value at its path, or what it holds.
-fn read_json(json: &JsonMatch, body: &[u8]) -> std::result::Result<(), String> {
+fn read_json(
+    json: &JsonMatch,
+    body: &[u8],
+    scrubber: &crate::secrets::SecretScrubber,
+) -> std::result::Result<(), String> {
     let Ok(answer) = serde_json::from_slice::<serde_json::Value>(body) else {
         return Err("but not JSON".to_string());
     };
@@ -310,7 +318,7 @@ fn read_json(json: &JsonMatch, body: &[u8]) -> std::result::Result<(), String> {
     match found {
         None => Err(format!("with no {}", json.path)),
         Some(found) if same_value(found, &json.equals) => Ok(()),
-        Some(found) => Err(format!("with {} = {}", json.path, shown(found))),
+        Some(found) => Err(format!("with {} = {}", json.path, shown(found, scrubber))),
     }
 }
 
@@ -338,11 +346,13 @@ fn same_value(found: &serde_json::Value, wanted: &serde_yaml::Value) -> bool {
 }
 
 /// A JSON value as a message quotes it: text without its quotes, and cut when it is long.
-fn shown(value: &serde_json::Value) -> String {
+/// Secrets are taken out first, since one that is cut in two is no longer found.
+fn shown(value: &serde_json::Value, scrubber: &crate::secrets::SecretScrubber) -> String {
     let text = match value {
         serde_json::Value::String(text) => text.clone(),
         other => other.to_string(),
     };
+    let text = scrubber.scrub(&text);
     if text.chars().count() <= SHOWN_CHARS {
         return text;
     }
@@ -350,8 +360,9 @@ fn shown(value: &serde_json::Value) -> String {
     format!("{cut}...")
 }
 
-fn shown_yaml(value: &serde_yaml::Value) -> String {
-    serde_json::to_value(value).map_or_else(|_| "the value given".to_string(), |v| shown(&v))
+fn shown_yaml(value: &serde_yaml::Value, scrubber: &crate::secrets::SecretScrubber) -> String {
+    serde_json::to_value(value)
+        .map_or_else(|_| "the value given".to_string(), |v| shown(&v, scrubber))
 }
 
 fn look_by_query(
@@ -400,7 +411,7 @@ mod tests {
             path: path.to_string(),
             equals: serde_yaml::from_str(equals).unwrap(),
         };
-        read_json(&json, body.as_bytes())
+        read_json(&json, body.as_bytes(), &Default::default())
     }
 
     #[test]
@@ -434,7 +445,7 @@ mod tests {
     #[test]
     fn a_long_value_is_cut_in_a_message() {
         let long = "é".repeat(SHOWN_CHARS + 1);
-        let said = shown(&serde_json::Value::String(long));
+        let said = shown(&serde_json::Value::String(long), &Default::default());
         assert_eq!(said, format!("{}...", "é".repeat(SHOWN_CHARS)));
     }
 

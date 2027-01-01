@@ -513,10 +513,11 @@ const CONDITION_ANSWER: &str = "SELECT\n  \
      (SELECT coalesce(list(r), []) FROM (SELECT [*COLUMNS(*)] AS r FROM \
      (SELECT left(COLUMNS(*)::VARCHAR, 201) FROM __arc_rows LIMIT 1))) AS first\n";
 
-/// The text of the yes-or-no question `step` asks: a block's `only_if` or a wait's `query`.
-fn question(step: &Step) -> &str {
+/// The text of the yes-or-no question `step` asks, a block's `only_if` or a wait's `query`,
+/// when it asks one.
+pub(crate) fn question(step: &Step) -> Option<&str> {
     let wait = step.wait.as_ref().and_then(|w| w.r#for.query.as_deref());
-    step.only_if.as_deref().or(wait).unwrap_or_default()
+    step.only_if.as_deref().or(wait)
 }
 
 /// Who asks `step`'s question, and the setting that holds it, as a refusal names them.
@@ -589,7 +590,7 @@ fn condition_value(block: &Step, answer: MeasureAnswer) -> Result<bool> {
 /// Read and validate the question `block` asks, its `only_if` or a wait's `query`, as one
 /// read-only SQL query.
 pub(crate) fn condition_query(manifest: &Manifest, block: &Step) -> Result<CheckQuery> {
-    let sql = question(block);
+    let sql = question(block).unwrap_or_default();
     let catalog = crate::connection::connection_catalog(manifest);
     let read = if crate::connection::engine_is_runnable(&manifest.engine) {
         crate::introspect::read_sql_with_connections(sql, "duckdb", None, &catalog)

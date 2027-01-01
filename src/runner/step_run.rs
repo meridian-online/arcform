@@ -25,7 +25,7 @@ pub(super) struct StepRun<'a> {
     pub(super) descriptors: &'a [crate::connection::ConnectionDescriptor],
     pub(super) step_needs: &'a HashMap<String, crate::connection::Needs>,
     pub(super) session: &'a mut ConnectionSession,
-    pub(super) pack_plan: &'a PackPlan,
+    pub(super) pack_plan: &'a mut PackPlan,
     pub(super) fetch_cache: Option<&'a crate::fetch_cache::FetchCache>,
     pub(super) resolved_params: &'a HashMap<String, String>,
     pub(super) dotenv_vars: &'a HashMap<String, String>,
@@ -66,6 +66,11 @@ pub(super) struct Progress {
     /// Downstream steps forced stale at runtime even when `upstream_unchanged` would see
     /// an unchanged block timestamp (for example, readers of `asked_at` after a refresh).
     pub(super) forced_stale: std::collections::HashSet<String>,
+    /// What was decided about the steps to come after a wait, since what they read may have
+    /// arrived after the run's first decision.
+    pub(super) rechecked: Option<Staleness>,
+    /// Whether a wait has ended since the steps to come were last judged.
+    pub(super) recheck: bool,
     /// Conditional blocks that already answered yes in this run, with the assets and
     /// connection-table targets their inner steps create, so a second block saying yes
     /// and sharing one is stopped before its steps start.
@@ -153,9 +158,16 @@ impl StepRun<'_> {
         if self.overrides.no_publish && step_publishes(step) {
             Ok((false, Some(SkipReason::ChildPublishDisabled)))
         } else {
-            let forced = progress.forced_stale.contains(&step.name);
+            // A step due for a reason of its own after a wait runs, whatever was decided
+            // before the first step.
+            let rechecked = progress.rechecked.as_ref();
+            let forced = progress.forced_stale.contains(&step.name)
+                || rechecked.is_some_and(|now| {
+                    now.stale.contains(&step.name) && !now.propagated.contains_key(&step.name)
+                });
             let mut is_stale = forced
                 || self.staleness.stale.contains(&step.name)
+                || rechecked.is_some_and(|now| now.stale.contains(&step.name))
                 || progress.live_stale.contains(&step.name);
             let mut skip_reason = self.staleness.skip_reasons.get(&step.name).copied();
             // Stale only because a step upstream of it is: if the steps that ran left
@@ -192,6 +204,111 @@ impl StepRun<'_> {
                 Ok((false, skip_reason))
             }
         }
+    }
+
+    /// Judge `step` and those after it again once a wait has ended, from the files, remote
+    /// assets and preconditions as they are now: what the run waited for may be what they
+    /// read. Those already due for a reason of their own stay due and are not asked about.
+    fn judge_again(&self, step: &crate::manifest::Step, progress: &mut Progress) -> Result<()> {
+        if !progress.recheck || self.force {
+            return Ok(());
+        }
+        let to_come: std::collections::HashSet<String> = self
+            .manifest
+            .in_run_order()
+            .into_iter()
+            .skip_while(|other| other.name != step.name)
+            .map(|other| other.name.clone())
+            .filter(|name| {
+                !self.staleness.stale.contains(name) || self.staleness.propagated.contains_key(name)
+            })
+            .collect();
+        let now = super::staleness::compute_staleness(&mut super::staleness::StalenessInputs {
+            protocol: super::staleness::ProtocolAssets {
+                manifest: self.manifest,
+                dir: self.dir,
+                source_dir: self.effective_source_dir,
+                state: self.state,
+                asset_graph: self.asset_graph,
+                all_produced: self.all_produced,
+            },
+            force: false,
+            no_publish: self.overrides.no_publish,
+            env: Some(&progress.env_map),
+            strip_env: self.all_declared_secret_vars,
+            secret_resolver: Some(self.secret_resolver),
+            scrubber: Some(self.scrubber),
+            resolved_params: self.resolved_params,
+            packs: self.pack_plan,
+            step_needs: Some(self.step_needs),
+            external_cache: None,
+            only: Some(&to_come),
+        })?;
+        progress.rechecked = Some(now);
+        progress.recheck = false;
+        Ok(())
+    }
+
+    /// Make the checks a run makes before its first step for `step`, when it became due only
+    /// after a wait: its secrets, connections and packs, and the captured values it names.
+    fn prepare_late_step(
+        &mut self,
+        step: &crate::manifest::Step,
+        progress: &Progress,
+    ) -> Result<()> {
+        let late = !self.staleness.stale.contains(&step.name)
+            && progress
+                .rechecked
+                .as_ref()
+                .is_some_and(|now| now.stale.contains(&step.name));
+        if !late {
+            return Ok(());
+        }
+        // A captured value is not kept between runs, and the step that captures it may have
+        // been passed over before the wait. The next run finds this step due from the start
+        // and runs that one too.
+        let in_order = self.manifest.in_run_order();
+        for (name, capturers) in
+            super::staleness::step_captures(step, &in_order, self.dir).unwrap_or_default()
+        {
+            if let Some(last) = capturers.last()
+                && !capturers
+                    .iter()
+                    .any(|c| progress.captured_hashes.contains_key(&c.name))
+            {
+                return Err(Error::BlockFailed {
+                    step: step.name.clone(),
+                    reason: format!(
+                        "step '{}': what it reads changed while the run waited, and it needs \
+                         ARC_PARAM_{name}, which step '{}' captures and was skipped; run again, \
+                         and both will run",
+                        step.name, last.name
+                    ),
+                });
+            }
+        }
+        let only_this = std::collections::HashSet::from([step.name.clone()]);
+        let needs = self
+            .step_needs
+            .get(&step.name)
+            .cloned()
+            .unwrap_or_else(crate::connection::Needs::none);
+        if !needs.is_empty() {
+            self.session.preflight(
+                self.manifest,
+                std::slice::from_ref(&needs),
+                self.engine,
+                self.extensions,
+            )?;
+        }
+        crate::secrets::check_missing_secrets(
+            self.manifest,
+            &only_this,
+            Some(&needs),
+            self.publish,
+            self.secret_resolver,
+        )?;
+        self.pack_plan.ensure(&only_this, self.assets)
     }
 
     /// Whether a step after the pause `step` would run: one in its block, or in the
@@ -244,6 +361,7 @@ impl StepRun<'_> {
         let start_sec = started.duration_since(self.pipeline_start).as_secs_f64();
         let mut notes = Vec::new();
         let waited = super::wait_run::run_wait(self, step, progress, &mut notes);
+        progress.recheck = true;
         let elapsed = started.elapsed();
         if waited.asked > 0 {
             progress.executed += 1;
@@ -352,6 +470,7 @@ impl StepRun<'_> {
         let started = Instant::now();
         let start_sec = started.duration_since(self.pipeline_start).as_secs_f64();
         let waited = super::wait_run::run_wait(self, step, progress, &mut Vec::new());
+        progress.recheck = true;
         let state_key = item_state_key(&step.name, &item.key, self.scrubber);
         let result = waited.result.and_then(|()| {
             let ran_with = RanWith {
@@ -406,6 +525,12 @@ impl StepRun<'_> {
             return Ok(());
         }
 
+        // Any other wait asks whatever comes after it, so the steps to come are judged later.
+        if (step.wait.is_none() || is_pause(step))
+            && let Err(err) = self.judge_again(step, progress)
+        {
+            return Err(self.fail_step_state(step, progress, None, err));
+        }
         if step.wait.is_some() {
             return self.run_wait_step(step, progress);
         }
@@ -460,6 +585,15 @@ impl StepRun<'_> {
                 },
             );
             return Ok(());
+        }
+        if let Err(err) = self.prepare_late_step(step, progress) {
+            // A failed row makes the next run find the step due from the start.
+            let hash = match self.state.get_step_state(&step.name) {
+                Ok(prior) => prior.map(|prior| prior.sql_hash).unwrap_or_default(),
+                Err(_) => String::new(),
+            };
+            record_failed_step_state(self.state, &step.name, &hash, self.scrubber);
+            return Err(self.fail_step_state(step, progress, None, err));
         }
 
         // Check pipeline timeout before executing.
@@ -576,9 +710,11 @@ impl StepRun<'_> {
             (hash, Some(content))
         } else if step.op.is_some() {
             (
-                self.staleness
-                    .op_config_hashes
-                    .get(&step.name)
+                progress
+                    .rechecked
+                    .as_ref()
+                    .and_then(|now| now.op_config_hashes.get(&step.name))
+                    .or_else(|| self.staleness.op_config_hashes.get(&step.name))
                     .cloned()
                     .unwrap_or_else(|| op_config_hash(step, self.effective_source_dir))
                     .unwrap_or_default(),
@@ -3701,7 +3837,7 @@ mod tests {
         filled: &crate::manifest::Step,
         item: &crate::block::Item,
         state: &dyn crate::state::StateBackend,
-        pack_plan: &PackPlan,
+        pack_plan: &mut PackPlan,
     ) -> ItemStepRun {
         let engine = MockEngine::new();
         let graph = AssetGraph::build(manifest, dir);
@@ -3776,6 +3912,8 @@ mod tests {
             run_written: Vec::new(),
             live_stale: std::collections::HashSet::new(),
             forced_stale: std::collections::HashSet::new(),
+            rechecked: None,
+            recheck: false,
             yes_blocks: Vec::new(),
             list_active_files: Vec::new(),
             list_active_unowned_dirs: Vec::new(),
@@ -3895,15 +4033,29 @@ steps:
             )
             .unwrap();
 
-        let packs = PackPlan::default();
+        let mut packs = PackPlan::default();
         // Unchanged item skips via precondition against its recorded Success row.
-        let skipped = run_one_item_step(&manifest, dir.path(), &filled_a, &item_a, &state, &packs);
+        let skipped = run_one_item_step(
+            &manifest,
+            dir.path(),
+            &filled_a,
+            &item_a,
+            &state,
+            &mut packs,
+        );
         assert_eq!(skipped.entry.state, "skipped");
         assert_eq!(skipped.entry.attempts, 0);
         assert!(skipped.files.iter().any(|f| f.owned));
 
         // Changing only `url` (read via `ARC_ITEM_URL`) prevents skipping and attempts to run.
-        let rerun = run_one_item_step(&manifest, dir.path(), &filled_b, &item_b, &state, &packs);
+        let rerun = run_one_item_step(
+            &manifest,
+            dir.path(),
+            &filled_b,
+            &item_b,
+            &state,
+            &mut packs,
+        );
         assert_ne!(rerun.entry.state, "skipped");
         assert_eq!(rerun.entry.attempts, 1);
     }
@@ -3937,22 +4089,22 @@ steps:
         let filled = crate::block::fill(inner, &item).unwrap();
 
         let state = MockStateBackend::new();
-        let pack_v1 = PackPlan::for_step_digest("pack_it", "p", "aaa");
-        let pack_v2 = PackPlan::for_step_digest("pack_it", "p", "bbb");
+        let mut pack_v1 = PackPlan::for_step_digest("pack_it", "p", "aaa");
+        let mut pack_v2 = PackPlan::for_step_digest("pack_it", "p", "bbb");
 
         // Run 1: zip does not exist yet -> runs and records pack_hash `p@aaa`.
-        let r1 = run_one_item_step(&manifest, dir.path(), &filled, &item, &state, &pack_v1);
+        let r1 = run_one_item_step(&manifest, dir.path(), &filled, &item, &state, &mut pack_v1);
         assert_eq!(r1.entry.state, "success", "{:?}", r1.error);
         assert_eq!(r1.entry.attempts, 1);
 
         // Run 2: same pack digest -> precondition passes and step skips against prior Success.
-        let r2 = run_one_item_step(&manifest, dir.path(), &filled, &item, &state, &pack_v1);
+        let r2 = run_one_item_step(&manifest, dir.path(), &filled, &item, &state, &mut pack_v1);
         assert_eq!(r2.entry.state, "skipped", "{:?}", r2.error);
         assert_eq!(r2.entry.attempts, 0);
         assert!(r2.files.iter().any(|f| f.owned));
 
         // Run 3: updated pack digest -> pack staleness invalidates skip and step re-runs.
-        let r3 = run_one_item_step(&manifest, dir.path(), &filled, &item, &state, &pack_v2);
+        let r3 = run_one_item_step(&manifest, dir.path(), &filled, &item, &state, &mut pack_v2);
         assert_eq!(r3.entry.state, "success", "{:?}", r3.error);
         assert_eq!(r3.entry.attempts, 1);
         assert!(r3.files.iter().any(|f| f.owned));
@@ -4036,7 +4188,7 @@ steps:
             &filled,
             &item,
             &state,
-            &PackPlan::default(),
+            &mut PackPlan::default(),
         );
         assert_eq!(res.entry.state, "failed");
         assert!(res.error.is_some());

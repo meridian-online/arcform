@@ -281,7 +281,7 @@ const WORDS_EXPORTED: [(&str, &str); 8] = [
 
 /// Every module file in the crate. Frozen so a new one cannot be added without
 /// passing under the checks below.
-const MODULE_FILES: [&str; 243] = [
+const MODULE_FILES: [&str; 245] = [
     "asset.rs",
     "asset_kind.rs",
     // Who made a version, and the configuration file that names the explorer.
@@ -574,6 +574,8 @@ const MODULE_FILES: [&str; 243] = [
     // `uv`, which runs a Python script the Protocol carries. Private to the crate: it exports
     // nothing.
     "operator/uv.rs",
+    // The one request a wait makes to an address. Private to the crate; no operator.
+    "operator/wait_address.rs",
     // Unit tests of the operators' `with:` schemas. Compiled only for tests; it exports
     // nothing.
     "operator/with_schema_tests.rs",
@@ -678,6 +680,8 @@ const MODULE_FILES: [&str; 243] = [
     "runner/tests/step_kinds.rs",
     "runner/tests/steps.rs",
     "runner/tests/upstream.rs",
+    // Runs a wait until what it waits for is there; private to the crate.
+    "runner/wait_run.rs",
     // The in-memory DuckDB the DuckLake code opens, with scan read-ahead off.
     // Private to the crate.
     "scratch_duckdb.rs",

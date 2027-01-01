@@ -17,7 +17,7 @@ Rationale for each change is recorded in the project's design notes and commit h
   - **`query:`**, a read-only query that answers yes.
   - **`sec:`**, a fixed pause, passed over when no step after it would run.
 
-  `every_sec:` (30 unless set) is the time between looks. `at_most_sec:` is needed for all but a fixed pause, and reaching it fails the step, saying what was waited for and what was last seen. Inside a `for_each:` block, `{{column}}` fills in the file, the address and the value looked for, so a list of one can carry an export's id from the step that asked for it to the wait and the fetch. arc 0.3.0 and older refuse a Protocol that holds a wait; 0.4.0 reads one and refuses to run it.
+  `every_sec:` (30 unless set) is the time between looks. `at_most_sec:` is needed for all but a fixed pause, and reaching it fails the step, saying what was waited for and what was last seen. The steps after a wait run when what they read arrived during it. Inside a `for_each:` block, `{{column}}` fills in the file, the address and the value looked for, so a list of one can carry an export's id from the step that asked for it to the wait and the fetch. arc 0.3.0 and older refuse a Protocol that holds a wait; 0.4.0 reads one and refuses to run it.
 
 ## [0.4.0] - 2027-01-01
 

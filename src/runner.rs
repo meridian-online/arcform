@@ -2462,6 +2462,7 @@ pub(crate) fn run_with_request(
             packs: &pack_plan,
             step_needs: Some(&planned_connections.steps),
             external_cache: Some(&mut external_cache),
+            only: None,
         })
         .map_err(refuse)?;
         will_run = if overrides.no_publish {
@@ -2631,6 +2632,8 @@ pub(crate) fn run_with_request(
         run_written: Vec::new(),
         live_stale: std::collections::HashSet::new(),
         forced_stale: std::collections::HashSet::new(),
+        rechecked: None,
+        recheck: false,
         yes_blocks: Vec::new(),
         list_active_files: Vec::new(),
         list_active_unowned_dirs: Vec::new(),
@@ -2660,7 +2663,7 @@ pub(crate) fn run_with_request(
                 descriptors: &descriptors,
                 step_needs: &planned_connections.steps,
                 session: &mut session,
-                pack_plan: &pack_plan,
+                pack_plan: &mut pack_plan,
                 fetch_cache: fetch_cache.as_ref(),
                 resolved_params: &resolved_params,
                 dotenv_vars: &dotenv_vars,
