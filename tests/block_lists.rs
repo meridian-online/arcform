@@ -12212,3 +12212,26 @@ fn a_period_holds_for_a_missing_item_after_a_step_that_leaves_no_file() {
     run_ok(dir.path());
     assert_eq!(site.asked(), ["/ACME.csv", "/APEX.csv"]);
 }
+
+/// A command that declares nothing runs every time, and that alone is no reason to do the
+/// rest of the item again.
+#[test]
+fn a_command_that_declares_nothing_doesnt_make_the_rest_of_the_item_due() {
+    let site = companies_site();
+    site.page("/APEX.csv", 404, "gone");
+    let manifest = logged_companies(&site, "[ACME, APEX]", "", GOOD_FOR_12H).replace(
+        "      - name: fetch_company\n",
+        r#"      - name: make_room
+        command: mkdir -p build/room && echo ran >> rooms.txt
+      - name: fetch_company
+"#,
+    );
+    let dir = folder(&[("arcform.yaml", &manifest), ("all.sql", ALL_COMPANIES_SQL)]);
+    run_ok(dir.path());
+    site.asked();
+    run_ok(dir.path());
+    let rooms = std::fs::read_to_string(dir.path().join("rooms.txt")).unwrap();
+    assert_eq!(rooms.lines().count(), 4);
+    assert!(site.asked().is_empty());
+    assert_eq!(logged(dir.path()), ["ACME"]);
+}

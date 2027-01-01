@@ -2554,6 +2554,8 @@ impl StepRun<'_> {
     /// What a finished step left for its item, as a later step of the item compares it: the
     /// hashes of its files and the value it captured. A step that left something neither of
     /// those shows, or declares nothing, is marked by `given`, or else by when it last ran.
+    /// One that declares nothing and runs every time is no sign that anything changed, so its
+    /// mark is always the same: a later step follows what it made by reading it.
     pub(super) fn earlier_step_mark(
         &self,
         step: &crate::manifest::Step,
@@ -2571,7 +2573,10 @@ impl StepRun<'_> {
         if let Some(value) = captured {
             text.push_str(&format!("captured={value}\n"));
         }
-        if !all_outputs_hashed || text.is_empty() {
+        let declares_nothing = text.is_empty() && all_outputs_hashed;
+        if declares_nothing && !item_step_may_skip(step, self.dir, &self.manifest.inputs) {
+            text.push_str("declares nothing\n");
+        } else if !all_outputs_hashed || text.is_empty() {
             if let Some(given) = given {
                 text.push_str(&format!("given={given}\n"));
             } else {
