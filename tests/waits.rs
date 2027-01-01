@@ -510,17 +510,19 @@ fn a_query_in_a_list_reads_the_items_values_from_the_environment() {
     let (code, _, stderr) = run(dir.path());
     assert_eq!(code, Some(0), "{stderr}");
 
-    // arc fills no value into SQL yet, so it says what to write.
-    let dir = folder(&[("arcform.yaml", &list("SELECT '{{n}}' = '1'"))]);
-    let (code, _, stderr) = run(dir.path());
-    assert_eq!(code, Some(1), "{stderr}");
-    assert!(
-        stderr.contains(
-            "step 'w': this version of arc can't fill {{n}} into a wait's query yet; read it with getenv('ARC_ITEM_N')"
-        ),
-        "{stderr}"
-    );
-    assert!(!has_log(dir.path()));
+    // arc fills no value into SQL yet, so it says what to write, quoted or not.
+    for query in ["SELECT '{{n}}' = '1'", "SELECT {{n}} = 1"] {
+        let dir = folder(&[("arcform.yaml", &list(query))]);
+        let (code, _, stderr) = run(dir.path());
+        assert_eq!(code, Some(1), "{stderr}");
+        assert!(
+            stderr.contains(
+                "step 'w': this version of arc can't fill {{n}} into a wait's query yet; read it with getenv('ARC_ITEM_N')"
+            ),
+            "{query}: {stderr}"
+        );
+        assert!(!has_log(dir.path()));
+    }
 }
 
 /// A pause in a list is taken for an item whose later steps run, and not for the others.

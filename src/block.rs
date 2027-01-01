@@ -2209,6 +2209,19 @@ pub(crate) fn refuse_list_table_clashes(
     Ok(())
 }
 
+/// The first column a wait's query inside a list asks to have filled in, which
+/// [`refuse_unbuilt`] refuses.
+pub(crate) fn column_in_wait_query<'a>(
+    manifest: &crate::manifest::Manifest,
+    step: &'a Step,
+) -> Option<&'a str> {
+    let query = step.wait.as_ref()?.r#for.query.as_deref()?;
+    if !manifest.in_a_list(&step.name) {
+        return None;
+    }
+    placeholders(query).first().map(|(_, column)| *column)
+}
+
 /// Refuse to run a Protocol that holds a block setting, or a value filled into SQL, that
 /// this version of arc reads and can't run yet. It is the last check before a run is started, so a Protocol another
 /// check refuses still gets that check's words.
@@ -2237,10 +2250,7 @@ pub(crate) fn refuse_unbuilt(manifest: &Manifest) -> Result<()> {
                 return unbuilt(format!("block '{}'", step.name), "retry");
             }
         }
-        if let Some(query) = step.wait.as_ref().and_then(|w| w.r#for.query.as_deref())
-            && manifest.in_a_list(&step.name)
-            && let Some((_, column)) = placeholders(query).first()
-        {
+        if let Some(column) = column_in_wait_query(manifest, step) {
             return Err(Error::ManifestValidation(format!(
                 "step '{}': this version of arc can't fill {{{{{column}}}}} into a wait's query \
                  yet; read it with getenv('ARC_ITEM_{}')",

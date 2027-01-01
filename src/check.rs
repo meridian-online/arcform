@@ -864,7 +864,10 @@ pub(crate) fn refuse_check_shapes_with_sql(
         }
     }
     for step in manifest.leaves() {
-        if step.wait.as_ref().is_some_and(|w| w.r#for.query.is_some()) {
+        // A query that holds a `{{column}}` isn't SQL yet; `refuse_unbuilt` says what to write.
+        if step.wait.as_ref().is_some_and(|w| w.r#for.query.is_some())
+            && crate::block::column_in_wait_query(manifest, step).is_none()
+        {
             condition_query(manifest, step)?;
         }
     }
