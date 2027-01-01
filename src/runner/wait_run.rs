@@ -136,7 +136,7 @@ fn wait_for(
         }
         let left = limit - waited;
         let mut pause = every;
-        if let Some(asks) = retry_after.filter(|asks| *asks > every) {
+        if let Some(asks) = retry_after {
             if asks > left {
                 return failed(format!(
                     "gave up waiting for {goal}; {seen}, and it asked not to be asked again for \
@@ -145,7 +145,7 @@ fn wait_for(
                     in_words(at_most)
                 ));
             }
-            pause = asks;
+            pause = every.max(asks);
         }
         // The last look is at the limit, not after it.
         let pause = pause.min(left);

@@ -353,6 +353,22 @@ fn retry_after_sets_the_next_question() {
     );
     assert!(started.elapsed() < Duration::from_secs(20));
     assert_eq!(site.asked(), ["/later"]);
+
+    // The same when that is sooner than the next look would have been.
+    site.page("/soon", 429, "");
+    site.header("/soon", "Retry-After", "5");
+    let manifest = protocol(&format!(
+        "  - name: w\n    wait:\n      for: {{ url: \"{}/soon\" }}\n      every_sec: 600\n      at_most_sec: 1\n",
+        site.url
+    ));
+    let dir = folder(&[("arcform.yaml", &manifest)]);
+    let (code, _, stderr) = run(dir.path());
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(
+        stderr.contains("it asked not to be asked again for 5 seconds, past the 1 second"),
+        "{stderr}"
+    );
+    assert_eq!(site.asked(), ["/soon"]);
 }
 
 #[test]
