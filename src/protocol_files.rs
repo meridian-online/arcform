@@ -1525,6 +1525,29 @@ mod tests {
             Some("arcform-log.txt")
         );
 
+        let nested_only = root.path().join("nested_only");
+        fs::create_dir_all(nested_only.join("sub")).unwrap();
+        fs::write(nested_only.join("sub/arcform.yaml"), "name: child\n").unwrap();
+        assert_eq!(dir_holds_protected(&nested_only), Some("arcform.yaml"));
+
+        let bfs_depth = root.path().join("bfs_depth");
+        fs::create_dir_all(bfs_depth.join("a_child/nested")).unwrap();
+        fs::create_dir_all(bfs_depth.join("b_child")).unwrap();
+        fs::write(
+            bfs_depth.join("a_child/nested/arcform.yaml"),
+            "name: deep\n",
+        )
+        .unwrap();
+        fs::write(bfs_depth.join("b_child/arcform-log.txt"), "").unwrap();
+        assert_eq!(dir_holds_protected(&bfs_depth), Some("arcform-log.txt"));
+
+        let sibling_case = root.path().join("sibling_case");
+        fs::create_dir_all(sibling_case.join("a_child")).unwrap();
+        fs::create_dir_all(sibling_case.join("B_child")).unwrap();
+        fs::write(sibling_case.join("a_child/arcform-log.txt"), "").unwrap();
+        fs::write(sibling_case.join("B_child/arcform.yaml"), "name: b\n").unwrap();
+        assert_eq!(dir_holds_protected(&sibling_case), Some("arcform-log.txt"));
+
         #[cfg(unix)]
         {
             use std::os::unix::fs::symlink;
