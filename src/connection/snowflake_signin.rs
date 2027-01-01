@@ -783,7 +783,18 @@ fn random_token_32() -> Result<String, SignInError> {
     Ok(URL_SAFE_NO_PAD.encode(bytes))
 }
 
-#[cfg(unix)]
+#[cfg(feature = "http-fetch")]
+fn fill_random_bytes(buf: &mut [u8]) -> Result<(), SignInError> {
+    use ring::rand::{SecureRandom, SystemRandom};
+    SystemRandom::new().fill(buf).map_err(|_| {
+        SignInError::new(
+            SignInErrorKind::Failed,
+            "could not generate cryptographically random bytes for Snowflake sign-in",
+        )
+    })
+}
+
+#[cfg(all(not(feature = "http-fetch"), unix))]
 fn fill_random_bytes(buf: &mut [u8]) -> Result<(), SignInError> {
     use std::io::Read;
     let mut f = std::fs::File::open("/dev/urandom").map_err(|e| {
@@ -800,26 +811,12 @@ fn fill_random_bytes(buf: &mut [u8]) -> Result<(), SignInError> {
     })
 }
 
-#[cfg(not(unix))]
-fn fill_random_bytes(buf: &mut [u8]) -> Result<(), SignInError> {
-    // Mix process-unique RandomState outputs with SHA-256 on platforms without /dev/urandom.
-    use std::collections::hash_map::RandomState;
-    use std::hash::{BuildHasher, Hasher};
-    let mut offset = 0;
-    while offset < buf.len() {
-        let mut hasher = Sha256::new();
-        for _ in 0..4 {
-            let s = RandomState::new();
-            let mut h = s.build_hasher();
-            h.write_usize(offset);
-            hasher.update(h.finish().to_le_bytes());
-        }
-        let digest = hasher.finalize();
-        let take = (buf.len() - offset).min(digest.len());
-        buf[offset..offset + take].copy_from_slice(&digest[..take]);
-        offset += take;
-    }
-    Ok(())
+#[cfg(all(not(feature = "http-fetch"), not(unix)))]
+fn fill_random_bytes(_buf: &mut [u8]) -> Result<(), SignInError> {
+    Err(SignInError::new(
+        SignInErrorKind::Refused,
+        "Snowflake OAuth sign-in is not built into this binary (http-fetch feature is off)",
+    ))
 }
 
 /// Read the request target of a `GET <target> HTTP/1.x` callback request, draining headers.
@@ -906,7 +903,8 @@ fn write_http_html(stream: &mut TcpStream, status: &str, message: &str) {
     let _ = stream.flush();
 }
 
-/// Cached OAuth access token for one Snowflake connection during a run or browsing session.
+/// Cached OAuth access token for one `(account, refresh_token_env_var)` pair during a
+/// run or browsing session.
 struct CachedToken {
     current_refresh_token: String,
     access_token: String,
@@ -924,12 +922,13 @@ pub(crate) struct ResolvedAccess {
 
 /// Within-run / within-session cache of Snowflake OAuth access tokens.
 ///
-/// Reuses each access token until [`REFRESH_LEAD`] (two minutes) before expiry, tracks
-/// the latest rotated refresh token so subsequent exchanges never reuse a revoked token,
-/// and records every rotated `(env_var, new_value)` pair.
+/// Keyed by `(account, env_var)` so multiple connections pointing at the same Snowflake
+/// account with the same refresh-token variable share one cached access token and always
+/// see the latest rotated refresh token. Reuses each access token until [`REFRESH_LEAD`]
+/// (two minutes) before expiry and records every rotated `(env_var, new_value)` pair.
 #[derive(Default)]
 pub(crate) struct TokenCache {
-    entries: BTreeMap<String, CachedToken>,
+    entries: BTreeMap<(String, String), CachedToken>,
     replaced_secrets: BTreeMap<String, String>,
     #[cfg(test)]
     base_url_override: Option<String>,
@@ -945,8 +944,8 @@ impl TokenCache {
         }
     }
 
-    /// Return a valid access token for `conn_name`, reusing the cached token when more
-    /// than two minutes remain before expiry and exchanging the refresh token otherwise.
+    /// Return a valid access token for `(account, env_var)`, reusing the cached token when
+    /// more than two minutes remain before expiry and exchanging the refresh token otherwise.
     pub(crate) fn resolve(
         &mut self,
         conn_name: &str,
@@ -965,13 +964,13 @@ impl TokenCache {
 
     pub(crate) fn resolve_at(
         &mut self,
-        conn_name: &str,
+        _conn_name: &str,
         account: &str,
         env_var: &str,
         initial_refresh_token: &str,
         now: Instant,
     ) -> Result<ResolvedAccess, SignInError> {
-        let key = conn_name.to_ascii_lowercase();
+        let key = (account.trim().to_ascii_lowercase(), env_var.to_string());
         if let Some(entry) = self.entries.get(&key)
             && now + REFRESH_LEAD < entry.expires_at
         {
@@ -986,10 +985,17 @@ impl TokenCache {
             });
         }
 
+        // Prefer the latest rotated refresh token recorded for `env_var` so two
+        // connections sharing a refresh-token variable never send a revoked token.
         let current_rt = self
-            .entries
-            .get(&key)
-            .map(|e| e.current_refresh_token.clone())
+            .replaced_secrets
+            .get(env_var)
+            .cloned()
+            .or_else(|| {
+                self.entries
+                    .get(&key)
+                    .map(|e| e.current_refresh_token.clone())
+            })
             .unwrap_or_else(|| initial_refresh_token.to_string());
 
         let access = self.exchange(account, &current_rt)?;
@@ -1600,5 +1606,76 @@ mod tests {
         }
         assert!(begin("acme-prod", Some("ANALYST session:role:ACCOUNTADMIN")).is_err());
         assert!(begin("acme-prod", Some("ANALYST\nfoo")).is_err());
+    }
+
+    #[test]
+    fn two_connections_sharing_one_refresh_token_var_share_cache_and_rotation() {
+        let (base, recorded, srv) = spawn_token_server(vec![
+            (
+                200,
+                vec![],
+                r#"{"access_token":"at_shared_1","expires_in":600,"refresh_token":"rt_shared_2"}"#
+                    .to_string(),
+            ),
+            (
+                200,
+                vec![],
+                r#"{"access_token":"at_shared_2","expires_in":600,"refresh_token":"rt_shared_3"}"#
+                    .to_string(),
+            ),
+        ]);
+
+        let mut cache = TokenCache::with_base_url(base);
+        let t0 = Instant::now();
+
+        // Connection A exchanges `rt_shared_1` -> gets `at_shared_1` and rotates to `rt_shared_2`.
+        let a1 = cache
+            .resolve_at("sales_db", "acme-prod", "SF_RT", "rt_shared_1", t0)
+            .unwrap();
+        assert_eq!(a1.access_token, "at_shared_1");
+        assert_eq!(
+            a1.replaced,
+            Some(("SF_RT".to_string(), "rt_shared_2".to_string()))
+        );
+
+        // Connection B on the same account and env var reuses `at_shared_1` with no extra HTTP call.
+        let b1 = cache
+            .resolve_at(
+                "finance_db",
+                "ACME-PROD",
+                "SF_RT",
+                "rt_shared_1",
+                t0 + Duration::from_secs(60),
+            )
+            .unwrap();
+        assert_eq!(b1.access_token, "at_shared_1");
+        assert_eq!(b1.replaced, None);
+        assert_eq!(recorded.lock().unwrap().len(), 1);
+
+        // After entering the 2-minute refresh window, Connection A refreshes using `rt_shared_2`
+        // (never the revoked `rt_shared_1`).
+        let a2 = cache
+            .resolve_at(
+                "sales_db",
+                "acme-prod",
+                "SF_RT",
+                "rt_shared_1",
+                t0 + Duration::from_secs(480),
+            )
+            .unwrap();
+        srv.join().unwrap();
+
+        assert_eq!(a2.access_token, "at_shared_2");
+        assert_eq!(
+            a2.replaced,
+            Some(("SF_RT".to_string(), "rt_shared_3".to_string()))
+        );
+        let reqs = recorded.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        let second_form = parse_form(&reqs[1].body);
+        assert_eq!(
+            second_form.get("refresh_token").map(String::as_str),
+            Some("rt_shared_2")
+        );
     }
 }

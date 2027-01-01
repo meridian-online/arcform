@@ -2600,3 +2600,98 @@ fn an_expired_snowflake_sign_in_stops_run_before_step_1() {
         engine.calls.borrow()
     );
 }
+
+#[test]
+fn mid_run_snowflake_token_rotation_updates_run_scrubber_and_stream() {
+    let dir = tempfile::tempdir().unwrap();
+    setup_project(
+        dir.path(),
+        "name: sf_midrun_scrub\n\
+         dotenv: [.env]\n\
+         connections:\n\
+         \x20 warehouse:\n\
+         \x20   type: snowflake\n\
+         \x20   host: acme-prod\n\
+         \x20   credentials:\n\
+         \x20     refresh_token: ARC_TEST_SF_RT\n\
+         steps:\n\
+         \x20 - name: s1\n\
+         \x20   sql: s1.sql\n\
+         \x20   connection: warehouse\n",
+        &[
+            ("s1.sql", RECENT_ORDERS),
+            (".env", "ARC_TEST_SF_RT=rt_midrun_initial_11111\n"),
+        ],
+    );
+
+    // First exchange returns a short-lived token (expires_in: 1s <= REFRESH_LEAD) so the
+    // second resolution mid-run forces a fresh exchange with a new access token and
+    // newly rotated refresh token.
+    let (base, _, srv) = spawn_snowflake_oauth_server(vec![
+        (
+            200,
+            r#"{"access_token":"at_preflight_aaaa1111","refresh_token":"rt_midrun_second_22222","expires_in":1}"#,
+        ),
+        (
+            200,
+            r#"{"access_token":"at_midrun_bbbb2222","refresh_token":"rt_midrun_third_33333","expires_in":600}"#,
+        ),
+    ]);
+
+    let manifest = Manifest::load(dir.path()).unwrap();
+    let dotenv = load_dotenv_files(dir.path(), &manifest.dotenv);
+    let resolver = crate::secrets::SecretResolver::new(None, dotenv);
+    let mut session = ConnectionSession::new_with_updates(
+        &manifest,
+        dir.path(),
+        &dir.path().join("db.duckdb"),
+        &resolver,
+        None,
+        None,
+    );
+    session.set_snowflake_oauth_base(Some(base));
+
+    let mut scrubber = crate::secrets::SecretScrubber::new(Vec::new());
+    let mut stream = contract::RunStream::create(dir.path(), "midrun_scrub_test")
+        .with_scrubber(scrubber.clone());
+    let mut saved_scrubber: Option<crate::secrets::SecretScrubber> = None;
+    let mut scrubber_out = Some(&mut saved_scrubber);
+
+    let mut needs = crate::connection::Needs::none();
+    needs.insert("warehouse");
+
+    // 1. Preflight exchange.
+    let _ = session.resolve_snowflake_oauth(&manifest, &needs).unwrap();
+    session.sync_scrubber(&mut scrubber, Some(&mut stream), &mut scrubber_out);
+    assert!(
+        !scrubber
+            .scrub("at_preflight_aaaa1111")
+            .contains("at_preflight_aaaa1111")
+    );
+    assert!(
+        !scrubber
+            .scrub("rt_midrun_second_22222")
+            .contains("rt_midrun_second_22222")
+    );
+
+    // 2. Mid-run refresh produces a new access token and a third refresh token.
+    let _ = session.resolve_snowflake_oauth(&manifest, &needs).unwrap();
+    session.sync_scrubber(&mut scrubber, Some(&mut stream), &mut scrubber_out);
+    srv.join().unwrap();
+
+    // Run-level scrubber, RunStream, and scrubber_out all scrub the mid-run secrets.
+    let leaked = "leak at_midrun_bbbb2222 and rt_midrun_third_33333";
+    assert!(!scrubber.scrub(leaked).contains("at_midrun_bbbb2222"));
+    assert!(!scrubber.scrub(leaked).contains("rt_midrun_third_33333"));
+    let out_scrub = saved_scrubber.expect("scrubber_out updated");
+    assert!(!out_scrub.scrub(leaked).contains("at_midrun_bbbb2222"));
+    assert!(!out_scrub.scrub(leaked).contains("rt_midrun_third_33333"));
+
+    stream.step(leaked, "failed");
+    let stream_text = std::fs::read_to_string(dir.path().join("midrun_scrub_test.jsonl")).unwrap();
+    assert!(!stream_text.contains("at_midrun_bbbb2222"), "{stream_text}");
+    assert!(
+        !stream_text.contains("rt_midrun_third_33333"),
+        "{stream_text}"
+    );
+}

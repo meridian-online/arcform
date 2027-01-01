@@ -1082,15 +1082,6 @@ fn attach(
             one_of(&["password", "private_key", "token", "refresh_token"])?;
             let cred = |slot: &str| creds.get(slot).map(String::as_str);
             if cred("refresh_token").is_some() {
-                for slot in [
-                    "password",
-                    "private_key",
-                    "private_key_password",
-                    "token",
-                    "refresh_token",
-                ] {
-                    secrets.extend(creds.get(slot).cloned());
-                }
                 return Err(
                     "a snowflake refresh_token must be exchanged for an access token before attaching"
                         .into(),

@@ -620,18 +620,60 @@ impl Session {
         conn: &Connection,
         out: &mut impl Write,
     ) -> Result<(Connection, SecretResolver), DatabaseError> {
+        let mut extras = Vec::new();
+        let rewritten = self.resolve_snowflake_connection_into(name, conn, 0, out, &mut extras)?;
+        let resolver = self.effective_secrets_many(extras);
+        Ok((rewritten, resolver))
+    }
+
+    /// Resolve every Snowflake `refresh_token` connection in `self.connections`, giving
+    /// each a distinct synthetic token variable so multiple Snowflake connections can be
+    /// attached together in one multi-connection DuckDB query without colliding.
+    fn resolve_all_snowflake_connections(
+        &mut self,
+        out: &mut impl Write,
+    ) -> Result<(BTreeMap<String, Connection>, SecretResolver), DatabaseError> {
+        let entries: Vec<(String, Connection)> = self
+            .connections
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let mut rewritten = BTreeMap::new();
+        let mut extras = Vec::new();
+        let mut idx = 0usize;
+        for (name, conn) in entries {
+            let before = extras.len();
+            let updated =
+                self.resolve_snowflake_connection_into(&name, &conn, idx, out, &mut extras)?;
+            if extras.len() > before {
+                idx += 1;
+            }
+            rewritten.insert(name, updated);
+        }
+        let resolver = self.effective_secrets_many(extras);
+        Ok((rewritten, resolver))
+    }
+
+    fn resolve_snowflake_connection_into(
+        &mut self,
+        name: &str,
+        conn: &Connection,
+        idx: usize,
+        out: &mut impl Write,
+        extras: &mut Vec<(String, String)>,
+    ) -> Result<Connection, DatabaseError> {
         if conn.r#type != ConnectionType::Snowflake {
-            return Ok((conn.clone(), self.effective_secrets(None)));
+            return Ok(conn.clone());
         }
         let Some(env_var) = conn.credentials.get("refresh_token") else {
-            return Ok((conn.clone(), self.effective_secrets(None)));
+            return Ok(conn.clone());
         };
         // If another auth slot is also declared, let connection validation/prelude report it.
         if ["password", "private_key", "token"]
             .iter()
             .any(|slot| conn.credentials.contains_key(*slot))
         {
-            return Ok((conn.clone(), self.effective_secrets(None)));
+            return Ok(conn.clone());
         }
         let Some(account) = conn.host.as_deref() else {
             return Err(DatabaseError::new(
@@ -659,12 +701,12 @@ impl Session {
         }
         let mut rewritten = conn.clone();
         rewritten.credentials.remove("refresh_token");
-        let synthetic_var = "__ARC_SNOWFLAKE_ACCESS_TOKEN";
+        let synthetic_var = format!("__ARC_SNOWFLAKE_ACCESS_TOKEN_{idx}");
         rewritten
             .credentials
-            .insert("token".to_string(), synthetic_var.to_string());
-        let resolver = self.effective_secrets(Some((synthetic_var, resolved.access_token)));
-        Ok((rewritten, resolver))
+            .insert("token".to_string(), synthetic_var.clone());
+        extras.push((synthetic_var, resolved.access_token));
+        Ok(rewritten)
     }
 
     fn effective_env_map(&self) -> HashMap<String, String> {
@@ -675,10 +717,10 @@ impl Session {
         map
     }
 
-    fn effective_secrets(&self, extra: Option<(&str, String)>) -> SecretResolver {
+    fn effective_secrets_many(&self, extras: Vec<(String, String)>) -> SecretResolver {
         let mut map = self.effective_env_map();
-        if let Some((k, v)) = extra {
-            map.insert(k.to_string(), v);
+        for (k, v) in extras {
+            map.insert(k, v);
         }
         SecretResolver::from_resolved_map(map)
     }
@@ -885,11 +927,13 @@ impl Session {
                 });
             }
 
+            let (resolved_connections, resolved_secrets) =
+                self.resolve_all_snowflake_connections(out)?;
             let cancel_for_open = Arc::clone(cancel_state);
             let sample = query_duckdb_many(
                 MultiDuckDbQuery {
-                    connections: &self.connections,
-                    secrets: &self.secrets,
+                    connections: &resolved_connections,
+                    secrets: &resolved_secrets,
                     dir: &self.dir,
                     protocol: self.protocol.as_deref(),
                     sql,
@@ -1728,5 +1772,90 @@ mod tests {
             "{reply:#}"
         );
         assert!(!text.contains("rt_expired_session_1"), "{text}");
+    }
+
+    #[test]
+    fn multi_connection_snowflake_resolution_uses_distinct_synthetic_token_vars() {
+        use std::io::Read as _;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = std::thread::spawn(move || {
+            for body in [
+                r#"{"access_token":"at_alpha","expires_in":600}"#,
+                r#"{"access_token":"at_beta","expires_in":600}"#,
+            ] {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut content_len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    let n = reader.read_line(&mut line).unwrap_or(0);
+                    if n == 0 || line == "\r\n" || line == "\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.trim().eq_ignore_ascii_case("content-length")
+                    {
+                        content_len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                if content_len > 0 {
+                    let mut sink = vec![0u8; content_len];
+                    let _ = reader.read_exact(&mut sink);
+                }
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let line = json!({
+            "connections": {
+                "alpha": {
+                    "type": "snowflake",
+                    "host": "acct-alpha",
+                    "credentials": { "refresh_token": "SF_RT_ALPHA" }
+                },
+                "beta": {
+                    "type": "snowflake",
+                    "host": "acct-beta",
+                    "credentials": { "refresh_token": "SF_RT_BETA" }
+                }
+            },
+            "secrets": {
+                "SF_RT_ALPHA": "rt_alpha_1",
+                "SF_RT_BETA": "rt_beta_1"
+            }
+        })
+        .to_string();
+        let opening = read_opening(&mut BufReader::new(line.as_bytes()), None).unwrap();
+        let mut session = Session {
+            connections: opening.connections,
+            remotes: BTreeMap::new(),
+            secrets: opening.secrets,
+            secret_values: opening.secret_values,
+            protocol: opening.protocol,
+            dir: opening.dir,
+            snowflake_tokens: TokenCache::with_base_url(format!("http://{addr}")),
+            rotated_secrets: HashMap::new(),
+        };
+        let mut out = Vec::new();
+        let (rewritten, resolver) = session.resolve_all_snowflake_connections(&mut out).unwrap();
+        srv.join().unwrap();
+
+        let alpha_var = rewritten["alpha"].credentials["token"].as_str();
+        let beta_var = rewritten["beta"].credentials["token"].as_str();
+        assert_ne!(alpha_var, beta_var);
+        assert_eq!(
+            resolver.resolve_value(alpha_var).as_deref(),
+            Some("at_alpha")
+        );
+        assert_eq!(resolver.resolve_value(beta_var).as_deref(), Some("at_beta"));
     }
 }

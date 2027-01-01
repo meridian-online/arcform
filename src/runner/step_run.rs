@@ -1150,6 +1150,9 @@ impl StepRun<'_> {
                 unreachable!("validation ensures sql, command, or op is present")
             };
 
+            self.session
+                .sync_scrubber(self.scrubber, Some(self.stream), &mut None);
+
             {
                 let forwarded = self
                     .forwarded_secrets
@@ -2432,6 +2435,9 @@ impl StepRun<'_> {
                     step.name
                 )))
             };
+
+            self.session
+                .sync_scrubber(self.scrubber, Some(self.stream), &mut None);
 
             {
                 let forwarded = self

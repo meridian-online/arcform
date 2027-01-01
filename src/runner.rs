@@ -309,18 +309,6 @@ impl<'a> StepSqlSession<'a> {
         Self::with_connection(hook, conn, context, extensions)
     }
 
-    fn for_inline_sql(
-        step: &'a crate::manifest::Step,
-        sql_text: &str,
-        context: &StepContext<'a>,
-        session: &mut ConnectionSession,
-        extensions: &mut ExtensionRecheck,
-    ) -> Result<Self> {
-        let conn =
-            session.for_inline_sql(context.manifest, sql_text, context.engine, extensions)?;
-        Self::with_connection(step, conn, context, extensions)
-    }
-
     fn with_connection(
         step: &'a crate::manifest::Step,
         conn: StepConnectionPrelude,
@@ -749,7 +737,13 @@ struct ConnectionSession {
     snowflake_tokens: crate::connection::snowflake_signin::TokenCache,
     secret_updates: Option<PathBuf>,
     warned_replaced: std::collections::BTreeSet<String>,
-    extra_secrets_to_scrub: Vec<String>,
+    /// Append-only list of every Snowflake OAuth access token and rotated refresh token
+    /// resolved during this run, so both step-local scrubbers and the run-level
+    /// `SecretScrubber` / `RunStream` / `scrubber_out` always stay in sync.
+    resolved_secrets: Vec<String>,
+    /// How many entries of `resolved_secrets` have already been merged into the run-level
+    /// `SecretScrubber`.
+    synced_scrubber_len: usize,
 }
 
 /// Warning printed to stderr when Snowflake rotates a refresh token during a run without
@@ -800,7 +794,8 @@ impl ConnectionSession {
             snowflake_tokens: crate::connection::snowflake_signin::TokenCache::default(),
             secret_updates,
             warned_replaced: std::collections::BTreeSet::new(),
-            extra_secrets_to_scrub: Vec::new(),
+            resolved_secrets: Vec::new(),
+            synced_scrubber_len: 0,
         }
     }
 
@@ -862,8 +857,7 @@ impl ConnectionSession {
                 .resolve(name, account, env_var, &rt)
                 .map_err(|e| e.into_run_error(name))?;
 
-            self.extra_secrets_to_scrub
-                .extend(resolved.secrets_to_scrub);
+            self.resolved_secrets.extend(resolved.secrets_to_scrub);
 
             if let Some((var, new_rt)) = resolved.replaced {
                 self.lookup.insert(var.clone(), new_rt);
@@ -903,8 +897,24 @@ impl ConnectionSession {
         )
     }
 
-    fn take_new_secrets(&mut self) -> Vec<String> {
-        std::mem::take(&mut self.extra_secrets_to_scrub)
+    /// Merge any newly resolved Snowflake OAuth tokens (access tokens and rotated refresh
+    /// tokens) into the run-level `scrubber`, optional `stream`, and optional `scrubber_out`.
+    pub(super) fn sync_scrubber(
+        &mut self,
+        scrubber: &mut crate::secrets::SecretScrubber,
+        stream: Option<&mut contract::RunStream>,
+        scrubber_out: &mut Option<&mut Option<crate::secrets::SecretScrubber>>,
+    ) {
+        if self.resolved_secrets.len() > self.synced_scrubber_len {
+            *scrubber = scrubber.merged_with(&self.resolved_secrets[self.synced_scrubber_len..]);
+            self.synced_scrubber_len = self.resolved_secrets.len();
+            if let Some(stream) = stream {
+                stream.set_scrubber(scrubber.clone());
+            }
+            if let Some(slot) = scrubber_out.as_mut() {
+                **slot = Some(scrubber.clone());
+            }
+        }
     }
 
     fn has_connections(&self) -> bool {
@@ -1296,7 +1306,7 @@ impl ConnectionSession {
             resolved_others.as_ref().map_or(&self.lookup, |(_, l)| l),
             &sources,
         ));
-        scrub.extend(self.take_new_secrets());
+        scrub.extend(self.resolved_secrets.iter().cloned());
         Ok(OperatorPreludes {
             prelude,
             sources,
@@ -1422,7 +1432,7 @@ impl ConnectionSession {
             };
             connection_scrub_list(eff_manifest, eff_lookup, &prelude)
         };
-        secrets.extend(self.take_new_secrets());
+        secrets.extend(self.resolved_secrets.iter().cloned());
         Ok(StepConnectionPrelude {
             prelude_sql: (!statements.is_empty()).then(|| statements.join("\n")),
             secrets,
@@ -2687,13 +2697,7 @@ pub(crate) fn run_with_request(
     // creating any run log file under `build/.arcform/runs`.
     let preflight_sets = planned_connections.preflight_sets(&manifest, &will_run);
     let preflight_result = session.preflight(&manifest, &preflight_sets, engine, &mut extensions);
-    let new_secrets = session.take_new_secrets();
-    if !new_secrets.is_empty() {
-        scrubber = scrubber.merged_with(&new_secrets);
-        if let Some(slot) = scrubber_out.as_mut() {
-            **slot = Some(scrubber.clone());
-        }
-    }
+    session.sync_scrubber(&mut scrubber, None, &mut scrubber_out);
     let refuse = |e: Error| {
         let e = scrubber.scrub_error(e);
         settle_finish_run(state, &run_id, 0, "error", 0, Err(e), &scrubber).unwrap_err()
@@ -2777,13 +2781,15 @@ pub(crate) fn run_with_request(
             env: &env_map,
             offline: assets.offline || crate::local_assets::run_plan::offline_from_env(),
         };
-        if let Err(e) = execute_hook(
+        let init_hook_res = execute_hook(
             "on_init",
             init_hook,
             &hook_run,
             &mut session,
             &mut extensions,
-        ) {
+        );
+        session.sync_scrubber(&mut scrubber, Some(&mut stream), &mut scrubber_out);
+        if let Err(e) = init_hook_res {
             let e = scrubber.scrub_error(e);
             print_hook_result(
                 stdout_style,
@@ -2886,6 +2892,7 @@ pub(crate) fn run_with_request(
                     step_run.run(step, &mut progress)
                 }
             });
+            session.sync_scrubber(&mut scrubber, Some(&mut stream), &mut scrubber_out);
             let status = result.as_ref().err().map_or("success", run_status);
             settle_finish_run(
                 state,
@@ -2964,13 +2971,15 @@ pub(crate) fn run_with_request(
                     env: &env_map,
                     offline: assets.offline || crate::local_assets::run_plan::offline_from_env(),
                 };
-                if let Err(e) = execute_hook(
+                let hook_res = execute_hook(
                     "on_success",
                     success_hook,
                     &hook_run,
                     &mut session,
                     &mut extensions,
-                ) {
+                );
+                session.sync_scrubber(&mut scrubber, Some(&mut stream), &mut scrubber_out);
+                if let Err(e) = hook_res {
                     let e = scrubber.scrub_error(e);
                     print_hook_result(
                         stdout_style,
@@ -3019,13 +3028,15 @@ pub(crate) fn run_with_request(
                     env: &failure_env,
                     offline: assets.offline || crate::local_assets::run_plan::offline_from_env(),
                 };
-                if let Err(hook_err) = execute_hook(
+                let hook_res = execute_hook(
                     "on_failure",
                     failure_hook,
                     &hook_run,
                     &mut session,
                     &mut extensions,
-                ) {
+                );
+                session.sync_scrubber(&mut scrubber, Some(&mut stream), &mut scrubber_out);
+                if let Err(hook_err) = hook_res {
                     let hook_err = scrubber.scrub_error(hook_err);
                     print_hook_result(
                         stdout_style,
@@ -3081,14 +3092,15 @@ pub(crate) fn run_with_request(
     // reported loaded. A question DuckDB does not answer leaves each value absent.
     let build_record = |result: &Result<()>,
                         outputs: Vec<contract::OutputEntry>,
-                        extensions: &ExtensionRecheck| {
+                        extensions: &ExtensionRecheck,
+                        scrubber: &crate::secrets::SecretScrubber| {
         let finished_at = contract::now_iso();
         let outcome = match result {
             Ok(()) => "success",
             Err(_) if succeeded > 0 => "partial",
             Err(_) => "error",
         };
-        let error = result.as_ref().err().map(|e| step_error_text(e, &scrubber));
+        let error = result.as_ref().err().map(|e| step_error_text(e, scrubber));
         let steps_engine = manifest.has_sql_to_run().then(|| {
             contract::steps_engine(
                 engine.report(extensions.recorded()),
@@ -3117,12 +3129,14 @@ pub(crate) fn run_with_request(
             outputs,
         })
     };
-    let write_record = |record: &contract::Contract, again: bool| {
-        if let Err(e) = contract::write_contract_scrubbed(&runs_dir, &run_id, record, &scrubber) {
+    let write_record = |record: &contract::Contract,
+                        again: bool,
+                        scrubber: &crate::secrets::SecretScrubber| {
+        if let Err(e) = contract::write_contract_scrubbed(&runs_dir, &run_id, record, scrubber) {
             let verb = if again { "rewrite" } else { "write" };
             terminal::eprintln_warning_scrubbed(
                 format!("could not {verb} run contract: {e}"),
-                &scrubber,
+                scrubber,
             );
         }
     };
@@ -3140,8 +3154,8 @@ pub(crate) fn run_with_request(
     let mut outputs_failed = false;
     let outputs = record_outputs(&mut step_loop_result, &mut outputs_failed);
     #[cfg_attr(not(feature = "http-fetch"), allow(unused_mut))]
-    let mut run_contract = build_record(&step_loop_result, outputs, &extensions);
-    write_record(&run_contract, false);
+    let mut run_contract = build_record(&step_loop_result, outputs, &extensions, &scrubber);
+    write_record(&run_contract, false, &scrubber);
 
     // --- on_exit hook (try/finally) ---
     if let Some(exit_hook) = exit_hook {
@@ -3189,13 +3203,15 @@ pub(crate) fn run_with_request(
             env: &exit_env,
             offline: assets.offline || crate::local_assets::run_plan::offline_from_env(),
         };
-        if let Err(exit_err) = execute_hook(
+        let exit_res = execute_hook(
             "on_exit",
             exit_hook,
             &hook_run,
             &mut session,
             &mut extensions,
-        ) {
+        );
+        session.sync_scrubber(&mut scrubber, Some(&mut stream), &mut scrubber_out);
+        if let Err(exit_err) = exit_res {
             let exit_err = scrubber.scrub_error(exit_err);
             print_hook_result(
                 stdout_style,
@@ -3227,8 +3243,8 @@ pub(crate) fn run_with_request(
             recheck_extension_pins(extensions.pinned()),
         );
         let outputs = record_outputs(&mut step_loop_result, &mut outputs_failed);
-        run_contract = build_record(&step_loop_result, outputs, &extensions);
-        write_record(&run_contract, true);
+        run_contract = build_record(&step_loop_result, outputs, &extensions, &scrubber);
+        write_record(&run_contract, true, &scrubber);
     }
 
     let outcome = run_contract.run.outcome.clone();
@@ -3297,7 +3313,7 @@ pub(crate) fn run_with_request(
                     Err(e),
                     &scrubber,
                 );
-                write_record(&run_contract, true);
+                write_record(&run_contract, true, &scrubber);
                 (result, correct(&run_contract))
             }
             (Err(e), Err(upload)) => {
@@ -3339,7 +3355,7 @@ pub(crate) fn run_with_request(
             );
         }
         run_contract.run.notify = Some(delivery);
-        write_record(&run_contract, true);
+        write_record(&run_contract, true, &scrubber);
     }
 
     // Every warning and failure among the checks, with its risk and first rows.
