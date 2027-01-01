@@ -367,6 +367,7 @@ fn a_fixed_pause_is_passed_over_when_nothing_needs_it() {
 
     let (code, _, stderr) = run(dir.path());
     assert_eq!(code, Some(0), "{stderr}");
+    assert!(stderr.contains("Waiting w (for 3 seconds)"), "{stderr}");
     let first = paused(&log(dir.path()));
     assert_eq!(first["state"], "success");
     let took = entry(&log(dir.path()), "w")["duration_sec"].as_f64();
@@ -374,6 +375,7 @@ fn a_fixed_pause_is_passed_over_when_nothing_needs_it() {
 
     let (code, _, stderr) = run(dir.path());
     assert_eq!(code, Some(0), "{stderr}");
+    assert!(!stderr.contains("Waiting"), "{stderr}");
     let second = paused(&log(dir.path()));
     assert_eq!(second["state"], "skipped");
     assert_eq!(second["skip_reason"], "hash_clean");

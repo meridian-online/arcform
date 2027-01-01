@@ -107,6 +107,7 @@ fn wait_for(
             ));
         }
         *asked = 1;
+        announce(run, step, &in_words(sec));
         std::thread::sleep(pause);
         return Ok(());
     }
@@ -158,7 +159,8 @@ fn wait_for(
             ));
         }
         if *asked == 1 {
-            announce(run, step, &goal, at_most);
+            let detail = format!("{goal}, up to {}", in_words(at_most));
+            announce(run, step, &detail);
         }
         std::thread::sleep(pause);
     }
@@ -177,13 +179,9 @@ fn refuse_past_the_deadline(run: &StepRun, step: &Step) -> Result<()> {
 }
 
 /// Say on stderr that the run is waiting, once, so a run that stands still says why.
-fn announce(run: &StepRun, step: &Step, goal: &str, at_most: f64) {
+fn announce(run: &StepRun, step: &Step, what_for: &str) {
     let style = terminal::Style::stderr();
-    let detail = style.dimmed(format!(
-        "(for {}, up to {})",
-        run.scrubber.scrub(goal),
-        in_words(at_most)
-    ));
+    let detail = style.dimmed(format!("(for {})", run.scrubber.scrub(what_for)));
     eprintln!(
         "{}",
         terminal::format_verb_line(
@@ -341,7 +339,10 @@ fn same_value(found: &serde_json::Value, wanted: &serde_yaml::Value) -> bool {
         _ => None,
     };
     match (found, &wanted) {
-        (Value::Number(a), Value::Number(b)) => a.as_f64() == b.as_f64(),
+        // Whole numbers were compared exactly above; a float can't tell large ones apart.
+        (Value::Number(a), Value::Number(b)) => {
+            (a.is_f64() || b.is_f64()) && a.as_f64() == b.as_f64()
+        }
         _ => plain(found).is_some_and(|a| plain(&wanted).is_some_and(|b| a == b)),
     }
 }
@@ -418,6 +419,13 @@ mod tests {
     #[test]
     fn a_json_answer_is_read_at_its_path() {
         let body = r#"{"job":{"status":"done","parts":[{"n":1},{"n":2.0}],"ok":true}}"#;
+        // Two whole numbers too close for a float to tell apart are still two numbers.
+        let id = r#"{"id":1234567890123456788}"#;
+        assert_eq!(found("id", "1234567890123456788", id), Ok(()));
+        assert_eq!(
+            found("id", "1234567890123456789", id),
+            Err("with id = 1234567890123456788".to_string())
+        );
         for (path, equals) in [
             ("job.status", "done"),
             ("job.parts.1.n", "2"),
