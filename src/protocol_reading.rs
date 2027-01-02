@@ -1958,6 +1958,36 @@ steps:
         read_protocol(shadow_list_table_dir.path(), &ReadOptions::default())
             .expect("TEMP shadow of for_each.table must still allow s2 to read for_each.table");
 
+        // An outside table produced by a two-step rename (`load.sql` + `rename.sql`) is
+        // persistent, so shadowing it with TEMP in s1 still allows s2 to read it.
+        let outside_rename_yaml = r#"name: p
+steps:
+  - name: load
+    sql: load.sql
+  - name: rename
+    sql: rename.sql
+  - name: items
+    for_each: { values: [ACME], key: ticker }
+    steps:
+      - name: s1
+        sql: s1.sql
+      - name: s2
+        sql: s2.sql
+"#;
+        let outside_rename_dir = tempfile::tempdir().unwrap();
+        write(
+            outside_rename_dir.path(),
+            outside_rename_yaml,
+            &[
+                ("load.sql", "CREATE TABLE raw AS SELECT 1 AS v;"),
+                ("rename.sql", "ALTER TABLE raw RENAME TO tickers;"),
+                ("s1.sql", "CREATE TEMP TABLE tickers AS SELECT 2 AS v;"),
+                ("s2.sql", "CREATE TABLE out_t AS SELECT v FROM tickers;"),
+            ],
+        );
+        read_protocol(outside_rename_dir.path(), &ReadOptions::default())
+            .expect("two-step outside rename must remain persistent when shadowed by TEMP in s1");
+
         // DuckDB-less `read_protocol` callers still refuse unquoted placeholders via fallback.
         let no_duckdb_dir = tempfile::tempdir().unwrap();
         write(

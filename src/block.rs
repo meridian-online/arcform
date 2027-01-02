@@ -5266,6 +5266,44 @@ pub(crate) fn surviving_item_sql_tables(
     surviving
 }
 
+/// Table names (lowercased) that a SQL step creates only as `TEMP`/`TEMPORARY`
+/// (including `TEMP` tables renamed within the step), with no persistent creation or
+/// rename of a non-temp source to that name.
+fn temp_only_sql_tables(step_sql: &crate::introspect::StepSql, raw_sql: &str) -> BTreeSet<String> {
+    let mut temp_names: BTreeSet<String> = BTreeSet::new();
+    let mut persistent_names: BTreeSet<String> = BTreeSet::new();
+    for (stmt_idx, stmt) in step_sql.statements.iter().enumerate() {
+        let lifetime = step_sql
+            .byte_ranges
+            .get(stmt_idx)
+            .and_then(|r| *r)
+            .and_then(|(s, e)| raw_sql.get(s..e))
+            .map(classify_stmt_lifetime)
+            .unwrap_or_default();
+        let mut renamed_target: Option<String> = None;
+        if let Some((old_norm, new_norm)) = lifetime.rename_pair {
+            if temp_names.contains(&old_norm) {
+                temp_names.insert(new_norm.clone());
+            } else {
+                persistent_names.insert(new_norm.clone());
+            }
+            renamed_target = Some(new_norm);
+        }
+        for created in &stmt.creates {
+            let norm = created.to_lowercase();
+            if renamed_target.as_deref() == Some(norm.as_str()) {
+                continue;
+            }
+            if lifetime.is_temp_create {
+                temp_names.insert(norm);
+            } else {
+                persistent_names.insert(norm);
+            }
+        }
+    }
+    temp_names.difference(&persistent_names).cloned().collect()
+}
+
 /// Normalise a table name produced by `step_name` outside a list block for collision
 /// checks. SQL-discovered names in `AssetGraph` are already unquoted single-component
 /// identifiers (preserving literal dots such as `"main.prices"`), whereas operator/command
@@ -5339,24 +5377,26 @@ pub(crate) fn refuse_list_block_sql_rules(
         }
         let other_conditional =
             block.only_if.is_some() && owner_block.is_some_and(|b| b.only_if.is_some());
-        let outside_sql_surviving = manifest
+        let outside_temp_only: BTreeSet<String> = manifest
             .in_run_order()
             .into_iter()
             .find(|s| s.name == *step_name)
             .and_then(|s| {
-                let text = raw_sql_overrides.get(step_name).cloned().or_else(|| {
-                    s.sql_file()
-                        .and_then(|sf| std::fs::read_to_string(dir.join(sf)).ok())
-                });
-                text.map(|text| {
-                    let parsed = step_sqls.get(step_name).cloned().unwrap_or_else(|| {
-                        crate::introspect::read_sql_for_engine(&text, &manifest.engine)
-                    });
-                    let raw_map = HashMap::from([(s.name.clone(), text)]);
-                    let sql_map = std::collections::BTreeMap::from([(s.name.clone(), parsed)]);
-                    surviving_item_sql_tables(std::slice::from_ref(s), &raw_map, &sql_map, graph)
-                })
-            });
+                raw_sql_overrides
+                    .get(step_name)
+                    .cloned()
+                    .or_else(|| {
+                        s.sql_file()
+                            .and_then(|sf| std::fs::read_to_string(dir.join(sf)).ok())
+                    })
+                    .map(|text| {
+                        let parsed = step_sqls.get(step_name).cloned().unwrap_or_else(|| {
+                            crate::introspect::read_sql_for_engine(&text, &manifest.engine)
+                        });
+                        temp_only_sql_tables(&parsed, &text)
+                    })
+            })
+            .unwrap_or_default();
         for p in &sa.produces {
             if sa.declared_kind.get(p).copied().unwrap_or(AssetKind::Table) == AssetKind::Table {
                 let norm = outside_table_key(manifest, step_name, p);
@@ -5364,10 +5404,7 @@ pub(crate) fn refuse_list_block_sql_rules(
                 if !other_conditional {
                     outside_create_tables.insert(norm.clone());
                 }
-                if outside_sql_surviving
-                    .as_ref()
-                    .is_none_or(|surv| surv.contains_key(&norm))
-                {
+                if !outside_temp_only.contains(&norm) {
                     outside_persistent_tables.insert(norm);
                 }
             }
@@ -8307,6 +8344,30 @@ steps:
             classify_stmt_lifetime("ALTER TABLE main.a RENAME TO b"),
             StmtLifetime::default()
         );
+
+        // `temp_only_sql_tables` identifies TEMP-only creates and renames while keeping
+        // persistent creations and cross-step renames persistent.
+        {
+            let sql_text = "\
+CREATE TEMP TABLE staging AS SELECT 1 AS v;\n\
+CREATE TEMP TABLE tmp_a AS SELECT 1 AS v;\n\
+ALTER TABLE tmp_a RENAME TO tmp_b;\n\
+ALTER TABLE prior_raw RENAME TO tickers;\n\
+CREATE TABLE both_t AS SELECT 1 AS v;\n\
+CREATE TEMP TABLE both_t AS SELECT 2 AS v;\n\
+CREATE TEMP TABLE upgraded AS SELECT 1 AS v;\n\
+CREATE TABLE upgraded AS SELECT 2 AS v;\n";
+            let parsed = crate::introspect::read_sql(sql_text);
+            let temps = temp_only_sql_tables(&parsed, sql_text);
+            assert_eq!(
+                temps,
+                BTreeSet::from([
+                    "staging".to_string(),
+                    "tmp_a".to_string(),
+                    "tmp_b".to_string(),
+                ])
+            );
+        }
 
         // `surviving_item_sql_tables` tracks `__arc_*` scratch creates/drops/renames,
         // keeps persistent renamed targets, drops TEMP renames, and excludes un-renamed scratch.
