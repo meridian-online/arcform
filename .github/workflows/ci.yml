@@ -149,7 +149,7 @@ jobs:
         run: python3 eval/map-refit-stability/test_map_refit_findings.py
 
       # Stdlib-only, same reason as the step above: results.json is committed, and
-      # nothing else re-checks that operators/umap_project/README.md and
+      # nothing else re-checks that eval/map-refit-stability/README.md and
       # CHANGELOG.md still say what it says. Without this, a re-run of
       # eval/map-refit-stability/measure.py that changes results.json and a prose
       # edit that does not both look clean. It also applies

@@ -133,6 +133,8 @@ arc reads SQL tokens from `sql_tokenize`, which lives in DuckDB's autocomplete e
 
 Every DuckDB process arc starts goes through `DuckDbProgram::command()`, which sets `DUCKDB_AGENT_MODE=0`. DuckDB 2.0's shell otherwise switches to markdown output, a row cap and a stderr banner when it finds a variable an agent's harness sets (`AI_AGENT`, `CLAUDECODE` and others), and arc would misread its answers and report the banner as a step's error. The environment arc adds for a step holds only `ARC_*` names, so a Protocol cannot turn agent mode back on or change which DuckDB runs it.
 
+**Host product token (`ARC_USER_AGENT`).** A host program running arc on behalf of users can set `ARC_USER_AGENT` to its product token (for example, `MyApp/1.4`), and arc prepends it to the `User-Agent` of requests a run makes (`src/user_agent.rs`): `http_fetch`, `html_link_discover` and freshness checks send `MyApp/1.4 arcform-http_fetch/1 (+https://meridian.online)`; the lake store sends `MyApp/1.4 arc/<version>`; asset-pack downloads and `notify:` webhooks prepend it to their own headers; and a SQL step's DuckDB sends `MyApp/1.4 duckdb/<version>(<platform>) cli` when the step's SQL file names a network address (`https://`, `s3://` and similar) or `httpfs` (setting the header loads `httpfs`). A step that constructs a URL at run time, or reaches the network only through a view, macro or lake catalogue from another step, sends DuckDB's default header. Any request header a Protocol sets explicitly (`http_fetch` `User-Agent` or SQL `extra_http_headers`) takes precedence. Leading and trailing spaces are trimmed; values containing line breaks, control characters, non-ASCII characters or exceeding 200 characters refuse the run before any request is sent. When unset or empty, arc sends its default headers.
+
 **Which published Protocol a record ran.** `run.protocol.reference` is the registry address the Protocol was published under with the version that ran, `<namespace>/<name>@<version>`, beside `run.protocol.git`, whose commit alone does not say which Protocol it belongs to. Two callers supply it: `arc run --protocol-ref <namespace>/<name>@<commit>`, which the runner image passes, and `arc registry run`, which records the entry and version it resolved (`brewtrend@v1.0` for a canonical entry, which the index lists without an owner). `--protocol-ref` takes only the shape `PROTOCOL_REF` has, with the commit in full, and a malformed one is a usage error before anything runs; arc does not check that the folder holds that version, which the image's fetch step does. arc does not read `PROTOCOL_REF` from the environment: a step inherits it, so an `arc run` a step starts, or a `run_protocol@1` child, would record its parent's address as its own. A run given no address leaves the field out, and it defaults on read, so the tag stays `b5/1`. `arc object trace` prints it.
 
 **Which arc wrote a record.** `run.engine.arc` is the crate version and `run.engine.arc_git` the commit the binary was built from, `{commit, dirty}` in the shape `run.protocol.git` takes, `dirty` when a path that goes into the binary (`src`, `skills`, the embedded `operators` scripts, `Cargo.toml`, `Cargo.lock`, `build.rs`) differed from it; `arc --version` shows the same commit's first 12 characters, with `-dirty` after them when `dirty` is true. `build_commit` in `build.rs` takes it from git when the package directory is the top of a working tree, so a vendored copy inside another repository never takes that repository's commit, and otherwise from a packaged crate's `.cargo_vcs_info.json`; it reruns when `HEAD`, the branch it names, `packed-refs`, the index or a built path changes, and watches only paths that exist, since Cargo reruns on every build for a missing one. A build from copied files with neither, as the runner image is, passes the commit as `ARCFORM_SOURCE_COMMIT` (the image's build argument of that name), read only then and only when it is 40 hex characters, optionally with `-dirty`; CI checks the image's `arc --version` names `GITHUB_SHA`. The script always sets `ARCFORM_BUILD_COMMIT`, to the commit with `-dirty` appended, or empty when unknown (`arc_git` absent), so a variable of that name in the builder's environment cannot supply it. The field defaults on read, so the tag stays `b5/1`.
@@ -322,12 +324,49 @@ Decisions taken while building it:
 
 "Log" means what one run wrote, as it does in most software: the run log is the JSON file `arc run` writes under `build/.arcform/runs/<run_id>.json`, holding the Protocol and run contract, its steps, checks, measures and outputs. Its published copy sits beside a lake's snapshots at `<runs><run_id>.json`, named by each manifest entry's `run.log`, the snapshot's DuckLake commit metadata `run_log` and the webhook payload's `log`; an `on_exit` hook reads its path from `ARC_RUN_LOG`. The hosted runner uploads it as `run.json` and the run's console output as `run.log`; those two file names stay as the hosted run layout set them, and step output belongs to a separate logs product that may rename them.
 
-A Protocol's version history is a different thing: `protocol-versions.jsonl` beside `arcform.yaml`, one JSON line per version arc's local history records of a file in the folder (see `src/history.rs` and the README). It holds no run's output. The rulings behind its name and the renames, from 2026-12-09:
+A Protocol's version history is a different thing: `protocol-versions.jsonl` beside `arcform.yaml`, one JSON line per version arc's local history records of a file in the folder (see `src/history.rs`). It holds no run's output. The rulings behind its name and the renames, from 2026-12-09:
 
 - *Named for what it holds, not for the tool.* `arcform` names the framework, and the folder holds one instance of it; "history" could mean many things. Projects that keep their own change record name it for what it is (`CHANGELOG.md`, Debian's `debian/changelog`) and put the instance's name inside it, as each Debian changelog entry opens with its package's name. So each line carries `protocol`, the Protocol's `name:` when it was written, and the file's name carries none: a file named after the instance (Cabal's `<name>.cabal`, Fedora's `%{name}.spec`) obliges the tool to keep the two matching, and a renamed Protocol would leave its versions behind.
 - *`.jsonl`*, the ending GitHub's language list and most tools use for one JSON value a line; the lines were already JSON. It does not end in `.log`, which many ignore lists name.
 - *An old folder moves on its next version.* A folder holding only `arcform-log.txt`, the old name, has its versions read from it, and the next version recorded there renames it, so git sees one rename in the next commit, and a `.gitattributes` the folder already has gains the union merge rule for the new name after the old one. When both names are there, which an older arc in another clone leaves by writing the old name again, arc reads both and leaves both: removing the old file would meet that clone's next append as a modify/delete conflict no merge rule resolves.
 - *No compatibility window.* arc is in early access with few users, so the published names switch outright and no old name is written beside the new one.
+
+**Snapshots, folder moves and git merges.** Each version recorded of `arcform.yaml`, or of a file beside it such as a chart under `charts/`, appends one line to `protocol-versions.jsonl` in the Protocol's folder. The snapshots themselves live outside the Protocol, in `$ARCFORM_HISTORY_DIR` or `~/.arcform/history`, where `arc history` lists, shows and restores them on the machine that recorded them. The log file travels with the folder through git, a synced drive or an archive, recording which file changed, when, by whom, through which interface and which steps were touched; a log line holds no file contents. The `.gitignore` written by `arc create-protocol` and `arc init` does not ignore `protocol-versions.jsonl`, so `git add` stages it beside `arcform.yaml`. A folder renamed, moved or copied on the same machine keeps its versions: snapshots are keyed to the folder's path, and `arc history` in the new location reconnects them through `protocol-versions.jsonl`, copying each matching snapshot under the new path strictly by version id (never by file contents), so a copy starts with the original's history and diverges from its first new version while a clone on another machine starts fresh. `arc create-protocol`, `arc init` and `arc init --from-descriptor` write `.gitattributes` with `/protocol-versions.jsonl merge=union` (preserving existing lines unless a `merge` attribute is already set for the file) so concurrent git edits merge without conflict; because union merges preserve git's line order rather than timestamp order, readers that want chronological order sort by `at`.
+
+**Line format (`protocol-versions.jsonl`).** Each line is one JSON object appended in a single write:
+
+```json
+{"at":"2026-10-03T07:15:02.123Z","protocol":"orders","file":"arcform.yaml","kind":"save","author":"Ana Rivera","interface":"app","version":"1791011702123-000-save","step":"big_orders","change":"changed"}
+```
+
+When a save touches multiple steps, `steps` replaces `step` and `change`:
+
+```json
+{"at":"2026-10-03T07:16:40.456Z","protocol":"orders","file":"arcform.yaml","kind":"save","author":"claude-code","interface":"mcp","version":"1791011800456-000-save","steps":[{"step":"tally","change":"changed"},{"step":"big_orders","change":"added"}]}
+```
+
+- `at`: RFC 3339 UTC timestamp to the millisecond.
+- `protocol`: the Protocol's `name:` when the line was written (omitted on older lines).
+- `file`: the file's path inside the folder, separated with `/`.
+- `kind`: `save`, `checkpoint` or `unsaved`.
+- `author`: who made the version (omitted on older lines or library calls supplying no author).
+- `interface`: `terminal`, `mcp`, or the name supplied by an app or library caller (omitted when none was recorded).
+- `version`: the version id printed by `arc history list`.
+- `step` and `change` (or `steps`): the step or steps touched (`added`, `removed` or `changed`). `arc operation record`, `arc sql record` and their MCP tools name the step they add; plain saves of `arcform.yaml` diff against the previous snapshot (a renamed step appears as one removed and one added). Checkpoints, unsaved texts, non-manifest files, saves modifying no steps and saves with no earlier snapshot carry neither `step` nor `steps`; top-level keys, comments, key order within a step and step order do not count as step changes.
+
+Non-manifest files resolve to the nearest directory at or above them holding `arcform.yaml`, so one Protocol shares one log. A pre-write checkpoint gets its line only when the write succeeds, right before the save's line, leaving refused writes absent from the log; identical saves record no duplicate version or line. Log lines outlive pruned or compacted snapshots, so a line's id resolves only on machines still holding that snapshot. On a read-only Protocol folder, the snapshot is still recorded locally even when the log cannot be appended.
+
+#### Who made a version
+
+Author attribution (`src/author.rs`) resolves in this order, stopping at the first match:
+
+1. `arc --author <NAME>` (valid before or after the subcommand; `arc mcp --author <NAME>` names every version that server writes).
+2. `$ARCFORM_AUTHOR`, when set and non-empty.
+3. For `arc mcp`, the client's MCP `clientInfo.name` (such as `claude-code`).
+4. `author` in `arc`'s configuration file (`~/.arcform/config.yaml`, or `$ARCFORM_CONFIG` when set), shared with desktop apps using the library (`author: Ana Rivera`).
+5. The OS account name from `$USER`, `$USERNAME` or `$LOGNAME`.
+
+Author names are trimmed, must be 1 to 64 characters with no control characters, and may contain spaces. An invalid name from `--author`, `$ARCFORM_AUTHOR` or the config file refuses the command and reports its source; an invalid MCP client or OS account name is skipped. An agent passing neither a flag nor a client name falls back to the configured user name.
 
 ### Reading a Protocol without running it
 
@@ -663,6 +702,18 @@ An operator is written for many Protocols, so it takes everything particular to 
 - **A kept fit is not refitted when the data changes**, only refused when `method`, `columns`, the list lengths or `components` change, or when its contents no longer match its fingerprint. Deleting it is how a step fits again.
 - **t-SNE calls `bhtsne` directly**, because `linfa-tsne` wraps it without a way to seed it. arc works out the starting layout from the seed, finds each row's neighbours itself with equal distances in row order, and runs the engine on one thread, because its parallel sums change with the order its threads finish. `linfa-linalg` and `bhtsne` are pinned to exact versions, since another release could move the numbers a seed or a fit stands for.
 - **`timeout_sec:` does not stop it**: it does not check the step's deadline while it decomposes or lays rows out, so it runs to its end.
+
+### `umap_project@1`
+
+`umap_project@1` (`src/operator/umap_project.rs` and the embedded script `operators/umap_project/umap_project.py`) reduces numeric columns of a Parquet file to two UMAP coordinates (`projection_x`, `projection_y`, plus `projection_fit_id`). `operators/umap_project/README.md` covers author-facing usage and `eval/map-refit-stability/README.md` holds the stability and `UMAP.transform` pricing measurements; these are the architectural choices and test invariants behind it.
+
+- **Third tier (Python under `uv`) by design.** `umap-learn` is the stochastic floating-point reference implementation of UMAP; there is no DuckDB extension or Rust implementation in this stack that reproduces comparable layouts. The earlier text-embedding half moved into the `embed-text` SQL operation over DuckDB's embedding extension. See `docs/NATIVE_ML.md` for the native ML library proof covering other Python-backed operators.
+- **Knob verification and mutation-testing scope.** `umap_project_invocation_materialises_the_frozen_script_and_names_it` (`src/operator/tests/umap_project.rs`) asserts that `metric:`, `neighbors:` and `min_dist:` reach the built `uv run` argv verbatim on machines without `uv`. End-to-end directional checks live in `operators/umap_project/test_umap_project_knobs.py` (run by CI's `test-uv-operators` job): `min_dist:` is checked across `0.0, 0.1, 0.5, 0.9` on four clusters (mean nearest-neighbour distance over mean pairwise distance must rise monotonically and more than double; a `set_op_mix_ratio` misroute fails it), and `metric:` is checked on rows at four magnitudes along four directions (under `euclidean` every row's nearest neighbour shares magnitude; under `cosine` fewer than half do). `neighbors:` has no directional layout test because a misroute to `n_epochs` moved rank-order distance preservation the same way; for `neighbors:`, the suite pins argv forwarding and the row-count bound.
+- **Neighbours bound and schema hints.** `arc run` counts rows of `input:` before starting the script and refuses `neighbors:` above `row_count - 1` (exit 1, not retried), while an unset value takes `min(15, row_count - 1)`. `clamp_neighbors` (`max(2, min(requested, n_rows - 1))`) remains in `umap_project.py` as a guard for unset defaults on small tables and standalone runs. `projection_fit_id` is computed from the clamped `k` so an unset default on a 10-row input and `neighbors: 9` produce the same fingerprint. In the authoring schema, `neighbors` carries `"x-at-most": {"rows_of": "input", "minus": 1, "bounds_default": true}` and `"x-ends": ["local", "global"]`, and `min_dist` carries `"x-ends": ["packed", "spread"]` (`x-ends` is an advisory label ignored by `with:` validation; `umap_project_schema_states_the_neighbors_bound_and_the_default_rule` pins the bound and default wording).
+- **Reproducibility bounds.** The script freezes `SEED = 42`, sets single-threaded environment variables before importing NumPy, Numba or DuckDB (guarding BLAS float-sum order during spectral initialisation), and carries an explicit ordinal under single-threaded insertion-order reads so Parquet row order stays deterministic. Its PEP-723 header bounds direct dependencies (`umap-learn>=0.5,<0.6`, `numpy>=1.26,<3`, `duckdb>=2,<3`) without a lockfile, so same-environment runs are byte-identical while a dependency upgrade can move coordinates.
+- **Persisted `fit:` as a self-edge in the asset graph.** Declaring `fit:` records the fit path on both `reads` and `produces`. `AssetGraph::validate_order` treats a self-reference as a self-contained operation, `downstream_steps` skips self-loops, and `produced_artifact_hash` sorts and deduplicates paths so the fit is hashed once. Because append runs read the fit without rewriting it, an unchanged re-run stays hash-clean and skips without spawning `uv`, while deleting or editing the fit moves the artefact hash and marks the step stale (`a_declared_fit_makes_the_second_run_find_it_and_a_missing_one_refit` and `an_undeclared_fit_is_a_file_arc_cannot_see` in `src/runner/tests/step_kinds.rs`).
+- **Why "refit only on an explicit user action" was not built.** `compute_staleness` (`src/runner/staleness.rs`) marks a step stale whenever `hash_check != HashCheck::Fresh || !preconditions_fresh`, so a precondition can only add staleness, never suppress a hash-driven one (`test_glob_read_change_forces_the_reading_step_stale` pins this), and `arc run` has no per-step selector. Holding a step's output stale pending manual refit would change arc's pure input-hashed step model; persisting the fit with `UMAP.transform` stays inside it.
+- **Containment boundary for persisted fits.** Because `pickle.load` can raise arbitrary exceptions from untrusted or damaged files, every read of a persisted fit lives inside `place_into_persisted_fit` in `umap_project.py`, which either returns `(coordinates, fit_id, base_count)` or raises `Refusal`. Pure helpers `describe_mismatch` (header checks) and `describe_unusable_fit` (record checks) are tested with stdlib Python in `operators/umap_project/test_umap_project.py`, while `test_umap_project_fit.py` sweeps generated fits under `uv` by deleting each header and record field, truncating, flipping bytes, passing non-pickle files, and asserting subprocess exit code and stderr carry no Python traceback.
 
 ### `describe_write@1`
 
@@ -1289,7 +1340,7 @@ These are auditors, held to the rule that an auditor reads by a code path apart 
 
 ### Release and distribution
 
-The package and library are `arcform` and the binary is `arc`. Every dependency is a published crate, so there is one crate to publish. A release binary is built with `mcp,bundled-duckdb,opendal,libpostal`, so it carries DuckDB, `arc mcp`, `opendal_fetch`, and `arc storage ls`, and starts on a machine with no DuckDB library; SQL steps still run through the `duckdb` command. A pushed `vX.Y.Z` tag builds four targets, publishes the GitHub release with the tag's `CHANGELOG.md` section as its notes, publishes the crate and updates the install script, behind a guard that refuses a tag not matching `Cargo.toml` and the changelog. `docs/RELEASE.md` describes the machinery.
+The package and library are `arcform` and the binary is `arc`. Every dependency is a published crate, so there is one crate to publish. The `mcp`, `opendal` and `libpostal` features (adding `arc mcp`, `opendal_fetch`, `opendal_list`, `opendal_put`, `arc storage ls` and `parse_international_address`) are off by default, and `bundled-duckdb` compiles DuckDB into `arc` with its parquet, json and ICU extensions so the binary needs no external DuckDB library. A release binary is built with `mcp,bundled-duckdb,opendal,libpostal`, so it carries all four and starts on a machine with no DuckDB library; SQL steps still run through the `duckdb` command. Building `libpostal` from source needs `make` and a C compiler, and on GCC 14 or later `CFLAGS=-Wno-incompatible-pointer-types` in the environment. A pushed `vX.Y.Z` tag builds four targets, publishes the GitHub release with the tag's `CHANGELOG.md` section as its notes, publishes the crate and updates the install script, behind a guard that refuses a tag not matching `Cargo.toml` and the changelog. `docs/RELEASE.md` describes the machinery.
 
 ### The runner image
 
@@ -1655,6 +1706,43 @@ CLI errors rendered by `cli_main` call `Error::diagnostic()` (`src/error.rs`) an
 5. Check the declared `outputs:` are there (before the hooks), run the hooks, then hash the outputs into the run log
 
 `arc test` runs this whole model once per test, as a child `arc run --force --no-publish --no-notify --source-dir <protocol>` in a copy of the Protocol with fixtures in place of its fetches or inputs and its publishing steps taken out (see "Protocol tests").
+
+## Using Arcform as a library
+
+The `arcform` crate exports a library target beside the `arc` binary so tools that edit `arcform.yaml` share one schema instead of maintaining drifting copies.
+
+```toml
+[dependencies]
+arcform = { version = "=0.4.0", default-features = false }
+```
+
+Setting `default-features = false` disables the `cli` feature (which exists for the `arc` binary and compiles a doc-hidden `cli_main` that parses the calling process's `argv` and can exit it). With default features off, the crate root exports only `spec` and `words`, and `clap` drops out of the dependency tree. `words` exposes the catalogue metadata for each operation: its title, summary sentence, stage (`connect`, `shape`, `model` or `publish`), and equivalent terms used in other tools.
+
+```rust
+use arcform::spec::{Manifest, Result, SpecEdit, edit_spec};
+
+fn example() -> Result<()> {
+    // A spec on disk.
+    let dir = std::path::Path::new("examples/almanac");
+    let manifest = Manifest::load(dir)?;
+    println!("{} ({} steps)", manifest.name, manifest.top_level_steps().len());
+
+    // Edit it through the write path: applied to the original bytes, validated
+    // by the same loader, and written atomically, or refused with a reason.
+    let edit = SpecEdit::Replace {
+        path: vec!["params".into(), "port".into(), "default".into()],
+        value: "\"hobart\"".into(),
+    };
+    edit_spec(dir, &[edit])?;
+    Ok(())
+}
+```
+
+`arcform::spec` and `arcform::words` form the entire public surface: spec schema types, loading entry points, the format-preserving write path, the error type and the operation catalogue words. Validation acts as a strict gate: it parses raw YAML to reach a verdict without re-serialising it. A `SpecEdit` splices the original bytes at tree-sitter node spans, so untouched comments, blank lines, key order and quote style survive verbatim; any edit that fails validation is refused with the loader's error, leaving the file untouched. Writes are atomic (temp file plus rename). `create_spec` serialises a brand-new manifest directly through the same gate, since a new file has no prior formatting to preserve. Re-serialising an existing spec directly is out of contract because load-serialise-write destroys hand-authored bytes. Everything else (the runner, engine, SQL introspection, operator catalogue and registry) is private and may change without notice.
+
+The public contract is documented in `src/spec.rs` and enforced by `tests/public_surface.rs`, which fails the build if exports widen. Because Arcform is pre-1.0, pin an exact version (or a git revision within the same organisation).
+
+Two build-time notes apply to library consumers: every dependency of `arcform` is a published crate (`sqlparser` 0.64 included), so no `[patch]` entries are needed; and the private engine still compiles into the library, so builds require the DuckDB C library (`DUCKDB_LIB_DIR`/`DUCKDB_INCLUDE_DIR`) or the `bundled-duckdb` feature (which compiles DuckDB from source and takes tens of minutes cold).
 
 ## Runtime dependencies
 
