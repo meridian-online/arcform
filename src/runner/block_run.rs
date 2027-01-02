@@ -3076,18 +3076,12 @@ fn run_list_block(
                     run.run_item_wait(filled, item, later, &owned, &question, progress)
                 }
                 None => {
-                    let has_later_table_mutator =
-                        filled_steps[step_idx + 1..].iter().any(|later| {
-                            later.sql.is_some()
-                                && runtime_step_assets
-                                    .get(&later.name)
-                                    .or_else(|| run.asset_graph.steps.get(&later.name))
-                                    .is_none_or(|sa| sa.mutates_local_database)
-                        });
-                    let later_may_use_scratch = later_steps_may_use_scratch(
+                    let (has_later_table_mutator, later_may_use_scratch) = later_step_sql_signals(
                         &filled_steps[step_idx + 1..],
                         run.dir,
                         run.effective_source_dir,
+                        &runtime_step_assets,
+                        run.asset_graph,
                     );
                     run.run_item_step(
                         filled,
@@ -6459,34 +6453,61 @@ fn list_tables_published_key(block_name: &str) -> String {
     format!(":list_tables_published:{block_name}")
 }
 
-/// Whether any later SQL or check step in the same list block may reference a `__arc_*`
-/// scratch view left by the current step (either because its current on-disk SQL file
-/// mentions `__arc_`, its SQL file cannot be read, or an intervening command/operator step
-/// could rewrite its SQL file before it runs).
-fn later_steps_may_use_scratch(
+/// Inspect the steps remaining after the current SQL step in a list block and return
+/// `(has_later_table_mutator, later_may_use_scratch)` from their current on-disk SQL
+/// files and cached [`StepAssets`].
+///
+/// A later `sql:` step is treated as a possible local-table mutator if an intervening
+/// command or operator step could rewrite its file before it runs, its current file cannot
+/// be read, its on-disk digest differs from its cached `sql_file_digest`, or its cached
+/// assets mark `mutates_local_database`. A later `sql:` or `check:` step may use a
+/// `__arc_*` scratch view if an intervening command/operator sits before it, its file
+/// cannot be read, or its current text mentions `__arc_` (case-insensitively).
+fn later_step_sql_signals(
     later_steps: &[crate::manifest::Step],
     dir: &Path,
     effective_source_dir: &Path,
-) -> bool {
-    later_steps.iter().enumerate().any(|(offset, later)| {
+    runtime_step_assets: &HashMap<String, crate::asset::StepAssets>,
+    asset_graph: &AssetGraph,
+) -> (bool, bool) {
+    let mut has_later_table_mutator = false;
+    let mut later_may_use_scratch = false;
+    for (offset, later) in later_steps.iter().enumerate() {
         let Some(sql_file) = later.sql_file() else {
-            return false;
+            continue;
         };
         let has_intervening_writer = later_steps[..offset]
             .iter()
             .any(|mid| mid.command.is_some() || mid.op.is_some());
-        if has_intervening_writer {
-            return true;
-        }
-        let text = std::fs::read_to_string(dir.join(sql_file))
-            .or_else(|_| std::fs::read_to_string(effective_source_dir.join(sql_file)));
-        match text {
-            Ok(src) => src
+        let text = if has_intervening_writer {
+            None
+        } else {
+            std::fs::read_to_string(dir.join(sql_file))
+                .or_else(|_| std::fs::read_to_string(effective_source_dir.join(sql_file)))
+                .ok()
+        };
+        later_may_use_scratch |= match text.as_deref() {
+            Some(src) => src
                 .to_ascii_lowercase()
                 .contains(crate::introspect::SCRATCH_PREFIX),
-            Err(_) => true,
+            None => true,
+        };
+        if later.sql.is_some() {
+            has_later_table_mutator |= match text.as_deref() {
+                Some(src) => {
+                    let current_digest = crate::asset::sha256_bytes(src.as_bytes());
+                    let cached = runtime_step_assets
+                        .get(&later.name)
+                        .or_else(|| asset_graph.steps.get(&later.name));
+                    cached.is_none_or(|sa| {
+                        sa.sql_file_digest != Some(current_digest) || sa.mutates_local_database
+                    })
+                }
+                None => true,
+            };
         }
-    })
+    }
+    (has_later_table_mutator, later_may_use_scratch)
 }
 
 /// Lowercased normalised paths of declared local-file connections in `conn_catalog`.
@@ -9018,15 +9039,15 @@ steps:
     }
 
     #[test]
-    fn later_steps_may_use_scratch_detects_scratch_refs_and_intervening_writers() {
+    fn later_step_sql_signals_tracks_live_disk_files_digests_and_intervening_writers() {
         let dir = tempfile::tempdir().unwrap();
         let src_dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("s2.sql"), "INSERT INTO raw VALUES (2);").unwrap();
-        std::fs::write(
-            dir.path().join("s_arc.sql"),
-            "ALTER VIEW __ARC_TMP RENAME TO out_v;",
-        )
-        .unwrap();
+        let readonly_sql = "SELECT 1;";
+        let mutating_sql = "INSERT INTO raw VALUES (2);";
+        let scratch_sql = "ALTER VIEW __ARC_TMP RENAME TO out_v;";
+        std::fs::write(dir.path().join("s_ro.sql"), readonly_sql).unwrap();
+        std::fs::write(dir.path().join("s_mut.sql"), mutating_sql).unwrap();
+        std::fs::write(dir.path().join("s_arc.sql"), scratch_sql).unwrap();
         std::fs::write(
             src_dir.path().join("c1.sql"),
             "SELECT * FROM out_v WHERE false;",
@@ -9038,12 +9059,14 @@ steps:
         )
         .unwrap();
 
-        let mut sql_plain = crate::manifest::Step::new("s2");
-        sql_plain.sql = Some("s2.sql".to_string());
-        let mut sql_scratch = crate::manifest::Step::new("s_arc");
-        sql_scratch.sql = Some("s_arc.sql".to_string());
-        let mut sql_missing = crate::manifest::Step::new("s_missing");
-        sql_missing.sql = Some("missing.sql".to_string());
+        let mut s_ro = crate::manifest::Step::new("s_ro");
+        s_ro.sql = Some("s_ro.sql".to_string());
+        let mut s_mut = crate::manifest::Step::new("s_mut");
+        s_mut.sql = Some("s_mut.sql".to_string());
+        let mut s_arc = crate::manifest::Step::new("s_arc");
+        s_arc.sql = Some("s_arc.sql".to_string());
+        let mut s_missing = crate::manifest::Step::new("s_missing");
+        s_missing.sql = Some("missing.sql".to_string());
         let mut chk_plain = crate::manifest::Step::new("c1");
         chk_plain.check = Some("c1.sql".to_string());
         let mut chk_scratch = crate::manifest::Step::new("c_arc");
@@ -9053,62 +9076,55 @@ steps:
         let mut op = crate::manifest::Step::new("fetch");
         op.op = Some("http_fetch@1".to_string());
 
-        assert!(!later_steps_may_use_scratch(
-            &[],
-            dir.path(),
-            src_dir.path()
-        ));
-        assert!(!later_steps_may_use_scratch(
-            &[cmd.clone()],
-            dir.path(),
-            src_dir.path()
-        ));
-        assert!(!later_steps_may_use_scratch(
-            &[sql_plain.clone()],
-            dir.path(),
-            src_dir.path()
-        ));
-        assert!(!later_steps_may_use_scratch(
-            &[chk_plain],
-            dir.path(),
-            src_dir.path()
-        ));
-        assert!(later_steps_may_use_scratch(
-            &[sql_scratch],
-            dir.path(),
-            src_dir.path()
-        ));
-        assert!(later_steps_may_use_scratch(
-            &[chk_scratch],
-            dir.path(),
-            src_dir.path()
-        ));
-        assert!(later_steps_may_use_scratch(
-            &[cmd, sql_plain.clone()],
-            dir.path(),
-            src_dir.path()
-        ));
-        assert!(later_steps_may_use_scratch(
-            &[op, sql_plain.clone()],
-            dir.path(),
-            src_dir.path()
-        ));
-        assert!(later_steps_may_use_scratch(
-            &[sql_missing],
-            dir.path(),
-            src_dir.path()
-        ));
+        let empty_manifest = Manifest::from_yaml_str("name: p\nsteps: []\n").unwrap();
+        let mut graph = AssetGraph::build(&empty_manifest, dir.path());
+        graph.steps.insert(
+            "s_ro".to_string(),
+            crate::asset::StepAssets {
+                sql_file_digest: Some(crate::asset::sha256_bytes(readonly_sql.as_bytes())),
+                mutates_local_database: false,
+                ..Default::default()
+            },
+        );
+        graph.steps.insert(
+            "s_arc".to_string(),
+            crate::asset::StepAssets {
+                sql_file_digest: Some(crate::asset::sha256_bytes(scratch_sql.as_bytes())),
+                mutates_local_database: false,
+                ..Default::default()
+            },
+        );
 
-        // Overwriting an existing on-disk SQL file to reference `__arc_*` is observed immediately.
-        std::fs::write(
-            dir.path().join("s2.sql"),
-            "ALTER VIEW __arc_tmp RENAME TO out_v;",
-        )
-        .unwrap();
-        assert!(later_steps_may_use_scratch(
-            &[sql_plain],
-            dir.path(),
-            src_dir.path()
-        ));
+        let mut runtime_assets = HashMap::new();
+        runtime_assets.insert(
+            "s_mut".to_string(),
+            crate::asset::StepAssets {
+                sql_file_digest: Some(crate::asset::sha256_bytes(mutating_sql.as_bytes())),
+                mutates_local_database: true,
+                ..Default::default()
+            },
+        );
+
+        let check = |steps: &[crate::manifest::Step]| {
+            later_step_sql_signals(steps, dir.path(), src_dir.path(), &runtime_assets, &graph)
+        };
+
+        assert_eq!(check(&[]), (false, false));
+        assert_eq!(check(std::slice::from_ref(&cmd)), (false, false));
+        assert_eq!(check(std::slice::from_ref(&s_ro)), (false, false));
+        assert_eq!(check(std::slice::from_ref(&s_mut)), (true, false));
+        assert_eq!(check(std::slice::from_ref(&chk_plain)), (false, false));
+        assert_eq!(check(std::slice::from_ref(&chk_scratch)), (false, true));
+        assert_eq!(check(&[s_arc.clone(), s_ro.clone()]), (false, true));
+        assert_eq!(check(&[cmd, s_ro.clone()]), (true, true));
+        assert_eq!(check(&[op, s_ro.clone()]), (true, true));
+        assert_eq!(check(std::slice::from_ref(&s_missing)), (true, true));
+
+        // Overwriting an existing read-only SQL file changes its digest (marking mutator)
+        // and adding `__arc_` is observed immediately.
+        std::fs::write(dir.path().join("s_ro.sql"), mutating_sql).unwrap();
+        assert_eq!(check(std::slice::from_ref(&s_ro)), (true, false));
+        std::fs::write(dir.path().join("s_ro.sql"), scratch_sql).unwrap();
+        assert_eq!(check(std::slice::from_ref(&s_ro)), (true, true));
     }
 }

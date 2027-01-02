@@ -16990,4 +16990,44 @@ steps:
         ),
         [["ACME", "ACME"], ["APEX", "APEX"]]
     );
+
+    // 6. An earlier command step creating or overwriting `s2.sql` with `INSERT INTO raw`
+    //    is observed by `has_later_table_mutator` on item 1 too (both when `s2.sql` was
+    //    absent before the run and when it held a read-only `SELECT 1;` placeholder), so
+    //    `s1`'s pure view `out` stays live and publishes both rows for every item.
+    for initial_s2 in [None, Some("SELECT 1;")] {
+        let mut files = vec![
+            (
+                "arcform.yaml",
+                r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each: { values: [ACME, APEX], key: ticker }
+    steps:
+      - name: gen_sql
+        command: 'printf "INSERT INTO raw VALUES (2);\n" > s2.sql'
+      - name: s1
+        sql: s1.sql
+      - name: s2
+        sql: s2.sql
+"#,
+            ),
+            (
+                "s1.sql",
+                "CREATE TABLE raw AS SELECT 1 AS x;\n\
+                 CREATE VIEW out AS SELECT x FROM raw;",
+            ),
+        ];
+        if let Some(s2) = initial_s2 {
+            files.push(("s2.sql", s2));
+        }
+        let dir = folder(&files);
+        run_ok(dir.path());
+        assert_eq!(
+            rows(dir.path(), "SELECT ticker, x FROM out ORDER BY ticker, x"),
+            [["ACME", "1"], ["ACME", "2"], ["APEX", "1"], ["APEX", "2"],],
+            "initial_s2={initial_s2:?}"
+        );
+    }
 }
