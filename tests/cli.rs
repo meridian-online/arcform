@@ -60,6 +60,7 @@ mod init_from_descriptor;
 mod join_tables;
 mod lake_descriptor;
 mod lake_edge_check;
+mod lake_reference_index;
 mod lambda_syntax;
 mod mcp_operation_describe;
 mod mcp_protocol_create;

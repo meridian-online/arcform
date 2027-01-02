@@ -55,6 +55,8 @@ Reviews of this repository fail on the same few defects again and again. Get the
 
 **Before changing `arc lake check`, `arc lake row-counts`, `arc lake edge-check` or how their findings sort:** Read `docs/LAKE_CHECK.md`.
 
+**Before changing `arc lake reference-index` or `ducklake_write@1`'s `reference_index:` option:** Read `docs/REFERENCE_INDEX.md`.
+
 **Before changing who can extend arc or how (operator proposals, the vetted list's nomination route, editor support), `CONTRIBUTING.md` or an issue template:** Read `docs/EXTENDING.md`.
 
 **Before cutting a release, or changing `release.yml`:** Read `docs/RELEASE.md`.

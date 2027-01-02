@@ -1537,6 +1537,17 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
                     }
                 },
                 "runs": { "type": "string", "default": "runs/", "pattern": "^[^/:][^:]*/$", "description": "The key prefix, ending in `/`, the run log is uploaded under as `<runs><run_id>.json`; the snapshot's commit metadata names it under `public_base`. Relative, without `..`. A lake under a prefix keeps its records there, e.g. `lake-test/runs/`." },
+                "reference_index": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "description": "When set, a live publish rebuilds the lake's compact ReferenceIndex v1 (`reference-index.json.gz`) from the updated catalogue and uploads it with `Content-Type: application/gzip`, `Cache-Control: public, max-age=60` and signed `x-amz-meta-sha256` (skipping the write when unchanged). Skipped on a local fallback publish, though `config` is still validated.",
+                    "properties": {
+                        "key": { "type": "string", "description": "Object key in the bucket. Omitted: `reference-index.json.gz` beside `catalog` (for example `catalog/reference-index.json.gz`). Relative, without leading/trailing `/`, empty segments, `.` or `..`." },
+                        "config": { "type": "string", "description": "Optional YAML or JSON policy file (exclusions, shared filters, prefix rules, normalisations, name hints, extra keys), relative to the protocol directory." },
+                        "no_bypass_edge": { "type": "boolean", "default": false, "description": "Read Parquet copies and lengths through the edge cache instead of appending cache-busting query parameters." },
+                        "force": { "type": "boolean", "default": false, "description": "Upload the index even when the remote object's SHA-256 and cache policy already match." }
+                    }
+                },
                 "credential": {
                     "type": "object",
                     "additionalProperties": false,
@@ -3884,6 +3895,11 @@ const DESCRIBED: &[Described] = &[
                 "files.from",
                 "any",
                 "Each extra file, or a directory ending in `/`, uploaded as it is.",
+            ),
+            role(
+                "reference_index.config",
+                "file",
+                "Optional YAML or JSON reference-index policy file.",
             ),
         ],
         writes: &[],
