@@ -15890,6 +15890,21 @@ steps:
         (
             "prepare_create_then_delete_uncreated",
             "PREPARE p AS CREATE OR REPLACE TABLE prices AS SELECT 1 AS v;\nDELETE FROM prices;",
+            "uses PREPARE with table DDL",
+        ),
+        (
+            "prepare_create_then_execute_and_insert",
+            "PREPARE p AS CREATE OR REPLACE TABLE prices AS SELECT 1 AS v;\nEXECUTE p;\nINSERT INTO prices VALUES (2);",
+            "uses PREPARE with table DDL",
+        ),
+        (
+            "explain_analyze_prepare_create_then_delete",
+            "EXPLAIN ANALYZE PREPARE p AS CREATE OR REPLACE TABLE prices AS SELECT 1 AS v;\nDELETE FROM prices;",
+            "uses PREPARE with table DDL",
+        ),
+        (
+            "explain_analyze_rename_then_delete",
+            "CREATE OR REPLACE TABLE prices AS SELECT 1 AS v;\nEXPLAIN ANALYZE ALTER TABLE prices RENAME TO archived;\nDELETE FROM prices;",
             "changes 'prices'",
         ),
     ] {
@@ -15921,9 +15936,43 @@ steps:
         );
     }
 
+    // 1a-explain-temp. `EXPLAIN ANALYZE CREATE TEMP TABLE tmp_t` expires when step 1 exits,
+    // so step 2's `DELETE FROM tmp_t` must be refused instead of treating `tmp_t` as persistent.
+    let explain_temp_dir = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each: { values: [ACME], key: ticker }
+    steps:
+      - name: s1
+        sql: s1.sql
+      - name: s2
+        sql: s2.sql
+"#,
+        ),
+        (
+            "s1.sql",
+            "EXPLAIN ANALYZE CREATE TEMP TABLE tmp_t AS SELECT 1 AS v;",
+        ),
+        ("s2.sql", "DELETE FROM tmp_t;"),
+    ]);
+    let (code, stdout, stderr) = run(explain_temp_dir.path());
+    assert_ne!(
+        code,
+        Some(0),
+        "step 2 DELETE after step 1 EXPLAIN ANALYZE CREATE TEMP TABLE must be refused:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("changes 'tmp_t'"),
+        "expected uncreated-table refusal for expired EXPLAIN ANALYZE TEMP table, got:\n{stderr}"
+    );
+
     // 1a-prepare-shared. A `PREPARE`d `CREATE TEMP TABLE` or `ALTER TABLE ... RENAME TO`
-    // does not execute until `EXECUTE`, so it must not mark a shared outside table live
-    // and permit a subsequent `DROP TABLE` against `main.shared_out`.
+    // is refused explicitly as prepared table DDL inside a list, preventing a subsequent
+    // `DROP TABLE` from reaching `main.shared_out`.
     for (label, sql) in [
         (
             "prepare_temp_then_drop_outside",
@@ -15959,8 +16008,8 @@ steps:
             "case '{label}' should be refused:\nstdout:\n{stdout}\nstderr:\n{stderr}"
         );
         assert!(
-            stderr.contains("writes 'shared_out', which each item shares"),
-            "case '{label}' expected shared table refusal, got:\n{stderr}"
+            stderr.contains("uses PREPARE with table DDL"),
+            "case '{label}' expected prepared table DDL refusal, got:\n{stderr}"
         );
     }
 

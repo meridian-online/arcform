@@ -4712,8 +4712,11 @@ pub(crate) fn refuse_list_sql_isolation_escape(
             let Some(stmt) = batch_sql.get(start..end) else {
                 continue;
             };
-            let raw_words = sql_statement_words(stmt);
-            let words = strip_prepare_prefix_words(&raw_words);
+            let unwrapped = unwrap_stmt_prefixes(stmt);
+            if unwrapped.is_plain_explain {
+                continue;
+            }
+            let words = &unwrapped.words;
             let Some(first) = words.first() else {
                 continue;
             };
@@ -4782,11 +4785,30 @@ pub(crate) fn refuse_list_sql_isolation_escape(
     Ok(())
 }
 
-/// Extract lowercased SQL word tokens (skipping comments and string literals) from a single
-/// statement for list-SQL lifetime and isolation checks.
-fn sql_statement_words(stmt: &str) -> Vec<String> {
+/// Result of stripping leading interleaved `EXPLAIN [(options)] [ANALYZE|ANALYSE]` and
+/// `PREPARE <name> [(types)] AS` wrappers from a single SQL statement.
+struct UnwrappedStmt {
+    words: Vec<String>,
+    is_plain_explain: bool,
+    is_prepared: bool,
+}
+
+/// Tokenise a single statement into lightweight punctuation, word, and string-literal
+/// pieces (skipping comments and whitespace) and strip any leading interleaved
+/// `EXPLAIN [(options)] [ANALYZE|ANALYSE]` and `PREPARE <name> [(types)] AS` wrappers.
+fn unwrap_stmt_prefixes(stmt: &str) -> UnwrappedStmt {
+    #[derive(Debug)]
+    enum Tok {
+        LParen,
+        RParen,
+        Comma,
+        Word(String),
+        StringLit(String),
+        Other,
+    }
+
     let bytes = stmt.as_bytes();
-    let mut words = Vec::new();
+    let mut toks = Vec::new();
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i].is_ascii_whitespace() {
@@ -4799,43 +4821,143 @@ fn sql_statement_words(stmt: &str) -> Vec<String> {
             continue;
         }
         match bytes[i] {
+            b'(' => toks.push(Tok::LParen),
+            b')' => toks.push(Tok::RParen),
+            b',' => toks.push(Tok::Comma),
+            b'\'' => {
+                let inner = stmt.get(i + 1..end.saturating_sub(1)).unwrap_or("");
+                toks.push(Tok::StringLit(inner.to_lowercase()));
+            }
             b'"' | b'`' => {
                 let inner = stmt.get(i + 1..end.saturating_sub(1)).unwrap_or("");
-                words.push(inner.to_lowercase());
+                toks.push(Tok::Word(inner.to_lowercase()));
             }
-            b if crate::engine::is_tag_byte(b, true) => {
-                words.push(stmt[i..end].to_lowercase());
+            b if crate::engine::is_tag_byte(b, true) || b.is_ascii_digit() => {
+                toks.push(Tok::Word(stmt[i..end].to_lowercase()));
             }
-            _ => {}
+            _ => toks.push(Tok::Other),
         }
         i = end;
     }
-    words
-}
 
-/// Whether `stmt` begins with a `PREPARE` statement wrapper.
-fn is_prepared_stmt(stmt: &str) -> bool {
-    sql_statement_words(stmt).first().map(String::as_str) == Some("prepare")
-}
+    let skip_paren_group = |pos: usize| -> Option<usize> {
+        if !matches!(toks.get(pos), Some(Tok::LParen)) {
+            return None;
+        }
+        let mut depth = 0usize;
+        let mut j = pos;
+        while j < toks.len() {
+            match toks[j] {
+                Tok::LParen => depth += 1,
+                Tok::RParen => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return Some(j + 1);
+                    }
+                }
+                _ => {}
+            }
+            j += 1;
+        }
+        None
+    };
 
-/// Strip leading `PREPARE <name> [...] AS` wrapper words from `words` so isolation and
-/// DDL lifetime classifiers inspect the prepared inner statement.
-fn strip_prepare_prefix_words(mut words: &[String]) -> &[String] {
-    while words.first().map(String::as_str) == Some("prepare") {
-        if let Some(as_pos) = words.iter().skip(2).position(|w| w == "as") {
-            words = &words[as_pos + 3..];
-        } else {
-            break;
+    let mut pos = 0usize;
+    let mut is_plain_explain = false;
+    let mut is_prepared = false;
+    while pos < toks.len() {
+        match &toks[pos] {
+            Tok::Word(w) if w == "explain" => {
+                pos += 1;
+                let mut analyze = false;
+                if let Some(after_group) = skip_paren_group(pos) {
+                    // Inspect top-level comma-separated options inside `EXPLAIN (...)`.
+                    let mut depth = 0usize;
+                    let mut item_start = pos + 1;
+                    let group_end = after_group - 1;
+                    let mut check_option = |start: usize, end: usize| {
+                        if let Some(Tok::Word(opt)) = toks.get(start)
+                            && (opt == "analyze" || opt == "analyse")
+                        {
+                            let off = match toks.get(start + 1) {
+                                Some(Tok::Word(v) | Tok::StringLit(v)) if start + 1 < end => {
+                                    matches!(v.as_str(), "false" | "0" | "f" | "no" | "n" | "off")
+                                }
+                                _ => false,
+                            };
+                            if !off {
+                                analyze = true;
+                            }
+                        }
+                    };
+                    for (k, tok) in toks.iter().enumerate().take(group_end).skip(pos + 1) {
+                        match tok {
+                            Tok::LParen => depth += 1,
+                            Tok::RParen => depth = depth.saturating_sub(1),
+                            Tok::Comma if depth == 0 => {
+                                check_option(item_start, k);
+                                item_start = k + 1;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if item_start < group_end {
+                        check_option(item_start, group_end);
+                    }
+                    pos = after_group;
+                }
+                if let Some(Tok::Word(w2)) = toks.get(pos)
+                    && (w2 == "analyze" || w2 == "analyse")
+                {
+                    analyze = true;
+                    pos += 1;
+                }
+                if !analyze {
+                    is_plain_explain = true;
+                }
+            }
+            Tok::Word(w) if w == "prepare" => {
+                is_prepared = true;
+                pos += 1;
+                // Skip prepared statement name.
+                if pos < toks.len() {
+                    pos += 1;
+                }
+                if let Some(after_group) = skip_paren_group(pos) {
+                    pos = after_group;
+                }
+                if let Some(Tok::Word(w2)) = toks.get(pos)
+                    && w2 == "as"
+                {
+                    pos += 1;
+                }
+            }
+            _ => break,
         }
     }
-    words
+
+    let words = toks[pos..]
+        .iter()
+        .filter_map(|t| match t {
+            Tok::Word(w) => Some(w.clone()),
+            _ => None,
+        })
+        .collect();
+    UnwrappedStmt {
+        words,
+        is_plain_explain,
+        is_prepared,
+    }
 }
 
-/// Classify a statement's DDL lifetime effect for `refuse_list_block_sql_rules`:
-/// whether it creates a `TEMP`/`TEMPORARY` relation, or renames `old -> new`.
-fn classify_stmt_lifetime(stmt: &str) -> (bool, Option<(String, String)>) {
-    let raw_words = sql_statement_words(stmt);
-    let words = strip_prepare_prefix_words(&raw_words);
+/// Classify an already-unwrapped statement's DDL lifetime effect for
+/// `refuse_list_block_sql_rules`: whether it creates a `TEMP`/`TEMPORARY` relation, or
+/// renames `old -> new`.
+fn classify_unwrapped_lifetime(unwrapped: &UnwrappedStmt) -> (bool, Option<(String, String)>) {
+    if unwrapped.is_plain_explain {
+        return (false, None);
+    }
+    let words = &unwrapped.words;
     let Some(first) = words.first().map(String::as_str) else {
         return (false, None);
     };
@@ -4874,6 +4996,12 @@ fn classify_stmt_lifetime(stmt: &str) -> (bool, Option<(String, String)>) {
         }
     }
     (false, None)
+}
+
+/// Classify a statement's DDL lifetime effect for `refuse_list_block_sql_rules`:
+/// whether it creates a `TEMP`/`TEMPORARY` relation, or renames `old -> new`.
+fn classify_stmt_lifetime(stmt: &str) -> (bool, Option<(String, String)>) {
+    classify_unwrapped_lifetime(&unwrap_stmt_prefixes(stmt))
 }
 
 /// Return `(table_lower -> producer_step_name)` for persistent unqualified local tables
@@ -5193,10 +5321,37 @@ pub(crate) fn refuse_list_block_sql_rules(
                     .and_then(|r| *r)
                     .and_then(|(s, e)| src.get(s..e))
             });
-            let (is_temp_create, rename_pair) = stmt_slice
-                .map(classify_stmt_lifetime)
+            let unwrapped = stmt_slice.map(unwrap_stmt_prefixes);
+            let (is_temp_create, rename_pair) = unwrapped
+                .as_ref()
+                .map(classify_unwrapped_lifetime)
                 .unwrap_or((false, None));
-            let is_prepared = stmt_slice.is_some_and(is_prepared_stmt);
+            let is_prepared = unwrapped
+                .as_ref()
+                .is_some_and(|u| u.is_prepared && !u.is_plain_explain);
+            if is_prepared
+                && (rename_pair.is_some()
+                    || !stmt.destroys.is_empty()
+                    || stmt.creates.iter().any(|c| {
+                        stmt.kinds.get(c).copied().unwrap_or(AssetKind::Table) == AssetKind::Table
+                    })
+                    || unwrapped.as_ref().is_some_and(|u| {
+                        matches!(
+                            u.words.first().map(String::as_str),
+                            Some("create" | "alter" | "drop")
+                        )
+                    }))
+            {
+                return Err(make_err(
+                    &inner.name,
+                    format!(
+                        "step '{}' uses PREPARE with table DDL inside a list: run CREATE, ALTER, \
+                         or DROP directly instead of preparing it so arc can track each item's \
+                         tables",
+                        inner.name
+                    ),
+                ));
+            }
             let is_live =
                 |norm: &str, persistent: &BTreeSet<String>, temps: &BTreeSet<String>| -> bool {
                     persistent.contains(norm) || temps.contains(norm)
@@ -7766,6 +7921,68 @@ steps:
         assert_eq!(
             classify_stmt_lifetime("PREPARE p (INT) AS ALTER TABLE old_t RENAME TO new_t"),
             (false, Some(("old_t".to_string(), "new_t".to_string())))
+        );
+        assert_eq!(
+            classify_stmt_lifetime("EXPLAIN ANALYZE CREATE TEMP TABLE tmp_t AS SELECT 1"),
+            (true, None)
+        );
+        assert_eq!(
+            classify_stmt_lifetime(
+                "EXPLAIN (FORMAT JSON, ANALYZE) ALTER TABLE prices RENAME TO archived"
+            ),
+            (false, Some(("prices".to_string(), "archived".to_string())))
+        );
+        assert_eq!(
+            classify_stmt_lifetime("EXPLAIN CREATE TEMP TABLE tmp_t AS SELECT 1"),
+            (false, None)
+        );
+        assert_eq!(
+            classify_stmt_lifetime("EXPLAIN (ANALYZE FALSE) ALTER TABLE prices RENAME TO archived"),
+            (false, None)
+        );
+        assert!(
+            refuse_list_sql_isolation_escape(
+                "s",
+                "EXPLAIN ANALYZE ALTER TABLE prices SET SCHEMA main;",
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            refuse_list_sql_isolation_escape(
+                "s",
+                "EXPLAIN (FORMAT JSON, ANALYZE) SET search_path = 'main';",
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            refuse_list_sql_isolation_escape(
+                "s",
+                "EXPLAIN ANALYZE PREPARE p AS SET search_path = 'main';",
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            refuse_list_sql_isolation_escape(
+                "s",
+                "PREPARE p AS EXPLAIN ANALYZE SET search_path = 'main';",
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            refuse_list_sql_isolation_escape("s", "EXPLAIN SET search_path = 'main';", true)
+                .is_ok()
+        );
+        assert!(
+            refuse_list_sql_isolation_escape(
+                "s",
+                "EXPLAIN (ANALYZE FALSE) SET search_path = 'main';",
+                true
+            )
+            .is_ok()
         );
 
         // Path-position matching: static glob is not suppressed when coexisting with item read,
