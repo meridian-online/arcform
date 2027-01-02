@@ -901,6 +901,22 @@ fn pdf_read_keeps_earlier_words_and_lines_tables_when_a_later_run_fails() {
         protocol.query("SELECT page, text FROM words ORDER BY page, line, word"),
         ["1,Rainfall", "1,report", "3,Closing", "3,notes"]
     );
+
+    // 3. Colliding `words` or `pages` with a VIEW also fails the step cleanly.
+    let conn = duckdb::Connection::open(protocol.dir().join("readers.duckdb")).unwrap();
+    conn.execute_batch("DROP VIEW lines; DROP TABLE words; CREATE VIEW words AS SELECT 1 AS v;")
+        .unwrap();
+    drop(conn);
+    let said = protocol.failing_run();
+    assert!(said.contains("write table 'words'"), "{said}");
+    assert_eq!(protocol.query("SELECT count(*) FROM pages"), ["3"]);
+
+    let conn = duckdb::Connection::open(protocol.dir().join("readers.duckdb")).unwrap();
+    conn.execute_batch("DROP VIEW words; DROP TABLE pages; CREATE VIEW pages AS SELECT 1 AS v;")
+        .unwrap();
+    drop(conn);
+    let said = protocol.failing_run();
+    assert!(said.contains("write table 'pages'"), "{said}");
 }
 
 // ---------------------------------------------------------------- evtx_read

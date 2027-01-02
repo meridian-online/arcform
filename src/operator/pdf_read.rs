@@ -264,17 +264,6 @@ mod read {
             (vx * self.user_unit, vy * self.user_unit)
         }
 
-        /// Map a displacement vector `(dx, dy)` in PDF user space into visual page space.
-        fn to_visual_vec(&self, dx: f64, dy: f64) -> (f64, f64) {
-            let (vx, vy) = match self.rotation {
-                90 => (dy, dx),
-                180 => (-dx, dy),
-                270 => (-dy, -dx),
-                _ => (dx, -dy),
-            };
-            (vx * self.user_unit, vy * self.user_unit)
-        }
-
         fn push_piece(&mut self, piece: &str, g: GlyphGeom) {
             let can_join = if let Some(cur) = &self.current {
                 let base_size = cur.font_size.max(g.font_size);
@@ -297,7 +286,7 @@ mod read {
                 let dx_last = g.origin.0 - cur.last_origin.0;
                 let dy_last = g.origin.1 - cur.last_origin.1;
                 let along_from_last = dx_last * ux + dy_last * uy;
-                dot_dir > 0.95
+                dot_dir > 0.96
                     && perp_diff <= perp_tol
                     && along_gap <= max_gap
                     && along_gap >= min_gap
@@ -413,15 +402,8 @@ mod read {
 
             (out_words, out_lines)
         }
-    }
 
-    impl OutputDev for LayoutCollector {
-        fn begin_page(
-            &mut self,
-            _page_num: u32,
-            media_box: &MediaBox,
-            _art_box: Option<(f64, f64, f64, f64)>,
-        ) -> std::result::Result<(), OutputError> {
+        fn start_page(&mut self, media_box: &MediaBox) {
             self.media_box = MediaBox {
                 llx: media_box.llx.min(media_box.urx),
                 lly: media_box.lly.min(media_box.ury),
@@ -434,25 +416,19 @@ mod read {
                 90 | 270 => (raw_h, raw_w),
                 _ => (raw_w, raw_h),
             };
-            Ok(())
         }
 
-        fn end_page(&mut self) -> std::result::Result<(), OutputError> {
-            self.flush();
-            Ok(())
-        }
-
-        fn output_character(
+        fn push_char(
             &mut self,
             trm: &Transform,
             width: f64,
             spacing: f64,
             font_size: f64,
             ch: &str,
-        ) -> std::result::Result<(), OutputError> {
+        ) {
             if ch.is_empty() || ch.chars().all(char::is_whitespace) {
                 self.flush();
-                return Ok(());
+                return;
             }
             let adv = width * font_size;
             let corners = [(0.0, 0.0), (adv, 0.0), (0.0, font_size), (adv, font_size)];
@@ -475,7 +451,8 @@ mod read {
                 trm.m11 * next_local + trm.m31,
                 trm.m12 * next_local + trm.m32,
             );
-            let (dvx, dvy) = self.to_visual_vec(trm.m11, trm.m12);
+            let unit_end = self.to_visual(trm.m11 + trm.m31, trm.m12 + trm.m32);
+            let (dvx, dvy) = (unit_end.0 - origin.0, unit_end.1 - origin.1);
             let dlen = dvx.hypot(dvy);
             let dir = if dlen.is_finite() && dlen > 0.0 {
                 (dvx / dlen, dvy / dlen)
@@ -506,7 +483,7 @@ mod read {
             .into_iter()
             .all(f64::is_finite)
             {
-                return Ok(());
+                return;
             }
             let geom = GlyphGeom {
                 x0,
@@ -537,6 +514,35 @@ mod read {
             } else {
                 self.push_piece(ch, geom);
             }
+        }
+    }
+
+    #[cfg(test)]
+    impl OutputDev for LayoutCollector {
+        fn begin_page(
+            &mut self,
+            _page_num: u32,
+            media_box: &MediaBox,
+            _art_box: Option<(f64, f64, f64, f64)>,
+        ) -> std::result::Result<(), OutputError> {
+            self.start_page(media_box);
+            Ok(())
+        }
+
+        fn end_page(&mut self) -> std::result::Result<(), OutputError> {
+            self.flush();
+            Ok(())
+        }
+
+        fn output_character(
+            &mut self,
+            trm: &Transform,
+            width: f64,
+            spacing: f64,
+            font_size: f64,
+            ch: &str,
+        ) -> std::result::Result<(), OutputError> {
+            self.push_char(trm, width, spacing, font_size, ch);
             Ok(())
         }
 
@@ -568,7 +574,7 @@ mod read {
         ) -> std::result::Result<(), OutputError> {
             self.plain.begin_page(page_num, media_box, art_box)?;
             if let Some(layout) = &mut self.layout {
-                layout.begin_page(page_num, media_box, art_box)?;
+                layout.start_page(media_box);
             }
             Ok(())
         }
@@ -576,7 +582,7 @@ mod read {
         fn end_page(&mut self) -> std::result::Result<(), OutputError> {
             self.plain.end_page()?;
             if let Some(layout) = &mut self.layout {
-                layout.end_page()?;
+                layout.flush();
             }
             Ok(())
         }
@@ -592,33 +598,21 @@ mod read {
             self.plain
                 .output_character(trm, width, spacing, font_size, ch)?;
             if let Some(layout) = &mut self.layout {
-                layout.output_character(trm, width, spacing, font_size, ch)?;
+                layout.push_char(trm, width, spacing, font_size, ch);
             }
             Ok(())
         }
 
         fn begin_word(&mut self) -> std::result::Result<(), OutputError> {
-            self.plain.begin_word()?;
-            if let Some(layout) = &mut self.layout {
-                layout.begin_word()?;
-            }
-            Ok(())
+            self.plain.begin_word()
         }
 
         fn end_word(&mut self) -> std::result::Result<(), OutputError> {
-            self.plain.end_word()?;
-            if let Some(layout) = &mut self.layout {
-                layout.end_word()?;
-            }
-            Ok(())
+            self.plain.end_word()
         }
 
         fn end_line(&mut self) -> std::result::Result<(), OutputError> {
-            self.plain.end_line()?;
-            if let Some(layout) = &mut self.layout {
-                layout.end_line()?;
-            }
-            Ok(())
+            self.plain.end_line()
         }
     }
 
@@ -1304,13 +1298,9 @@ ET
                 collector.finish(1).0.into_iter().map(|w| w.text).collect()
             };
 
-            // Exact dot_dir == 0.95 must NOT join (`dot_dir > 0.95`).
-            let sin = (1.0_f64 - 0.95_f64 * 0.95_f64).sqrt();
+            // Exact dot_dir == 0.96 (24/25, exact 7-24-25 Pythagorean triple) must NOT join (`dot_dir > 0.96`).
             assert_eq!(
-                run_pair(
-                    Transform::row_major(0.95, sin, -sin, 0.95, 55.0, 100.0),
-                    0.5
-                ),
+                run_pair(Transform::row_major(24.0, -7.0, 0.0, 1.0, 55.0, 100.0), 0.5),
                 ["A", "B"]
             );
             // Exact perp_diff == perp_tol (2.0pt) MUST join (`perp_diff <= perp_tol`).
@@ -1385,6 +1375,8 @@ mod config_tests {
     #[test]
     fn config_rejects_duplicate_table_names_and_bad_line_tolerance() {
         for bad in [
+            "path: a.pdf\noutput: pages\nwords: ''",
+            "path: a.pdf\noutput: pages\nlines: ''",
             "path: a.pdf\noutput: pages\nwords: pages",
             "path: a.pdf\noutput: main.pages\nwords: PAGES",
             "path: a.pdf\noutput: pages\nlines: pages",
