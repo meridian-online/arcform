@@ -15743,13 +15743,23 @@ fn list_sql_refuses_static_sniff_and_import_database_outside_folder_and_preserve
     std::fs::write(outer.path().join("outside.csv"), "a,b\n1,2\n").unwrap();
     std::fs::create_dir_all(outer.path().join("outside_db")).unwrap();
 
-    // 1. Static `sniff_csv('../outside.csv')` and `IMPORT DATABASE '../outside_db'` are refused.
+    // 1. Static `sniff_csv('../outside.csv')`, `IMPORT DATABASE '../outside_db'`,
+    // concatenated `'../outside/' || '{{ticker}}' || '.csv'`, and cast `'../outside.csv'::VARCHAR`
+    // are refused before DuckDB runs.
     for (label, sql) in [
         (
             "sniff_outside",
             "CREATE OR REPLACE TABLE s AS SELECT * FROM sniff_csv('../outside.csv');",
         ),
         ("import_outside", "IMPORT DATABASE '../outside_db';"),
+        (
+            "concat_outside",
+            "CREATE OR REPLACE TABLE s AS SELECT * FROM read_csv('../' || 'outside.csv');",
+        ),
+        (
+            "cast_outside",
+            "CREATE OR REPLACE TABLE s AS SELECT * FROM read_csv('../outside.csv'::VARCHAR);",
+        ),
     ] {
         let proto = outer.path().join(label);
         std::fs::create_dir_all(&proto).unwrap();
@@ -15848,4 +15858,13 @@ steps:
     );
     run_ok(concat_dir.path());
     assert_eq!(state_of(concat_dir.path(), "load_concat"), "skipped");
+
+    // Editing the underlying concatenated file must re-run the step and publish the new value.
+    std::fs::write(concat_dir.path().join("data/ACME/prices.csv"), "p\n123\n").unwrap();
+    run_ok(concat_dir.path());
+    assert_eq!(state_of(concat_dir.path(), "load_concat"), "success");
+    assert_eq!(
+        rows(concat_dir.path(), "SELECT ticker, p FROM prices"),
+        [["ACME", "123"]]
+    );
 }

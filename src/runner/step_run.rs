@@ -4727,6 +4727,9 @@ fn collect_item_read_fingerprint_with_sql(
         }
         let replaced = filled_sql.map(|f| &f.replaced_graph_reads);
         if let Some(filled) = filled_sql {
+            if filled.has_uncacheable_read {
+                has_uncacheable_read = true;
+            }
             for (path, base_kind) in &filled.local_read_paths {
                 let kind = resolve_read_kind(path, *base_kind);
                 let key = match kind {

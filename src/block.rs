@@ -732,6 +732,10 @@ pub(crate) struct FilledSql {
     pub(crate) local_write_paths: Vec<(String, AssetKind)>,
     /// Keys from `StepAssets::reads` that were replaced by concrete paths in `local_read_paths`.
     pub(crate) replaced_graph_reads: BTreeSet<String>,
+    /// Whether filling encountered a remote file-reader expression (for example a
+    /// concatenated remote URL) that cannot be fingerprinted locally and must keep the step
+    /// uncacheable.
+    pub(crate) has_uncacheable_read: bool,
 }
 
 /// Whether `decoded` (a SQL string literal containing `{{column}}`) matches a local file,
@@ -1818,37 +1822,371 @@ fn local_attach_target<'a>(raw: &'a str, attach_type: Option<&str>) -> Option<&'
     }
 }
 
-/// Whether `fn_lc` (lowercased) names a DuckDB file-reading function whose first positional
-/// argument (or named `file`/`files`/`path`/`paths` option) is a filesystem path.
+/// Whether `fn_lc` (lowercased) names a DuckDB local-file-reading function whose first
+/// positional argument (or named `file`/`files`/`path`/`paths` option) is a filesystem path
+/// or URL. Excludes remote database scanners (`postgres_scan`, `mysql_scan`, etc.).
 fn is_duckdb_file_path_function(fn_lc: &str) -> bool {
     fn_lc.starts_with("read_")
         || fn_lc.starts_with("sniff_")
         || fn_lc.starts_with("parquet_")
         || fn_lc.starts_with("iceberg_")
         || fn_lc.starts_with("st_read")
-        || fn_lc.ends_with("_scan")
+        || (fn_lc.ends_with("_scan")
+            && !matches!(
+                fn_lc,
+                "postgres_scan"
+                    | "mysql_scan"
+                    | "mssql_scan"
+                    | "bigquery_scan"
+                    | "snowflake_scan"
+                    | "redshift_scan"
+                    | "athena_scan"
+                    | "motherduck_scan"
+            ))
         || fn_lc == "glob"
 }
 
-/// Whether the string literal at `tokens[lit_idx..next_i]` stands alone as a whole function
-/// argument or whole list element (bounded by `(`, `[`, `,`, `=`, `:=`, `=>` on the left
-/// and `)`, `]`, `,` on the right), rather than being a fragment of an expression such as
-/// `'data/' || '{{ticker}}' || '/prices.csv'`.
-fn literal_is_standalone_arg(
+/// How a string literal inside a file-reading function's path argument should be handled
+/// by [`fill_sql_detailed`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FileCallLitMode {
+    /// Complete single local string literal (no `||` concatenation or cast).
+    StandaloneLocal,
+    /// Part of a local `||`-concatenated or cast path expression whose complete assembled
+    /// path has already been pushed to `local_read_paths`.
+    ConcatLocal,
+    /// Part of a remote URL path expression (leave placeholders raw, do not record locally).
+    RemoteRaw,
+}
+
+/// Split `tokens[start..end]` by top-level `,` (ignoring commas inside nested `()`, `[]`,
+/// `{}` and skipping comments).
+fn split_top_level_commas(
     tokens: &[crate::duckdb_tokens::Token],
-    lit_idx: usize,
-    next_i: usize,
-) -> bool {
-    let prev = (0..lit_idx)
-        .rev()
-        .find(|&j| !tokens[j].is_comment())
-        .map(|j| tokens[j].word.as_str());
-    let next = (next_i..tokens.len())
-        .find(|&j| !tokens[j].is_comment())
-        .map(|j| tokens[j].word.as_str());
-    let prev_ok = matches!(prev, Some("(" | "[" | "," | "=" | ":=" | "=>" | ">"));
-    let next_ok = matches!(next, Some(")" | "]" | ","));
-    prev_ok && next_ok
+    start: usize,
+    end: usize,
+) -> Vec<(usize, usize)> {
+    let mut parts = Vec::new();
+    let mut pdepth = 0usize;
+    let mut bdepth = 0usize;
+    let mut cdepth = 0usize;
+    let mut cur_start = start;
+    let mut i = start;
+    while i < end {
+        if tokens[i].is_comment() {
+            i += 1;
+            continue;
+        }
+        match tokens[i].word.as_str() {
+            "(" => pdepth += 1,
+            ")" => pdepth = pdepth.saturating_sub(1),
+            "[" => bdepth += 1,
+            "]" => bdepth = bdepth.saturating_sub(1),
+            "{" => cdepth += 1,
+            "}" => cdepth = cdepth.saturating_sub(1),
+            "," if pdepth == 0 && bdepth == 0 && cdepth == 0 => {
+                parts.push((cur_start, i));
+                cur_start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if (cur_start..end).any(|j| !tokens[j].is_comment()) {
+        parts.push((cur_start, end));
+    }
+    parts
+}
+
+/// Skip leading and trailing comments (and matching outer parentheses) in `tokens[start..end]`.
+fn trim_expr_bounds(
+    tokens: &[crate::duckdb_tokens::Token],
+    mut start: usize,
+    mut end: usize,
+) -> (usize, usize) {
+    loop {
+        while start < end && tokens[start].is_comment() {
+            start += 1;
+        }
+        while end > start && tokens[end - 1].is_comment() {
+            end -= 1;
+        }
+        if start + 1 < end
+            && tokens[start].word == "("
+            && tokens[end - 1].word == ")"
+            && matching_close(tokens, start, end, "(", ")") == Some(end - 1)
+        {
+            start += 1;
+            end -= 1;
+            continue;
+        }
+        return (start, end);
+    }
+}
+
+/// Find the index of the closing delimiter matching `tokens[open_idx]` within `open_idx..limit`.
+fn matching_close(
+    tokens: &[crate::duckdb_tokens::Token],
+    open_idx: usize,
+    limit: usize,
+    open: &str,
+    close: &str,
+) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut i = open_idx;
+    while i < limit {
+        if tokens[i].is_comment() {
+            i += 1;
+            continue;
+        }
+        let w = tokens[i].word.as_str();
+        if w == open {
+            depth += 1;
+        } else if w == close {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Parse one path expression element `tokens[start..end]` inside a DuckDB file-reading
+/// function call as a string literal or `||`-concatenated sequence of string literals (each
+/// optionally followed by a `::TYPE` cast). Returns `Some((literals, is_complex))` where
+/// `literals` holds `(tok_idx, decoded_text)` for each literal part and `is_complex` is true
+/// when the expression uses `||` or a `::TYPE` cast. Returns `None` for any dynamic or
+/// non-literal expression (such as `concat(...)`, `getvariable(...)`, or a column reference).
+fn parse_file_call_literal_chain(
+    batch_bytes: &[u8],
+    tokens: &[crate::duckdb_tokens::Token],
+    start: usize,
+    end: usize,
+) -> Option<(Vec<(usize, String)>, bool)> {
+    let (mut i, limit) = trim_expr_bounds(tokens, start, end);
+    if i >= limit {
+        return None;
+    }
+    let mut parts: Vec<(usize, String)> = Vec::new();
+    let mut is_complex = false;
+    loop {
+        while i < limit && tokens[i].is_comment() {
+            i += 1;
+        }
+        if i >= limit {
+            return None;
+        }
+        if !crate::duckdb_tokens::opens_string_literal(&tokens[i].word) {
+            return None;
+        }
+        let (decoded, next_i) =
+            crate::duckdb_tokens::decode_string_literal(batch_bytes, tokens, i)?;
+        if next_i > limit {
+            return None;
+        }
+        parts.push((i, decoded));
+        i = next_i;
+
+        // Allow optional `::VARCHAR` / `::TEXT` / `::STRING` cast suffix(es).
+        loop {
+            while i < limit && tokens[i].is_comment() {
+                i += 1;
+            }
+            if i >= limit {
+                break;
+            }
+            let is_double_colon = tokens[i].word == "::"
+                || (tokens[i].word == ":"
+                    && i + 1 < limit
+                    && tokens[i + 1].word == ":"
+                    && tokens[i].start + 1 == tokens[i + 1].start);
+            if !is_double_colon {
+                break;
+            }
+            is_complex = true;
+            i += if tokens[i].word == "::" { 1 } else { 2 };
+            while i < limit && tokens[i].is_comment() {
+                i += 1;
+            }
+            if i >= limit {
+                return None;
+            }
+            // Skip type identifier (and optional `(len)` parameter, e.g. `VARCHAR(255)`).
+            i += 1;
+            while i < limit && tokens[i].is_comment() {
+                i += 1;
+            }
+            if i < limit && tokens[i].word == "(" {
+                let close = matching_close(tokens, i, limit, "(", ")")?;
+                i = close + 1;
+            }
+        }
+
+        while i < limit && tokens[i].is_comment() {
+            i += 1;
+        }
+        if i >= limit {
+            break;
+        }
+        // Expect `||` concatenation operator (single token `"||"` or adjacent `"|"` `"|"`).
+        if tokens[i].word == "||" {
+            is_complex = true;
+            i += 1;
+        } else if tokens[i].word == "|"
+            && i + 1 < limit
+            && tokens[i + 1].word == "|"
+            && tokens[i].start + 1 == tokens[i + 1].start
+        {
+            is_complex = true;
+            i += 2;
+        } else {
+            return None;
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some((parts, is_complex))
+    }
+}
+
+/// Inspect every DuckDB file-reading function call in `batch` forward from `fn_name(...)`,
+/// classifying its file-path argument literals (`StandaloneLocal`, `ConcatLocal`, or
+/// `RemoteRaw`), assembling `||`-concatenated or cast local paths into `local_read_paths`,
+/// setting `has_uncacheable_read` for remote concatenated URLs, and failing closed on
+/// unresolvable non-literal path expressions (such as `concat(...)` or `getvariable(...)`).
+#[allow(clippy::too_many_arguments)]
+fn collect_file_call_path_literals(
+    step_name: &str,
+    batch: &crate::duckdb_tokens::BatchTokens,
+    item: &Item,
+    local_read_paths: &mut Vec<(String, AssetKind)>,
+    has_uncacheable_read: &mut bool,
+) -> Result<HashMap<usize, FileCallLitMode>> {
+    let tokens = &batch.tokens;
+    let batch_bytes = batch.text.as_bytes();
+    let mut modes: HashMap<usize, FileCallLitMode> = HashMap::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        if tokens[i].is_comment() {
+            i += 1;
+            continue;
+        }
+        if crate::duckdb_tokens::opens_string_literal(&tokens[i].word)
+            && let Some((_, next_i)) =
+                crate::duckdb_tokens::decode_string_literal(batch_bytes, tokens, i)
+        {
+            i = next_i;
+            continue;
+        }
+        let fn_lc = tokens[i].word.to_ascii_lowercase();
+        if is_duckdb_file_path_function(&fn_lc) {
+            let mut open = i + 1;
+            while open < tokens.len() && tokens[open].is_comment() {
+                open += 1;
+            }
+            if open < tokens.len()
+                && tokens[open].word == "("
+                && let Some(close) = matching_close(tokens, open, tokens.len(), "(", ")")
+            {
+                let args = split_top_level_commas(tokens, open + 1, close);
+                for (arg_idx, (arg_start, arg_end)) in args.into_iter().enumerate() {
+                    let (a_start, a_end) = trim_expr_bounds(tokens, arg_start, arg_end);
+                    if a_start >= a_end {
+                        continue;
+                    }
+                    // Check whether this argument is a named parameter (`param =|:=|=> value`).
+                    let mut val_start = a_start;
+                    let mut named: Option<String> = None;
+                    let mut sep = a_start + 1;
+                    while sep < a_end && tokens[sep].is_comment() {
+                        sep += 1;
+                    }
+                    if sep < a_end && matches!(tokens[sep].word.as_str(), "=" | ":=" | "=>") {
+                        named = Some(tokens[a_start].word.to_ascii_lowercase());
+                        val_start = sep + 1;
+                        if tokens[sep].word == "="
+                            && val_start < a_end
+                            && tokens[val_start].word == ">"
+                        {
+                            val_start += 1;
+                        }
+                    }
+                    let is_path_arg = match named.as_deref() {
+                        Some(p) => matches!(p, "file" | "files" | "path" | "paths"),
+                        None => arg_idx == 0,
+                    };
+                    if !is_path_arg {
+                        continue;
+                    }
+                    let (v_start, v_end) = trim_expr_bounds(tokens, val_start, a_end);
+                    if v_start >= v_end {
+                        continue;
+                    }
+                    // A path argument may be a single expression or a `[...]` list of them.
+                    let elements: Vec<(usize, usize)> = if tokens[v_start].word == "["
+                        && tokens[v_end - 1].word == "]"
+                        && matching_close(tokens, v_start, v_end, "[", "]") == Some(v_end - 1)
+                    {
+                        split_top_level_commas(tokens, v_start + 1, v_end - 1)
+                    } else {
+                        vec![(v_start, v_end)]
+                    };
+                    for (e_start, e_end) in elements {
+                        let Some((parts, is_complex)) =
+                            parse_file_call_literal_chain(batch_bytes, tokens, e_start, e_end)
+                        else {
+                            return Err(Error::BlockFailed {
+                                step: step_name.to_string(),
+                                reason: format!(
+                                    "step '{step_name}': file path in '{}()' inside a list must \
+                                     be a string literal (or string literals joined with ||) so \
+                                     arc can verify it stays inside the Protocol's folder",
+                                    tokens[i].word
+                                ),
+                            });
+                        };
+                        let raw_joined: String = parts.iter().map(|(_, s)| s.as_str()).collect();
+                        if crate::asset_kind::is_remote(&raw_joined) {
+                            *has_uncacheable_read = true;
+                            for (tok_idx, _) in parts {
+                                modes.insert(tok_idx, FileCallLitMode::RemoteRaw);
+                            }
+                        } else if !is_complex && parts.len() == 1 {
+                            modes.insert(parts[0].0, FileCallLitMode::StandaloneLocal);
+                        } else {
+                            let mut assembled = String::new();
+                            for (tok_idx, dec) in &parts {
+                                let filled_part = fill_string(step_name, dec, item, true)?;
+                                if filled_part.contains('\0') {
+                                    return Err(Error::BlockFailed {
+                                        step: step_name.to_string(),
+                                        reason: format!(
+                                            "step '{step_name}': item '{}' holds a NUL byte that \
+                                             cannot be written into SQL",
+                                            item.key
+                                        ),
+                                    });
+                                }
+                                assembled.push_str(&filled_part);
+                                modes.insert(*tok_idx, FileCallLitMode::ConcatLocal);
+                            }
+                            let kind = if assembled.contains(['*', '?', '[']) {
+                                AssetKind::Pattern
+                            } else {
+                                AssetKind::File
+                            };
+                            local_read_paths.push((assembled, kind));
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    Ok(modes)
 }
 
 /// Classify whether the DuckDB string literal at `lit_idx` appears in a file-path SQL
@@ -1962,16 +2300,12 @@ fn duckdb_literal_path_position(
         return DuckDbPathPos::TableOrCopy;
     }
 
-    // Walk backward across balanced `(...)`, `[...]`, and `{...}` to inspect the enclosing
-    // function call argument position (first positional argument, `[...]` list in first
-    // positional argument, or named `file`/`files`/`path`/`paths`/`filename` option) or
-    // comma-separated `FROM`/`JOIN`/`USING` table list.
+    // Walk backward across balanced `(...)`, `[...]`, and `{...}` to inspect parenthesised
+    // or comma-separated `FROM`/`JOIN`/`USING`/`PIVOT`/`UNPIVOT` table lists.
     let mut pdepth = 0usize;
     let mut bdepth = 0usize;
     let mut cdepth = 0usize;
-    let mut entered_brace = false;
     let mut arg_has_top_comma = false;
-    let mut named_param: Option<String> = None;
     let mut scan = lit_idx;
     while let Some((si, sw)) = prev_non_comment(scan) {
         scan = si;
@@ -1981,45 +2315,18 @@ fn duckdb_literal_path_position(
             "}" => cdepth += 1,
             "[" => {
                 if bdepth == 0 {
-                    // Exiting an enclosing `[...]` list: commas and `=` inside the list
-                    // belong to the list elements, not to the enclosing function call.
                     arg_has_top_comma = false;
-                    named_param = None;
                 } else {
                     bdepth -= 1;
                 }
             }
             "{" => {
-                if cdepth == 0 {
-                    entered_brace = true;
-                } else {
-                    cdepth -= 1;
-                }
+                cdepth = cdepth.saturating_sub(1);
             }
             "(" => {
                 if pdepth == 0 && bdepth == 0 && cdepth == 0 {
                     if let Some((_, fn_word)) = prev_non_comment(si) {
                         let fn_lc = fn_word.to_ascii_lowercase();
-                        if is_duckdb_file_path_function(&fn_lc) {
-                            if entered_brace {
-                                return DuckDbPathPos::None;
-                            }
-                            if let Some(ref param) = named_param {
-                                return if matches!(
-                                    param.as_str(),
-                                    "file" | "files" | "path" | "paths"
-                                ) {
-                                    DuckDbPathPos::FileCall
-                                } else {
-                                    DuckDbPathPos::None
-                                };
-                            }
-                            return if !arg_has_top_comma {
-                                DuckDbPathPos::FileCall
-                            } else {
-                                DuckDbPathPos::None
-                            };
-                        }
                         if matches!(
                             fn_lc.as_str(),
                             "from" | "join" | "using" | "pivot" | "unpivot" | ","
@@ -2034,26 +2341,6 @@ fn duckdb_literal_path_position(
             }
             "," if pdepth == 0 && bdepth == 0 && cdepth == 0 => {
                 arg_has_top_comma = true;
-            }
-            "=" | ":=" | "=>" if pdepth == 0 && bdepth == 0 && cdepth == 0 => {
-                if !arg_has_top_comma
-                    && named_param.is_none()
-                    && let Some((_, param)) = prev_non_comment(si)
-                {
-                    named_param = Some(param.to_ascii_lowercase());
-                }
-            }
-            ">" if pdepth == 0 && bdepth == 0 && cdepth == 0 => {
-                // Handle `=>` if tokenized as two separate tokens `=` and `>`.
-                if !arg_has_top_comma
-                    && named_param.is_none()
-                    && let Some((eq_i, eq_w)) = prev_non_comment(si)
-                    && eq_w == "="
-                    && let Some((_, param)) = prev_non_comment(eq_i)
-                {
-                    named_param = Some(param.to_ascii_lowercase());
-                    scan = eq_i;
-                }
             }
             ";" if pdepth == 0 => return DuckDbPathPos::None,
             _ if pdepth == 0 && bdepth == 0 && cdepth == 0 => {
@@ -2111,6 +2398,7 @@ pub(crate) fn fill_sql_detailed(
     let mut local_read_paths: Vec<(String, AssetKind)> = Vec::new();
     let mut local_write_paths: Vec<(String, AssetKind)> = Vec::new();
     let mut replaced_graph_reads: BTreeSet<String> = BTreeSet::new();
+    let mut has_uncacheable_read = false;
 
     if let Some(conn_type) = passthrough_tokenizer_connection(connection) {
         let literals = scan_passthrough_sql_literals(step_name, sql, conn_type, false)?;
@@ -2158,6 +2446,13 @@ pub(crate) fn fill_sql_detailed(
 
         for batch in &file_tokens.batches {
             let tokens = &batch.tokens;
+            let file_call_lits = collect_file_call_path_literals(
+                step_name,
+                batch,
+                item,
+                &mut local_read_paths,
+                &mut has_uncacheable_read,
+            )?;
             let mut i = 0;
             let mut run_start: Option<usize> = None;
             let mut run_end: usize = 0;
@@ -2196,7 +2491,12 @@ pub(crate) fn fill_sql_detailed(
                     check_run(run_start, run_end)?;
                     run_start = None;
                     let decoded_placeholders = placeholders(&decoded);
-                    let path_pos = duckdb_literal_path_position(tokens, i);
+                    let file_call_mode = file_call_lits.get(&i).copied();
+                    let path_pos = if file_call_mode.is_some() {
+                        DuckDbPathPos::FileCall
+                    } else {
+                        duckdb_literal_path_position(tokens, i)
+                    };
                     let attach_type = (path_pos == DuckDbPathPos::Attach)
                         .then(|| attach_statement_type(tokens, next_i))
                         .flatten();
@@ -2216,8 +2516,7 @@ pub(crate) fn fill_sql_detailed(
                                 local_read_paths.push((decoded.clone(), AssetKind::Directory));
                             }
                             DuckDbPathPos::FileCall
-                                if literal_is_standalone_arg(tokens, i, next_i)
-                                    && !crate::asset_kind::is_remote(&decoded)
+                                if file_call_mode == Some(FileCallLitMode::StandaloneLocal)
                                     && match_local_sql_asset(&decoded, assets).0.is_none() =>
                             {
                                 let kind = if decoded.contains(['*', '?', '[']) {
@@ -2232,13 +2531,17 @@ pub(crate) fn fill_sql_detailed(
                     } else {
                         let (mut read_kind, write_kind, matched_reads) = match path_pos {
                             DuckDbPathPos::None => (None, None, Vec::new()),
+                            DuckDbPathPos::FileCall
+                                if file_call_mode != Some(FileCallLitMode::StandaloneLocal) =>
+                            {
+                                (None, None, Vec::new())
+                            }
                             _ => match_local_sql_asset(&decoded, assets),
                         };
                         let attach_local = path_pos == DuckDbPathPos::Attach
                             && local_attach_target(&decoded, attach_type.as_deref()).is_some();
-                        let standalone_file_arg = path_pos == DuckDbPathPos::FileCall
-                            && literal_is_standalone_arg(tokens, i, next_i);
-                        let mut encode_fragment_only = false;
+                        let encode_concat_local =
+                            file_call_mode == Some(FileCallLitMode::ConcatLocal);
                         if read_kind.is_none() && write_kind.is_none() {
                             if attach_local {
                                 read_kind = Some(AssetKind::File);
@@ -2246,27 +2549,17 @@ pub(crate) fn fill_sql_detailed(
                                 && !crate::asset_kind::is_remote(&decoded)
                             {
                                 read_kind = Some(AssetKind::Directory);
-                            } else if path_pos == DuckDbPathPos::FileCall
-                                && !crate::asset_kind::is_remote(&decoded)
-                            {
-                                if standalone_file_arg {
-                                    let kind = if decoded.contains(['*', '?', '[']) {
-                                        AssetKind::Pattern
-                                    } else {
-                                        AssetKind::File
-                                    };
-                                    read_kind = Some(kind);
+                            } else if file_call_mode == Some(FileCallLitMode::StandaloneLocal) {
+                                let kind = if decoded.contains(['*', '?', '[']) {
+                                    AssetKind::Pattern
                                 } else {
-                                    // Inside a concatenated path expression like
-                                    // `'data/' || '{{ticker}}' || '/prices.csv'`: keep
-                                    // `path_safe` encoding on the placeholder without
-                                    // recording the bare fragment as a standalone file read.
-                                    encode_fragment_only = true;
-                                }
+                                    AssetKind::File
+                                };
+                                read_kind = Some(kind);
                             }
                         }
                         let safe_path =
-                            read_kind.is_some() || write_kind.is_some() || encode_fragment_only;
+                            read_kind.is_some() || write_kind.is_some() || encode_concat_local;
                         let filled = fill_string(step_name, &decoded, item, safe_path)?;
                         if filled.contains('\0') {
                             return Err(Error::BlockFailed {
@@ -2350,6 +2643,7 @@ pub(crate) fn fill_sql_detailed(
             local_read_paths,
             local_write_paths,
             replaced_graph_reads,
+            has_uncacheable_read,
         });
     }
 
@@ -2370,6 +2664,7 @@ pub(crate) fn fill_sql_detailed(
         local_read_paths,
         local_write_paths,
         replaced_graph_reads,
+        has_uncacheable_read,
     })
 }
 
@@ -7050,8 +7345,9 @@ steps:
                 "expected static local_read_paths entry for `{static_sql}`"
             );
         }
-        // Concatenated reader path fragments (`'data/' || '{{src}}' || '/prices.csv'`) keep
-        // `path_safe` on the placeholder without recording partial static fragments as paths.
+        // Concatenated local reader paths (`'data/' || '{{src}}' || '/prices.csv'`, static
+        // `'../out' || 'side.csv'`, and cast `'../outside.csv'::VARCHAR`) assemble the complete
+        // resolved path into `local_read_paths` while encoding placeholder fragments.
         let concat_f = fill_sql_detailed(
             "s",
             "SELECT * FROM read_csv('data/' || '{{src}}' || '/prices.csv')",
@@ -7068,11 +7364,74 @@ steps:
             "{}",
             concat_f.sql
         );
-        assert!(
-            concat_f.local_read_paths.is_empty(),
-            "concatenated path fragments must not be recorded as standalone files: {:?}",
-            concat_f.local_read_paths
+        assert_eq!(
+            concat_f.local_read_paths,
+            vec![(
+                "data/%2E.%2F..%2Fother%2Fsecret/prices.csv".to_string(),
+                AssetKind::File
+            )]
         );
+        let static_concat = fill_sql_detailed(
+            "s",
+            "SELECT * FROM read_csv('../out' || 'side.csv')",
+            &traversal_item,
+            &empty_assets,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            static_concat.local_read_paths,
+            vec![("../outside.csv".to_string(), AssetKind::File)]
+        );
+        let cast_path = fill_sql_detailed(
+            "s",
+            "SELECT * FROM read_csv('../outside.csv'::VARCHAR)",
+            &traversal_item,
+            &empty_assets,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            cast_path.local_read_paths,
+            vec![("../outside.csv".to_string(), AssetKind::File)]
+        );
+
+        // Concatenated remote URL keeps raw item values and sets `has_uncacheable_read`.
+        let remote_concat = fill_sql_detailed(
+            "s",
+            "SELECT * FROM read_csv('https://host/' || '{{path}}')",
+            &Item {
+                key: "k1".to_string(),
+                values: IndexMap::from([("path".to_string(), serde_json::json!("2026/01/a.csv"))]),
+            },
+            &empty_assets,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(
+            remote_concat
+                .sql
+                .contains("'https://host/' || '2026/01/a.csv'"),
+            "{}",
+            remote_concat.sql
+        );
+        assert!(remote_concat.local_read_paths.is_empty());
+        assert!(remote_concat.has_uncacheable_read);
+
+        // Unresolvable dynamic reader path expressions (`concat(...)`, `getvariable(...)`) fail closed.
+        for dynamic_sql in [
+            "SELECT * FROM read_csv(concat('../outside/', 'secret.csv'))",
+            "SELECT * FROM read_csv(getvariable('root') || '/prices.csv')",
+        ] {
+            assert!(
+                fill_sql_detailed("s", dynamic_sql, &traversal_item, &empty_assets, None, None)
+                    .is_err(),
+                "expected fail-closed refusal for dynamic path `{dynamic_sql}`"
+            );
+        }
         // Remote/non-file `ATTACH` (`md:`, `ducklake:postgres:`, `TYPE postgres`) stay raw.
         let raw_item = Item {
             key: "k1".to_string(),
