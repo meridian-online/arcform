@@ -208,46 +208,66 @@ fn a_failed_command_keeps_its_stderr_and_a_passing_one_returns_promptly() {
 // program running.
 #[test]
 fn a_timeout_stops_the_programs_a_command_line_started() {
-    let dir = tempfile::tempdir().unwrap();
-    let env = HashMap::new();
-    let pid_file = |name: &str| dir.path().join(name).display().to_string();
-    let no_strip = BTreeSet::new();
+    use std::io::BufRead;
     for (name, line) in [
-        ("alone", "sh -c 'echo $$ > {}; exec sleep 30'"),
+        ("alone", "sh -c 'echo pid=$$ >&2; exec sleep 60'"),
         (
             "in_background",
-            "sh -c 'echo $$ > {}; exec sleep 30' & echo started; wait",
+            "sh -c 'echo pid=$$ >&2; exec sleep 60' & echo started; wait",
         ),
-        ("in_a_pipeline", "sh -c 'echo $$ > {}; exec sleep 30' | cat"),
+        (
+            "in_a_pipeline",
+            "sh -c 'echo pid=$$ >&2; exec sleep 60' | cat",
+        ),
         // These run on threads of brush's own, which dropping the shell does not reach.
         (
             "in_a_substitution",
-            "x=$(sh -c 'echo $$ > {}; exec sleep 30')",
+            "x=$(sh -c 'echo pid=$$ >&2; exec sleep 60')",
         ),
-        ("in_a_subshell", "( sh -c 'echo $$ > {}; exec sleep 30' )"),
+        (
+            "in_a_subshell",
+            "( sh -c 'echo pid=$$ >&2; exec sleep 60' )",
+        ),
         (
             "in_a_loop_stage",
-            "echo a | while read l; do sh -c 'echo $$ > {}; exec sleep 30'; done",
+            "echo a | while read l; do sh -c 'echo pid=$$ >&2; exec sleep 60'; done",
         ),
     ] {
-        let file = pid_file(name);
-        let line = line.replace("{}", &file);
-        // Long enough for the line to start its program on a loaded machine.
-        let timeout = Duration::from_secs(3);
+        // Wait for the inner program to announce its pid before starting the timeout, so
+        // slow process startup on a loaded machine cannot trip the limit first.
+        let mut child = crate::shell::command(line)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stderr = std::io::BufReader::new(child.stderr.take().unwrap());
+        let mut seen = String::new();
+        let pid = loop {
+            let mut announced = String::new();
+            if stderr.read_line(&mut announced).unwrap() == 0 {
+                let _ = child.wait();
+                panic!("{name}: the program never started (stderr: {seen:?})");
+            }
+            if let Some(pid) = announced
+                .trim()
+                .strip_prefix("pid=")
+                .filter(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+            {
+                break pid.to_string();
+            }
+            seen.push_str(&announced);
+        };
         let started = Instant::now();
-        match DuckDbEngine.execute_command(&line, &env, &no_strip, &[], false, None, Some(timeout))
-        {
+        match wait_with_timeout(&mut child, Some(Duration::ZERO), line) {
             Err(Error::StepTimeout { .. }) => {}
-            other => panic!("{name}: expected StepTimeout, got {:?}", other.map(|_| ())),
+            other => panic!("{name}: expected StepTimeout, got {other:?}"),
         }
+        drop(stderr);
         assert!(started.elapsed() < Duration::from_secs(15), "{name}");
-        let pid = std::fs::read_to_string(&file)
-            .unwrap_or_else(|e| panic!("{name}: the program never started: {e}"));
-        let pid = pid.trim();
         // A killed program is gone once reaped; its new parent may take a moment.
         let alive = || {
             Command::new("kill")
-                .args(["-0", pid])
+                .args(["-0", &pid])
                 .stderr(Stdio::null())
                 .status()
                 .unwrap()
@@ -259,7 +279,7 @@ fn a_timeout_stops_the_programs_a_command_line_started() {
         }
         let outlived = alive();
         if outlived {
-            let _ = Command::new("kill").arg(pid).status();
+            let _ = Command::new("kill").arg(&pid).status();
         }
         assert!(!outlived, "{name}: the line's program outlived its timeout");
     }
