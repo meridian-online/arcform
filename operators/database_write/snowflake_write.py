@@ -1,5 +1,5 @@
 # /// script
-# requires-python = ">=3.10"
+# requires-python = ">=3.11"
 # dependencies = ["snowflake-connector-python==5.4.0"]
 # ///
 """database_write@1 Snowflake helper — load Parquet into a temporary table and write in one transaction.
