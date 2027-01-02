@@ -57,7 +57,7 @@ Places each row of a Parquet file on a two-dimensional map with UMAP, from the n
 
 `columns:` accepts numeric scalars (`BIGINT`, `DOUBLE`, `DECIMAL(9,2)`, one feature each) and numeric lists or fixed-size arrays (`FLOAT[]`, `DOUBLE[128]`, one feature per element), mixed in any order. Non-numeric columns, `NULL`, `NaN`, and infinity are refused naming the column.
 
-- **Scaling:** under `euclidean`, wider-spread columns dominate. Scale columns in an earlier SQL step if they should weigh alike, or use `metric: cosine` for L2-normalised vectors.
+- **Scaling:** under `euclidean`, wider-spread columns dominate. Scale columns in an earlier SQL step (for example `(col - avg(col) OVER ()) / stddev_pop(col) OVER ()`) if they should weigh alike, or use `metric: cosine` for L2-normalised vectors.
 - **Bounds:** empty or duplicate `columns:`, `neighbors < 2`, `min_dist` outside `[0, 1)`, and unknown `metric` fail at load. At run time, `arc run` refuses `neighbors:` above `row_count - 1` before starting the script (exit 1, not retried); an unset `neighbors:` uses `min(15, row_count - 1)`.
 
 ## Persisting a fit across appends

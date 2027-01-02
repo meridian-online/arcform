@@ -25,7 +25,7 @@ The plugin does this. Without it, add the server once:
 claude mcp add arc -- arc mcp
 ```
 
-Either way the server runs `arc` from `PATH`. When Claude Code is started from somewhere that does not see your shell's `PATH`, give the server an absolute path to `arc` and a `PATH` that holds `duckdb`, `finetype` and `uv`, as the arcform README's "Using arc from an agent" section shows.
+Either way the server runs `arc` from `PATH`. When Claude Code is started from somewhere that does not see your shell's `PATH`, give the server an absolute path to `arc` and a `PATH` that holds `duckdb`, `finetype` and `uv`, as `desktop-chat-tools.md` beside this file and [Connect an agent to arc](https://meridian.online/docs/arcform/guides/connect-an-agent) show.
 
 ## Tool names
 
