@@ -2239,6 +2239,7 @@ fn run_list_block(
         filled_writes.push(item_declared_writes);
         filled_step_tables.push(item_step_tables);
     }
+    forbidden_tables.extend(written_tables.keys().cloned());
 
     // Record concrete filled writes on `progress.yes_blocks` when this list block is
     // conditional so a later conditional block that also answers yes is checked against

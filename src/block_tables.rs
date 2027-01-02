@@ -318,7 +318,10 @@ pub(crate) fn keep_item(
                     block.name, item.key
                 ),
             })?;
-            if !name.starts_with(crate::introspect::SCRATCH_PREFIX) {
+            if !name
+                .to_lowercase()
+                .starts_with(crate::introspect::SCRATCH_PREFIX)
+            {
                 item_tables.push(name);
             }
         }
@@ -2387,5 +2390,52 @@ steps:
             }
             other => panic!("expected BlockFailed, got {other:?}"),
         }
+
+        // 4. Uppercase `__ARC_*` scratch tables and dangling `__ARC_*` views are skipped
+        //    case-insensitively in `keep_item`, while non-scratch `out` is published.
+        let scratch_dir = tempfile::tempdir().unwrap();
+        let scratch_db = scratch_dir.path().join("p.duckdb");
+        let conn = duckdb::Connection::open(&scratch_db).unwrap();
+        conn.execute_batch(
+            "CREATE SCHEMA _arcform_item;
+             CREATE TABLE _arcform_item.raw AS SELECT 1 AS x;
+             CREATE TABLE _arcform_item.\"__ARC_WORK\" AS SELECT 1 AS x;
+             CREATE VIEW _arcform_item.\"__ARC_V\" AS SELECT x FROM _arcform_item.raw;
+             CREATE TABLE _arcform_item.out AS SELECT x FROM _arcform_item.\"__ARC_WORK\";
+             DROP TABLE _arcform_item.raw;",
+        )
+        .unwrap();
+        drop(conn);
+        assert!(
+            keep_item(
+                &scratch_db,
+                &block,
+                &acme,
+                &HashMap::new(),
+                &HashSet::new(),
+                None
+            )
+            .unwrap()
+        );
+        publish_tables(
+            &scratch_db,
+            &block,
+            &["ACME".to_string()],
+            &HashMap::new(),
+            &HashSet::new(),
+        )
+        .unwrap();
+        let conn = duckdb::Connection::open(&scratch_db).unwrap();
+        let published_names: Vec<String> = conn
+            .prepare(
+                "SELECT table_name FROM duckdb_tables() \
+                 WHERE schema_name = 'main' ORDER BY table_name",
+            )
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(published_names, vec!["out"]);
     }
 }

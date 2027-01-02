@@ -17030,4 +17030,92 @@ steps:
             "initial_s2={initial_s2:?}"
         );
     }
+
+    // 7. Uppercase `__ARC_*` scratch tables and dangling `__ARC_*` views are skipped
+    //    case-insensitively during stacking, and runtime-generated list SQL cannot
+    //    collide with a table produced by a same-list operator/command step.
+    let upper_scratch_dir = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each: { values: [ACME], key: ticker }
+    steps:
+      - name: s1
+        sql: s1.sql
+"#,
+        ),
+        (
+            "s1.sql",
+            "CREATE TABLE raw AS SELECT 1 AS x;\n\
+             CREATE TABLE \"__ARC_WORK\" AS SELECT x FROM raw;\n\
+             CREATE VIEW \"__ARC_V\" AS SELECT x FROM raw;\n\
+             CREATE TABLE out AS SELECT x FROM \"__ARC_WORK\";\n\
+             DROP TABLE raw;",
+        ),
+    ]);
+    run_ok(upper_scratch_dir.path());
+    assert_eq!(
+        rows(upper_scratch_dir.path(), "SELECT ticker, x FROM out"),
+        [["ACME", "1"]]
+    );
+    assert_eq!(
+        rows(
+            upper_scratch_dir.path(),
+            "SELECT count(*) FROM duckdb_tables() \
+             WHERE schema_name = 'main' AND lower(table_name) LIKE '__arc_%'"
+        ),
+        [["0"]]
+    );
+
+    let op_collision_dir = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: seed
+    sql: seed.sql
+  - name: items
+    for_each: { values: [a], key: id }
+    steps:
+      - name: load_op
+        op: convert_charset@1
+        with:
+          input: raw
+          output: "out_{{id}}"
+          column: txt
+          from: utf-8
+      - name: gen_sql
+        command: 'printf "CREATE OR REPLACE TABLE out_a AS SELECT ''overwrite'' AS txt;\n" > make_sql.sql'
+      - name: make_sql
+        sql: make_sql.sql
+"#,
+        ),
+        (
+            "seed.sql",
+            "CREATE OR REPLACE TABLE raw AS SELECT 'orig' AS txt;",
+        ),
+        (
+            "make_sql.sql",
+            "CREATE OR REPLACE TABLE safe_t AS SELECT 1 AS v;",
+        ),
+    ]);
+    let (code, stdout, stderr) = run(op_collision_dir.path());
+    assert_ne!(
+        code,
+        Some(0),
+        "runtime-generated SQL colliding with same-list operator table must fail:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("collides with another step or block"),
+        "expected collision refusal, got:\n{stderr}"
+    );
+    assert_eq!(
+        rows(op_collision_dir.path(), "SELECT txt FROM main.out_a"),
+        [["orig"]],
+        "same-list operator table main.out_a must not be overwritten by colliding SQL step"
+    );
 }
