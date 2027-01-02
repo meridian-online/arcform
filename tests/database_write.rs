@@ -1279,7 +1279,33 @@ fn snowflake_subprocess_timeout_open_pipe_and_missing_auth_behave_safely() {
     );
     assert!(
         !calls6.exists(),
-        "uv must not be started when DuckDB add_new key validation fails"
+        "uv must not be started when DuckDB add_new duplicate-key validation fails"
+    );
+
+    // Same project with a single NULL key (no duplicate): must refuse locally via the
+    // `nulls > 0` branch of `check_snowflake_add_new_keys` before starting `uv`.
+    std::fs::write(
+        td6.path().join("summary.sql"),
+        "CREATE OR REPLACE TABLE summary AS SELECT * FROM (VALUES (1), (NULL)) AS t(id);\n",
+    )
+    .unwrap();
+    let out6_null = std::process::Command::new(env!("CARGO_BIN_EXE_arc"))
+        .current_dir(td6.path())
+        .args(["run"])
+        .env("PATH", &trapped_path6)
+        .env("SF_TEST_TOK", "tok-test-value")
+        .output()
+        .expect("run arc null key");
+    let said6_null = common::strip_ansi(&String::from_utf8_lossy(&out6_null.stdout))
+        + &common::strip_ansi(&String::from_utf8_lossy(&out6_null.stderr));
+    assert!(!out6_null.status.success(), "{said6_null}");
+    assert!(
+        said6_null.contains("1 rows of send have no id"),
+        "expected local NULL-key refusal:\n{said6_null}"
+    );
+    assert!(
+        !calls6.exists(),
+        "uv must not be started when DuckDB add_new NULL-key validation fails"
     );
 }
 
