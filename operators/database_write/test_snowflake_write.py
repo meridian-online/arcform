@@ -833,6 +833,65 @@ class SnowflakeWriteTests(unittest.TestCase):
         begin_i = [s.strip().upper() for s in cur.statements].index("BEGIN")
         self.assertLess(alter_i, begin_i)
 
+    def test_expired_deadline_emits_timeout_before_ddl_and_left_after_alter(self) -> None:
+        # Expired before any mutating DDL -> kind="timeout".
+        now = [100.0]
+
+        class SlowSetupCursor(FakeCursor):
+            def execute(self, sql: str, params: Any = None) -> "SlowSetupCursor":
+                if sql.strip().upper().startswith("COPY INTO"):
+                    now[0] += 70.0
+                return super().execute(sql, params)
+
+        cur = SlowSetupCursor(
+            tables=[("PUBLIC", "region_summary")],
+            columns=_existing_columns(),
+            existing_rows=2,
+        )
+        with self.assertRaises(sw.WriteError) as ctx:
+            sw.execute_write(
+                cur,
+                _base_request(mode="replace", existing=True, timeout_seconds=60),
+                clock=lambda: now[0],
+            )
+        self.assertEqual(ctx.exception.kind, "timeout")
+        self.assertEqual(ctx.exception.added_columns, [])
+
+        # Expired after one ALTER TABLE ADD COLUMN committed -> kind="left" naming the column.
+        now2 = [100.0]
+
+        class SlowAlterCursor(FakeCursor):
+            def execute(self, sql: str, params: Any = None) -> "SlowAlterCursor":
+                res = super().execute(sql, params)
+                if sql.strip().upper().startswith("ALTER TABLE "):
+                    now2[0] += 70.0
+                return res
+
+        cur2 = SlowAlterCursor(
+            tables=[("PUBLIC", "region_summary")],
+            columns=_existing_columns(),
+            existing_rows=2,
+        )
+        req2 = _base_request(
+            existing=False,
+            timeout_seconds=60,
+            made={
+                "schema": "PUBLIC",
+                "table": "region_summary",
+                "columns": [["region", "VARCHAR"], ["amount", "DECIMAL(18,4)"]],
+            },
+            columns=[
+                ["region", "VARCHAR"],
+                ["amount", "DECIMAL(18,4)"],
+                ["extra", "BIGINT"],
+            ],
+        )
+        with self.assertRaises(sw.WriteError) as ctx2:
+            sw.execute_write(cur2, req2, clock=lambda: now2[0])
+        self.assertEqual(ctx2.exception.kind, "left")
+        self.assertEqual(ctx2.exception.added_columns, [["extra", "BIGINT"]])
+        self.assertIn("extra", ctx2.exception.message)
+
 
 if __name__ == "__main__":
     unittest.main()

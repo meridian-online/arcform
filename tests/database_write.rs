@@ -799,9 +799,9 @@ fn snowflake_subprocess_timeout_open_pipe_and_missing_auth_behave_safely() {
         format!(
             "#!/bin/sh\n\
              echo x >> '{}'\n\
-             echo '{{\"progress\":\"committing\"}}'\n\
              sleep 30 &\n\
              echo $! > '{}'\n\
+             echo '{{\"progress\":\"committing\"}}'\n\
              wait\n",
             calls_file.display(),
             child_pid_file.display()
@@ -865,14 +865,16 @@ fn snowflake_subprocess_timeout_open_pipe_and_missing_auth_behave_safely() {
         1,
         "unsure committing timeout must never be retried: {calls:?}"
     );
-    if let Ok(pid_str) = std::fs::read_to_string(&child_pid_file)
-        && let Ok(pid) = pid_str.trim().parse::<i32>()
-    {
-        // Give the OS a brief moment to reap the killed descendant.
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        let alive = unsafe { libc::kill(pid, 0) } == 0;
-        assert!(!alive, "descendant pid {pid} must be terminated on timeout");
-    }
+    let pid_str = std::fs::read_to_string(&child_pid_file)
+        .expect("fake uv must record its background descendant pid before emitting milestone");
+    let pid: i32 = pid_str
+        .trim()
+        .parse()
+        .expect("recorded descendant pid must be a valid integer");
+    // Give the OS a brief moment to reap the killed descendant.
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    let alive = unsafe { libc::kill(pid, 0) } == 0;
+    assert!(!alive, "descendant pid {pid} must be terminated on timeout");
 
     // 3. Fake `uv` exits 0 while a background process holds stdout open past timeout:
     //    must report non-retryable unsure rather than retryable StepTimeout.

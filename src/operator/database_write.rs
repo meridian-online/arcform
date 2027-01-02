@@ -1266,6 +1266,9 @@ impl Write<'_> {
                 if decoded.kind == "left" || !added.is_empty() {
                     return Err(Stop::Left(msg));
                 }
+                if decoded.kind == "timeout" && !milestones.is_mutating_or_committed() {
+                    return Err(Stop::TimedOut);
+                }
                 return Err(Stop::Failed(msg));
             }
         };
@@ -4586,6 +4589,13 @@ mod tests {
             decoded.added_columns,
             vec![("extra".to_string(), "BIGINT".to_string())]
         );
+
+        let decoded_timeout = decode_snowflake_error_trailer(
+            "the step's time limit ran out\narc-snowflake-error: {\"kind\":\"timeout\",\"message\":\"the step's time limit ran out\",\"added_columns\":[]}",
+        );
+        assert_eq!(decoded_timeout.kind, "timeout");
+        assert!(decoded_timeout.had_trailer);
+        assert!(decoded_timeout.added_columns.is_empty());
 
         let args =
             snowflake_write_invocation(Path::new("/tmp/req.json"), Path::new("/tmp/auth.json"))

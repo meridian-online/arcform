@@ -460,12 +460,22 @@ def execute_write(
         else None
     )
 
-    def refresh_statement_timeout(headroom_seconds: float = 2.0) -> None:
+    def refresh_statement_timeout(
+        altered: list[list[str]] | None = None,
+        headroom_seconds: float = 2.0,
+    ) -> None:
         if deadline is None:
             return
         left = deadline - clock()
         if left <= 0:
-            raise WriteError("failed", "the step's time limit ran out")
+            if altered:
+                added_names = _list_names([c for c, _ in altered])
+                raise WriteError(
+                    "left",
+                    f"the step's time limit ran out. Added column(s) {added_names} stayed on {into}",
+                    altered,
+                )
+            raise WriteError("timeout", "the step's time limit ran out")
         limit = max(1, int(left - headroom_seconds))
         cursor.execute(f"ALTER SESSION SET STATEMENT_TIMEOUT_IN_SECONDS = {limit}")
 
@@ -644,7 +654,7 @@ def execute_write(
     altered_columns: list[list[str]] = []
     if not create and add_columns:
         for col, duck_ty in add_columns:
-            refresh_statement_timeout()
+            refresh_statement_timeout(altered_columns)
             sf_ty = duckdb_type_to_snowflake(duck_ty)
             _emit_milestone(
                 {"progress": "alter_starting", "column": col, "duck_type": duck_ty}
@@ -718,7 +728,7 @@ def execute_write(
         inserted = 0
         already_present = 0
     else:
-        refresh_statement_timeout()
+        refresh_statement_timeout(altered_columns)
         committing = False
         try:
             cursor.execute("BEGIN")

@@ -957,7 +957,7 @@ Rulings behind it:
 
 ### `database_write@1`
 
-`database_write@1` (`src/operator/database_write.rs`) writes a table of the Protocol to a table or collection in a declared connection: a PostgreSQL, MySQL, SQL Server, BigQuery, Databricks or MongoDB server, or a SQLite or DuckDB file. It is the one way arc itself writes to another database; `operators/database_write/README.md` is what its author reads.
+`database_write@1` (`src/operator/database_write.rs`) writes a table of the Protocol to a table or collection in a declared connection: a PostgreSQL, MySQL, SQL Server, BigQuery, Databricks, Snowflake or MongoDB server, or a SQLite or DuckDB file. It is the one way arc itself writes to another database; `operators/database_write/README.md` is what its author reads.
 
 ```yaml
 - name: send_region_summary
@@ -1017,7 +1017,7 @@ Rulings behind it:
 
 - Two runs on different computers that add rows to one table at the same moment can add a row twice, unless the table has a unique index on the key.
 - A SQL step that writes through a writable connection does not wait for error checks; `database_write@1` does.
-- Deleting rows and comparing keys go through DuckDB's extension, which reads the table's row ids or keys to do it (and on SQL Server with a text or date/time key, sends the step's key values to the server to evaluate under its collation and rounding rules), so a very large destination or step is slow. BigQuery and Databricks do both in the warehouse instead, from a staging table.
+- Deleting rows and comparing keys go through DuckDB's extension, which reads the table's row ids or keys to do it (and on SQL Server with a text or date/time key, sends the step's key values to the server to evaluate under its collation and rounding rules), so a very large destination or step is slow. BigQuery, Databricks and Snowflake do both in the warehouse instead, from a staging or temporary table.
 - A Protocol that runs this one through `run_protocol@1` with a `retry:` on that step runs the child again after any failure in it, a write the database did not confirm included: the child's run record does not carry which failures are safe to repeat.
 - A view that reads the connection the step writes to cannot be the step's table: that connection is attached once, to write, after the table is read. Make a table of the view with a SQL step first.
 - Running out of time interrupts DuckDB, which sends no `COMMIT`, so nothing is kept; PostgreSQL may go on with the statement it was running until it next looks for its client, holding its locks until then.

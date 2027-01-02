@@ -51,7 +51,7 @@ arc remembers the table or collection a step created beside the step's run state
 - **Inside another Protocol.** A Protocol that runs this one as a step, with a `retry:` on that step, runs it again after any failure in it, a write the database did not confirm included.
 - **Two runs at once.** Two runs on different computers that add rows to one table at the same moment can add a row twice, unless the table has a unique index on the key.
 - **Times with a zone** are written as the same moment whichever computer runs the step. MySQL holds a time on a clock, and is given the UTC one.
-- **A large table.** The rows already in the table are deleted, and the keys of an `add_new` compared, through DuckDB, which reads the table's keys to do it (on SQL Server with a text or date/time key, the step's keys are sent to the server to compare under the column's type and collation). BigQuery and Databricks do this in the warehouse, from a staging table.
+- **A large table.** The rows already in the table are deleted, and the keys of an `add_new` compared, through DuckDB, which reads the table's keys to do it (on SQL Server with a text or date/time key, the step's keys are sent to the server to compare under the column's type and collation). BigQuery, Databricks and Snowflake do this in the warehouse, from a staging or temporary table.
 - **Run log report.** The report in the run log holds the connection, the table, whether it was created, how many rows were deleted, inserted and already there, the columns added and how long it took. It holds no values.
 
 ### Engine-specific behaviour
