@@ -15893,6 +15893,21 @@ steps:
             "uses PREPARE with table DDL",
         ),
         (
+            "prepare_create_nbsp_then_delete",
+            "PREPARE p AS CREATE\u{00a0}OR REPLACE TABLE prices AS SELECT 1 AS v;\nDELETE FROM prices;",
+            "uses PREPARE with table DDL",
+        ),
+        (
+            "alter_missing_scratch_rename_then_delete",
+            "ALTER TABLE IF EXISTS __arc_missing RENAME TO prices;\nDELETE FROM prices;",
+            "changes '__arc_missing'",
+        ),
+        (
+            "alter_missing_scratch_rename_then_drop",
+            "ALTER TABLE IF EXISTS __arc_missing RENAME TO prices;\nDROP TABLE prices;",
+            "changes '__arc_missing'",
+        ),
+        (
             "prepare_create_then_execute_and_insert",
             "PREPARE p AS CREATE OR REPLACE TABLE prices AS SELECT 1 AS v;\nEXECUTE p;\nINSERT INTO prices VALUES (2);",
             "uses PREPARE with table DDL",

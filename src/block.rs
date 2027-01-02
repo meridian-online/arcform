@@ -4806,6 +4806,9 @@ fn unwrap_stmt_prefixes(stmt: &str) -> UnwrappedStmt {
         StringLit(String),
     }
 
+    let normalized = crate::engine::strip_unicode_spaces(stmt.as_bytes());
+    let stmt_cow = String::from_utf8_lossy(&normalized);
+    let stmt = stmt_cow.as_ref();
     let bytes = stmt.as_bytes();
     let mut toks = Vec::new();
     let mut i = 0;
@@ -5453,8 +5456,17 @@ pub(crate) fn refuse_list_block_sql_rules(
                 }
                 if was_persistent {
                     item_created_tables.insert(new_norm.clone());
-                } else {
+                } else if was_temp {
                     step_temp_tables.insert(new_norm.clone());
+                } else {
+                    return Err(make_err(
+                        &inner.name,
+                        format!(
+                            "step '{}' changes '{old_norm}', which no earlier statement of the \
+                             item made: create '{old_norm}' in the item first",
+                            inner.name
+                        ),
+                    ));
                 }
                 renamed_target = Some(new_norm);
             }
@@ -8016,6 +8028,10 @@ steps:
         );
         assert_eq!(classify_stmt_lifetime("EXPLAIN (ANALYZE"), (false, None));
         assert_eq!(classify_stmt_lifetime("PREPARE"), (false, None));
+        assert_eq!(
+            classify_stmt_lifetime("CREATE\u{00a0}TEMP TABLE t AS SELECT 1"),
+            (true, None)
+        );
 
         // Path-position matching: static glob is not suppressed when coexisting with item read,
         // and non-path SELECT literal keeps raw value without path encoding.

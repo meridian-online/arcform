@@ -1537,6 +1537,20 @@ steps:
             .to_string();
         assert!(err.contains("changes 'b'"), "{err}");
 
+        let scratch_rename_dir = tempfile::tempdir().unwrap();
+        write(
+            scratch_rename_dir.path(),
+            yaml,
+            &[(
+                "s.sql",
+                "ALTER TABLE IF EXISTS __arc_missing RENAME TO prices;\nDELETE FROM prices;",
+            )],
+        );
+        let err = read_protocol(scratch_rename_dir.path(), &ReadOptions::default())
+            .expect_err("renaming an uncreated __arc_* scratch table must be refused fail-closed")
+            .to_string();
+        assert!(err.contains("changes '__arc_missing'"), "{err}");
+
         // DuckDB-less `read_protocol` callers still refuse unquoted placeholders via fallback.
         let no_duckdb_dir = tempfile::tempdir().unwrap();
         write(
