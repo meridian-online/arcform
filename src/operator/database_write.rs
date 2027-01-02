@@ -3644,6 +3644,104 @@ mod tests {
         DatabaseWrite.run(&serde_yaml::from_str(with).unwrap(), &ctx)
     }
 
+    #[test]
+    fn snowflake_connection_is_refused_without_opening_or_exchanging_tokens() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().canonicalize().unwrap();
+        let db_path = dir.join("shop.duckdb");
+        duckdb::Connection::open(&db_path)
+            .unwrap()
+            .execute_batch("CREATE TABLE out_tbl AS SELECT 1 AS id;")
+            .unwrap();
+
+        let sf_conn = Connection {
+            r#type: ConnectionType::Snowflake,
+            host: Some("acme-test".to_string()),
+            port: None,
+            database: Some("ANALYTICS".to_string()),
+            schema: Some("PUBLIC".to_string()),
+            path: None,
+            credentials: [(
+                "refresh_token".to_string(),
+                "SF_RT_MUST_NOT_BE_EXCHANGED".to_string(),
+            )]
+            .into_iter()
+            .collect(),
+            options: std::collections::BTreeMap::new(),
+            read_only: Some(false),
+        };
+        let handed = OpConnection {
+            name: "wh".to_string(),
+            prelude: crate::connection::ConnectionPrelude {
+                install_statements: Vec::new(),
+                attach_statements: Vec::new(),
+                secret_values: Vec::new(),
+                descriptors: Vec::new(),
+                required_extensions: Vec::new(),
+                env_vars: std::collections::BTreeMap::new(),
+                temp_files: Vec::new(),
+                skipped: Vec::new(),
+            },
+            sources: crate::connection::ConnectionPrelude {
+                install_statements: Vec::new(),
+                attach_statements: Vec::new(),
+                secret_values: Vec::new(),
+                descriptors: Vec::new(),
+                required_extensions: Vec::new(),
+                env_vars: std::collections::BTreeMap::new(),
+                temp_files: Vec::new(),
+                skipped: Vec::new(),
+            },
+            connection: sf_conn,
+            made: None,
+            made_now: std::sync::Mutex::new(None),
+            env: [(
+                "SF_RT_MUST_NOT_BE_EXCHANGED".to_string(),
+                "rt_never_touch".to_string(),
+            )]
+            .into_iter()
+            .collect(),
+            scrub: Vec::new(),
+            extensions: crate::engine::ExtensionPins::new(),
+        };
+        let empty = std::collections::HashMap::new();
+        let ctx = OpContext {
+            dir: &dir,
+            db_path: &db_path,
+            env: &empty,
+            dotenv: &empty,
+            timeout: Some(std::time::Duration::from_secs(5)),
+            cache: None,
+            packs: std::collections::HashMap::new(),
+            step_name: "send_sf",
+            workspace_key: None,
+            source_dir: &dir,
+            force: false,
+            publish: false,
+            no_publish: false,
+            offline: true,
+            assets: crate::local_assets::run_plan::AssetRunOptions::default(),
+            forwarded_secrets: &std::sync::Mutex::new(Vec::new()),
+            rotated_secrets: None,
+            secrets: super::super::ResolvedStepSecrets::empty(),
+            strip_env: super::super::no_strip_env(),
+            scrubber: super::super::no_scrubber(),
+            parent_inputs: super::super::no_parent_inputs(),
+            connection: Some(handed),
+        };
+        let with: serde_yaml::Value =
+            serde_yaml::from_str("table: out_tbl\nconnection: wh\ninto: dst\nmode: replace\n")
+                .unwrap();
+        let err = DatabaseWrite
+            .run(&with, &ctx)
+            .expect_err("Snowflake write must be refused immediately");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("is a snowflake database, which database_write cannot write to"),
+            "expected unsupported-database refusal, got: {msg}"
+        );
+    }
+
     /// The step's time limit bounds reading its own table as much as the write: a view
     /// that would take hours to check for an empty or repeated key stops the step as a
     /// timeout, with nothing written. The view is made here and not by a run, which

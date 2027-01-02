@@ -756,7 +756,9 @@ struct ConnectionSession {
 /// `--secret-updates <FILE>`. Names only the environment variable, never its value.
 pub(crate) fn snowflake_replaced_warning(env_var: &str) -> String {
     format!(
-        "Snowflake replaced the refresh token in {env_var}; update {env_var} before the next run"
+        "Snowflake replaced the refresh token in {env_var}, and the replacement was not saved; \
+         sign in again to obtain a new token for {env_var}, and pass --secret-updates <FILE> \
+         to save future replacements"
     )
 }
 

@@ -910,6 +910,7 @@ struct CachedToken {
     current_refresh_token: String,
     access_token: String,
     expires_at: Instant,
+    generation: u64,
 }
 
 /// Result of resolving a Snowflake connection's `refresh_token` slot into an access token.
@@ -931,6 +932,7 @@ pub(crate) struct ResolvedAccess {
 pub(crate) struct TokenCache {
     entries: BTreeMap<(String, String), CachedToken>,
     replaced_secrets: BTreeMap<String, String>,
+    next_generation: u64,
     #[cfg(test)]
     base_url_override: Option<String>,
 }
@@ -941,6 +943,7 @@ impl TokenCache {
         Self {
             entries: BTreeMap::new(),
             replaced_secrets: BTreeMap::new(),
+            next_generation: 0,
             base_url_override: Some(base_url.into()),
         }
     }
@@ -1018,12 +1021,15 @@ impl TokenCache {
             next_rt = new_rt;
         }
 
+        self.next_generation = self.next_generation.wrapping_add(1);
+        let generation = self.next_generation;
         self.entries.insert(
             key,
             CachedToken {
                 current_refresh_token: next_rt,
                 access_token: access.token.clone(),
                 expires_at,
+                generation,
             },
         );
 
@@ -1056,6 +1062,12 @@ impl TokenCache {
             Some(entry) => Instant::now() + REFRESH_LEAD >= entry.expires_at,
             None => true,
         }
+    }
+
+    /// The generation of the currently cached access token for `(account, env_var)`, if any.
+    pub(crate) fn current_generation(&self, account: &str, env_var: &str) -> Option<u64> {
+        let key = (account.trim().to_ascii_lowercase(), env_var.to_string());
+        self.entries.get(&key).map(|e| e.generation)
     }
 
     /// Drop any cached access token for `(account, env_var)` while keeping its latest

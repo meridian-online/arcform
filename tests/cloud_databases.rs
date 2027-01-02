@@ -1,9 +1,8 @@
 //! Live BigQuery, Databricks and Snowflake tests, run by hand against a real project,
 //! workspace or account rather than in CI.
 //!
-//! For Snowflake, source `~/.config/meridian/snowflake-test.env` (exporting
-//! `ARC_TEST_SNOWFLAKE_ACCOUNT`, `ARC_TEST_SNOWFLAKE_ROLE`, `ARC_TEST_SNOWFLAKE_WAREHOUSE`,
-//! `ARC_TEST_SNOWFLAKE_REFRESH_TOKEN`), then run:
+//! For Snowflake, export `ARC_TEST_SNOWFLAKE_ACCOUNT`, `ARC_TEST_SNOWFLAKE_ROLE`,
+//! `ARC_TEST_SNOWFLAKE_WAREHOUSE`, and `ARC_TEST_SNOWFLAKE_REFRESH_TOKEN`, then run:
 //!
 //! ```sh
 //! cargo test --test cloud_databases -- --ignored snowflake

@@ -552,6 +552,10 @@ struct Session {
     protocol: Option<PathBuf>,
     dir: PathBuf,
     snowflake_tokens: TokenCache,
+    /// Generation of the cached Snowflake access token each open handle in `remotes` was
+    /// opened with, so a second handle sharing `(account, env_var)` adopts a refreshed
+    /// access token without waiting for a failure or causing an extra token exchange.
+    snowflake_handle_generations: HashMap<String, u64>,
     /// Rotated secret values overriding the initial opening secrets in memory.
     rotated_secrets: HashMap<String, String>,
 }
@@ -586,6 +590,7 @@ impl Session {
             protocol: opening.protocol,
             dir: opening.dir,
             snowflake_tokens,
+            snowflake_handle_generations: HashMap::new(),
             rotated_secrets: HashMap::new(),
         };
 
@@ -619,9 +624,44 @@ impl Session {
             // A browsing session holds connections open across idle intervals; each
             // request starts its own clock rather than inheriting the opening deadline.
             handle.clear_first_deadline();
+            session.record_snowflake_handle_generation(&name, &conn);
             session.remotes.insert(name, handle);
         }
         Ok(session)
+    }
+
+    fn snowflake_oauth_key(conn: &Connection) -> Option<(String, String)> {
+        if conn.r#type != ConnectionType::Snowflake {
+            return None;
+        }
+        if ["password", "private_key", "token"]
+            .iter()
+            .any(|slot| conn.credentials.contains_key(*slot))
+        {
+            return None;
+        }
+        let account = conn.host.clone()?;
+        let env_var = conn.credentials.get("refresh_token")?.clone();
+        Some((account, env_var))
+    }
+
+    fn record_snowflake_handle_generation(&mut self, name: &str, conn: &Connection) {
+        if let Some((account, env_var)) = Self::snowflake_oauth_key(conn)
+            && let Some(generation) = self.snowflake_tokens.current_generation(&account, &env_var)
+        {
+            self.snowflake_handle_generations
+                .insert(name.to_string(), generation);
+        }
+    }
+
+    /// Whether the open handle for `target` needs reopening before running a request:
+    /// either `TokenCache` itself is within `REFRESH_LEAD` of expiry, or `TokenCache` has
+    /// already advanced to a newer access token generation (for example via another
+    /// connection or a multi-connection DuckDB query sharing `(account, env_var)`).
+    fn snowflake_handle_is_stale(&self, target: &str, account: &str, env_var: &str) -> bool {
+        self.snowflake_tokens.needs_refresh(account, env_var)
+            || self.snowflake_handle_generations.get(target).copied()
+                != self.snowflake_tokens.current_generation(account, env_var)
     }
 
     /// Exchange a Snowflake connection's `refresh_token` slot for a short-lived access
@@ -969,25 +1009,15 @@ impl Session {
         }
 
         let target = self.resolve_target_name(request.on())?;
-        let sf_oauth_key = self.connections.get(&target).and_then(|conn| {
-            if conn.r#type != ConnectionType::Snowflake {
-                return None;
-            }
-            if ["password", "private_key", "token"]
-                .iter()
-                .any(|slot| conn.credentials.contains_key(*slot))
-            {
-                return None;
-            }
-            let account = conn.host.clone()?;
-            let env_var = conn.credentials.get("refresh_token")?.clone();
-            Some((account, env_var))
-        });
+        let sf_oauth_key = self
+            .connections
+            .get(&target)
+            .and_then(Self::snowflake_oauth_key);
         // Proactively renew a Snowflake OAuth access token before it expires (within
-        // `REFRESH_LEAD`), reopening the handle with the new temporary secret so active
-        // sessions lasting beyond ~10 minutes never fail on an expired access token.
+        // `REFRESH_LEAD`), or adopt a newer already-cached access token generation
+        // refreshed by another connection sharing `(account, env_var)`.
         if let Some((ref account, ref env_var)) = sf_oauth_key
-            && self.snowflake_tokens.needs_refresh(account, env_var)
+            && self.snowflake_handle_is_stale(&target, account, env_var)
             && !cancelled.load(Ordering::SeqCst)
         {
             let conn_cfg = self
@@ -1007,6 +1037,7 @@ impl Session {
                 app_name,
             )?;
             fresh.clear_first_deadline();
+            self.record_snowflake_handle_generation(&target, &conn_cfg);
             self.remotes.insert(target.clone(), fresh);
         }
         let mut retried = false;
@@ -1060,8 +1091,13 @@ impl Session {
                         && !cancelled.load(Ordering::SeqCst) =>
                 {
                     retried = true;
+                    // On SignIn failure, invalidate TokenCache only if this handle was
+                    // already on the latest cached generation; otherwise adopt the newer
+                    // already-cached token without forcing an extra HTTP rotation.
                     if err.code == DatabaseErrorCode::SignIn
                         && let Some((ref account, ref env_var)) = sf_oauth_key
+                        && self.snowflake_handle_generations.get(&target).copied()
+                            == self.snowflake_tokens.current_generation(account, env_var)
                     {
                         self.snowflake_tokens.invalidate(account, env_var);
                     }
@@ -1083,6 +1119,7 @@ impl Session {
                         request.timeout_seconds(),
                         app_name,
                     )?;
+                    self.record_snowflake_handle_generation(&target, &conn_cfg);
                     if cancelled.load(Ordering::SeqCst) {
                         fresh.clear_first_deadline();
                         self.remotes.insert(target.clone(), fresh);
@@ -1902,6 +1939,7 @@ mod tests {
             protocol: opening.protocol,
             dir: opening.dir,
             snowflake_tokens: TokenCache::with_base_url(format!("http://{addr}")),
+            snowflake_handle_generations: HashMap::new(),
             rotated_secrets: HashMap::new(),
         };
         let mut out = Vec::new();
@@ -1916,5 +1954,133 @@ mod tests {
             Some("at_alpha")
         );
         assert_eq!(resolver.resolve_value(beta_var).as_deref(), Some("at_beta"));
+    }
+
+    #[cfg(feature = "http-fetch")]
+    #[test]
+    fn second_snowflake_handle_detects_stale_generation_and_adopts_cached_token_without_extra_http()
+    {
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+        let srv = std::thread::spawn(move || {
+            // Serve exactly two exchanges: AT1 (expires_in=1 so it is immediately inside
+            // REFRESH_LEAD) and AT2 (expires_in=600 so it stays fresh).
+            for body in [
+                r#"{"access_token":"at_gen_1","expires_in":1}"#,
+                r#"{"access_token":"at_gen_2","expires_in":600}"#,
+            ] {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                hits_bg.fetch_add(1, Ordering::SeqCst);
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut content_len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    let n = reader.read_line(&mut line).unwrap_or(0);
+                    if n == 0 || line == "\r\n" || line == "\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.trim().eq_ignore_ascii_case("content-length")
+                    {
+                        content_len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                if content_len > 0 {
+                    let mut sink = vec![0u8; content_len];
+                    let _ = reader.read_exact(&mut sink);
+                }
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let line = json!({
+            "connections": {
+                "conn_a": {
+                    "type": "snowflake",
+                    "host": "acct-shared",
+                    "credentials": { "refresh_token": "SF_RT_SHARED" }
+                },
+                "conn_b": {
+                    "type": "snowflake",
+                    "host": "acct-shared",
+                    "credentials": { "refresh_token": "SF_RT_SHARED" }
+                }
+            },
+            "secrets": { "SF_RT_SHARED": "rt_shared_1" }
+        })
+        .to_string();
+        let opening = read_opening(&mut BufReader::new(line.as_bytes()), None).unwrap();
+        let mut session = Session {
+            connections: opening.connections,
+            remotes: BTreeMap::new(),
+            secrets: opening.secrets,
+            secret_values: opening.secret_values,
+            protocol: opening.protocol,
+            dir: opening.dir,
+            snowflake_tokens: TokenCache::with_base_url(format!("http://{addr}")),
+            snowflake_handle_generations: HashMap::new(),
+            rotated_secrets: HashMap::new(),
+        };
+        let mut out = Vec::new();
+        let conn_a = session.connections["conn_a"].clone();
+        let conn_b = session.connections["conn_b"].clone();
+
+        // 1. Both handles start on generation 1 (AT1, expires_in=1).
+        let _ = session
+            .resolve_snowflake_connection("conn_a", &conn_a, &mut out)
+            .unwrap();
+        session.record_snowflake_handle_generation("conn_a", &conn_a);
+        session.record_snowflake_handle_generation("conn_b", &conn_b);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // 2. conn_a refreshes TokenCache to generation 2 (AT2, expires_in=600).
+        let (_, resolver_a2) = session
+            .resolve_snowflake_connection("conn_a", &conn_a, &mut out)
+            .unwrap();
+        session.record_snowflake_handle_generation("conn_a", &conn_a);
+        assert_eq!(
+            resolver_a2
+                .resolve_value("__ARC_SNOWFLAKE_ACCESS_TOKEN_0")
+                .as_deref(),
+            Some("at_gen_2")
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert!(!session.snowflake_handle_is_stale("conn_a", "acct-shared", "SF_RT_SHARED"));
+
+        // 3. conn_b is still on generation 1 even though TokenCache itself is fresh (AT2),
+        //    so `snowflake_handle_is_stale` MUST return true and resolving conn_b adopts AT2
+        //    with ZERO extra HTTP calls!
+        assert!(session.snowflake_handle_is_stale("conn_b", "acct-shared", "SF_RT_SHARED"));
+        let (_, resolver_b2) = session
+            .resolve_snowflake_connection("conn_b", &conn_b, &mut out)
+            .unwrap();
+        session.record_snowflake_handle_generation("conn_b", &conn_b);
+        srv.join().unwrap();
+
+        assert_eq!(
+            resolver_b2
+                .resolve_value("__ARC_SNOWFLAKE_ACCESS_TOKEN_0")
+                .as_deref(),
+            Some("at_gen_2")
+        );
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            2,
+            "stale handle must adopt cached AT2 with zero extra HTTP calls"
+        );
+        assert!(!session.snowflake_handle_is_stale("conn_b", "acct-shared", "SF_RT_SHARED"));
     }
 }
