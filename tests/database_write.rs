@@ -981,7 +981,63 @@ fn snowflake_subprocess_timeout_open_pipe_and_missing_auth_behave_safely() {
         .expect("made_table recorded for send");
     assert!(
         made_table_json.contains("\"extra\"") && made_table_json.contains("\"BIGINT\""),
-        "ExitedWithOpenPipe must still record alter_committed columns in made_table: {made_table_json}"
+        "ExitedWithOpenPipe (stderr open) must still record alter_committed columns in made_table: {made_table_json}"
+    );
+    drop(state_db);
+
+    // 3b. Same open-pipe scenario with stdout ITSELF held open past timeout (no `>/dev/null`
+    //     redirect): exercises `CapturedPipe::finish_or_partial` returning `Err(partial)` and
+    //     must still record the committed added column in `_arcform_state.made_table`.
+    std::fs::write(&calls2, "").unwrap();
+    std::fs::write(
+        &fake_uv2,
+        format!(
+            "#!/bin/sh\n\
+             echo x >> '{}'\n\
+             echo '{{\"progress\":\"alter_committed\",\"column\":\"extra2\",\"duck_type\":\"VARCHAR\"}}'\n\
+             sleep 3 &\n\
+             exit 0\n",
+            calls2.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_uv2, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        td2.path().join("summary.sql"),
+        "CREATE OR REPLACE TABLE summary AS SELECT 1 AS id, 2::BIGINT AS extra, 'x' AS extra2;\n",
+    )
+    .unwrap();
+    let out2b = std::process::Command::new(env!("CARGO_BIN_EXE_arc"))
+        .current_dir(td2.path())
+        .args(["run"])
+        .env("PATH", &trapped_path2)
+        .env("SF_TEST_TOK", "tok-test-value")
+        .output()
+        .expect("run arc stdout-open");
+    let said2b = common::strip_ansi(&String::from_utf8_lossy(&out2b.stdout))
+        + &common::strip_ansi(&String::from_utf8_lossy(&out2b.stderr));
+    assert!(!out2b.status.success(), "{said2b}");
+    assert!(
+        said2b.contains("output pipe remained open past the step's time limit"),
+        "expected ExitedWithOpenPipe unsure error for stdout-open:\n{said2b}"
+    );
+    let calls2b_text = std::fs::read_to_string(&calls2).unwrap_or_default();
+    assert_eq!(
+        calls2b_text.lines().count(),
+        1,
+        "exit-0 stdout-open must never be retried: {calls2b_text:?}"
+    );
+    let state_db2 = duckdb::Connection::open(td2.path().join("build/sf_open_pipe.duckdb")).unwrap();
+    let made_table_json2: String = state_db2
+        .query_row(
+            "SELECT made_table FROM _arcform_state WHERE step_name = 'send'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("made_table recorded for send after stdout-open");
+    assert!(
+        made_table_json2.contains("\"extra2\"") && made_table_json2.contains("\"VARCHAR\""),
+        "ExitedWithOpenPipe (stdout open) must still record alter_committed columns in made_table: {made_table_json2}"
     );
 
     // 4. Fake `uv` emits a pre-DDL `timeout` trailer inside the step's wall-clock limit:

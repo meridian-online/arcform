@@ -1067,9 +1067,9 @@ impl Write<'_> {
     /// attaches read-only.
     ///
     /// Exports the step's rows to a local Parquet file inside a private `AnswerDir`, writes
-    /// resolved credentials to a mode-0600 file inside the same directory, and invokes the
-    /// frozen script via `uv run --script`. The script stages the Parquet file into a
-    /// session-scoped temporary table and writes to the destination in one transaction.
+    /// resolved credentials and the embedded helper script into that same mode-0700 directory,
+    /// and invokes it via [`snowflake_write_invocation`]. The script stages the Parquet file
+    /// into a session-scoped temporary table and writes to the destination in one transaction.
     fn run_snowflake(&self, asked: &TableRef) -> std::result::Result<Report, Stop> {
         let connection = &self.handed.connection;
         let resolved = crate::database::resolved_name(connection, asked)
@@ -3675,10 +3675,11 @@ fn reads_rows_first(mode: &Mode, kind: ConnectionType) -> bool {
 }
 
 /// Build the `uv run` argument list for the copy of `snowflake_write.py` materialised
-/// inside the private per-attempt `AnswerDir`. Passing `--no-project --python >=3.11
-/// --with snowflake-connector-python==5.4.0 -- python <script>` keeps the script isolated
-/// in the owner-only directory while letting `uv` key its cached environment by the pinned
-/// requirement rather than the per-attempt script path. Credentials never enter argv.
+/// inside the private per-attempt `AnswerDir`. Passing `--isolated --no-project
+/// --python >=3.11 --with snowflake-connector-python==5.4.0 -- python <script>` isolates
+/// the helper from any local `.venv` while keeping the script in the owner-only directory
+/// and letting `uv` key its cached environment by the pinned requirement rather than the
+/// per-attempt script path. Credentials never enter argv.
 fn snowflake_write_invocation(
     script_file: &Path,
     request_file: &Path,
@@ -3686,6 +3687,7 @@ fn snowflake_write_invocation(
 ) -> Vec<String> {
     vec![
         "run".to_string(),
+        "--isolated".to_string(),
         "--no-project".to_string(),
         "--python".to_string(),
         SNOWFLAKE_WRITE_PYTHON.to_string(),
@@ -4671,6 +4673,7 @@ mod tests {
             args,
             [
                 "run",
+                "--isolated",
                 "--no-project",
                 "--python",
                 ">=3.11",
@@ -4684,6 +4687,18 @@ mod tests {
                 "--auth-file",
                 "/tmp/private/auth.json",
             ]
+        );
+        // Keep the PEP 723 header in `snowflake_write.py` locked in step with the
+        // `snowflake_write_invocation` pin constants so neither can drift silently.
+        assert!(
+            SNOWFLAKE_WRITE_PY
+                .contains(&format!("# requires-python = \"{SNOWFLAKE_WRITE_PYTHON}\"")),
+            "SNOWFLAKE_WRITE_PYTHON must match snowflake_write.py header"
+        );
+        assert_eq!(
+            crate::operator::uv::script_declared_dependencies(SNOWFLAKE_WRITE_PY).unwrap(),
+            vec![SNOWFLAKE_WRITE_DEP.to_string()],
+            "SNOWFLAKE_WRITE_DEP must match snowflake_write.py PEP 723 dependencies"
         );
     }
 
