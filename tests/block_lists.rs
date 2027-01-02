@@ -14643,3 +14643,58 @@ steps:
         [["ACME", "15"], ["APEX", "15"]]
     );
 }
+
+#[test]
+fn a_list_sql_step_reading_an_uppercase_static_glob_and_file_reruns_when_they_change() {
+    let dir = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: companies
+    for_each: { values: [ACME], key: ticker }
+    steps:
+      - name: load_refs
+        sql: load_refs.sql
+"#,
+        ),
+        ("data/REF_01.csv", "n\n10\n"),
+        ("data/Ref.csv", "bonus\n5\n"),
+        (
+            "load_refs.sql",
+            "CREATE OR REPLACE TABLE totals AS \
+             SELECT (SELECT sum(n) FROM read_csv('data/REF_*.csv', header=true)) \
+                  + (SELECT sum(bonus) FROM read_csv('data/Ref.csv', header=true)) AS total \
+             WHERE '{{ticker}}' = 'ACME';",
+        ),
+    ]);
+
+    run_ok(dir.path());
+    assert_eq!(
+        rows(dir.path(), "SELECT ticker, total FROM totals ORDER BY 1"),
+        [["ACME", "15"]]
+    );
+
+    // Unchanged run skips.
+    run_ok(dir.path());
+    assert_eq!(state_of(dir.path(), "load_refs"), "skipped");
+
+    // Adding a second matching uppercase glob file must trigger a rerun and update `totals`.
+    std::fs::write(dir.path().join("data/REF_02.csv"), "n\n20\n").unwrap();
+    run_ok(dir.path());
+    assert_eq!(state_of(dir.path(), "load_refs"), "success");
+    assert_eq!(
+        rows(dir.path(), "SELECT ticker, total FROM totals ORDER BY 1"),
+        [["ACME", "35"]]
+    );
+
+    // Modifying the static mixed-case file must also trigger a rerun.
+    std::fs::write(dir.path().join("data/Ref.csv"), "bonus\n7\n").unwrap();
+    run_ok(dir.path());
+    assert_eq!(state_of(dir.path(), "load_refs"), "success");
+    assert_eq!(
+        rows(dir.path(), "SELECT ticker, total FROM totals ORDER BY 1"),
+        [["ACME", "37"]]
+    );
+}

@@ -1969,11 +1969,11 @@ pub(crate) fn database_session_objects(
         .map_err(|e| map_err("configure read-only database access", e))?;
     let conn = crate::scratch_duckdb::open_with_flags(db_path, config)
         .map_err(|e| map_err("open database to inspect persistent macros and views", e))?;
-    let mut macros: Vec<(String, String)> = Vec::new();
+    let mut macros: Vec<(String, String, String)> = Vec::new();
     {
         let mut stmt = conn
             .prepare(
-                "SELECT function_name, macro_definition FROM duckdb_functions() \
+                "SELECT schema_name, function_name, macro_definition FROM duckdb_functions() \
                  WHERE NOT internal AND database_name != 'temp' AND macro_definition IS NOT NULL \
                    AND NOT starts_with(schema_name, '_arcform_')",
             )
@@ -1985,20 +1985,24 @@ pub(crate) fn database_session_objects(
             .next()
             .map_err(|e| map_err("read persistent macro row", e))?
         {
-            let name: String = row
+            let schema: String = row
                 .get(0)
+                .map_err(|e| map_err("read persistent macro schema", e))?;
+            let name: String = row
+                .get(1)
                 .map_err(|e| map_err("read persistent macro name", e))?;
             let body: String = row
-                .get(1)
+                .get(2)
                 .map_err(|e| map_err("read persistent macro definition", e))?;
-            macros.push((name.to_lowercase(), body));
+            macros.push((schema.to_lowercase(), name.to_lowercase(), body));
         }
     }
-    let mut catalog_relations: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut catalog_relations: std::collections::HashSet<(String, String)> =
+        std::collections::HashSet::new();
     {
         let mut stmt = conn
             .prepare(
-                "SELECT table_name FROM duckdb_tables() \
+                "SELECT schema_name, table_name FROM duckdb_tables() \
                  WHERE NOT internal AND NOT temporary \
                    AND NOT starts_with(schema_name, '_arcform_')",
             )
@@ -2010,10 +2014,13 @@ pub(crate) fn database_session_objects(
             .next()
             .map_err(|e| map_err("read persistent table row", e))?
         {
-            let name: String = row
+            let schema: String = row
                 .get(0)
+                .map_err(|e| map_err("read persistent table schema", e))?;
+            let name: String = row
+                .get(1)
                 .map_err(|e| map_err("read persistent table name", e))?;
-            catalog_relations.insert(name.to_lowercase());
+            catalog_relations.insert((schema.to_lowercase(), name.to_lowercase()));
         }
     }
     let mut stored_views: Vec<(String, String, String)> = Vec::new();
@@ -2040,7 +2047,7 @@ pub(crate) fn database_session_objects(
                 .map_err(|e| map_err("read persistent view name", e))?;
             let schema_lower = schema.to_lowercase();
             let lower = name.to_lowercase();
-            catalog_relations.insert(lower.clone());
+            catalog_relations.insert((schema_lower.clone(), lower.clone()));
             let view_sql: Option<String> = row
                 .get(2)
                 .map_err(|e| map_err("read persistent view definition", e))?;
@@ -2059,7 +2066,7 @@ pub(crate) fn database_session_objects(
     let mut session = SessionCatalog::default();
     loop {
         let mut changed = false;
-        for (name, body) in &macros {
+        for (schema, name, body) in &macros {
             if !session.macros.contains(name)
                 && macro_body_needs_session(
                     body,
@@ -2068,6 +2075,7 @@ pub(crate) fn database_session_objects(
                     conn_names,
                     defs,
                     Some(&catalog_relations),
+                    schema,
                 )
             {
                 session.macros.insert(name.clone());
@@ -2084,6 +2092,7 @@ pub(crate) fn database_session_objects(
                     conn_names,
                     defs,
                     Some(&catalog_relations),
+                    schema,
                 )
             {
                 session.views.insert(key);
@@ -2136,7 +2145,8 @@ fn body_tokens_need_session(
     temp_objects: &std::collections::HashSet<String>,
     session: &SessionCatalog,
     check_file_readers: bool,
-    catalog_relations: Option<&std::collections::HashSet<String>>,
+    catalog_relations: Option<&std::collections::HashSet<(String, String)>>,
+    default_schema: &str,
 ) -> bool {
     let mut depth: usize = 0;
     let mut from_depths: Vec<usize> = Vec::new();
@@ -2152,9 +2162,20 @@ fn body_tokens_need_session(
                         && !matches!(tokens.get(next), Some(SqlTok::Punct(b'(')))
                     {
                         let matched_view = match parts.as_slice() {
-                            [name] => session
-                                .views
-                                .contains(&("main".to_string(), (*name).to_string())),
+                            [name] => {
+                                let name_s = (*name).to_string();
+                                if default_schema != "main"
+                                    && catalog_relations.is_some_and(|rels| {
+                                        rels.contains(&(default_schema.to_string(), name_s.clone()))
+                                    })
+                                {
+                                    session
+                                        .views
+                                        .contains(&(default_schema.to_string(), name_s))
+                                } else {
+                                    session.views.contains(&("main".to_string(), name_s))
+                                }
+                            }
                             [.., schema, name] => session
                                 .views
                                 .contains(&((*schema).to_string(), (*name).to_string())),
@@ -2168,7 +2189,10 @@ fn body_tokens_need_session(
                     if check_file_readers
                         && *quoted
                         && !is_schema_prefix
-                        && catalog_relations.is_some_and(|rels| !rels.contains(text.as_str()))
+                        && catalog_relations.is_some_and(|rels| {
+                            !rels.contains(&(default_schema.to_string(), text.clone()))
+                                && !rels.contains(&("main".to_string(), text.clone()))
+                        })
                         && looks_like_rendered_file_target(text)
                     {
                         return true;
@@ -2289,7 +2313,7 @@ fn view_stmt_needs_session(
     catalog: &crate::connection::ConnectionCatalog,
 ) -> bool {
     let tokens = tokenize_sql(body);
-    if body_tokens_need_session(&tokens, temp_objects, session, false, None) {
+    if body_tokens_need_session(&tokens, temp_objects, session, false, None, "main") {
         return true;
     }
     let parsed = crate::introspect::read_sql_with_connections(stmt, "duckdb", None, catalog);
@@ -2309,10 +2333,18 @@ fn macro_body_needs_session(
     session: &SessionCatalog,
     conn_names: &BTreeSet<String>,
     defs: &Definitions,
-    catalog_relations: Option<&std::collections::HashSet<String>>,
+    catalog_relations: Option<&std::collections::HashSet<(String, String)>>,
+    default_schema: &str,
 ) -> bool {
     let tokens = tokenize_sql(body);
-    if body_tokens_need_session(&tokens, temp_objects, session, true, catalog_relations) {
+    if body_tokens_need_session(
+        &tokens,
+        temp_objects,
+        session,
+        true,
+        catalog_relations,
+        default_schema,
+    ) {
         return true;
     }
     !needed(body, None, conn_names, defs).is_empty()
@@ -2482,6 +2514,7 @@ fn apply_item_view_stmt(
                     conn_names,
                     defs,
                     None,
+                    "main",
                 );
             if needs_session {
                 session.macros.insert(lower);
@@ -4082,6 +4115,9 @@ mod tests {
              CREATE SCHEMA staging;
              CREATE TABLE main.prices AS SELECT 10 AS price;
              CREATE VIEW staging.prices AS SELECT * FROM read_csv('{csv_sql}', header=true);
+             CREATE VIEW staging.summary AS SELECT sum(price) AS total FROM prices;
+             CREATE TABLE staging.main_env_v AS SELECT 1 AS x;
+             CREATE VIEW staging.pure_shadow AS SELECT x FROM main_env_v;
              CREATE VIEW main_env_v AS SELECT current_setting('threads') AS cur_threads;
              CREATE VIEW main_chained_v AS SELECT * FROM main_env_v;
              CREATE VIEW main_csv_v AS SELECT * FROM read_csv('{csv_sql}', header=true);
@@ -4122,19 +4158,32 @@ mod tests {
                 .contains(&("staging".to_string(), "prices".to_string()))
         );
         assert!(
+            found
+                .views
+                .contains(&("staging".to_string(), "summary".to_string()))
+        );
+        assert!(
+            !found
+                .views
+                .contains(&("staging".to_string(), "pure_shadow".to_string()))
+        );
+        assert!(
             !found
                 .views
                 .contains(&("main".to_string(), "main_pure_v".to_string()))
         );
 
         // Views reading a session-dependent view (bare `main`, `main.`-qualified, or
-        // `staging.`-qualified) need materialisation, while a bare read of `main.prices`
-        // alongside `staging.prices`, a column with the same name, or a pure `main` view
+        // `staging.`-qualified including chained `staging.summary`) need materialisation,
+        // while a bare read of `main.prices` alongside `staging.prices`, a pure `staging`
+        // view shadowing `main_env_v`, a column with the same name, or a pure `main` view
         // does not.
         let list_views = item_created_views(
             "CREATE VIEW v_reads_env AS SELECT * FROM main_env_v;\n\
              CREATE VIEW v_reads_qual_env AS SELECT * FROM main.main_chained_v;\n\
              CREATE VIEW v_reads_staging_csv AS SELECT * FROM staging.prices;\n\
+             CREATE VIEW v_reads_staging_summary AS SELECT * FROM staging.summary;\n\
+             CREATE VIEW v_reads_staging_pure AS SELECT * FROM staging.pure_shadow;\n\
              CREATE VIEW v_reads_main_prices AS SELECT * FROM prices;\n\
              CREATE VIEW v_col_same_name AS SELECT main_env_v FROM \"MyTable\";\n\
              CREATE VIEW v_reads_pure AS SELECT * FROM main_pure_v;",
@@ -4155,6 +4204,8 @@ mod tests {
                 ("v_reads_env", true),
                 ("v_reads_qual_env", true),
                 ("v_reads_staging_csv", true),
+                ("v_reads_staging_summary", true),
+                ("v_reads_staging_pure", false),
                 ("v_reads_main_prices", false),
                 ("v_col_same_name", false),
                 ("v_reads_pure", false),

@@ -4377,15 +4377,16 @@ fn collect_item_read_fingerprint_with_sql(
             if replaced.is_some_and(|r| r.contains(path)) {
                 continue;
             }
+            let written = sa.as_written(path);
             let base_kind = sa
                 .declared_kind
                 .get(path)
                 .copied()
                 .unwrap_or(AssetKind::Table);
-            let kind = resolve_read_kind(path, base_kind);
+            let kind = resolve_read_kind(written, base_kind);
             let key = match kind {
                 AssetKind::File | AssetKind::Directory | AssetKind::Pattern => {
-                    crate::manifest::normalize_declared_path(path)
+                    crate::manifest::normalize_declared_path(written)
                 }
                 _ => path.clone(),
             };
