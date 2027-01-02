@@ -1945,6 +1945,7 @@ fn database_browse(args: &Value) -> ToolResult {
         return database_browse_snowflake_child(args, connection, action, &dir, &limits);
     }
 
+    let mut rotated_secret_var: Option<String> = None;
     let opened = crate::database::open_target_with(
         Some(connection),
         None,
@@ -1955,10 +1956,21 @@ fn database_browse(args: &Value) -> ToolResult {
             secret_updates: None,
             allow_env_set: false,
             warn_on_rotation: false,
+            rotated_secret_out: Some(&mut rotated_secret_var),
+            #[cfg(test)]
+            snowflake_oauth_base: None,
+            #[cfg(test)]
+            assume_snowflake_driver_ready: false,
+            #[cfg(test)]
+            skip_extension_install: false,
         },
     )
-    .map_err(|e| format!("database_browse ({}): {}", e.code.as_str(), e.message))?;
-    let rotation_notice = opened.rotated_secret_var.as_deref().map(|var| {
+    .map_err(|e| format_database_browse_error(connection, &e, rotated_secret_var.as_deref()))?;
+    let effective_rotated = opened
+        .rotated_secret_var
+        .as_deref()
+        .or(rotated_secret_var.as_deref());
+    let rotation_notice = effective_rotated.map(|var| {
         format!(
             "Snowflake replaced the refresh token in {var}; because database_browse cannot \
              write secret updates, sign in to '{connection}' again before the next run"
@@ -1971,11 +1983,7 @@ fn database_browse(args: &Value) -> ToolResult {
         obj
     };
     let browse_err = |e: crate::database::DatabaseError| -> String {
-        let base = format!("database_browse ({}): {}", e.code.as_str(), e.message);
-        match &rotation_notice {
-            Some(notice) => format!("{base} ({notice})"),
-            None => base,
-        }
+        format_database_browse_error(connection, &e, effective_rotated)
     };
 
     match action {
@@ -2058,6 +2066,23 @@ fn database_browse(args: &Value) -> ToolResult {
             }))))
         }
         _ => unreachable!(),
+    }
+}
+
+/// Format an in-process `database_browse` error, appending the Snowflake refresh-token
+/// rotation notice whenever a refresh token rotated before the failure occurred.
+pub(crate) fn format_database_browse_error(
+    connection: &str,
+    err: &crate::database::DatabaseError,
+    rotated_secret_var: Option<&str>,
+) -> String {
+    let base = format!("database_browse ({}): {}", err.code.as_str(), err.message);
+    match rotated_secret_var {
+        Some(var) => format!(
+            "{base} (Snowflake replaced the refresh token in {var}; because database_browse \
+             cannot write secret updates, sign in to '{connection}' again before the next run)"
+        ),
+        None => base,
     }
 }
 

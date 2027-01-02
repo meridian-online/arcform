@@ -519,6 +519,39 @@ fn one_connection_manifest(
     manifest
 }
 
+/// Validate that `connection`'s prelude and required extensions pass local vetting and
+/// `pins` before installing or exchanging remote credentials (such as Snowflake OAuth).
+pub(crate) fn check_one_extensions_for_open(
+    conn: &Connection,
+    name: &str,
+    connection: &crate::connection::Connection,
+    dir: &Path,
+    env: &HashMap<String, String>,
+    pins: &crate::engine::ExtensionPins,
+) -> std::result::Result<(), String> {
+    let manifest = one_connection_manifest(name, connection, pins);
+    let on_hand = ExtensionsOnHand::read(conn);
+    let options = PreludeOptions {
+        mode: PreludeMode::BestEffort,
+        force_read_only: true,
+        include_install: true,
+        statically_linked: on_hand.linked.clone(),
+        installed_extensions: None,
+    };
+    let probe =
+        connection_prelude_within(&manifest, dir, env, &options, PostgresSession::default())
+            .map_err(|e| e.to_string())?;
+    if let Some(skipped) = probe.skipped.first() {
+        return Err(skipped.reason.clone());
+    }
+    if let Some(reason) =
+        refused_extensions(&probe.required_extensions, &manifest.extensions, &on_hand)
+    {
+        return Err(reason);
+    }
+    Ok(())
+}
+
 /// Install the extension `connection` needs where DuckDB does not hold it and a run
 /// would admit it, before [`attach_one_read_only`]: someone who asks to see a database
 /// has asked for what reaches it, where a Protocol only being read has not. Also honours

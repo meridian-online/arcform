@@ -1035,6 +1035,13 @@ fn dispatch_database(
                 secret_updates: target.secret_updates.as_deref(),
                 allow_env_set: true,
                 warn_on_rotation: target.secret_updates.is_none(),
+                rotated_secret_out: None,
+                #[cfg(test)]
+                snowflake_oauth_base: None,
+                #[cfg(test)]
+                assume_snowflake_driver_ready: false,
+                #[cfg(test)]
+                skip_extension_install: false,
             },
         )?;
         let encode = |value: serde_json::Value| format!("{value:#}");

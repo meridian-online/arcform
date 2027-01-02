@@ -444,7 +444,7 @@ pub(super) fn open_handle(
 
 /// Options controlling Snowflake refresh-token rotation and process-level driver setup
 /// when opening a one-shot `arc database` target.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Default)]
 pub(crate) struct OpenTargetOptions<'a> {
     /// Optional path where rotated Snowflake refresh tokens are written atomically
     /// (mode 0600 on Unix, refusing symlinks). Validated before exchanging any token.
@@ -456,6 +456,21 @@ pub(crate) struct OpenTargetOptions<'a> {
     /// Emit a stderr warning naming the variable when a refresh token rotates and no
     /// `secret_updates` file was provided.
     pub(crate) warn_on_rotation: bool,
+    /// Optional out-slot populated immediately when Snowflake rotates a refresh token, so
+    /// callers still learn the variable name even if a later step (such as DuckDB
+    /// `ATTACH`) returns an error.
+    pub(crate) rotated_secret_out: Option<&'a mut Option<String>>,
+    /// Test-only override for Snowflake's OAuth origin (local HTTP server).
+    #[cfg(test)]
+    pub(crate) snowflake_oauth_base: Option<&'a str>,
+    /// Test-only override skipping the process `SNOWFLAKE_ADBC_DRIVER_PATH` check so
+    /// unit tests can exercise `open_attached_inner` without mutating process env.
+    #[cfg(test)]
+    pub(crate) assume_snowflake_driver_ready: bool,
+    /// Test-only override skipping extension pre-checks/install so tests can reach
+    /// post-OAuth `attach()` failures offline without touching DuckDB's extension repo.
+    #[cfg(test)]
+    pub(crate) skip_extension_install: bool,
 }
 
 fn open_handle_with(
@@ -708,19 +723,27 @@ fn open_attached_inner(
         }
         if opts.allow_env_set {
             snowflake::ensure_process_snowflake_driver_single_threaded(offline)?;
-        } else if !snowflake::has_valid_process_snowflake_driver() {
-            return Err(DatabaseError::new(
-                DatabaseErrorCode::Failed,
-                "Snowflake ADBC driver path is not configured for this process; set \
-                 SNOWFLAKE_ADBC_DRIVER_PATH or install the Snowflake driver pack first",
-            ));
+        } else {
+            #[cfg(test)]
+            let driver_ready = opts.assume_snowflake_driver_ready
+                || snowflake::has_valid_process_snowflake_driver();
+            #[cfg(not(test))]
+            let driver_ready = snowflake::has_valid_process_snowflake_driver();
+            if !driver_ready {
+                return Err(DatabaseError::new(
+                    DatabaseErrorCode::Failed,
+                    "Snowflake ADBC driver path is not configured for this process; set \
+                     SNOWFLAKE_ADBC_DRIVER_PATH or install the Snowflake driver pack first",
+                ));
+            }
         }
     }
-    // One-shot `arc database` commands using Snowflake browser OAuth exchange the
-    // refresh token into an access token here (`arc database serve` does it with a
-    // session-scoped TokenCache before calling `open_handle`).
-    let mut rotated_secret_var: Option<String> = None;
-    if kind == Kind::Snowflake
+    // Check whether this one-shot `arc database` open needs a Snowflake browser OAuth
+    // refresh-token exchange (`arc database serve` does it with a session-scoped
+    // TokenCache before calling `open_handle`). We defer the live HTTP exchange until
+    // after local extension pin, offline, and install checks pass so local refusals never
+    // rotate and lose a refresh token.
+    let sf_oauth_exchange = if kind == Kind::Snowflake
         && let Some(env_var) = connection.credentials.get("refresh_token").cloned()
         && !["password", "private_key", "token"]
             .iter()
@@ -732,14 +755,111 @@ fn open_attached_inner(
                 "a snowflake connection needs host: the account identifier",
             )
         })?;
+        Some((account.to_string(), env_var))
+    } else {
+        None
+    };
+    // A read-only attach of a file that is not there would be refused in DuckDB's words,
+    // or, for SQLite, could make the file.
+    if let Some(path) = connection.path.as_deref()
+        && connection.r#type.is_local_file(Some(path))
+    {
+        let file = dir.join(path);
+        if !file.is_file() {
+            return Err(DatabaseError::new(
+                DatabaseErrorCode::Unreachable,
+                format!("no database file at {}", file.display()),
+            ));
+        }
+    }
+    // The address is tried before anything is downloaded for it, and held to the
+    // request's time; the download that may follow takes as long as it takes and is no
+    // part of that time. A file names no host, so nothing is tried for one.
+    let trying = Instant::now();
+    probe(kind, &connection, seconds)?;
+    let tried = trying.elapsed();
+    let config = duckdb::Config::default()
+        .with("autoinstall_known_extensions", "false")
+        .map_err(|e| failed(&e.to_string(), &[]))?;
+    let conn = crate::scratch_duckdb::open_in_memory_with_flags(config)
+        .map_err(|e| failed(&e.to_string(), &[]))?;
+    // Run local extension vetting/pin checks and `install_for_one` BEFORE any Snowflake
+    // OAuth token exchange, substituting a synthetic OAuth token placeholder so prelude
+    // validation sees the Snowflake extension requirement without contacting Snowflake.
+    let (preflight_conn, preflight_env) = if sf_oauth_exchange.is_some() {
+        let mut c = connection.clone();
+        c.credentials.remove("refresh_token");
+        let synthetic_var = "__ARC_SNOWFLAKE_PREFLIGHT_TOKEN";
+        c.credentials
+            .insert("token".to_string(), synthetic_var.to_string());
+        let mut e = env.clone();
+        e.insert(
+            synthetic_var.to_string(),
+            "__arc_preflight_placeholder__".to_string(),
+        );
+        (std::borrow::Cow::Owned(c), std::borrow::Cow::Owned(e))
+    } else {
+        (
+            std::borrow::Cow::Borrowed(&connection),
+            std::borrow::Cow::Borrowed(&env),
+        )
+    };
+    #[cfg(test)]
+    let run_ext_checks = !opts.skip_extension_install;
+    #[cfg(not(test))]
+    let run_ext_checks = true;
+    if run_ext_checks {
+        crate::inspect::check_one_extensions_for_open(
+            &conn,
+            name,
+            &preflight_conn,
+            dir,
+            &preflight_env,
+            &pins,
+        )
+        .map_err(|reason| {
+            DatabaseError::new(
+                classify(&reason),
+                format!("arc could not open the database: {reason}"),
+            )
+        })?;
+        crate::inspect::install_for_one(
+            &conn,
+            name,
+            &preflight_conn,
+            dir,
+            &preflight_env,
+            &pins,
+            offline,
+        )
+        .map_err(|reason| {
+            DatabaseError::new(
+                DatabaseErrorCode::Failed,
+                format!("arc could not open the database: {reason}"),
+            )
+        })?;
+    }
+    let remaining = remaining_attach_budget(seconds, tried)?;
+
+    let mut rotated_secret_var: Option<String> = None;
+    if let Some((account, env_var)) = sf_oauth_exchange {
         let rt = env.get(&env_var).cloned().unwrap_or_default();
-        let access = crate::connection::snowflake_signin::access_token(account, &rt)
-            .map_err(|e| e.for_connection(name))?;
+        #[cfg(test)]
+        let access_res = match opts.snowflake_oauth_base {
+            Some(base) => crate::connection::snowflake_signin::access_token_at(base, &rt),
+            None => crate::connection::snowflake_signin::access_token(&account, &rt),
+        };
+        #[cfg(not(test))]
+        let access_res = crate::connection::snowflake_signin::access_token(&account, &rt);
+        let access = access_res.map_err(|e| e.for_connection(name))?;
         extra_secrets.push(rt);
         extra_secrets.push(access.token.clone());
         if let Some(new_rt) = access.replaced {
             extra_secrets.push(new_rt.clone());
             rotated_secret_var = Some(env_var.clone());
+            if let Some(slot) = opts.rotated_secret_out {
+                *slot = Some(env_var.clone());
+            }
             if let Some(path) = opts.secret_updates {
                 let mut map = BTreeMap::new();
                 map.insert(env_var.clone(), new_rt);
@@ -767,39 +887,6 @@ fn open_attached_inner(
             .insert("token".to_string(), synthetic_var.to_string());
         env.insert(synthetic_var.to_string(), access.token);
     }
-    // A read-only attach of a file that is not there would be refused in DuckDB's words,
-    // or, for SQLite, could make the file.
-    if let Some(path) = connection.path.as_deref()
-        && connection.r#type.is_local_file(Some(path))
-    {
-        let file = dir.join(path);
-        if !file.is_file() {
-            return Err(DatabaseError::new(
-                DatabaseErrorCode::Unreachable,
-                format!("no database file at {}", file.display()),
-            ));
-        }
-    }
-    // The address is tried before anything is downloaded for it, and held to the
-    // request's time; the download that may follow takes as long as it takes and is no
-    // part of that time. A file names no host, so nothing is tried for one.
-    let trying = Instant::now();
-    probe(kind, &connection, seconds)?;
-    let tried = trying.elapsed();
-    let config = duckdb::Config::default()
-        .with("autoinstall_known_extensions", "false")
-        .map_err(|e| failed(&e.to_string(), &[]))?;
-    let conn = crate::scratch_duckdb::open_in_memory_with_flags(config)
-        .map_err(|e| failed(&e.to_string(), &[]))?;
-    crate::inspect::install_for_one(&conn, name, &connection, dir, &env, &pins, offline).map_err(
-        |reason| {
-            DatabaseError::new(
-                DatabaseErrorCode::Failed,
-                format!("arc could not open the database: {reason}"),
-            )
-        },
-    )?;
-    let remaining = remaining_attach_budget(seconds, tried)?;
     let attached = Attached {
         conn,
         alias: name.to_string(),
@@ -3016,5 +3103,189 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(failed.code, DatabaseErrorCode::Failed);
+    }
+
+    #[cfg(feature = "http-fetch")]
+    fn spawn_mock_oauth_server(
+        responses: Vec<(u16, &'static str)>,
+    ) -> (
+        String,
+        Arc<std::sync::atomic::AtomicUsize>,
+        std::thread::JoinHandle<()>,
+    ) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::sync::atomic::AtomicUsize;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&hits);
+        let handle = std::thread::spawn(move || {
+            for (status, body) in responses {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                hits_clone.fetch_add(1, Ordering::SeqCst);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut content_len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    let n = reader.read_line(&mut line).unwrap_or(0);
+                    if n == 0 || line == "\r\n" || line == "\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.trim().eq_ignore_ascii_case("content-length")
+                    {
+                        content_len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                if content_len > 0 {
+                    let mut sink = vec![0u8; content_len];
+                    let _ = reader.read_exact(&mut sink);
+                }
+                let reason = if status == 200 { "OK" } else { "Bad Request" };
+                let resp = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        (format!("http://{addr}"), hits, handle)
+    }
+
+    #[cfg(feature = "http-fetch")]
+    #[test]
+    fn snowflake_open_defers_oauth_past_extension_pin_or_offline_refusal() {
+        if crate::connection::apple_silicon_refusal(ConnectionType::Snowflake).is_some() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let conn_cfg: Connection = serde_json::from_str(
+            r#"{
+                "type": "snowflake",
+                "host": "acme-test",
+                "database": "ANALYTICS",
+                "credentials": { "refresh_token": "SF_OPEN_PIN_RT" }
+            }"#,
+        )
+        .unwrap();
+        let env = HashMap::from([(
+            "SF_OPEN_PIN_RT".to_string(),
+            "rt_open_must_not_exchange".to_string(),
+        )]);
+        let probe_conn = crate::scratch_duckdb::open_in_memory().unwrap();
+        let duckdb_version: String = probe_conn
+            .query_row("PRAGMA version", [], |r| r.get(0))
+            .unwrap();
+        let duckdb_platform: String = probe_conn
+            .query_row("PRAGMA platform", [], |r| r.get(0))
+            .unwrap();
+        let mut pins = crate::engine::ExtensionPins::new();
+        pins.entry("snowflake".to_string())
+            .or_default()
+            .entry(duckdb_version)
+            .or_default()
+            .insert(duckdb_platform, "0".repeat(64));
+        let (base, hits, _srv) = spawn_mock_oauth_server(vec![(
+            200,
+            r#"{"access_token":"at_unused","refresh_token":"rt_unused","expires_in":600}"#,
+        )]);
+        let mut rotated_out = None;
+        let Err(err) = open_attached_inner(
+            "warehouse",
+            &conn_cfg,
+            env,
+            dir.path(),
+            10,
+            None,
+            pins,
+            true,
+            OpenTargetOptions {
+                rotated_secret_out: Some(&mut rotated_out),
+                snowflake_oauth_base: Some(&base),
+                assume_snowflake_driver_ready: true,
+                ..Default::default()
+            },
+            |_, _, _| Ok(()),
+        ) else {
+            panic!("mismatched pin or offline missing extension must fail before OAuth");
+        };
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "OAuth token endpoint must not be contacted when extension pin/offline check fails: {err:?}"
+        );
+        assert!(rotated_out.is_none());
+    }
+
+    #[cfg(feature = "http-fetch")]
+    #[test]
+    fn snowflake_open_reports_rotated_secret_even_when_attach_fails() {
+        if crate::connection::apple_silicon_refusal(ConnectionType::Snowflake).is_some() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let conn_cfg: Connection = serde_json::from_str(
+            r#"{
+                "type": "snowflake",
+                "host": "acme-no-such-host-12345",
+                "database": "ANALYTICS",
+                "credentials": { "refresh_token": "SF_OPEN_ROT_FAIL_RT" }
+            }"#,
+        )
+        .unwrap();
+        let env = HashMap::from([(
+            "SF_OPEN_ROT_FAIL_RT".to_string(),
+            "rt_open_before_attach_fail_111".to_string(),
+        )]);
+        let (base, hits, srv) = spawn_mock_oauth_server(vec![(
+            200,
+            r#"{"access_token":"at_attach_fail_222","refresh_token":"rt_attach_fail_333","expires_in":600}"#,
+        )]);
+        let mut rotated_out = None;
+        let Err(err) = open_attached_inner(
+            "warehouse",
+            &conn_cfg,
+            env,
+            dir.path(),
+            10,
+            None,
+            crate::engine::ExtensionPins::new(),
+            true,
+            OpenTargetOptions {
+                rotated_secret_out: Some(&mut rotated_out),
+                snowflake_oauth_base: Some(&base),
+                assume_snowflake_driver_ready: true,
+                skip_extension_install: true,
+                ..Default::default()
+            },
+            |_, _, _| Ok(()),
+        ) else {
+            panic!("attach to non-existent Snowflake host must fail");
+        };
+        srv.join().unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(rotated_out.as_deref(), Some("SF_OPEN_ROT_FAIL_RT"));
+        assert!(!err.message.contains("rt_open_before_attach_fail_111"));
+        assert!(!err.message.contains("at_attach_fail_222"));
+        assert!(!err.message.contains("rt_attach_fail_333"));
+
+        #[cfg(feature = "mcp")]
+        {
+            let formatted =
+                crate::mcp::format_database_browse_error("warehouse", &err, rotated_out.as_deref());
+            assert!(formatted.contains("SF_OPEN_ROT_FAIL_RT"), "{formatted}");
+            assert!(
+                formatted.contains("sign in to 'warehouse' again"),
+                "{formatted}"
+            );
+            assert!(!formatted.contains("at_attach_fail_222"), "{formatted}");
+            assert!(!formatted.contains("rt_attach_fail_333"), "{formatted}");
+        }
     }
 }

@@ -29,6 +29,8 @@
 
 mod finetype;
 mod hero;
+#[cfg(test)]
+pub(crate) use hero::format_database_browse_error;
 
 use std::io::{BufRead, Write};
 
