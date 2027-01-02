@@ -5846,5 +5846,67 @@ steps:
         )
         .unwrap();
         assert_eq!(filled.sql, "SELECT 'onetwo'");
+
+        // 13. Non-hint dialects (such as Postgres) do not mask `/*!` inside string literals,
+        //     preserving exact decoded bytes (observed on dollar-quote fallback).
+        let pg_bang = fill_sql_detailed(
+            "pull",
+            "SELECT $$/*! {{name}}$$",
+            &item_for(&[("name", "US$")]),
+            &assets,
+            None,
+            Some(ConnectionType::Postgres),
+        )
+        .unwrap();
+        assert_eq!(pg_bang.sql, "SELECT '/*! US$'");
+
+        // 14. Static string literals without `{{column}}` are skipped by `fill_sql_detailed`
+        //     and never pushed into `local_read_paths` or `replaced_graph_reads`.
+        let mut static_assets = crate::asset::StepAssets::default();
+        static_assets.reads.insert("static_ref.csv".to_string());
+        static_assets
+            .declared_kind
+            .insert("static_ref.csv".to_string(), AssetKind::File);
+        static_assets
+            .sql_read_templates
+            .insert("static_ref.csv".to_string(), AssetKind::File);
+        let static_filled = fill_sql_detailed(
+            "pull",
+            "SELECT * FROM read_csv('static_ref.csv')",
+            &ticker_item,
+            &static_assets,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(static_filled.local_read_paths.is_empty());
+        assert!(static_filled.replaced_graph_reads.is_empty());
+
+        // 15. `refuse_sql_placeholders_outside_quotes` returns `ManifestValidation`, while
+        //     `fill_sql_detailed` returns `BlockFailed` for passthrough outside-quote refusals.
+        let val_err = refuse_sql_placeholders_outside_quotes(
+            "pull",
+            "SELECT {{ticker}}",
+            None,
+            Some(ConnectionType::Postgres),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(val_err, Error::ManifestValidation(_)),
+            "expected ManifestValidation, got {val_err:?}"
+        );
+        let fill_err = fill_sql_detailed(
+            "pull",
+            "SELECT {{ticker}}",
+            &ticker_item,
+            &assets,
+            None,
+            Some(ConnectionType::Postgres),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(fill_err, Error::BlockFailed { .. }),
+            "expected BlockFailed, got {fill_err:?}"
+        );
     }
 }
