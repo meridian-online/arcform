@@ -1976,7 +1976,10 @@ pub(crate) fn item_created_views(
     ItemViewAnalysis {
         views: views
             .into_iter()
-            .filter(|(lower, _)| !lower.starts_with(crate::introspect::SCRATCH_PREFIX))
+            .filter(|(lower, v)| {
+                !lower.starts_with(crate::introspect::SCRATCH_PREFIX)
+                    || v.needs_session_materialization
+            })
             .map(|(_, v)| v)
             .collect(),
         session,
@@ -4408,11 +4411,15 @@ mod tests {
         assert!(multi_drop_views.views[0].needs_session_materialization);
 
         // Scratch (`__arc_*`) views renamed to non-scratch names keep their session
-        // classification, views remaining under `__arc_*` (in any case) are filtered out,
+        // classification, pure views remaining under `__arc_*` (in any case) are filtered
+        // out, session-dependent views remaining under `__arc_*` are retained so they are
+        // materialised in-process (supporting cross-step renames and same-step callers),
         // and session-dependent `__arc_*` macros taint views that call them.
         let scratch_views = item_created_views(
             "CREATE VIEW __arc_tmp AS SELECT getenv('ARC_ITEM_K') AS k;\n\
              ALTER VIEW __arc_tmp RENAME TO out_v;\n\
+             CREATE VIEW __arc_sess AS SELECT getenv('ARC_ITEM_K') AS k;\n\
+             CREATE VIEW __arc_pure AS SELECT 1 AS x;\n\
              CREATE VIEW v_swap AS SELECT getenv('ARC_ITEM_K') AS k;\n\
              ALTER VIEW v_swap RENAME TO __ARC_HOLD;\n\
              ALTER VIEW __arc_hold RENAME TO swapped_out;\n\
@@ -4436,7 +4443,12 @@ mod tests {
                 .iter()
                 .map(|v| (v.name.as_str(), v.needs_session_materialization))
                 .collect::<Vec<_>>(),
-            vec![("out_v", true), ("swapped_out", true), ("macro_v", true),]
+            vec![
+                ("out_v", true),
+                ("__arc_sess", true),
+                ("swapped_out", true),
+                ("macro_v", true),
+            ]
         );
 
         // Also pin `looks_like_rendered_file_target` for relative filenames without `/`.

@@ -16659,3 +16659,102 @@ steps:
         "expected read-before-create refusal, got:\n{stderr}"
     );
 }
+
+#[test]
+fn list_sql_session_dependent_scratch_views_materialise_across_steps_and_callers() {
+    // (a) Step 1 creates a session-dependent `__arc_tmp` view; step 2 renames it to `out_v`.
+    let rename_dir = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each: { values: [ACME, APEX], key: ticker }
+    steps:
+      - name: s1
+        sql: s1.sql
+      - name: s2
+        sql: s2.sql
+"#,
+        ),
+        (
+            "s1.sql",
+            "CREATE VIEW __arc_tmp AS SELECT getenv('ARC_ITEM_TICKER') AS k;",
+        ),
+        ("s2.sql", "ALTER VIEW __arc_tmp RENAME TO out_v;"),
+    ]);
+    run_ok(rename_dir.path());
+    assert_eq!(
+        rows(
+            rename_dir.path(),
+            "SELECT ticker, k FROM out_v ORDER BY ticker"
+        ),
+        [["ACME", "ACME"], ["APEX", "APEX"]]
+    );
+
+    // (b) Step 1 creates session-dependent scratch views (using `getenv` and `SET VARIABLE`)
+    // plus a pure scratch view, with non-scratch views reading each, followed by step 2
+    // mutating `raw` (so `classify_session == true`). Session-dependent scratch views
+    // materialise in step 1 while the pure scratch view stays live for step 2's insert,
+    // and unrenamed `__arc_*` views are never published to `main`.
+    let caller_dir = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each: { values: [ACME, APEX], key: ticker }
+    steps:
+      - name: s1
+        sql: s1.sql
+      - name: s2
+        sql: s2.sql
+"#,
+        ),
+        (
+            "s1.sql",
+            "CREATE TABLE raw AS SELECT 1 AS x;\n\
+             SET VARIABLE factor = 10;\n\
+             CREATE VIEW __arc_env AS SELECT getenv('ARC_ITEM_TICKER') AS k;\n\
+             CREATE VIEW __arc_scaled AS SELECT x * getvariable('factor') AS y FROM raw;\n\
+             CREATE VIEW __arc_pure AS SELECT x FROM raw;\n\
+             CREATE VIEW out_env AS SELECT k FROM __arc_env;\n\
+             CREATE VIEW out_scaled AS SELECT y FROM __arc_scaled;\n\
+             CREATE VIEW out_pure AS SELECT x FROM __arc_pure;",
+        ),
+        ("s2.sql", "INSERT INTO raw VALUES (2);"),
+    ]);
+    run_ok(caller_dir.path());
+    assert_eq!(
+        rows(
+            caller_dir.path(),
+            "SELECT ticker, k FROM out_env ORDER BY ticker"
+        ),
+        [["ACME", "ACME"], ["APEX", "APEX"]]
+    );
+    assert_eq!(
+        rows(
+            caller_dir.path(),
+            "SELECT ticker, y FROM out_scaled ORDER BY ticker"
+        ),
+        [["ACME", "10"], ["APEX", "10"]]
+    );
+    assert_eq!(
+        rows(
+            caller_dir.path(),
+            "SELECT ticker, x FROM out_pure ORDER BY ticker, x"
+        ),
+        [["ACME", "1"], ["ACME", "2"], ["APEX", "1"], ["APEX", "2"],]
+    );
+    assert_eq!(
+        rows(
+            caller_dir.path(),
+            "SELECT count(*) FROM duckdb_tables() \
+             WHERE schema_name = 'main' AND table_name LIKE '__arc_%'"
+        ),
+        [["0"]],
+        "scratch views must never be published into main"
+    );
+}
