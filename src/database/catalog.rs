@@ -105,6 +105,7 @@ pub(crate) fn resolved_name(
         ConnectionType::Duckdb => Kind::Duckdb,
         ConnectionType::Bigquery => Kind::Bigquery,
         ConnectionType::Databricks => Kind::Databricks,
+        ConnectionType::Snowflake => Kind::Snowflake,
         _ => return None,
     };
     Some(resolve(kind, connection, table).map(|(schema, name)| TableRef::new(Some(&schema), &name)))

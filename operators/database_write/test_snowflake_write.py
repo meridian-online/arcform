@@ -1,0 +1,684 @@
+"""Standard-library tests for operators/database_write/snowflake_write.py.
+
+Runs with no third-party dependencies using a fake Snowflake cursor that records every
+executed SQL statement and returns scripted SHOW / COUNT / MERGE answers.
+"""
+from __future__ import annotations
+
+import io
+import json
+import os
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from typing import Any
+
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+import snowflake_write as sw  # noqa: E402
+
+
+class FakeCursor:
+    """In-memory Snowflake cursor recording SQL statements in execution order."""
+
+    def __init__(
+        self,
+        *,
+        tables: list[tuple[str, str]] | None = None,
+        views: list[tuple[str, str]] | None = None,
+        columns: list[dict[str, Any]] | None = None,
+        exported_keys: list[tuple[str, str, str, str, str, str, str, str]] | None = None,
+        exported_keys_error: Exception | None = None,
+        existing_rows: int = 0,
+        merged_rows: int | None = None,
+        temp_null_keys: int = 0,
+        temp_dup_keys: int = 0,
+        fail_on: dict[str, Exception] | None = None,
+    ) -> None:
+        self.statements: list[str] = []
+        self.tables = list(tables or [])
+        self.views = list(views or [])
+        self.columns = list(columns or [])
+        self.exported_keys = list(exported_keys or [])
+        self.exported_keys_error = exported_keys_error
+        self.existing_rows = existing_rows
+        self.merged_rows = merged_rows
+        self.temp_null_keys = temp_null_keys
+        self.temp_dup_keys = temp_dup_keys
+        self.fail_on = dict(fail_on or {})
+        self._rows: list[tuple[Any, ...]] = []
+        self.description: list[tuple[str, ...]] = []
+        self.rowcount: int = -1
+        self.closed = False
+
+    def execute(self, sql: str, params: Any = None) -> "FakeCursor":
+        self.statements.append(sql)
+        upper = sql.strip().upper()
+        for needle, exc in self.fail_on.items():
+            if needle.upper() in upper:
+                raise exc
+
+        self._rows = []
+        self.description = []
+        self.rowcount = -1
+
+        if upper.startswith("SHOW SCHEMAS"):
+            self.description = [("created_on",), ("name",)]
+            self._rows = [("2026-01-01", "PUBLIC")]
+        elif upper.startswith("SHOW TABLES"):
+            # Snowflake SHOW TABLES columns include name (idx 1) and schema_name (idx 3)
+            self.description = [
+                ("created_on",),
+                ("name",),
+                ("database_name",),
+                ("schema_name",),
+                ("kind",),
+                ("rows",),
+            ]
+            self._rows = [
+                ("2026-01-01", name, "TEST_DB", schema, "TABLE", self.existing_rows)
+                for schema, name in self.tables
+            ]
+        elif upper.startswith("SHOW VIEWS"):
+            self.description = [
+                ("created_on",),
+                ("name",),
+                ("reserved",),
+                ("database_name",),
+                ("schema_name",),
+            ]
+            self._rows = [
+                ("2026-01-01", name, "", "TEST_DB", schema)
+                for schema, name in self.views
+            ]
+        elif upper.startswith("SHOW COLUMNS"):
+            self.description = [
+                ("table_name",),
+                ("schema_name",),
+                ("column_name",),
+                ("data_type",),
+                ("null?",),
+                ("default",),
+                ("kind",),
+                ("expression",),
+                ("comment",),
+                ("database_name",),
+                ("autoincrement",),
+            ]
+            self._rows = [
+                (
+                    "T",
+                    "PUBLIC",
+                    col["name"],
+                    col["data_type"],
+                    "NOT_NULL" if not col.get("nullable", True) else "NULL",
+                    col.get("default", ""),
+                    "COLUMN",
+                    "",
+                    "",
+                    "TEST_DB",
+                    col.get("autoincrement", ""),
+                )
+                for col in self.columns
+            ]
+        elif upper.startswith("SHOW EXPORTED KEYS"):
+            if self.exported_keys_error is not None:
+                raise self.exported_keys_error
+            self.description = [
+                ("created_on",),
+                ("pk_database_name",),
+                ("pk_schema_name",),
+                ("pk_table_name",),
+                ("pk_column_name",),
+                ("fk_database_name",),
+                ("fk_schema_name",),
+                ("fk_table_name",),
+                ("fk_column_name",),
+                ("key_sequence",),
+                ("update_rule",),
+                ("delete_rule",),
+                ("fk_name",),
+            ]
+            self._rows = [
+                (
+                    "2026-01-01",
+                    "TEST_DB",
+                    pk_s,
+                    pk_t,
+                    pk_c,
+                    "TEST_DB",
+                    fk_s,
+                    fk_t,
+                    fk_c,
+                    1,
+                    "NO ACTION",
+                    "NO ACTION",
+                    fk_name,
+                )
+                for (fk_name, fk_s, fk_t, fk_c, pk_s, pk_t, pk_c, _) in self.exported_keys
+            ]
+        elif upper.startswith("DELETE FROM"):
+            self.rowcount = self.existing_rows
+            self.description = [("number of rows deleted",)]
+            self._rows = [(self.existing_rows,)]
+        elif upper.startswith("INSERT INTO"):
+            self.rowcount = 2
+            self.description = [("number of rows inserted",)]
+            self._rows = [(2,)]
+        elif upper.startswith("MERGE INTO"):
+            inserted = 1 if self.merged_rows is None else self.merged_rows
+            self.rowcount = inserted
+            self.description = [("number of rows inserted",)]
+            self._rows = [(inserted,)]
+        elif upper.startswith("SELECT COUNT(*)") and "IS NULL" in upper:
+            self.description = [("N",)]
+            self._rows = [(self.temp_null_keys,)]
+        elif upper.startswith("SELECT COUNT(*)") and "GROUP BY" in upper:
+            self.description = [("N",)]
+            self._rows = [(self.temp_dup_keys,)]
+        elif upper.startswith("SELECT COUNT(*)"):
+            self.description = [("N",)]
+            self._rows = [(self.existing_rows,)]
+        return self
+
+    def fetchall(self) -> list[tuple[Any, ...]]:
+        return list(self._rows)
+
+    def fetchone(self) -> tuple[Any, ...] | None:
+        return self._rows[0] if self._rows else None
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class FakeConnection:
+    def __init__(self, cursor: FakeCursor) -> None:
+        self._cursor = cursor
+        self.closed = False
+
+    def cursor(self) -> FakeCursor:
+        return self._cursor
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def _base_request(**overrides: Any) -> dict[str, Any]:
+    req: dict[str, Any] = {
+        "connection_name": "wh",
+        "step_name": "send",
+        "database": "ARCFORM_TEST",
+        "schema": "PUBLIC",
+        "table": "region_summary",
+        "mode": "replace",
+        "key": [],
+        "existing": True,
+        "made": None,
+        "columns": [
+            ["region", "VARCHAR"],
+            ["amount", "DECIMAL(18,4)"],
+        ],
+        "offered_rows": 2,
+        "parquet_path": "/tmp/rows.parquet",
+        "timeout_seconds": None,
+    }
+    req.update(overrides)
+    return req
+
+
+def _existing_columns() -> list[dict[str, Any]]:
+    return [
+        {
+            "name": "REGION",
+            "data_type": json.dumps({"type": "TEXT", "length": 16777216, "fixed": False}),
+            "nullable": False,
+        },
+        {
+            "name": "AMOUNT",
+            "data_type": json.dumps({"type": "FIXED", "precision": 18, "scale": 4}),
+            "nullable": True,
+        },
+    ]
+
+
+class SnowflakeWriteTests(unittest.TestCase):
+    def test_replace_deletes_and_inserts_in_one_transaction(self) -> None:
+        cur = FakeCursor(
+            tables=[("PUBLIC", "region_summary")],
+            columns=_existing_columns(),
+            existing_rows=5,
+        )
+        report = sw.execute_write(cur, _base_request(mode="replace", existing=True))
+
+        self.assertEqual(report["created"], False)
+        self.assertEqual(report["deleted"], 5)
+        self.assertEqual(report["inserted"], 2)
+        self.assertEqual(report["already_present"], 0)
+        self.assertEqual(report["added_columns"], [])
+        self.assertEqual(report["into"], "PUBLIC.region_summary")
+
+        stmts = [s.strip().upper() for s in cur.statements]
+        begin_i = stmts.index("BEGIN")
+        commit_i = stmts.index("COMMIT")
+        self.assertLess(begin_i, commit_i)
+
+        # Staging (temp stage, PUT, temp table, COPY INTO) must happen BEFORE BEGIN
+        # because Snowflake DDL auto-commits any active transaction.
+        stage_i = next(i for i, s in enumerate(stmts) if s.startswith("CREATE TEMPORARY STAGE"))
+        put_i = next(i for i, s in enumerate(stmts) if s.startswith("PUT "))
+        temp_i = next(i for i, s in enumerate(stmts) if s.startswith("CREATE TEMPORARY TABLE"))
+        copy_i = next(i for i, s in enumerate(stmts) if s.startswith("COPY INTO"))
+        for idx in (stage_i, put_i, temp_i, copy_i):
+            self.assertLess(idx, begin_i, f"statement {stmts[idx]} must precede BEGIN")
+
+        # DELETE and INSERT must sit inside BEGIN ... COMMIT.
+        del_i = next(i for i, s in enumerate(stmts) if s.startswith("DELETE FROM"))
+        ins_i = next(i for i, s in enumerate(stmts) if s.startswith("INSERT INTO"))
+        self.assertGreater(del_i, begin_i)
+        self.assertGreater(ins_i, del_i)
+        self.assertLess(ins_i, commit_i)
+        self.assertNotIn("ROLLBACK", stmts)
+
+        # Destination column spellings ("REGION", "AMOUNT") are used on INSERT.
+        ins_sql = cur.statements[ins_i]
+        self.assertIn('"REGION", "AMOUNT"', ins_sql)
+
+    def test_an_error_rolls_back(self) -> None:
+        cur = FakeCursor(
+            tables=[("PUBLIC", "region_summary")],
+            columns=_existing_columns(),
+            existing_rows=3,
+            fail_on={"INSERT INTO": RuntimeError("NULL result in a non-nullable column")},
+        )
+        with self.assertRaises(sw.WriteError) as ctx:
+            sw.execute_write(cur, _base_request(mode="replace", existing=True))
+
+        self.assertEqual(ctx.exception.kind, "failed")
+        self.assertIn("failed and was undone", ctx.exception.message)
+        self.assertIn("NULL result in a non-nullable column", ctx.exception.message)
+
+        stmts = [s.strip().upper() for s in cur.statements]
+        begin_i = stmts.index("BEGIN")
+        del_i = next(i for i, s in enumerate(stmts) if s.startswith("DELETE FROM"))
+        ins_i = next(i for i, s in enumerate(stmts) if s.startswith("INSERT INTO"))
+        rb_i = stmts.index("ROLLBACK")
+        self.assertLess(begin_i, del_i)
+        self.assertLess(del_i, ins_i)
+        self.assertLess(ins_i, rb_i)
+        self.assertNotIn("COMMIT", stmts)
+
+    def test_add_new_merges_only_new_keys(self) -> None:
+        cur = FakeCursor(
+            tables=[("PUBLIC", "region_summary")],
+            columns=_existing_columns(),
+            existing_rows=3,
+            merged_rows=1,
+        )
+        report = sw.execute_write(
+            cur,
+            _base_request(
+                mode="add_new",
+                key=["region"],
+                existing=True,
+                offered_rows=2,
+            ),
+        )
+        self.assertEqual(report["created"], False)
+        self.assertEqual(report["deleted"], 0)
+        self.assertEqual(report["inserted"], 1)
+        self.assertEqual(report["already_present"], 1)
+
+        stmts = [s.strip().upper() for s in cur.statements]
+        begin_i = stmts.index("BEGIN")
+        commit_i = stmts.index("COMMIT")
+        merge_i = next(i for i, s in enumerate(stmts) if s.startswith("MERGE INTO"))
+        self.assertGreater(merge_i, begin_i)
+        self.assertLess(merge_i, commit_i)
+
+        merge_sql = cur.statements[merge_i]
+        self.assertIn("WHEN NOT MATCHED THEN INSERT", merge_sql.upper())
+        self.assertNotIn("WHEN MATCHED", merge_sql.upper())
+        self.assertIn('T."REGION" = S."region"', merge_sql)
+
+    def test_the_report_is_the_last_line_as_json(self) -> None:
+        cur = FakeCursor(
+            tables=[("PUBLIC", "region_summary")],
+            columns=_existing_columns(),
+            existing_rows=4,
+        )
+        conn = FakeConnection(cur)
+        captured_connect_kwargs: dict[str, Any] = {}
+
+        def fake_connect(params: dict[str, Any]) -> FakeConnection:
+            captured_connect_kwargs.update(params)
+            # Simulate stray chatter on stdout before the final report line.
+            print("connector notice")
+            return conn
+
+        with tempfile.TemporaryDirectory() as td:
+            req_path = Path(td) / "request.json"
+            auth_path = Path(td) / "auth.json"
+            req_path.write_text(json.dumps(_base_request()), encoding="utf-8")
+            auth_path.write_text(
+                json.dumps(
+                    {
+                        "account": "org-acct",
+                        "auth_type": "oauth",
+                        "token": "super-secret-oauth-token",
+                        "warehouse": "TEST_WH",
+                        "role": "TEST_ROLE",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            os.chmod(auth_path, 0o600)
+
+            out_buf = io.StringIO()
+            err_buf = io.StringIO()
+            with redirect_stdout(out_buf), redirect_stderr(err_buf):
+                code = sw.run_cli(
+                    ["--request-file", str(req_path), "--auth-file", str(auth_path)],
+                    connector=fake_connect,
+                )
+
+        self.assertEqual(code, 0, err_buf.getvalue())
+        self.assertTrue(conn.closed)
+        self.assertTrue(cur.closed)
+        self.assertIs(captured_connect_kwargs["client_store_temporary_credential"], False)
+
+        lines = [ln for ln in out_buf.getvalue().splitlines() if ln.strip()]
+        self.assertGreaterEqual(len(lines), 1)
+        last = json.loads(lines[-1])
+        self.assertEqual(last["created"], False)
+        self.assertEqual(last["deleted"], 4)
+        self.assertEqual(last["inserted"], 2)
+        self.assertEqual(last["already_present"], 0)
+        self.assertEqual(last["into"], "PUBLIC.region_summary")
+        self.assertNotIn("super-secret-oauth-token", out_buf.getvalue())
+        self.assertNotIn("super-secret-oauth-token", err_buf.getvalue())
+
+    def test_create_new_table_from_temp(self) -> None:
+        cur = FakeCursor(tables=[], views=[])
+        report = sw.execute_write(
+            cur,
+            _base_request(mode="replace", existing=False, offered_rows=2),
+        )
+        self.assertEqual(report["created"], True)
+        self.assertEqual(report["deleted"], 0)
+        self.assertEqual(report["inserted"], 2)
+        self.assertEqual(report["into"], "PUBLIC.region_summary")
+
+        create_stmts = [s for s in cur.statements if s.strip().upper().startswith("CREATE TABLE ")]
+        self.assertEqual(len(create_stmts), 1)
+        self.assertIn('"ARCFORM_TEST"."PUBLIC"."region_summary"', create_stmts[0])
+        self.assertIn("AS SELECT", create_stmts[0].upper())
+
+    def test_refuses_existing_table_not_made_here(self) -> None:
+        cur = FakeCursor(
+            tables=[("PUBLIC", "region_summary")],
+            columns=_existing_columns(),
+        )
+        with self.assertRaises(sw.WriteError) as ctx:
+            sw.execute_write(cur, _base_request(existing=False, made=None))
+        self.assertEqual(ctx.exception.kind, "failed")
+        self.assertIn("and this Protocol did not make it", ctx.exception.message)
+        self.assertIn("add existing: true to step 'send'", ctx.exception.message)
+        self.assertFalse(any("DELETE" in s.upper() or "INSERT" in s.upper() for s in cur.statements))
+
+    def test_refuses_view_destination(self) -> None:
+        cur = FakeCursor(views=[("PUBLIC", "region_summary")])
+        with self.assertRaises(sw.WriteError) as ctx:
+            sw.execute_write(cur, _base_request(existing=True))
+        self.assertIn("is a view in wh", ctx.exception.message)
+
+    def test_refuses_replace_when_referenced_by_foreign_key(self) -> None:
+        cur = FakeCursor(
+            tables=[("PUBLIC", "region_summary")],
+            columns=_existing_columns(),
+            exported_keys=[
+                ("FK_CHILD", "PUBLIC", "child_tbl", "region_id", "PUBLIC", "region_summary", "region", ""),
+            ],
+        )
+        with self.assertRaises(sw.WriteError) as ctx:
+            sw.execute_write(cur, _base_request(mode="replace", existing=True))
+        self.assertIn("PUBLIC.region_summary cannot be replaced: PUBLIC.child_tbl point to its rows", ctx.exception.message)
+
+    def test_allows_self_referencing_foreign_key_on_replace(self) -> None:
+        cur = FakeCursor(
+            tables=[("PUBLIC", "region_summary")],
+            columns=_existing_columns(),
+            exported_keys=[
+                ("FK_SELF", "PUBLIC", "region_summary", "region", "PUBLIC", "region_summary", "region", ""),
+            ],
+            existing_rows=1,
+        )
+        report = sw.execute_write(cur, _base_request(mode="replace", existing=True))
+        self.assertEqual(report["deleted"], 1)
+
+    def test_refuses_replace_when_exported_keys_unreadable(self) -> None:
+        cur = FakeCursor(
+            tables=[("PUBLIC", "region_summary")],
+            columns=_existing_columns(),
+            exported_keys_error=RuntimeError("Insufficient privileges to operate on table"),
+        )
+        with self.assertRaises(sw.WriteError) as ctx:
+            sw.execute_write(cur, _base_request(mode="replace", existing=True))
+        self.assertIn("could not read the table's foreign-key constraints", ctx.exception.message)
+
+    def test_allows_adding_columns_to_made_table_and_reports_left_on_later_failure(self) -> None:
+        cur = FakeCursor(
+            tables=[("PUBLIC", "region_summary")],
+            columns=_existing_columns(),
+            existing_rows=1,
+        )
+        req = _base_request(
+            existing=False,
+            made={
+                "table": "PUBLIC.region_summary",
+                "columns": [["region", "VARCHAR"], ["amount", "DECIMAL(18,4)"]],
+            },
+            columns=[
+                ["region", "VARCHAR"],
+                ["amount", "DECIMAL(18,4)"],
+                ["extra", "BIGINT"],
+            ],
+        )
+        report = sw.execute_write(cur, req)
+        self.assertEqual(report["added_columns"], ["extra"])
+        stmts = [s.strip().upper() for s in cur.statements]
+        alter_i = next(i for i, s in enumerate(stmts) if s.startswith("ALTER TABLE "))
+        begin_i = stmts.index("BEGIN")
+        self.assertLess(alter_i, begin_i)
+
+        # If INSERT fails after ALTER TABLE ADD COLUMN committed, report kind="left" with added_columns.
+        cur_fail = FakeCursor(
+            tables=[("PUBLIC", "region_summary")],
+            columns=_existing_columns(),
+            existing_rows=1,
+            fail_on={"INSERT INTO": RuntimeError("insert boom")},
+        )
+        with self.assertRaises(sw.WriteError) as ctx:
+            sw.execute_write(cur_fail, req)
+        self.assertEqual(ctx.exception.kind, "left")
+        self.assertEqual(ctx.exception.added_columns, [["extra", "BIGINT"]])
+        self.assertIn("ROLLBACK", [s.strip().upper() for s in cur_fail.statements])
+
+    def test_refuses_schema_mismatch_and_allows_server_filled_columns(self) -> None:
+        cols = _existing_columns() + [
+            {
+                "name": "ID",
+                "data_type": json.dumps({"type": "FIXED", "precision": 38, "scale": 0}),
+                "nullable": False,
+                "autoincrement": "IDENTITY START 1 INCREMENT 1 ORDER",
+            },
+            {
+                "name": "SOURCE",
+                "data_type": json.dumps({"type": "TEXT", "length": 20, "fixed": False}),
+                "nullable": False,
+                "default": "'app'",
+            },
+        ]
+        # Omitting ID (autoincrement) and SOURCE (default) is allowed.
+        cur_ok = FakeCursor(tables=[("PUBLIC", "region_summary")], columns=cols, existing_rows=1)
+        report = sw.execute_write(cur_ok, _base_request(existing=True))
+        self.assertEqual(report["inserted"], 2)
+
+        # Omitting NOT NULL REGION (no default) is refused.
+        cur_missing = FakeCursor(tables=[("PUBLIC", "region_summary")], columns=cols)
+        with self.assertRaises(sw.WriteError) as ctx:
+            sw.execute_write(
+                cur_missing,
+                _base_request(existing=True, columns=[["amount", "DECIMAL(18,4)"]]),
+            )
+        self.assertIn("PUBLIC.region_summary needs REGION, which send lacks", ctx.exception.message)
+
+    def test_commit_failure_reports_unsure(self) -> None:
+        cur = FakeCursor(
+            tables=[("PUBLIC", "region_summary")],
+            columns=_existing_columns(),
+            existing_rows=2,
+            fail_on={"COMMIT": RuntimeError("network dropped during commit")},
+        )
+        with self.assertRaises(sw.WriteError) as ctx:
+            sw.execute_write(cur, _base_request(mode="replace", existing=True))
+        self.assertEqual(ctx.exception.kind, "unsure")
+        self.assertIn("did not confirm", ctx.exception.message)
+
+    def test_add_new_refuses_duplicate_keys_in_temp_table(self) -> None:
+        cur = FakeCursor(
+            tables=[("PUBLIC", "region_summary")],
+            columns=_existing_columns(),
+            existing_rows=1,
+            temp_dup_keys=1,
+        )
+        with self.assertRaises(sw.WriteError) as ctx:
+            sw.execute_write(
+                cur,
+                _base_request(mode="add_new", key=["region"], existing=True, offered_rows=2),
+            )
+        self.assertEqual(ctx.exception.kind, "failed")
+        self.assertIn("appear more than once", ctx.exception.message)
+        self.assertFalse(any("MERGE INTO" in s.upper() for s in cur.statements))
+
+    def test_empty_replace_skips_put_and_copy(self) -> None:
+        cur = FakeCursor(
+            tables=[("PUBLIC", "region_summary")],
+            columns=_existing_columns(),
+            existing_rows=3,
+        )
+        report = sw.execute_write(
+            cur,
+            _base_request(mode="replace", existing=True, offered_rows=0),
+        )
+        self.assertEqual(report["deleted"], 3)
+        self.assertEqual(report["inserted"], 0)
+        stmts = [s.strip().upper() for s in cur.statements]
+        self.assertFalse(any(s.startswith("PUT ") for s in stmts))
+        self.assertFalse(any(s.startswith("COPY INTO") for s in stmts))
+        self.assertIn("BEGIN", stmts)
+        self.assertIn("COMMIT", stmts)
+
+    def test_connect_params_disables_temp_credential_store_and_scrubs_secrets(self) -> None:
+        oauth_params, oauth_secrets = sw.build_connect_params(
+            {
+                "account": "org-acct",
+                "auth_type": "oauth",
+                "token": "tok-secret-123",
+                "warehouse": "WH",
+                "role": "ROLE_A",
+            },
+            database="DB",
+            schema="PUBLIC",
+            timeout_seconds=30,
+        )
+        self.assertIs(oauth_params["client_store_temporary_credential"], False)
+        self.assertEqual(oauth_params["authenticator"], "oauth")
+        self.assertEqual(oauth_params["token"], "tok-secret-123")
+        self.assertIn("tok-secret-123", oauth_secrets)
+        self.assertEqual(oauth_params["session_parameters"]["TIMEZONE"], "UTC")
+        self.assertEqual(oauth_params["session_parameters"]["STATEMENT_TIMEOUT_IN_SECONDS"], 30)
+
+        pw_params, pw_secrets = sw.build_connect_params(
+            {
+                "account": "org-acct",
+                "auth_type": "password",
+                "user": "alice",
+                "password": "pw-secret-456",
+            },
+            database="DB",
+            schema="PUBLIC",
+            timeout_seconds=None,
+        )
+        self.assertIs(pw_params["client_store_temporary_credential"], False)
+        self.assertEqual(pw_params["user"], "alice")
+        self.assertEqual(pw_params["password"], "pw-secret-456")
+        self.assertIn("pw-secret-456", pw_secrets)
+
+        # Secrets in exceptions are scrubbed before reaching stderr.
+        cur = FakeCursor(
+            tables=[("PUBLIC", "region_summary")],
+            columns=_existing_columns(),
+            fail_on={"INSERT INTO": RuntimeError("failed with tok-secret-123 in trace")},
+        )
+        with tempfile.TemporaryDirectory() as td:
+            req_path = Path(td) / "req.json"
+            auth_path = Path(td) / "auth.json"
+            req_path.write_text(json.dumps(_base_request()), encoding="utf-8")
+            auth_path.write_text(
+                json.dumps({"account": "org-acct", "auth_type": "oauth", "token": "tok-secret-123"}),
+                encoding="utf-8",
+            )
+            out_buf = io.StringIO()
+            err_buf = io.StringIO()
+            with redirect_stdout(out_buf), redirect_stderr(err_buf):
+                code = sw.run_cli(
+                    ["--request-file", str(req_path), "--auth-file", str(auth_path)],
+                    connector=lambda _p: FakeConnection(cur),
+                )
+        self.assertEqual(code, 1)
+        self.assertNotIn("tok-secret-123", err_buf.getvalue())
+        self.assertNotIn("tok-secret-123", out_buf.getvalue())
+
+    def test_duckdb_type_mapping_and_quoting(self) -> None:
+        self.assertEqual(sw.sf_ident('a"b'), '"a""b"')
+        self.assertEqual(sw.sf_literal("it's \\ ok"), "'it''s \\\\ ok'")
+        self.assertEqual(sw.duckdb_type_to_snowflake("DECIMAL(18,4)"), "NUMBER(18,4)")
+        self.assertEqual(sw.duckdb_type_to_snowflake("TIMESTAMP WITH TIME ZONE"), "TIMESTAMP_TZ")
+        self.assertEqual(sw.duckdb_type_to_snowflake("TIMESTAMPTZ"), "TIMESTAMP_TZ")
+        self.assertEqual(sw.duckdb_type_to_snowflake("TIMESTAMP"), "TIMESTAMP_NTZ")
+        self.assertEqual(sw.duckdb_type_to_snowflake("BIGINT"), "NUMBER(38,0)")
+        self.assertEqual(sw.duckdb_type_to_snowflake("DOUBLE"), "FLOAT")
+        self.assertEqual(sw.duckdb_type_to_snowflake("BOOLEAN"), "BOOLEAN")
+        self.assertEqual(sw.duckdb_type_to_snowflake("BLOB"), "BINARY")
+        self.assertEqual(sw.duckdb_type_to_snowflake("VARCHAR"), "VARCHAR")
+        self.assertEqual(sw.duckdb_type_to_snowflake("INTEGER[]"), "ARRAY")
+        self.assertEqual(sw.duckdb_type_to_snowflake("STRUCT(a INT)"), "VARIANT")
+
+    def test_quoted_table_name_and_structured_made_matching(self) -> None:
+        cur = FakeCursor(
+            tables=[("PUBLIC", "Order Items")],
+            columns=_existing_columns(),
+            existing_rows=2,
+        )
+        req = _base_request(
+            table="Order Items",
+            existing=False,
+            made={
+                "schema": "PUBLIC",
+                "table": "Order Items",
+                "columns": [["region", "VARCHAR"], ["amount", "DECIMAL(18,4)"]],
+            },
+        )
+        report = sw.execute_write(cur, req)
+        self.assertEqual(report["schema"], "PUBLIC")
+        self.assertEqual(report["table"], "Order Items")
+        self.assertEqual(report["made_here"], True)
+        self.assertTrue(any('"Order Items"' in s for s in cur.statements))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -3124,13 +3124,15 @@ steps:
 
 #[cfg(feature = "http-fetch")]
 #[test]
-fn database_write_to_snowflake_is_refused_before_any_step_or_oauth_exchange() {
+fn database_write_to_snowflake_skips_adbc_driver_and_honours_read_only_and_expired_oauth() {
+    use std::sync::atomic::Ordering;
+
     let dir = tempfile::tempdir().unwrap();
     let marker = dir.path().join("earlier_step_ran.txt");
     setup_project(
         dir.path(),
         &format!(
-            r#"name: sf_write_refused
+            r#"name: sf_write_runner
 dotenv: [.env]
 connections:
   warehouse:
@@ -3140,7 +3142,7 @@ connections:
     schema: PUBLIC
     read_only: false
     credentials:
-      refresh_token: SF_RT_WRITE_REFUSED
+      refresh_token: SF_RT_WRITE_TEST
 steps:
   - name: prepare
     command: "printf ran > {}"
@@ -3156,35 +3158,69 @@ steps:
 "#,
             marker.display()
         ),
-        &[(".env", "SF_RT_WRITE_REFUSED=rt_must_not_exchange\n")],
+        &[(".env", "SF_RT_WRITE_TEST=rt_write_test\n")],
     );
 
-    let (base, hits, _srv) = spawn_snowflake_oauth_server(vec![]);
-    let engine = MockEngine::new();
-    let state = MockStateBackend::new();
+    // 1. `--read-only warehouse` skips both ADBC driver pack and OAuth exchange, and
+    //    refuses the write cleanly at `send`.
+    let (ro_base, ro_hits, _ro_srv) = spawn_snowflake_oauth_server(vec![]);
+    let ro_engine = MockEngine::new();
+    let ro_state = MockStateBackend::new();
     let err = run_with_request(
         dir.path(),
-        &engine,
-        &state,
+        &ro_engine,
+        &ro_state,
         RunRequest {
-            snowflake_oauth_base: Some(base),
+            snowflake_oauth_base: Some(ro_base),
+            simulate_no_snowflake_driver_pack: true,
+            overrides: RunOverrides {
+                read_only_connections: vec!["warehouse".to_string()],
+                ..Default::default()
+            },
             ..Default::default()
         },
     )
-    .expect_err("database_write to Snowflake must fail before any step or OAuth exchange");
-    let msg = err.to_string();
+    .expect_err("--read-only warehouse must refuse database_write");
     assert!(
-        msg.contains("is a snowflake database, which database_write cannot write to"),
-        "expected unsupported-database refusal, got: {msg}"
+        err.to_string()
+            .contains("connection 'warehouse' is read-only"),
+        "expected read-only refusal, got: {err}"
     );
     assert_eq!(
-        hits.load(std::sync::atomic::Ordering::SeqCst),
+        ro_hits.load(Ordering::SeqCst),
         0,
-        "OAuth token endpoint must not be contacted for an unsupported database_write target"
+        "OAuth endpoint must not be contacted for a read-only database_write destination"
     );
+
+    // 2. With `read_only: false` and an expired refresh token, preflight stops before
+    //    step 1 with `Sign in to 'warehouse' again`, still without needing the ADBC driver.
+    let _ = std::fs::remove_file(&marker);
+    let (exp_base, exp_hits, exp_srv) = spawn_snowflake_oauth_server(vec![(
+        400,
+        r#"{"error":"invalid_grant","error_description":"token expired"}"#,
+    )]);
+    let exp_engine = MockEngine::new();
+    let exp_state = MockStateBackend::new();
+    let err = run_with_request(
+        dir.path(),
+        &exp_engine,
+        &exp_state,
+        RunRequest {
+            snowflake_oauth_base: Some(exp_base),
+            simulate_no_snowflake_driver_pack: true,
+            ..Default::default()
+        },
+    )
+    .expect_err("expired refresh token must stop before step 1");
+    let _ = exp_srv.join();
+    assert!(
+        err.to_string().contains("Sign in to 'warehouse' again"),
+        "expected expired sign-in refusal, got: {err}"
+    );
+    assert_eq!(exp_hits.load(Ordering::SeqCst), 1);
     assert!(
         !marker.exists(),
-        "earlier step must not have run before manifest validation refused Snowflake write"
+        "step 1 must not run when Snowflake sign-in has expired"
     );
 }
 

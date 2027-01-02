@@ -657,6 +657,83 @@ fn read_only_on_the_command_line_refuses_the_write() {
     assert_eq!(shop.summary(), rows(&[("north", 10), ("south", 20)]));
 }
 
+#[cfg(unix)]
+#[test]
+fn snowflake_read_only_refuses_write_without_starting_python() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    let bin_dir = dir.join("trap_bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let marker = dir.join("uv_was_invoked");
+    let trap_uv = bin_dir.join("uv");
+    std::fs::write(
+        &trap_uv,
+        format!(
+            "#!/bin/sh\necho invoked > '{}'\nexit 99\n",
+            marker.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&trap_uv, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    std::fs::write(
+        dir.join("arcform.yaml"),
+        "name: sf_ro_test\n\
+         connections:\n\
+         \x20 wh:\n\
+         \x20   type: snowflake\n\
+         \x20   host: acme-test\n\
+         \x20   database: ANALYTICS\n\
+         \x20   schema: PUBLIC\n\
+         \x20   read_only: false\n\
+         \x20   credentials:\n\
+         \x20     token: SF_RO_TEST_TOKEN\n\
+         steps:\n\
+         \x20 - name: summary\n\
+         \x20   sql: summary.sql\n\
+         \x20 - name: send\n\
+         \x20   op: database_write@1\n\
+         \x20   with:\n\
+         \x20     table: summary\n\
+         \x20     connection: wh\n\
+         \x20     into: PUBLIC.out_tbl\n\
+         \x20     mode: replace\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("summary.sql"),
+        "CREATE OR REPLACE TABLE summary AS SELECT 1 AS id;\n",
+    )
+    .unwrap();
+
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    let path_with_trap = format!("{}:{orig_path}", bin_dir.display());
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_arc"))
+        .current_dir(dir)
+        .args(["run", "--read-only", "wh"])
+        .env("PATH", path_with_trap)
+        .env("SF_RO_TEST_TOKEN", "never-sent-secret-token")
+        .output()
+        .expect("run arc");
+    let said = common::strip_ansi(&String::from_utf8_lossy(&out.stdout))
+        + &common::strip_ansi(&String::from_utf8_lossy(&out.stderr));
+    assert!(!out.status.success(), "expected refusal, got:\n{said}");
+    assert!(
+        said.contains("connection 'wh' is read-only"),
+        "expected read-only refusal, got:\n{said}"
+    );
+    assert!(
+        !marker.exists(),
+        "--read-only must refuse the Snowflake write without starting uv/Python"
+    );
+    assert!(
+        !said.contains("never-sent-secret-token"),
+        "secret token leaked in output:\n{said}"
+    );
+}
+
 #[test]
 fn arc_test_and_no_publish_leave_the_database_alone() {
     let shop = Shop::new(Kind::Duckdb, REPLACE_EXISTING);

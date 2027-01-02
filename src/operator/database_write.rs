@@ -30,11 +30,19 @@ use crate::database::{
 use crate::engine::StepOutput;
 use crate::error::{Error, Result};
 use crate::operator::column_transform::{validate_column_name, validate_table_ref};
+use crate::operator::packaged_script::{materialize_frozen_script_as, uv_run_args};
+use crate::operator::process::{OutputMode, run_process_within};
 use crate::operator::table_cells::{failed, preview_table};
 use crate::operator::{ConnectionUse, OpAssets, OpConnection, OpContext, Operator};
 use crate::state::MadeTable;
 
 const NAME: &str = "database_write";
+
+/// The Snowflake write script, pinned into the binary.
+const SNOWFLAKE_WRITE_PY: &str = include_str!("../../operators/database_write/snowflake_write.py");
+const SNOWFLAKE_WRITE_SCRIPT_FILE: &str = "snowflake_write.py";
+const SNOWFLAKE_WRITE_SCRIPT_VERSION: &str = "1.0.0";
+const SNOWFLAKE_ERROR_TRAILER: &str = "arc-snowflake-error: ";
 
 /// The name the Protocol's own database is attached under while the step writes. A
 /// connection's name starts with a letter, so it is never this.
@@ -346,6 +354,27 @@ pub(crate) fn address(
                 .map(str::trim)
                 .filter(|v| !v.is_empty())?;
             return Some(format!("databricks://{host}/{}", catalogue.to_lowercase()));
+        }
+        ConnectionType::Snowflake => {
+            let host = connection
+                .host
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())?;
+            let account = host
+                .strip_suffix(".snowflakecomputing.com")
+                .or_else(|| host.strip_suffix(".SNOWFLAKECOMPUTING.COM"))
+                .unwrap_or(host);
+            let database = connection
+                .database
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())?;
+            return Some(format!(
+                "snowflake://{}/{}",
+                account.to_ascii_lowercase(),
+                database.to_ascii_lowercase()
+            ));
         }
         _ => return None,
     };
@@ -847,11 +876,14 @@ impl Write<'_> {
         if connection.r#type == ConnectionType::Mongodb {
             return self.run_mongodb(&asked);
         }
+        if connection.r#type == ConnectionType::Snowflake {
+            return self.run_snowflake(&asked);
+        }
         let Some(resolved) = crate::database::resolved_name(connection, &asked) else {
             return Err(Stop::Failed(format!(
                 "connection '{name}' is a {} database, which {NAME} cannot write to: it \
-                 writes to postgres, mysql, mssql, sqlite, duckdb, bigquery, databricks and \
-                 mongodb connections",
+                 writes to postgres, mysql, mssql, sqlite, duckdb, bigquery, databricks, \
+                 snowflake and mongodb connections",
                 connection.r#type.canonical_name()
             )));
         };
@@ -1034,6 +1066,307 @@ impl Write<'_> {
         })
     }
 
+    /// Write the step's table to Snowflake through `operators/database_write/snowflake_write.py`
+    /// (`snowflake-connector-python==5.4.0` under `uv`), because DuckDB's Snowflake extension
+    /// attaches read-only.
+    ///
+    /// Exports the step's rows to a local Parquet file inside a private `AnswerDir`, writes
+    /// resolved credentials to a mode-0600 file inside the same directory, and invokes the
+    /// frozen script via `uv run --script`. The script stages the Parquet file into a
+    /// session-scoped temporary table and writes to the destination in one transaction.
+    fn run_snowflake(&self, asked: &TableRef) -> std::result::Result<Report, Stop> {
+        let connection = &self.handed.connection;
+        let resolved = crate::database::resolved_name(connection, asked)
+            .ok_or_else(|| {
+                Stop::Failed(format!(
+                    "connection '{}' is not a supported Snowflake destination",
+                    self.handed.name
+                ))
+            })?
+            .map_err(|e| Stop::Failed(e.message))?;
+        let schema = resolved.schema.as_deref().unwrap_or("PUBLIC").to_string();
+        let table_name = resolved.name.clone();
+
+        // Validate credentials before touching DuckDB or spawning `uv`, so an unexchanged
+        // refresh token or missing credential refuses immediately without starting Python.
+        let (auth_payload, auth_secrets) =
+            snowflake_auth_payload(connection, &self.handed.env).map_err(Stop::Failed)?;
+
+        self.in_time()?;
+        let here = self.address();
+        let answer_dir = crate::engine::AnswerDir::new()
+            .ok_or_else(|| Stop::Failed("create private temporary directory".to_string()))?;
+        let parquet_path = answer_dir.path().join("rows.parquet");
+
+        let conn = self.open_session()?;
+        let (source, offered_rows) = within(&conn, self.deadline, &self.settling, || {
+            self.in_time()?;
+            self.attach_sources(&conn)?;
+            self.in_time()?;
+            let source = self.source_columns(&conn)?;
+            self.in_time()?;
+            let rows_expr = self.rows(&conn, &source)?;
+            if self.cfg.mode == Mode::AddNew {
+                let resolved_keys = resolve_mongodb_keys(&self.cfg.key, &source);
+                self.check_snowflake_add_new_keys(&conn, &rows_expr, &resolved_keys)?;
+            }
+            let offered: usize = conn
+                .query_row(&format!("SELECT count(*) FROM {rows_expr}"), [], |r| {
+                    r.get(0)
+                })
+                .map_err(|e| Stop::Failed(format!("count `{}`: {e}", self.cfg.table)))?;
+            if offered > 0 {
+                let out_lit = format!("'{}'", parquet_path.to_string_lossy().replace('\'', "''"));
+                let select = source
+                    .iter()
+                    .map(|(col, _)| ident(col))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                conn.execute_batch(&format!(
+                    "COPY (SELECT {select} FROM {rows_expr}) TO {out_lit} (FORMAT parquet);"
+                ))
+                .map_err(|e| {
+                    Stop::Failed(format!("export `{}` to Parquet: {e}", self.cfg.table))
+                })?;
+            }
+            Ok::<_, Stop>((source, offered))
+        })?;
+
+        self.in_time()?;
+        let remaining = match self.deadline {
+            Some(deadline) => {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(Stop::TimedOut);
+                }
+                Some(left)
+            }
+            None => None,
+        };
+        let timeout_seconds = remaining.map(|d| (d.as_secs_f64().ceil() as u64).max(1));
+
+        let made_json = self.handed.made.as_ref().and_then(|made| {
+            (here.as_deref() == Some(made.address.as_str())).then(|| {
+                let parsed = made.table.parse::<TableRef>().ok();
+                serde_json::json!({
+                    "schema": parsed.as_ref().and_then(|r| r.schema.as_deref()),
+                    "table": parsed.as_ref().map_or(made.table.as_str(), |r| r.name.as_str()),
+                    "columns": made.columns,
+                })
+            })
+        });
+
+        let request_payload = serde_json::json!({
+            "connection_name": self.handed.name,
+            "step_name": self.step(),
+            "database": connection.database,
+            "schema": schema,
+            "table": table_name,
+            "mode": match self.cfg.mode {
+                Mode::Replace => "replace",
+                Mode::AddNew => "add_new",
+            },
+            "key": self.cfg.key,
+            "existing": self.cfg.existing,
+            "made": made_json,
+            "columns": source,
+            "offered_rows": offered_rows,
+            "parquet_path": parquet_path.to_string_lossy(),
+            "timeout_seconds": timeout_seconds,
+        });
+
+        let auth_bytes = serde_json::to_vec(&auth_payload)
+            .map_err(|e| Stop::Failed(format!("serialise Snowflake credentials: {e}")))?;
+        let auth_file = answer_dir
+            .write_private_file("auth.json", &auth_bytes)
+            .map_err(|e| Stop::Failed(format!("write Snowflake credentials file: {e}")))?;
+        let req_bytes = serde_json::to_vec(&request_payload)
+            .map_err(|e| Stop::Failed(format!("serialise Snowflake write request: {e}")))?;
+        let req_file = answer_dir
+            .write_private_file("request.json", &req_bytes)
+            .map_err(|e| Stop::Failed(format!("write Snowflake request file: {e}")))?;
+
+        let args = snowflake_write_invocation(&req_file, &auth_file)
+            .map_err(|e| Stop::Failed(e.to_string()))?;
+
+        let scrub_local = |text: &str| {
+            let s = crate::engine::scrub_secrets(text, &auth_secrets);
+            self.ctx
+                .scrubber
+                .scrub(&crate::engine::scrub_secrets(&s, &self.handed.scrub))
+        };
+
+        let output =
+            match run_process_within("uv", &args, self.ctx, remaining, OutputMode::Capture, NAME) {
+                Ok(out) => out,
+                Err(Error::StepTimeout { .. }) => return Err(Stop::TimedOut),
+                Err(Error::StepExecution { source, .. }) => {
+                    if source.kind() == std::io::ErrorKind::NotFound {
+                        return Err(Stop::Failed(
+                            "writing to Snowflake requires `uv` on PATH to run \
+                             snowflake-connector-python (https://docs.astral.sh/uv/)"
+                                .to_string(),
+                        ));
+                    }
+                    return Err(Stop::Failed(scrub_local(&format!(
+                        "could not start `uv` for Snowflake write: {source}"
+                    ))));
+                }
+                Err(Error::StepFailed { stderr, .. }) => {
+                    let decoded = decode_snowflake_error_trailer(&stderr);
+                    if !decoded.added_columns.is_empty() && made_json.is_some() {
+                        let made_into = self
+                            .handed
+                            .made
+                            .as_ref()
+                            .and_then(|m| m.table.parse::<TableRef>().ok())
+                            .unwrap_or_else(|| resolved.clone());
+                        self.remember_added_columns_at(
+                            here.as_deref(),
+                            &made_into,
+                            &decoded.added_columns,
+                        );
+                    }
+                    let msg = scrub_local(&decoded.message);
+                    return Err(match decoded.kind.as_str() {
+                        "unsure" => Stop::Unsure(msg),
+                        "left" => Stop::Left(msg),
+                        _ => Stop::Failed(msg),
+                    });
+                }
+                Err(other) => return Err(Stop::Failed(scrub_local(&other.to_string()))),
+            };
+        drop(answer_dir);
+
+        let stdout = output.stdout.unwrap_or_default();
+        let report_line = stdout
+            .lines()
+            .rev()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .ok_or_else(|| {
+                Stop::Unsure(
+                    "Snowflake write exited without printing its JSON report; look at the \
+                     destination table before running this again"
+                        .to_string(),
+                )
+            })?;
+        let payload: serde_json::Value = serde_json::from_str(report_line).map_err(|e| {
+            Stop::Unsure(scrub_local(&format!(
+                "Snowflake write returned an unreadable report ({e}); look at the destination \
+                 table before running this again"
+            )))
+        })?;
+
+        let into = match (
+            payload.get("schema").and_then(serde_json::Value::as_str),
+            payload.get("table").and_then(serde_json::Value::as_str),
+        ) {
+            (Some(s), Some(t)) => TableRef::new(Some(s), t),
+            _ => payload
+                .get("into")
+                .and_then(serde_json::Value::as_str)
+                .and_then(|s| s.parse::<TableRef>().ok())
+                .unwrap_or(resolved),
+        };
+        let created = payload
+            .get("created")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let deleted = payload
+            .get("deleted")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0) as usize;
+        let inserted = payload
+            .get("inserted")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0) as usize;
+        let already_present = payload
+            .get("already_present")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0) as usize;
+        let added_columns: Vec<String> = payload
+            .get("added_columns")
+            .and_then(serde_json::Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let made_here = payload
+            .get("made_here")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(created);
+
+        if made_here {
+            self.remember_at(here.as_deref(), &into, &source);
+        }
+
+        Ok(Report {
+            into,
+            created,
+            deleted,
+            inserted,
+            already_present,
+            added_columns,
+            recorded_address: here.is_some(),
+            left_staging: None,
+        })
+    }
+
+    /// Check that an `add_new` write to Snowflake has no NULLs and no repeated values in
+    /// its `key` columns in DuckDB before sending anything to Snowflake.
+    fn check_snowflake_add_new_keys(
+        &self,
+        conn: &duckdb::Connection,
+        rows_expr: &str,
+        resolved_keys: &[String],
+    ) -> std::result::Result<(), String> {
+        let key_list = list(&self.cfg.key);
+        let null_cond = resolved_keys
+            .iter()
+            .map(|c| format!("{} IS NULL", ident(c)))
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        let nulls: i64 = conn
+            .query_row(
+                &format!("SELECT count(*) FROM {rows_expr} WHERE {null_cond}"),
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("check key columns: {e}"))?;
+        if nulls > 0 {
+            return Err(format!(
+                "{nulls} rows of {} have no {key_list}",
+                self.step()
+            ));
+        }
+        let key_cols = resolved_keys
+            .iter()
+            .map(|c| ident(c))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let dupes: i64 = conn
+            .query_row(
+                &format!(
+                    "SELECT count(*) FROM (SELECT 1 FROM {rows_expr} GROUP BY {key_cols} \
+                     HAVING count(*) > 1)"
+                ),
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("check duplicate keys: {e}"))?;
+        if dupes > 0 {
+            return Err(format!(
+                "{dupes} values of {key_list} appear more than once in {}",
+                self.step()
+            ));
+        }
+        Ok(())
+    }
+
     /// Check that an `add_new` write to MongoDB has no NULLs and no repeated values in
     /// its `key` columns before sending anything to the server.
     fn check_mongodb_add_new_keys(
@@ -1111,9 +1444,19 @@ impl Write<'_> {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(made);
     }
 
-    /// Record columns MySQL already committed via `ADD COLUMN` before a later failure, so
-    /// the next run knows the table now carries them and refuses a step that drops them.
+    /// Record columns already committed via `ALTER TABLE ... ADD COLUMN` before a later
+    /// failure, so the next run knows the table now carries them and refuses a step that
+    /// drops them.
     fn remember_added_columns(&self, plan: &Plan, into: &TableRef, added: &[(String, String)]) {
+        self.remember_added_columns_at(plan.address.as_deref(), into, added);
+    }
+
+    fn remember_added_columns_at(
+        &self,
+        address: Option<&str>,
+        into: &TableRef,
+        added: &[(String, String)],
+    ) {
         let mut columns = self
             .handed
             .made
@@ -1128,7 +1471,7 @@ impl Write<'_> {
                 columns.push((column.clone(), ty.clone()));
             }
         }
-        self.remember_at(plan.address.as_deref(), into, &columns);
+        self.remember_at(address, into, &columns);
     }
 
     /// `into` as the write's DuckDB names it.
@@ -3250,10 +3593,191 @@ fn classify_bq_write_error(
 
 /// Whether a write reads the step's rows once into a table of its own, and checks,
 /// compares, counts and inserts that one reading, since a view need not give the same
-/// rows twice. An `add_new` does, and any write to BigQuery or Databricks. Any other
-/// `replace` reads them once as it is, in its insert.
+/// rows twice. An `add_new` does, and any write to BigQuery, Databricks or Snowflake. Any
+/// other `replace` reads them once as it is, in its insert.
 fn reads_rows_first(mode: &Mode, kind: ConnectionType) -> bool {
-    *mode == Mode::AddNew || matches!(kind, ConnectionType::Bigquery | ConnectionType::Databricks)
+    *mode == Mode::AddNew
+        || matches!(
+            kind,
+            ConnectionType::Bigquery | ConnectionType::Databricks | ConnectionType::Snowflake
+        )
+}
+
+/// Materialise `snowflake_write.py` and build the `uv run --script` argument list.
+/// Credentials never enter argv; only the private mode-0600 file paths do.
+fn snowflake_write_invocation(request_file: &Path, auth_file: &Path) -> Result<Vec<String>> {
+    let script = materialize_frozen_script_as(
+        NAME,
+        SNOWFLAKE_WRITE_SCRIPT_VERSION,
+        SNOWFLAKE_WRITE_SCRIPT_FILE,
+        SNOWFLAKE_WRITE_PY,
+    )?;
+    let extra = vec![
+        "--request-file".to_string(),
+        request_file.display().to_string(),
+        "--auth-file".to_string(),
+        auth_file.display().to_string(),
+    ];
+    Ok(uv_run_args(&script.to_string_lossy(), &extra))
+}
+
+/// Build the JSON payload written to the mode-0600 `--auth-file` for `snowflake_write.py`,
+/// plus every secret value that must be scrubbed from any error or output.
+fn snowflake_auth_payload(
+    connection: &Connection,
+    env: &std::collections::HashMap<String, String>,
+) -> std::result::Result<(serde_json::Value, Vec<String>), String> {
+    let account = connection
+        .host
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| "a snowflake connection needs host: the account identifier".to_string())?;
+    let mut creds: BTreeMap<&str, String> = BTreeMap::new();
+    for (slot, var) in &connection.credentials {
+        let Some(val) = env.get(var).filter(|v| !v.trim().is_empty()) else {
+            return Err(format!(
+                "credentials.{slot} names {var}, which is not set: arc looked in the \
+                 environment, what --secrets-stdin gave, and the Protocol's dotenv: files"
+            ));
+        };
+        creds.insert(slot.as_str(), val.clone());
+    }
+    let auth_slots: Vec<&str> = ["password", "private_key", "token", "refresh_token"]
+        .into_iter()
+        .filter(|slot| creds.contains_key(slot))
+        .collect();
+    if auth_slots.len() > 1 {
+        return Err(format!(
+            "a snowflake connection takes only one of password, private_key, token or \
+             refresh_token; found {}",
+            auth_slots.join(", ")
+        ));
+    }
+    if creds.contains_key("refresh_token") {
+        return Err(
+            "a snowflake refresh_token must be exchanged for an access token before writing"
+                .to_string(),
+        );
+    }
+
+    let mut secrets = Vec::new();
+    let mut payload = serde_json::Map::new();
+    payload.insert("account".to_string(), serde_json::json!(account));
+    if let Some(wh) = connection
+        .options
+        .get("warehouse")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        payload.insert("warehouse".to_string(), serde_json::json!(wh));
+    }
+    if let Some(role) = connection
+        .options
+        .get("role")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        payload.insert("role".to_string(), serde_json::json!(role));
+    }
+
+    if let Some(token) = creds.get("token") {
+        payload.insert("auth_type".to_string(), serde_json::json!("oauth"));
+        payload.insert("token".to_string(), serde_json::json!(token));
+        secrets.push(token.clone());
+        if let Some(user) = creds.get("user") {
+            payload.insert("user".to_string(), serde_json::json!(user));
+        }
+    } else if let Some(private_key) = creds.get("private_key") {
+        let user = creds.get("user").ok_or_else(|| {
+            "a snowflake key-pair connection needs credentials.user alongside credentials.private_key"
+                .to_string()
+        })?;
+        payload.insert("auth_type".to_string(), serde_json::json!("key_pair"));
+        payload.insert("user".to_string(), serde_json::json!(user));
+        payload.insert("private_key".to_string(), serde_json::json!(private_key));
+        secrets.push(private_key.clone());
+        if let Some(pw) = creds.get("private_key_password") {
+            payload.insert("private_key_password".to_string(), serde_json::json!(pw));
+            secrets.push(pw.clone());
+        }
+    } else if let Some(password) = creds.get("password") {
+        let user = creds.get("user").ok_or_else(|| {
+            "a snowflake password connection needs credentials.user alongside credentials.password"
+                .to_string()
+        })?;
+        payload.insert("auth_type".to_string(), serde_json::json!("password"));
+        payload.insert("user".to_string(), serde_json::json!(user));
+        payload.insert("password".to_string(), serde_json::json!(password));
+        secrets.push(password.clone());
+    } else {
+        return Err(
+            "a snowflake connection needs one of credentials.refresh_token, credentials.token, \
+             credentials.private_key or credentials.password"
+                .to_string(),
+        );
+    }
+
+    Ok((serde_json::Value::Object(payload), secrets))
+}
+
+struct SnowflakeScriptError {
+    kind: String,
+    message: String,
+    added_columns: Vec<(String, String)>,
+}
+
+/// Decode the optional `arc-snowflake-error: <json>` trailer printed by `snowflake_write.py`
+/// on the last line of stderr, falling back to plain stderr text.
+fn decode_snowflake_error_trailer(stderr: &str) -> SnowflakeScriptError {
+    let trimmed = stderr.trim_end();
+    if let Some(last) = trimmed.lines().rev().find(|l| !l.trim().is_empty())
+        && let Some(raw_json) = last.trim().strip_prefix(SNOWFLAKE_ERROR_TRAILER)
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(raw_json)
+    {
+        let kind = val
+            .get("kind")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("failed")
+            .to_string();
+        let message = val
+            .get("message")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(trimmed)
+            .to_string();
+        let added_columns = val
+            .get("added_columns")
+            .and_then(serde_json::Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|pair| {
+                        let arr = pair.as_array()?;
+                        Some((
+                            arr.first()?.as_str()?.to_string(),
+                            arr.get(1)?.as_str()?.to_string(),
+                        ))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        return SnowflakeScriptError {
+            kind,
+            message,
+            added_columns,
+        };
+    }
+    SnowflakeScriptError {
+        kind: "failed".to_string(),
+        message: if trimmed.is_empty() {
+            "Snowflake write failed".to_string()
+        } else {
+            trimmed.to_string()
+        },
+        added_columns: Vec::new(),
+    }
 }
 
 /// Whether a failed write may have been kept all the same: a column change could not be
@@ -3720,7 +4244,7 @@ mod tests {
     }
 
     #[test]
-    fn snowflake_connection_is_refused_without_opening_or_exchanging_tokens() {
+    fn snowflake_unexchanged_refresh_token_is_refused_without_starting_python() {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().canonicalize().unwrap();
         let db_path = dir.join("shop.duckdb");
@@ -3809,11 +4333,81 @@ mod tests {
                 .unwrap();
         let err = DatabaseWrite
             .run(&with, &ctx)
-            .expect_err("Snowflake write must be refused immediately");
+            .expect_err("unexchanged Snowflake refresh_token must be refused");
         let msg = err.to_string();
         assert!(
-            msg.contains("is a snowflake database, which database_write cannot write to"),
-            "expected unsupported-database refusal, got: {msg}"
+            msg.contains("refresh_token must be exchanged"),
+            "expected unexchanged-refresh-token refusal, got: {msg}"
+        );
+        assert!(
+            !msg.contains("rt_never_touch"),
+            "refresh token must never appear in error: {msg}"
+        );
+    }
+
+    #[test]
+    fn snowflake_address_auth_and_error_trailer_work() {
+        let dir = Path::new("/tmp");
+        let sf = Connection {
+            r#type: ConnectionType::Snowflake,
+            host: Some("Org-Acct.snowflakecomputing.com".to_string()),
+            port: None,
+            database: Some("ANALYTICS".to_string()),
+            schema: Some("PUBLIC".to_string()),
+            path: None,
+            credentials: [("token".to_string(), "SF_TOK".to_string())]
+                .into_iter()
+                .collect(),
+            options: [
+                ("warehouse".to_string(), "WH".to_string()),
+                ("role".to_string(), "ANALYST".to_string()),
+            ]
+            .into_iter()
+            .collect(),
+            read_only: Some(false),
+        };
+        assert_eq!(
+            address(&sf, dir, |_| None).as_deref(),
+            Some("snowflake://org-acct/analytics")
+        );
+        let mut no_db = sf.clone();
+        no_db.database = None;
+        assert_eq!(address(&no_db, dir, |_| None), None);
+
+        let env = [("SF_TOK".to_string(), "oauth-secret-val".to_string())]
+            .into_iter()
+            .collect();
+        let (payload, secrets) = snowflake_auth_payload(&sf, &env).unwrap();
+        assert_eq!(payload["auth_type"], "oauth");
+        assert_eq!(payload["token"], "oauth-secret-val");
+        assert_eq!(payload["warehouse"], "WH");
+        assert_eq!(payload["role"], "ANALYST");
+        assert_eq!(secrets, vec!["oauth-secret-val".to_string()]);
+
+        let decoded = decode_snowflake_error_trailer(
+            "human line\narc-snowflake-error: {\"kind\":\"left\",\"message\":\"rolled back\",\"added_columns\":[[\"extra\",\"BIGINT\"]]}",
+        );
+        assert_eq!(decoded.kind, "left");
+        assert_eq!(decoded.message, "rolled back");
+        assert_eq!(
+            decoded.added_columns,
+            vec![("extra".to_string(), "BIGINT".to_string())]
+        );
+
+        let args =
+            snowflake_write_invocation(Path::new("/tmp/req.json"), Path::new("/tmp/auth.json"))
+                .unwrap();
+        assert_eq!(args[0], "run");
+        assert_eq!(args[1], "--script");
+        assert!(args[2].ends_with("snowflake_write.py"));
+        assert_eq!(
+            &args[3..],
+            [
+                "--request-file",
+                "/tmp/req.json",
+                "--auth-file",
+                "/tmp/auth.json"
+            ]
         );
     }
 
@@ -4571,6 +5165,7 @@ mod tests {
             offline: false,
             assets: crate::local_assets::run_plan::AssetRunOptions::default(),
             forwarded_secrets: &forwarded_secrets,
+            rotated_secrets: None,
             secrets: &secrets,
             strip_env: &strip_env,
             scrubber: &scrubber,

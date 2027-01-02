@@ -360,11 +360,22 @@ impl PackPlan {
         let implicit_snowflake =
             crate::connection::ConnectionType::from_engine_name(&manifest.engine)
                 == Some(crate::connection::ConnectionType::Snowflake);
-        let needs_snowflake = |needs: &crate::connection::Needs| {
+        let needs_snowflake = |needs: &crate::connection::Needs, skip_write_dest: Option<&str>| {
             manifest.connections.iter().any(|(name, conn)| {
-                conn.r#type == crate::connection::ConnectionType::Snowflake && needs.includes(name)
+                conn.r#type == crate::connection::ConnectionType::Snowflake
+                    && needs.includes(name)
+                    && !skip_write_dest.is_some_and(|dest| dest.eq_ignore_ascii_case(name))
             }) || (implicit_snowflake && needs.includes(crate::connection::IMPLICIT_ENGINE_ALIAS))
         };
+
+        let write_dest_by_step: HashMap<&str, &str> = manifest
+            .in_run_order()
+            .into_iter()
+            .filter_map(|step| {
+                let uses = crate::operator::step_connection(step).filter(|u| u.writes)?;
+                Some((step.name.as_str(), uses.name))
+            })
+            .collect();
 
         let mut order: Vec<(String, PackRequirement)> = Vec::new();
         let reason = "Snowflake ADBC driver for DuckDB's snowflake extension";
@@ -372,7 +383,10 @@ impl PackPlan {
         step_names.sort();
         for step_name in step_names {
             let needs = &step_needs[step_name];
-            if needs_snowflake(needs) {
+            // `database_write@1` writes to Snowflake through `snowflake-connector-python`,
+            // so its own destination does not need the DuckDB Snowflake ADBC driver pack.
+            let skip_dest = write_dest_by_step.get(step_name.as_str()).copied();
+            if needs_snowflake(needs, skip_dest) {
                 let req = PackRequirement {
                     pack_id: pack_id.to_string(),
                     reason: reason.to_string(),
@@ -384,7 +398,7 @@ impl PackPlan {
                 }
             }
         }
-        if hook_needs.iter().any(needs_snowflake) {
+        if hook_needs.iter().any(|n| needs_snowflake(n, None)) {
             let req = PackRequirement {
                 pack_id: pack_id.to_string(),
                 reason: reason.to_string(),

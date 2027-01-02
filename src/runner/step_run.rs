@@ -1948,14 +1948,20 @@ impl StepRun<'_> {
                             self.engine,
                             self.extensions,
                         )?;
+                        self.session
+                            .sync_scrubber(self.scrubber, Some(self.stream), &mut None);
                         Some(operator::OpConnection {
                             name: uses.name.to_string(),
-                            connection: declared.clone(),
+                            connection: attaches
+                                .resolved_connection
+                                .unwrap_or_else(|| declared.clone()),
                             prelude: attaches.prelude,
                             sources: attaches.sources,
                             made: self.state.made_table(workspace_key.unwrap_or(&step.name))?,
                             made_now: std::sync::Mutex::new(None),
-                            env: self.session.lookup.clone(),
+                            env: attaches
+                                .resolved_env
+                                .unwrap_or_else(|| self.session.lookup.clone()),
                             scrub: attaches.scrub,
                             extensions: self.manifest.extensions.clone(),
                         })

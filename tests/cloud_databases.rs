@@ -1736,3 +1736,503 @@ fn snowflake_is_browsed_joined_and_read_without_a_second_sign_in() {
         "TIMESTAMP_TZ(6) must read back exactly: {row}"
     );
 }
+
+#[derive(Clone)]
+struct SnowflakeTestConfig {
+    account: String,
+    user: String,
+    password: String,
+    role: String,
+    warehouse: String,
+    database: String,
+    schema: String,
+}
+
+impl SnowflakeTestConfig {
+    /// Run setup/verification SQL statements on Snowflake using
+    /// `snowflake-connector-python==5.4.0` under `uv`, returning CSV-formatted rows for
+    /// the last statement.
+    fn exec(&self, statements: &[&str]) -> String {
+        let script = r#"
+import json, sys, snowflake.connector
+cfg = json.load(sys.stdin)
+conn = snowflake.connector.connect(
+    account=cfg["account"],
+    user=cfg["user"],
+    password=cfg["password"],
+    role=cfg["role"],
+    warehouse=cfg["warehouse"],
+    database=cfg["database"],
+    schema=cfg["schema"],
+    client_store_temporary_credential=False,
+    autocommit=True,
+    session_parameters={"TIMEZONE": "UTC"},
+)
+try:
+    cur = conn.cursor()
+    rows = []
+    for sql in cfg["statements"]:
+        cur.execute(sql)
+        if cur.description:
+            rows = cur.fetchall()
+        else:
+            rows = []
+    for r in rows:
+        print(",".join("" if v is None else str(v) for v in r))
+finally:
+    conn.close()
+"#;
+        let payload = json!({
+            "account": self.account,
+            "user": self.user,
+            "password": self.password,
+            "role": self.role,
+            "warehouse": self.warehouse,
+            "database": self.database,
+            "schema": self.schema,
+            "statements": statements,
+        })
+        .to_string();
+        let mut child = Command::new("uv")
+            .args([
+                "run",
+                "--no-project",
+                "--with",
+                "snowflake-connector-python==5.4.0",
+                "python",
+                "-c",
+                script,
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn uv snowflake helper");
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(payload.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().expect("wait uv snowflake helper");
+        assert!(
+            out.status.success(),
+            "Snowflake helper SQL failed:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+                .replace(&self.account, "<account>")
+                .replace(&self.password, "<password>")
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+}
+
+struct SnowflakeCleanup {
+    cfg: SnowflakeTestConfig,
+    tables: Vec<String>,
+}
+
+impl Drop for SnowflakeCleanup {
+    fn drop(&mut self) {
+        let stmts: Vec<String> = self
+            .tables
+            .iter()
+            .map(|t| {
+                format!(
+                    "DROP TABLE IF EXISTS \"{}\".\"{}\".\"{}\"",
+                    self.cfg.database, self.cfg.schema, t
+                )
+            })
+            .collect();
+        let refs: Vec<&str> = stmts.iter().map(String::as_str).collect();
+        let _ = std::panic::catch_unwind(|| {
+            self.cfg.exec(&refs);
+        });
+    }
+}
+
+/// Live Snowflake write test: exercises `database_write@1` against a real Snowflake
+/// account (create with exact decimal/TIMESTAMPTZ/UTF-8/empty/NULL fidelity, replace,
+/// schema evolution adding a column, `add_new` twice leaving edited rows untouched,
+/// existing-table refusal and `existing: true` with `IDENTITY` + `DEFAULT` columns,
+/// foreign-key replace refusal, transactional rollback on `NOT NULL` failure, and
+/// `--read-only` refusing without starting Python).
+#[test]
+#[ignore = "not run by CI: needs a real Snowflake account (ARC_TEST_SNOWFLAKE_ACCOUNT, ARC_TEST_SNOWFLAKE_USER, ARC_TEST_SNOWFLAKE_PASSWORD, ARC_TEST_SNOWFLAKE_ROLE, ARC_TEST_SNOWFLAKE_WAREHOUSE, ARC_TEST_SNOWFLAKE_DATABASE, ARC_TEST_SNOWFLAKE_SCHEMA, ARC_TEST_SNOWFLAKE_REFRESH_TOKEN)"]
+fn snowflake_write() {
+    let cfg = SnowflakeTestConfig {
+        account: required_env("ARC_TEST_SNOWFLAKE_ACCOUNT"),
+        user: required_env("ARC_TEST_SNOWFLAKE_USER"),
+        password: required_env("ARC_TEST_SNOWFLAKE_PASSWORD"),
+        role: required_env("ARC_TEST_SNOWFLAKE_ROLE"),
+        warehouse: required_env("ARC_TEST_SNOWFLAKE_WAREHOUSE"),
+        database: required_env("ARC_TEST_SNOWFLAKE_DATABASE"),
+        schema: required_env("ARC_TEST_SNOWFLAKE_SCHEMA"),
+    };
+    let account = &cfg.account;
+    let password = &cfg.password;
+    let role = &cfg.role;
+    let warehouse = &cfg.warehouse;
+    let database = &cfg.database;
+    let schema = &cfg.schema;
+    let mut refresh_token = required_env("ARC_TEST_SNOWFLAKE_REFRESH_TOKEN");
+
+    let redact = |text: &str, rt: &str| {
+        text.replace(account, "<account>")
+            .replace(password, "<password>")
+            .replace(rt, "<refresh_token>")
+    };
+
+    let nonce = format!(
+        "{}_{}",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs(),
+        std::process::id()
+    );
+    let made = format!("arc_sf_made_{nonce}");
+    let theirs = format!("arc_sf_theirs_{nonce}");
+    let child = format!("arc_sf_child_{nonce}");
+    let rollback_tbl = format!("arc_sf_rollback_{nonce}");
+
+    // Drop child before parent (`theirs`).
+    let _cleanup = SnowflakeCleanup {
+        cfg: cfg.clone(),
+        tables: vec![
+            child.clone(),
+            theirs.clone(),
+            made.clone(),
+            rollback_tbl.clone(),
+        ],
+    };
+
+    let sf_exec = |stmts: &[&str]| cfg.exec(stmts);
+
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    let proto_dir = dir.join("proto");
+    std::fs::create_dir_all(&proto_dir).unwrap();
+    let updates_file = dir.join("secret_updates.json");
+
+    let write_manifest = |into: &str, rest: &str| {
+        std::fs::write(
+            proto_dir.join("arcform.yaml"),
+            format!(
+                "name: sf_write_live\n\
+                 connections:\n\
+                 \x20 sf:\n\
+                 \x20   type: snowflake\n\
+                 \x20   host: {account}\n\
+                 \x20   database: {database}\n\
+                 \x20   schema: {schema}\n\
+                 \x20   read_only: false\n\
+                 \x20   options:\n\
+                 \x20     warehouse: {warehouse}\n\
+                 \x20     role: {role}\n\
+                 \x20   credentials:\n\
+                 \x20     refresh_token: ARC_TEST_SF_RT\n\
+                 steps:\n\
+                 \x20 - name: summary\n\
+                 \x20   sql: summary.sql\n\
+                 \x20 - name: send\n\
+                 \x20   op: database_write@1\n\
+                 \x20   with:\n\
+                 \x20     table: region_summary\n\
+                 \x20     connection: sf\n\
+                 \x20     into: {into}\n\
+                 {rest}"
+            ),
+        )
+        .unwrap();
+    };
+    let write_model = |select: &str| {
+        std::fs::write(
+            proto_dir.join("summary.sql"),
+            format!("CREATE OR REPLACE TABLE region_summary AS {select};\n"),
+        )
+        .unwrap();
+    };
+    let run_proto = |extra_args: &[&str], rt: &mut String| -> CmdOut {
+        let mut args = vec!["run", "--secret-updates", updates_file.to_str().unwrap()];
+        args.extend_from_slice(extra_args);
+        let out = run_arc(&proto_dir, &args, &[("ARC_TEST_SF_RT", rt.as_str())], None);
+        if let Ok(text) = std::fs::read_to_string(&updates_file)
+            && let Ok(val) = serde_json::from_str::<Value>(&text)
+            && let Some(new_rt) = val["ARC_TEST_SF_RT"].as_str()
+        {
+            *rt = new_rt.to_string();
+        }
+        assert!(
+            !out.stdout.contains(rt.as_str()) && !out.stderr.contains(rt.as_str()),
+            "refresh token leaked in output"
+        );
+        out
+    };
+    let step_report = || -> Value {
+        let log = newest_run_record(&proto_dir);
+        log["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == "send")
+            .expect("send step in run log")["report"]
+            .clone()
+    };
+
+    // 1. Create a new table with values that are easy to lose on the way.
+    write_manifest(&format!("{schema}.{made}"), "      mode: replace\n");
+    write_model(
+        "SELECT * FROM (VALUES \
+         ('north', 1234.5678::DECIMAL(18,4), TIMESTAMPTZ '2026-03-01 12:30:00+00', '🦆', '', NULL::VARCHAR), \
+         ('south', -0.0001::DECIMAL(18,4), TIMESTAMPTZ '2026-03-01 23:59:59+10', 'ok', 'x', 'y')) \
+         AS t(region, amount, seen, emoji, blank, missing)",
+    );
+    let r1 = run_proto(&[], &mut refresh_token);
+    assert_eq!(
+        r1.code,
+        Some(0),
+        "create failed:\nstdout:\n{}\nstderr:\n{}",
+        redact(&r1.stdout, &refresh_token),
+        redact(&r1.stderr, &refresh_token)
+    );
+    let rep1 = step_report();
+    assert_eq!(rep1["created"], json!(true), "{rep1}");
+    assert_eq!(rep1["inserted"], json!(2), "{rep1}");
+
+    let kept = sf_exec(&[&format!(
+        "SELECT \"region\", TO_VARCHAR(\"amount\", 'FM9999990.0000'), \
+         DATE_PART(EPOCH_SECOND, \"seen\"), \
+         CASE WHEN \"emoji\" = '🦆' THEN 'duck' ELSE \"emoji\" END, \
+         CASE WHEN \"blank\" = '' THEN 'empty' ELSE \"blank\" END, \
+         CASE WHEN \"missing\" IS NULL THEN 'null' ELSE \"missing\" END \
+         FROM \"{database}\".\"{schema}\".\"{made}\" ORDER BY \"region\""
+    )]);
+    assert_eq!(
+        kept,
+        "north,1234.5678,1772368200,duck,empty,null\nsouth,-0.0001,1772373599,ok,x,y"
+    );
+
+    // 2. Replace the table this Protocol made (no `existing: true`), adding a new column.
+    write_model(
+        "SELECT * FROM (VALUES \
+         ('north', 1::DECIMAL(18,4), TIMESTAMPTZ '2026-03-02 00:00:00+00', 'a', 'b', 'c', 7::BIGINT), \
+         ('west', 2::DECIMAL(18,4), TIMESTAMPTZ '2026-03-02 00:00:00+00', 'a', 'b', 'c', 8::BIGINT), \
+         ('east', 3::DECIMAL(18,4), TIMESTAMPTZ '2026-03-02 00:00:00+00', 'a', 'b', 'c', 9::BIGINT)) \
+         AS t(region, amount, seen, emoji, blank, missing, extra)",
+    );
+    let r2 = run_proto(&[], &mut refresh_token);
+    assert_eq!(
+        r2.code,
+        Some(0),
+        "replace failed:\n{}",
+        redact(&r2.stderr, &refresh_token)
+    );
+    let rep2 = step_report();
+    assert_eq!(rep2["created"], json!(false), "{rep2}");
+    assert_eq!(rep2["deleted"], json!(2), "{rep2}");
+    assert_eq!(rep2["inserted"], json!(3), "{rep2}");
+    assert_eq!(rep2["added_columns"], json!(["extra"]), "{rep2}");
+
+    // 3. `add_new` leaves existing rows (including edited values) untouched, and a second
+    //    run adds nothing.
+    write_manifest(
+        &format!("{schema}.{made}"),
+        "      mode: add_new\n      key: [region]\n",
+    );
+    sf_exec(&[&format!(
+        "UPDATE \"{database}\".\"{schema}\".\"{made}\" SET \"emoji\" = 'edited' WHERE \"region\" = 'north'"
+    )]);
+    write_model(
+        "SELECT * FROM (VALUES \
+         ('north', 9::DECIMAL(18,4), TIMESTAMPTZ '2026-03-03 00:00:00+00', 'z', 'z', 'z', 99::BIGINT), \
+         ('centre', 4::DECIMAL(18,4), TIMESTAMPTZ '2026-03-03 00:00:00+00', 'a', 'b', 'c', 10::BIGINT)) \
+         AS t(region, amount, seen, emoji, blank, missing, extra)",
+    );
+    let r3 = run_proto(&[], &mut refresh_token);
+    assert_eq!(
+        r3.code,
+        Some(0),
+        "add_new 1 failed:\n{}",
+        redact(&r3.stderr, &refresh_token)
+    );
+    let rep3 = step_report();
+    assert_eq!(rep3["inserted"], json!(1), "{rep3}");
+    assert_eq!(rep3["already_present"], json!(1), "{rep3}");
+
+    let r4 = run_proto(&[], &mut refresh_token);
+    assert_eq!(
+        r4.code,
+        Some(0),
+        "add_new 2 failed:\n{}",
+        redact(&r4.stderr, &refresh_token)
+    );
+    let rep4 = step_report();
+    assert_eq!(rep4["inserted"], json!(0), "{rep4}");
+    assert_eq!(rep4["already_present"], json!(2), "{rep4}");
+    assert_eq!(
+        sf_exec(&[&format!(
+            "SELECT \"region\", \"emoji\" FROM \"{database}\".\"{schema}\".\"{made}\" ORDER BY \"region\""
+        )]),
+        "centre,a\neast,a\nnorth,edited\nwest,a"
+    );
+
+    // 4. Existing table made elsewhere: refused without `existing: true`; with `existing: true`,
+    //    IDENTITY and DEFAULT columns may be omitted while required NOT NULL columns may not.
+    sf_exec(&[&format!(
+        "CREATE TABLE \"{database}\".\"{schema}\".\"{theirs}\" (\
+         ID NUMBER IDENTITY(1,1) PRIMARY KEY, \
+         REGION VARCHAR(50) NOT NULL, \
+         AMOUNT NUMBER(18,4), \
+         SOURCE VARCHAR(20) NOT NULL DEFAULT 'app')"
+    )]);
+    write_manifest(&format!("{schema}.{theirs}"), "      mode: replace\n");
+    write_model("SELECT * FROM (VALUES ('north', 1.5::DECIMAL(18,4))) AS t(region, amount)");
+    let r5 = run_proto(&[], &mut refresh_token);
+    assert_ne!(r5.code, Some(0), "expected refusal on foreign table");
+    assert!(
+        r5.stderr.contains("and this Protocol did not make it")
+            && r5.stderr.contains("add existing: true to step 'send'"),
+        "{}",
+        redact(&r5.stderr, &refresh_token)
+    );
+
+    write_manifest(
+        &format!("{schema}.{theirs}"),
+        "      mode: replace\n      existing: true\n",
+    );
+    let r6 = run_proto(&[], &mut refresh_token);
+    assert_eq!(
+        r6.code,
+        Some(0),
+        "existing: true replace failed:\n{}",
+        redact(&r6.stderr, &refresh_token)
+    );
+    assert_eq!(
+        sf_exec(&[&format!(
+            "SELECT REGION, SOURCE FROM \"{database}\".\"{schema}\".\"{theirs}\" WHERE ID IS NOT NULL"
+        )]),
+        "north,app"
+    );
+
+    write_model("SELECT * FROM (VALUES (1.5::DECIMAL(18,4))) AS t(amount)");
+    let r7 = run_proto(&[], &mut refresh_token);
+    assert_ne!(r7.code, Some(0), "expected missing required column refusal");
+    assert!(
+        r7.stderr
+            .contains(&format!("{schema}.{theirs} needs REGION, which send lacks")),
+        "{}",
+        redact(&r7.stderr, &refresh_token)
+    );
+
+    // 5. Foreign-key protection: another table referencing `theirs` refuses `replace`.
+    sf_exec(&[&format!(
+        "CREATE TABLE \"{database}\".\"{schema}\".\"{child}\" (\
+         REGION_ID NUMBER, \
+         FOREIGN KEY (REGION_ID) REFERENCES \"{database}\".\"{schema}\".\"{theirs}\" (ID))"
+    )]);
+    write_model("SELECT * FROM (VALUES ('south', 2.5::DECIMAL(18,4))) AS t(region, amount)");
+    let r8 = run_proto(&[], &mut refresh_token);
+    assert_ne!(r8.code, Some(0), "expected FK replace refusal");
+    assert!(
+        r8.stderr.contains(&format!(
+            "{schema}.{theirs} cannot be replaced: {schema}.{child} point to its rows"
+        )),
+        "{}",
+        redact(&r8.stderr, &refresh_token)
+    );
+    assert_eq!(
+        sf_exec(&[&format!(
+            "SELECT REGION FROM \"{database}\".\"{schema}\".\"{theirs}\""
+        )]),
+        "north"
+    );
+
+    // 6. Transactional rollback: `replace` failing on NOT NULL after DELETE leaves old rows.
+    sf_exec(&[
+        &format!(
+            "CREATE TABLE \"{database}\".\"{schema}\".\"{rollback_tbl}\" \
+             (ID NUMBER NOT NULL, LABEL VARCHAR NOT NULL)"
+        ),
+        &format!(
+            "INSERT INTO \"{database}\".\"{schema}\".\"{rollback_tbl}\" VALUES (1, 'old1'), (2, 'old2')"
+        ),
+    ]);
+    write_manifest(
+        &format!("{schema}.{rollback_tbl}"),
+        "      mode: replace\n      existing: true\n",
+    );
+    write_model(
+        "SELECT 1::BIGINT AS id, 'new1' AS label \
+         UNION ALL SELECT 2::BIGINT, NULL::VARCHAR",
+    );
+    let r9 = run_proto(&[], &mut refresh_token);
+    assert_ne!(r9.code, Some(0), "expected NOT NULL rollback");
+    assert!(
+        r9.stderr.contains("failed and was undone"),
+        "{}",
+        redact(&r9.stderr, &refresh_token)
+    );
+    assert_eq!(
+        sf_exec(&[&format!(
+            "SELECT ID, LABEL FROM \"{database}\".\"{schema}\".\"{rollback_tbl}\" ORDER BY ID"
+        )]),
+        "1,old1\n2,old2"
+    );
+
+    // 7. `--read-only` refuses the write and starts no Python.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let trap_dir = dir.join("trap_uv");
+        std::fs::create_dir_all(&trap_dir).unwrap();
+        let marker = dir.join("python_started");
+        let trap = trap_dir.join("uv");
+        std::fs::write(
+            &trap,
+            format!(
+                "#!/bin/sh\necho started > '{}'\nexit 99\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&trap, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let orig_path = std::env::var("PATH").unwrap_or_default();
+        let trapped_path = format!("{}:{orig_path}", trap_dir.display());
+        write_model("SELECT 1::BIGINT AS id, 'should-not-write' AS label");
+        let ro_out = run_arc(
+            &proto_dir,
+            &["run", "--read-only", "sf"],
+            &[
+                ("ARC_TEST_SF_RT", refresh_token.as_str()),
+                ("PATH", trapped_path.as_str()),
+            ],
+            None,
+        );
+        assert_ne!(ro_out.code, Some(0), "expected --read-only refusal");
+        assert!(
+            ro_out.stderr.contains("connection 'sf' is read-only"),
+            "{}",
+            redact(&ro_out.stderr, &refresh_token)
+        );
+        assert!(
+            !marker.exists(),
+            "--read-only must refuse the write and start no Python"
+        );
+        assert_eq!(
+            sf_exec(&[&format!(
+                "SELECT ID, LABEL FROM \"{database}\".\"{schema}\".\"{rollback_tbl}\" ORDER BY ID"
+            )]),
+            "1,old1\n2,old2"
+        );
+    }
+
+    // 8. Check no run log contains the refresh token or password.
+    let runs_dir = proto_dir.join("build/.arcform/runs");
+    for entry in std::fs::read_dir(runs_dir).unwrap() {
+        let content = std::fs::read_to_string(entry.unwrap().path()).unwrap();
+        assert!(
+            !content.contains(&refresh_token) && !content.contains(password.as_str()),
+            "secret leaked into run log"
+        );
+    }
+}
