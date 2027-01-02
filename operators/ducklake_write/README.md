@@ -31,6 +31,7 @@ Publishes tables into a DuckLake catalogue on object storage, as one snapshot, u
 | `tables.from` | list of file | yes | Each table's Parquet file, whose rows the table takes. |
 | `tables.descriptor` | list of file | yes | Each table's Frictionless descriptor, written into the lake's `meta` schema. |
 | `files.from` | list of any | no | Each extra file, or a directory ending in `/`, uploaded as it is. |
+| `reference_index.config` | file | no | Optional YAML or JSON reference-index policy file. |
 
 ### Parameters
 
@@ -42,6 +43,7 @@ Publishes tables into a DuckLake catalogue on object storage, as one snapshot, u
 | `files` | list of mapping | no | none | Extra files uploaded as they are, once the catalogue holds the snapshot. |
 | `local_catalog` | string | yes | none | The catalogue a run without the write credential publishes into instead, relative to the protocol directory, e.g. `build/lake/open.ducklake`. Its data goes in the folder beside it, `<local_catalog>.files/`, so the local lake attaches and reads back offline. |
 | `public_base` | string | yes | none | The bucket's public base address, ending in `/`, e.g. `https://openlake.meridian.online/`. Readers resolve the catalogue and its data under it. Must be https; plain http is admitted only for 127.0.0.1 and localhost, for tests. |
+| `reference_index` | mapping | no | none | When set, a live publish rebuilds the lake's compact ReferenceIndex v1 (`reference-index.json.gz`) from the updated catalogue and uploads it with `Content-Type: application/gzip`, `Cache-Control: public, max-age=60` and signed `x-amz-meta-sha256` (skipping the write when unchanged). Skipped on a local fallback publish, though `config` is still validated. |
 | `runs` | string | no | `runs/` | The key prefix, ending in `/`, the run log is uploaded under as `<runs><run_id>.json`; the snapshot's commit metadata names it under `public_base`. Relative, without `..`. A lake under a prefix keeps its records there, e.g. `lake-test/runs/`. |
 | `tables` | list of mapping | yes | none | The tables to publish, committed together as one snapshot. Each is upserted on its key, so the snapshot records only the rows that changed, and an unchanged publish commits nothing. |
 

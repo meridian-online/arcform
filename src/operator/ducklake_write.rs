@@ -583,6 +583,12 @@ pub(super) fn plan(
         "tables": cfg.tables.iter().map(|t| serde_json::json!({
             "key": t.match_key(primary_key),
         })).collect::<Vec<_>>(),
+        "reference_index": cfg.reference_index.as_ref().map(|ri| serde_json::json!({
+            "key": ri.resolved_key(&cfg.catalog),
+            "config": ri.config.as_ref().map(|p| dir.join(p).display().to_string()),
+            "no_bypass_edge": ri.no_bypass_edge,
+            "force": ri.force,
+        })),
         "credential": {
             "bucket": credential.bucket,
             "key_id": credential.key_id,
