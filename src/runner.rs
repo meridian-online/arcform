@@ -927,6 +927,12 @@ impl ConnectionSession {
     ) -> Result<Option<(Manifest, HashMap<String, String>)>> {
         use crate::connection::ConnectionType;
 
+        // On Intel Macs, let `prelude_for` immediately return the Apple silicon refusal
+        // without contacting Snowflake's token endpoint or rotating credentials.
+        if crate::connection::apple_silicon_refusal(ConnectionType::Snowflake).is_some() {
+            return Ok(None);
+        }
+
         let mut rewritten_manifest: Option<Manifest> = None;
         let mut rewritten_lookup: Option<HashMap<String, String>> = None;
         let mut idx = 0usize;

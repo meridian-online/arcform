@@ -598,10 +598,18 @@ impl Session {
         // `std::env::set_var` runs while the process is strictly single-threaded (before
         // any DuckDB instance or helper thread exists). Check Apple silicon first so
         // Intel Macs get the standard `Refused` message rather than a missing-pack error.
-        if session
-            .connections
-            .values()
-            .any(|c| c.r#type == ConnectionType::Snowflake)
+        // In unit tests with a local `oauth_base`, skip live driver/env setup and live
+        // DuckDB `open_handle` so tests never touch process env or the network.
+        #[cfg(test)]
+        let skip_live_snowflake_open = oauth_base.is_some();
+        #[cfg(not(test))]
+        let skip_live_snowflake_open = false;
+
+        if !skip_live_snowflake_open
+            && session
+                .connections
+                .values()
+                .any(|c| c.r#type == ConnectionType::Snowflake)
         {
             if let Some(reason) =
                 crate::connection::apple_silicon_refusal(ConnectionType::Snowflake)
@@ -617,6 +625,12 @@ impl Session {
             let conn = session.connections.get(&name).expect("exists").clone();
             let (resolved_conn, resolved_secrets) =
                 session.resolve_snowflake_connection(&name, &conn, out)?;
+            if skip_live_snowflake_open && conn.r#type == ConnectionType::Snowflake {
+                return Err(DatabaseError::new(
+                    DatabaseErrorCode::Unreachable,
+                    "test oauth_base stops before opening live DuckDB connection",
+                ));
+            }
             let app_name = next_pg_application_name(conn.r#type);
             let handle = open_handle(
                 &name,
@@ -1665,11 +1679,23 @@ mod tests {
     ) -> (String, std::thread::JoinHandle<()>) {
         use std::io::Read as _;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
         let addr = listener.local_addr().unwrap();
         let handle = std::thread::spawn(move || {
-            let Ok((mut stream, _)) = listener.accept() else {
-                return;
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        if std::time::Instant::now() >= deadline {
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => return,
+                }
             };
+            let _ = stream.set_nonblocking(false);
             let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
             let mut reader = BufReader::new(stream.try_clone().unwrap());
             let mut content_len = 0usize;

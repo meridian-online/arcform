@@ -2177,6 +2177,16 @@ fn classify(message: &str) -> DatabaseErrorCode {
         "invalid_grant",
         "unauthenticated",
         "invalid access token",
+        "invalid oauth access token",
+        "oauth access token expired",
+        "authentication token has expired",
+        "incorrect username or password",
+        "jwt token is invalid",
+        "390303",
+        "390318",
+        "390114",
+        "390100",
+        "390144",
         "databricks error http: token request failed",
         "no password supplied",
         "access denied for user",
@@ -2731,6 +2741,29 @@ mod tests {
         assert_eq!(
             map_cancel(&clock, refused).code,
             DatabaseErrorCode::Cancelled
+        );
+    }
+
+    #[test]
+    fn classify_maps_snowflake_auth_and_timeout_errors_cleanly() {
+        for msg in [
+            "IO Error: [snowflake] 390303 (08004): Invalid OAuth access token",
+            "IO Error: [snowflake] 390318 (08004): OAuth access token expired",
+            "IO Error: [snowflake] 390114 (08001): Authentication token has expired",
+            "IO Error: [snowflake] 390100 (08004): Incorrect username or password was specified.",
+            "IO Error: [snowflake] 390144 (08004): JWT token is invalid.",
+        ] {
+            assert_eq!(classify(msg), DatabaseErrorCode::SignIn, "{msg}");
+        }
+        assert_eq!(
+            classify(
+                "IO Error: [snowflake] 000630 (57014): Statement reached its statement or warehouse timeout of 3 second(s) and was canceled."
+            ),
+            DatabaseErrorCode::TimeLimit
+        );
+        assert_eq!(
+            classify("IO Error: SQL compilation error: syntax error line 1 at position 7"),
+            DatabaseErrorCode::Failed
         );
     }
 }
