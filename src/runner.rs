@@ -1294,17 +1294,10 @@ impl ConnectionSession {
     }
 }
 
-/// What a process holding `prelude` has scrubbed from what DuckDB prints: the prelude's
-/// own secrets, and any a connection's extension reads from the environment by itself.
-/// Undeclared ambient values (`PGPASSWORD`, `MOTHERDUCK_TOKEN`, Snowflake's and their kin)
-/// were not declared in the manifest, so, as a dotenv value whose name looks secret, they
-/// are scrubbed only from the longer floor at which a chance match is unlikely, unless a
-/// connection also declares that value under `credentials:`. `lookup` is
-/// [`SecretResolver::connection_env_map`] (or [`connection_lookup`]).
-pub(crate) fn connection_scrub_list(
+fn filter_connection_secrets(
     manifest: &Manifest,
     lookup: &HashMap<String, String>,
-    prelude: &crate::connection::ConnectionPrelude,
+    mut prelude_secrets: Vec<String>,
 ) -> Vec<String> {
     let declared: std::collections::HashSet<&String> = manifest
         .connections
@@ -1318,20 +1311,30 @@ pub(crate) fn connection_scrub_list(
         .filter(|v| !declared.contains(v))
         .map(String::as_str)
         .collect();
-    let mut prelude_secrets = prelude.secret_values.clone();
-    prelude_secrets.retain(|v| {
-        v.len() >= crate::engine::MIN_HEURISTIC_SECRET_LEN
-            || !undeclared_ambient.contains(v.as_str())
-    });
-    let mut secrets = prelude_secrets;
-    secrets.extend(
+    prelude_secrets.retain(|v| !undeclared_ambient.contains(v.as_str()));
+    prelude_secrets.extend(
         ambient
             .into_iter()
             .filter(|v| v.len() >= crate::engine::MIN_HEURISTIC_SECRET_LEN),
     );
-    secrets.sort();
-    secrets.dedup();
-    secrets
+    prelude_secrets.sort();
+    prelude_secrets.dedup();
+    prelude_secrets
+}
+
+/// What a process holding `prelude` has scrubbed from what DuckDB prints: the prelude's
+/// own secrets, and any a connection's extension reads from the environment by itself.
+/// Undeclared ambient values (`PGPASSWORD`, `MOTHERDUCK_TOKEN`, Snowflake's and their kin)
+/// were not declared in the manifest, so, as a dotenv value whose name looks secret, they
+/// are scrubbed only from the longer floor at which a chance match is unlikely, unless a
+/// connection also declares that value under `credentials:`. `lookup` is
+/// [`SecretResolver::connection_env_map`] (or [`connection_lookup`]).
+pub(crate) fn connection_scrub_list(
+    manifest: &Manifest,
+    lookup: &HashMap<String, String>,
+    prelude: &crate::connection::ConnectionPrelude,
+) -> Vec<String> {
+    filter_connection_secrets(manifest, lookup, prelude.secret_values.clone())
 }
 
 /// The name DuckDB gives the catalogue of the database file at `db_path`, as DuckDB 2.0.1
@@ -3378,7 +3381,7 @@ pub(crate) fn connection_secrets_with_lookup(
         return Vec::new();
     }
     // The folder only places relative paths, which are not secrets.
-    match connection_prelude(
+    let prelude_secrets = connection_prelude(
         manifest,
         Path::new(""),
         lookup,
@@ -3389,19 +3392,10 @@ pub(crate) fn connection_secrets_with_lookup(
             statically_linked: Default::default(),
             installed_extensions: None,
         },
-    ) {
-        Ok(prelude) => connection_scrub_list(manifest, lookup, &prelude),
-        Err(_) => {
-            let mut out: Vec<String> =
-                ambient_connection_secrets_with_lookup(manifest, |var| lookup.get(var).cloned())
-                    .into_iter()
-                    .filter(|v| v.len() >= crate::engine::MIN_HEURISTIC_SECRET_LEN)
-                    .collect();
-            out.sort();
-            out.dedup();
-            out
-        }
-    }
+    )
+    .map(|prelude| prelude.secret_values)
+    .unwrap_or_default();
+    filter_connection_secrets(manifest, lookup, prelude_secrets)
 }
 
 /// The values of the environment variables a connection's extension reads by itself

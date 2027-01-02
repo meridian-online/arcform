@@ -547,6 +547,72 @@ fn short_undeclared_heuristic_values_do_not_collapse_distinct_captures() {
         "short explicitly declared connection credential must still be redacted before hashing"
     );
 
+    // Direct boundary checks on connection_secrets_with_lookup / filter_connection_secrets:
+    // - 7-byte declared credential is kept even when an ambient variable holds the same value;
+    // - 7-byte undeclared ambient value is dropped;
+    // - exact 8-byte (MIN_HEURISTIC_SECRET_LEN) undeclared ambient value is kept.
+    let declared_and_ambient = crate::manifest::Manifest::from_yaml_str(
+        "name: mixed_pg\nengine: postgres\nconnections:\n  app_db:\n    type: postgres\n    \
+         host: h\n    credentials:\n      password: APP_PIN\nsteps:\n  - name: s\n    \
+         command: echo ok\n",
+    )
+    .unwrap();
+    let mixed_lookup = HashMap::from([
+        ("APP_PIN".to_string(), "pin4299".to_string()),
+        ("PGPASSWORD".to_string(), "pin4299".to_string()),
+    ]);
+    assert!(
+        connection_secrets_with_lookup(&declared_and_ambient, &mixed_lookup)
+            .iter()
+            .any(|v| v == "pin4299"),
+        "short declared connection credential must stay in connection_secrets_with_lookup"
+    );
+    let ambient_7 = HashMap::from([("PGPASSWORD".to_string(), "1234567".to_string())]);
+    assert!(
+        !connection_secrets_with_lookup(&ambient_manifest, &ambient_7)
+            .iter()
+            .any(|v| v == "1234567"),
+        "7-byte undeclared ambient PGPASSWORD must stay out of connection_secrets_with_lookup"
+    );
+    let ambient_8 = HashMap::from([("PGPASSWORD".to_string(), "12345678".to_string())]);
+    assert!(
+        connection_secrets_with_lookup(&ambient_manifest, &ambient_8)
+            .iter()
+            .any(|v| v == "12345678"),
+        "exact 8-byte undeclared ambient PGPASSWORD must enter connection_secrets_with_lookup"
+    );
+
+    // Exact 8-byte vs 7-byte undeclared dotenv entry matching is_secret_key.
+    let plain_manifest = crate::manifest::Manifest::from_yaml_str(
+        "name: dotenv_floor\nengine: duckdb\nsteps:\n  - name: s\n    command: echo ok\n",
+    )
+    .unwrap();
+    let dotenv_boundary = HashMap::from([
+        ("AUTH_SEVEN".to_string(), "1234567".to_string()),
+        ("AUTH_EIGHT".to_string(), "12345678".to_string()),
+    ]);
+    let dotenv_resolver = crate::secrets::SecretResolver::with_process_env(
+        std::collections::BTreeMap::new(),
+        None,
+        dotenv_boundary.clone(),
+    );
+    let dotenv_scrubber = crate::secrets::SecretScrubber::from_run(
+        &plain_manifest,
+        &dotenv_boundary,
+        &dotenv_resolver,
+    )
+    .unwrap();
+    assert_eq!(
+        captured_hash("1234567", &dotenv_scrubber),
+        state::content_hash(b"1234567"),
+        "7-byte undeclared dotenv entry must stay out of scrub_all"
+    );
+    assert_eq!(
+        captured_hash("12345678", &dotenv_scrubber),
+        captured_hash(crate::secrets::REDACTED, &dotenv_scrubber),
+        "exact 8-byte undeclared dotenv entry must be redacted"
+    );
+
     // Implicit Snowflake and undeclared ambient MotherDuck connections keep the heuristic floor.
     let sf_manifest = crate::manifest::Manifest::from_yaml_str(
         "name: ambient_sf\nengine: snowflake\nsteps:\n  - name: q\n    sql: q.sql\n",
