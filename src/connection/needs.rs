@@ -890,6 +890,13 @@ fn is_dynamic_fn(name: &str) -> bool {
     )
 }
 
+fn is_distinct_from(tokens: &[SqlTok], idx: usize) -> bool {
+    idx >= 2
+        && tokens[idx - 1].is_kw("distinct")
+        && (tokens[idx - 2].is_kw("is")
+            || (idx >= 3 && tokens[idx - 2].is_kw("not") && tokens[idx - 3].is_kw("is")))
+}
+
 /// Whether `tokens[idx]` (a DDL object keyword such as `table`, `schema`, `macro`, `index`)
 /// is immediately preceded by `CREATE`, `DROP`, or `ALTER` plus zero or more DDL modifiers
 /// (`OR`, `REPLACE`, `TEMP`, `TEMPORARY`, `UNIQUE`, …), never crossing `;` or `AS`.
@@ -1342,12 +1349,8 @@ fn extract_refs_from_tokens(tokens: &[SqlTok], conn_names: &BTreeSet<String>) ->
         {
             match text.as_str() {
                 "from" => {
-                    let is_distinct_from = i >= 2
-                        && tokens[i - 1].is_kw("distinct")
-                        && (tokens[i - 2].is_kw("is")
-                            || (i >= 3 && tokens[i - 2].is_kw("not") && tokens[i - 3].is_kw("is")));
                     let in_expr_from = expr_from_depths.last() == Some(&paren_depth);
-                    if !is_distinct_from && !in_expr_from {
+                    if !is_distinct_from(tokens, i) && !in_expr_from {
                         expect_relation = true;
                         in_from_list = true;
                         if from_paren_depth.last() != Some(&paren_depth) {
@@ -2071,6 +2074,7 @@ fn body_tokens_need_session(
 ) -> bool {
     let mut depth: usize = 0;
     let mut from_depths: Vec<usize> = Vec::new();
+    let mut expr_from_depths: Vec<usize> = Vec::new();
     let mut expect_table = false;
 
     for (idx, tok) in tokens.iter().enumerate() {
@@ -2099,6 +2103,9 @@ fn body_tokens_need_session(
                 continue;
             }
             SqlTok::Punct(b')') => {
+                if expr_from_depths.last() == Some(&depth) {
+                    expr_from_depths.pop();
+                }
                 if from_depths.last() == Some(&depth) {
                     from_depths.pop();
                 }
@@ -2132,15 +2139,24 @@ fn body_tokens_need_session(
                     return true;
                 }
                 if check_file_readers {
-                    if followed_by_paren
-                        && (text.starts_with("read_")
+                    if followed_by_paren {
+                        if text.starts_with("read_")
                             || text.ends_with("_scan")
                             || text.ends_with("_query")
-                            || matches!(text.as_str(), "glob" | "st_read" | "ducklake_snapshots"))
-                    {
-                        return true;
+                            || matches!(text.as_str(), "glob" | "st_read" | "ducklake_snapshots")
+                        {
+                            return true;
+                        }
+                        if is_expr_from_fn(text.as_str()) {
+                            expr_from_depths.push(depth + 1);
+                        }
                     }
-                    if !*quoted && matches!(text.as_str(), "from" | "join") {
+                    let enters_from = !*quoted
+                        && (text.as_str() == "join"
+                            || (text.as_str() == "from"
+                                && !is_distinct_from(tokens, idx)
+                                && expr_from_depths.last() != Some(&depth)));
+                    if enters_from {
                         if from_depths.last() != Some(&depth) {
                             from_depths.push(depth);
                         }
@@ -3841,6 +3857,10 @@ mod tests {
              CREATE MACRO TABLE ext_prices() AS TABLE SELECT * FROM ext.t;\n\
              CREATE MACRO TABLE file_macro() AS TABLE SELECT * FROM read_csv('a.csv');\n\
              CREATE MACRO TABLE bare_file_macro() AS TABLE SELECT * FROM 'a.csv';\n\
+             CREATE MACRO TABLE comma_file_macro() AS TABLE SELECT * FROM raw, 'a.csv';\n\
+             CREATE MACRO status_distinct(a, b) AS if(a IS DISTINCT FROM b, 'changed', 'same');\n\
+             CREATE MACRO status_not_distinct(a, b) AS if(a IS NOT DISTINCT FROM b, 'same', 'changed');\n\
+             CREATE MACRO trim_expr(s) AS trim(' ' FROM s, 'x');\n\
              CREATE MACRO replaced_m(x) AS x * getvariable('factor');\n\
              CREATE OR REPLACE MACRO replaced_m(x) AS x + 1;\n\
              CREATE MACRO dropped_m(x) AS getenv('X');\n\
@@ -3856,11 +3876,15 @@ mod tests {
              CREATE VIEW v_macro_ext AS SELECT * FROM ext_prices();\n\
              CREATE VIEW v_macro_file AS SELECT * FROM file_macro();\n\
              CREATE VIEW v_macro_bare_file AS SELECT * FROM bare_file_macro();\n\
+             CREATE VIEW v_macro_comma_file AS SELECT * FROM comma_file_macro();\n\
              CREATE VIEW v_var AS SELECT getvariable('factor') AS f;\n\
              CREATE VIEW v_env AS SELECT getenv('ARC_ITEM_K') AS k;\n\
              CREATE VIEW v_cfg AS SELECT current_setting('threads') AS t;\n\
              CREATE VIEW v_dyn AS SELECT * FROM query('SELECT 1');\n\
              CREATE VIEW v_pure_macro AS SELECT pure_double(x) FROM raw;\n\
+             CREATE VIEW v_distinct_macro AS SELECT status_distinct(x, y) FROM raw;\n\
+             CREATE VIEW v_not_distinct_macro AS SELECT status_not_distinct(x, y) FROM raw;\n\
+             CREATE VIEW v_trim_macro AS SELECT trim_expr(x) FROM raw;\n\
              CREATE VIEW v_replaced_macro AS SELECT replaced_m(x) FROM raw;\n\
              CREATE VIEW v_dropped_macro AS SELECT dropped_m(x) FROM raw;\n\
              CREATE VIEW v_same_name_table AS SELECT count(*) AS scaled FROM ext_prices;\n\
@@ -3875,6 +3899,9 @@ mod tests {
         let plain_names = [
             "v_plain",
             "v_pure_macro",
+            "v_distinct_macro",
+            "v_not_distinct_macro",
+            "v_trim_macro",
             "v_replaced_macro",
             "v_dropped_macro",
             "v_same_name_table",
