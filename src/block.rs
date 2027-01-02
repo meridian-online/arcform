@@ -1678,9 +1678,8 @@ enum DuckDbPathPos {
     /// `ATTACH [OR REPLACE] [DATABASE] [IF NOT EXISTS] '<path>'`.
     Attach,
     /// File-path argument (first positional argument, list in first positional argument,
-    /// or named `file`/`files`/`path`/`paths`/`filename` option) of a file-reading
-    /// function call (`read_*`, `*_scan`, `glob`, `st_read*`, `sniff_*`, `parquet_*`,
-    /// `iceberg_*`).
+    /// or named `file`/`files`/`path`/`paths` option) of a file-reading function call
+    /// (`read_*`, `*_scan`, `glob`, `st_read*`, `sniff_*`, `parquet_*`, `iceberg_*`).
     FileCall,
 }
 
@@ -1739,13 +1738,34 @@ fn attach_statement_type(tokens: &[crate::duckdb_tokens::Token], next_i: usize) 
 }
 
 /// If `raw` names a local database file target in a DuckDB `ATTACH` statement (not
-/// `:memory:`, not a remote URL, not a non-file `TYPE` such as `postgres` or `bigquery`,
-/// and not a remote/extension connection string such as `md:` or `postgres:`), return the
-/// local filesystem path portion (recursively stripping any `ducklake:`, `sqlite:`, or
-/// `duckdb:` prefix).
+/// `:memory:`, not a remote URL, not a known remote/connection-string `TYPE` such as
+/// `postgres` or `bigquery`, and not a remote/extension connection string such as `md:` or
+/// `postgres:`), return the local filesystem path portion (recursively stripping any
+/// `ducklake:`, `sqlite:`, `sqlite3:`, `sqlite_scanner:`, `duckdb:`, or `delta:` prefix).
+/// Fails closed for unknown or file-backed `TYPE` values (such as `sqlite3`, `sqlite_scanner`,
+/// or `delta`) so local paths are always encoded and checked.
 fn local_attach_target<'a>(raw: &'a str, attach_type: Option<&str>) -> Option<&'a str> {
     if let Some(ty) = attach_type
-        && !matches!(ty, "duckdb" | "sqlite" | "ducklake")
+        && matches!(
+            ty,
+            "postgres"
+                | "postgresql"
+                | "postgres_scanner"
+                | "mysql"
+                | "mysql_scanner"
+                | "mssql"
+                | "bigquery"
+                | "snowflake"
+                | "databricks"
+                | "redshift"
+                | "athena"
+                | "motherduck"
+                | "md"
+                | "iceberg"
+                | "unity_catalog"
+                | "http"
+                | "https"
+        )
     {
         return None;
     }
@@ -1759,7 +1779,14 @@ fn local_attach_target<'a>(raw: &'a str, attach_type: Option<&str>) -> Option<&'
         }
         let lower = cur.to_ascii_lowercase();
         let mut stripped = false;
-        for local_prefix in ["ducklake:", "sqlite:", "duckdb:"] {
+        for local_prefix in [
+            "ducklake:",
+            "sqlite:",
+            "sqlite3:",
+            "sqlite_scanner:",
+            "duckdb:",
+            "delta:",
+        ] {
             if lower.starts_with(local_prefix) {
                 cur = cur[local_prefix.len()..].trim();
                 stripped = true;
@@ -1781,7 +1808,6 @@ fn local_attach_target<'a>(raw: &'a str, attach_type: Option<&str>) -> Option<&'
             "redshift:",
             "athena:",
             "iceberg:",
-            "delta:",
             "unity_catalog:",
         ] {
             if lower.starts_with(non_local_prefix) {
@@ -1793,7 +1819,7 @@ fn local_attach_target<'a>(raw: &'a str, attach_type: Option<&str>) -> Option<&'
 }
 
 /// Whether `fn_lc` (lowercased) names a DuckDB file-reading function whose first positional
-/// argument (or named `file`/`files`/`path`/`paths`/`filename` option) is a filesystem path.
+/// argument (or named `file`/`files`/`path`/`paths` option) is a filesystem path.
 fn is_duckdb_file_path_function(fn_lc: &str) -> bool {
     fn_lc.starts_with("read_")
         || fn_lc.starts_with("sniff_")
@@ -1802,6 +1828,27 @@ fn is_duckdb_file_path_function(fn_lc: &str) -> bool {
         || fn_lc.starts_with("st_read")
         || fn_lc.ends_with("_scan")
         || fn_lc == "glob"
+}
+
+/// Whether the string literal at `tokens[lit_idx..next_i]` stands alone as a whole function
+/// argument or whole list element (bounded by `(`, `[`, `,`, `=`, `:=`, `=>` on the left
+/// and `)`, `]`, `,` on the right), rather than being a fragment of an expression such as
+/// `'data/' || '{{ticker}}' || '/prices.csv'`.
+fn literal_is_standalone_arg(
+    tokens: &[crate::duckdb_tokens::Token],
+    lit_idx: usize,
+    next_i: usize,
+) -> bool {
+    let prev = (0..lit_idx)
+        .rev()
+        .find(|&j| !tokens[j].is_comment())
+        .map(|j| tokens[j].word.as_str());
+    let next = (next_i..tokens.len())
+        .find(|&j| !tokens[j].is_comment())
+        .map(|j| tokens[j].word.as_str());
+    let prev_ok = matches!(prev, Some("(" | "[" | "," | "=" | ":=" | "=>" | ">"));
+    let next_ok = matches!(next, Some(")" | "]" | ","));
+    prev_ok && next_ok
 }
 
 /// Classify whether the DuckDB string literal at `lit_idx` appears in a file-path SQL
@@ -1933,7 +1980,14 @@ fn duckdb_literal_path_position(
             "]" => bdepth += 1,
             "}" => cdepth += 1,
             "[" => {
-                bdepth = bdepth.saturating_sub(1);
+                if bdepth == 0 {
+                    // Exiting an enclosing `[...]` list: commas and `=` inside the list
+                    // belong to the list elements, not to the enclosing function call.
+                    arg_has_top_comma = false;
+                    named_param = None;
+                } else {
+                    bdepth -= 1;
+                }
             }
             "{" => {
                 if cdepth == 0 {
@@ -1953,7 +2007,7 @@ fn duckdb_literal_path_position(
                             if let Some(ref param) = named_param {
                                 return if matches!(
                                     param.as_str(),
-                                    "file" | "files" | "path" | "paths" | "filename"
+                                    "file" | "files" | "path" | "paths"
                                 ) {
                                     DuckDbPathPos::FileCall
                                 } else {
@@ -2162,7 +2216,8 @@ pub(crate) fn fill_sql_detailed(
                                 local_read_paths.push((decoded.clone(), AssetKind::Directory));
                             }
                             DuckDbPathPos::FileCall
-                                if !crate::asset_kind::is_remote(&decoded)
+                                if literal_is_standalone_arg(tokens, i, next_i)
+                                    && !crate::asset_kind::is_remote(&decoded)
                                     && match_local_sql_asset(&decoded, assets).0.is_none() =>
                             {
                                 let kind = if decoded.contains(['*', '?', '[']) {
@@ -2181,6 +2236,9 @@ pub(crate) fn fill_sql_detailed(
                         };
                         let attach_local = path_pos == DuckDbPathPos::Attach
                             && local_attach_target(&decoded, attach_type.as_deref()).is_some();
+                        let standalone_file_arg = path_pos == DuckDbPathPos::FileCall
+                            && literal_is_standalone_arg(tokens, i, next_i);
+                        let mut encode_fragment_only = false;
                         if read_kind.is_none() && write_kind.is_none() {
                             if attach_local {
                                 read_kind = Some(AssetKind::File);
@@ -2191,15 +2249,24 @@ pub(crate) fn fill_sql_detailed(
                             } else if path_pos == DuckDbPathPos::FileCall
                                 && !crate::asset_kind::is_remote(&decoded)
                             {
-                                let kind = if decoded.contains(['*', '?', '[']) {
-                                    AssetKind::Pattern
+                                if standalone_file_arg {
+                                    let kind = if decoded.contains(['*', '?', '[']) {
+                                        AssetKind::Pattern
+                                    } else {
+                                        AssetKind::File
+                                    };
+                                    read_kind = Some(kind);
                                 } else {
-                                    AssetKind::File
-                                };
-                                read_kind = Some(kind);
+                                    // Inside a concatenated path expression like
+                                    // `'data/' || '{{ticker}}' || '/prices.csv'`: keep
+                                    // `path_safe` encoding on the placeholder without
+                                    // recording the bare fragment as a standalone file read.
+                                    encode_fragment_only = true;
+                                }
                             }
                         }
-                        let safe_path = read_kind.is_some() || write_kind.is_some();
+                        let safe_path =
+                            read_kind.is_some() || write_kind.is_some() || encode_fragment_only;
                         let filled = fill_string(step_name, &decoded, item, safe_path)?;
                         if filled.contains('\0') {
                             return Err(Error::BlockFailed {
@@ -6945,11 +7012,15 @@ steps:
             "ATTACH OR REPLACE DATABASE IF NOT EXISTS 'data/{{src}}.duckdb' AS ext (READ_ONLY)",
             "ATTACH 'ducklake:data/{{src}}.ducklake' AS lake",
             "ATTACH 'data/{{src}}.sqlite' AS sq (TYPE sqlite)",
+            "ATTACH 'data/{{src}}.sqlite' AS sq3 (TYPE sqlite3)",
+            "ATTACH 'data/{{src}}' AS dl (TYPE delta)",
             "IMPORT DATABASE 'data/{{src}}'",
             "SELECT * FROM sniff_csv('data/{{src}}.csv')",
             "SELECT * FROM parquet_metadata('data/{{src}}.parquet')",
             "SELECT * FROM read_csv(['data/{{src}}.csv', 'data/other.csv'])",
+            "SELECT * FROM read_csv(['data/other.csv', 'data/{{src}}.csv'])",
             "SELECT * FROM read_csv(files = 'data/{{src}}.csv')",
+            "SELECT * FROM read_csv(files = ['data/other.csv', 'data/{{src}}.csv'])",
         ] {
             let f =
                 fill_sql_detailed("s", sql, &traversal_item, &empty_assets, None, None).unwrap();
@@ -6963,12 +7034,14 @@ steps:
                 "expected local_read_paths entry for `{sql}`"
             );
         }
-        // Static unmodeled file-reader calls and static `IMPORT DATABASE` record local paths
-        // for root containment checks.
+        // Static unmodeled file-reader calls (including 2nd+ list elements) and static
+        // `IMPORT DATABASE` / `ATTACH (TYPE sqlite3)` record local paths for root checks.
         for static_sql in [
             "SELECT * FROM sniff_csv('../outside.csv')",
+            "SELECT * FROM sniff_csv(['data/ok.csv', '../outside.csv'])",
             "SELECT * FROM parquet_metadata('data/escape.parquet')",
             "IMPORT DATABASE '../outside'",
+            "ATTACH '../outside.sqlite' AS x (TYPE sqlite3)",
         ] {
             let f = fill_sql_detailed("s", static_sql, &traversal_item, &empty_assets, None, None)
                 .unwrap();
@@ -6977,6 +7050,29 @@ steps:
                 "expected static local_read_paths entry for `{static_sql}`"
             );
         }
+        // Concatenated reader path fragments (`'data/' || '{{src}}' || '/prices.csv'`) keep
+        // `path_safe` on the placeholder without recording partial static fragments as paths.
+        let concat_f = fill_sql_detailed(
+            "s",
+            "SELECT * FROM read_csv('data/' || '{{src}}' || '/prices.csv')",
+            &traversal_item,
+            &empty_assets,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(
+            concat_f
+                .sql
+                .contains("'data/' || '%2E.%2F..%2Fother%2Fsecret' || '/prices.csv'"),
+            "{}",
+            concat_f.sql
+        );
+        assert!(
+            concat_f.local_read_paths.is_empty(),
+            "concatenated path fragments must not be recorded as standalone files: {:?}",
+            concat_f.local_read_paths
+        );
         // Remote/non-file `ATTACH` (`md:`, `ducklake:postgres:`, `TYPE postgres`) stay raw.
         let raw_item = Item {
             key: "k1".to_string(),
@@ -7032,6 +7128,14 @@ steps:
                 "SELECT * FROM sqlite_scan('data/app.db', '{{col}}')",
                 "'Price/Unit'",
             ),
+            (
+                "SELECT * FROM read_csv('data/ok.csv', filename = '{{col}}')",
+                "'Price/Unit'",
+            ),
+            (
+                "SELECT * FROM read_csv('data/ok.csv', filename = 'source_file')",
+                "'source_file'",
+            ),
             ("SELECT excel_text(1, '{{fmt}}')", "'%Y/%m/%d'"),
         ] {
             let f = fill_sql_detailed("s", sql, &raw_item, &assets, None, None).unwrap();
@@ -7041,9 +7145,12 @@ steps:
                 f.sql
             );
             assert!(
-                !f.local_read_paths
-                    .iter()
-                    .any(|(p, _)| p.contains("Price") || p.contains("N/A") || p.contains("%Y")),
+                !f.local_read_paths.iter().any(|(p, _)| {
+                    p.contains("Price")
+                        || p.contains("N/A")
+                        || p.contains("%Y")
+                        || p == "source_file"
+                }),
                 "unexpected non-path literal in local_read_paths for `{sql}`: {:?}",
                 f.local_read_paths
             );

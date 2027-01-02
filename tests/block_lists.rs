@@ -15801,8 +15801,8 @@ steps:
         (
             "load_csv.sql",
             "CREATE OR REPLACE TABLE parsed AS \
-             SELECT dt, val FROM read_csv('data/{{ticker}}.csv', header=true, \
-             nullstr = ['NONE', '{{na}}'], dateformat => '{{fmt}}');",
+             SELECT dt, val, src_file FROM read_csv('data/{{ticker}}.csv', header=true, \
+             filename = 'src_file', nullstr = ['NONE', '{{na}}'], dateformat => '{{fmt}}');",
         ),
     ]);
     run_ok(ok_dir.path());
@@ -15817,6 +15817,35 @@ steps:
     assert_eq!(
         state_of(ok_dir.path(), "load_csv"),
         "skipped",
-        "non-path reader options must not create spurious missing local_read_paths"
+        "non-path reader options including `filename = '...'` must not create spurious missing local_read_paths"
     );
+
+    // 3. Concatenated reader path (`'data/' || '{{ticker}}' || '/prices.csv'`) runs and skips.
+    let concat_dir = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each: { values: [ACME], key: ticker }
+    steps:
+      - name: load_concat
+        sql: load_concat.sql
+"#,
+        ),
+        ("data/ACME/prices.csv", "p\n99\n"),
+        (
+            "load_concat.sql",
+            "CREATE OR REPLACE TABLE prices AS \
+             SELECT p FROM read_csv('data/' || '{{ticker}}' || '/prices.csv', header=true);",
+        ),
+    ]);
+    run_ok(concat_dir.path());
+    assert_eq!(
+        rows(concat_dir.path(), "SELECT ticker, p FROM prices"),
+        [["ACME", "99"]]
+    );
+    run_ok(concat_dir.path());
+    assert_eq!(state_of(concat_dir.path(), "load_concat"), "skipped");
 }
