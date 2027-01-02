@@ -125,17 +125,24 @@ pub(super) fn sf_key_literal(
     }
 }
 
+/// Snowflake caps each `SHOW` command at 10,000 rows unless paged with `LIMIT n FROM`.
+const SNOWFLAKE_SHOW_PAGE_SIZE: usize = 10_000;
+
 /// Ensure the pinned Snowflake ADBC driver pack is present and point
 /// `SNOWFLAKE_ADBC_DRIVER_PATH` at it before DuckDB loads the `snowflake` extension
 /// in-process.
 ///
 /// Respects a pre-set `SNOWFLAKE_ADBC_DRIVER_PATH` pointing at an existing file.
-pub(super) fn ensure_process_snowflake_driver(offline: bool) -> Result<(), DatabaseError> {
+///
+/// # Precondition
+/// Must be called ONLY while the process is single-threaded, before any DuckDB instance
+/// or helper thread has been created (CLI `dispatch_database`, `Session::open_with_oauth`
+/// before opening the first connection).
+pub(crate) fn ensure_process_snowflake_driver_single_threaded(
+    offline: bool,
+) -> Result<(), DatabaseError> {
     let env_name = crate::local_assets::catalogue::SNOWFLAKE_DRIVER_ENV;
-    if let Some(existing) = std::env::var_os(env_name)
-        && !existing.is_empty()
-        && Path::new(&existing).is_file()
-    {
+    if has_valid_process_snowflake_driver() {
         return Ok(());
     }
     let path =
@@ -145,12 +152,133 @@ pub(super) fn ensure_process_snowflake_driver(offline: bool) -> Result<(), Datab
                 format!("arc could not prepare the Snowflake driver: {e}"),
             )
         })?;
-    // SAFETY: `arc database` opens connections on its main thread before spawning worker
-    // threads (in `serve.rs`, `Session::open_with_oauth` runs before `read_loop` spawns).
+    // SAFETY: Caller guarantees the process is single-threaded and no DuckDB instance or
+    // worker thread has started yet.
     unsafe {
         std::env::set_var(env_name, &path);
     }
     Ok(())
+}
+
+/// Whether `SNOWFLAKE_ADBC_DRIVER_PATH` is already set in this process to an existing file.
+pub(crate) fn has_valid_process_snowflake_driver() -> bool {
+    let env_name = crate::local_assets::catalogue::SNOWFLAKE_DRIVER_ENV;
+    std::env::var_os(env_name)
+        .is_some_and(|existing| !existing.is_empty() && Path::new(&existing).is_file())
+}
+
+/// Best-effort startup hook for long-lived single-threaded entry points (such as `arc mcp`
+/// before its first tool call): if `SNOWFLAKE_ADBC_DRIVER_PATH` is unset and the pinned
+/// Snowflake driver pack is already installed on disk, point the environment variable at it
+/// while the process is still single-threaded. Downloads nothing.
+#[cfg(feature = "mcp")]
+pub(crate) fn set_installed_snowflake_driver_at_startup() {
+    if has_valid_process_snowflake_driver() {
+        return;
+    }
+    if let Some(path) = crate::local_assets::run_plan::installed_snowflake_driver_path() {
+        // SAFETY: Called at `arc mcp` startup on the main thread before any tool runs or
+        // any DuckDB / worker thread is spawned.
+        unsafe {
+            std::env::set_var(crate::local_assets::catalogue::SNOWFLAKE_DRIVER_ENV, &path);
+        }
+    }
+}
+
+/// Whether a Snowflake metadata error specifically means the target schema/object is absent
+/// or the role lacks privileges on it, as opposed to a network drop, lapsed sign-in,
+/// timeout, cancellation or unexpected server failure.
+fn is_sf_missing_or_denied(error: &DatabaseError) -> bool {
+    if error.code == DatabaseErrorCode::NotFound {
+        return true;
+    }
+    if matches!(
+        error.code,
+        DatabaseErrorCode::TimeLimit
+            | DatabaseErrorCode::Cancelled
+            | DatabaseErrorCode::SignIn
+            | DatabaseErrorCode::Unreachable
+    ) {
+        return false;
+    }
+    let lower = error.message.to_ascii_lowercase();
+    lower.contains("does not exist or not authorized") || lower.contains("insufficient privileges")
+}
+
+/// Whether a failed `SAMPLE (N ROWS)` query should retry with `LIMIT N` rather than fail
+/// immediately. Transient, auth, timeout, cancellation and missing-table errors fail fast;
+/// Snowflake rejections of `SAMPLE` (unsupported table type, row-count limit, etc.) fall
+/// back to `LIMIT`.
+fn should_fallback_from_sample(error: &DatabaseError) -> bool {
+    !matches!(
+        error.code,
+        DatabaseErrorCode::TimeLimit
+            | DatabaseErrorCode::Cancelled
+            | DatabaseErrorCode::SignIn
+            | DatabaseErrorCode::Unreachable
+            | DatabaseErrorCode::NotFound
+            | DatabaseErrorCode::Refused
+    )
+}
+
+/// Page a Snowflake `SHOW ... LIMIT {page_size} [FROM '<cursor>']` command until a page
+/// returns fewer than `page_size` rows. `cursor_col` is the column index holding the object
+/// name that `FROM` advances past.
+fn page_show_rows<F>(
+    page_size: usize,
+    cursor_col: usize,
+    mut fetch: F,
+) -> Result<Vec<Row>, DatabaseError>
+where
+    F: FnMut(Option<&str>) -> Result<Vec<Row>, DatabaseError>,
+{
+    let mut all = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let page = fetch(cursor.as_deref())?;
+        let count = page.len();
+        let next_cursor = page.last().map(|r| text(r, cursor_col));
+        all.extend(page);
+        if count < page_size {
+            break;
+        }
+        match next_cursor {
+            Some(next) if !next.is_empty() && cursor.as_deref() != Some(next.as_str()) => {
+                cursor = Some(next);
+            }
+            _ => break,
+        }
+    }
+    Ok(all)
+}
+
+/// Deduplicate combined `SHOW IMPORTED KEYS` and `SHOW EXPORTED KEYS` rows before grouping,
+/// so a self-referencing foreign key (which Snowflake returns from both commands) keeps its
+/// real columns instead of doubling every column.
+fn snowflake_foreign_keys(imported: &[Row], exported: &[Row]) -> Vec<ForeignKey> {
+    let mut deduped: Vec<Row> = Vec::with_capacity(imported.len() + exported.len());
+    let mut seen_rows: BTreeSet<(String, String, String, String)> = BTreeSet::new();
+    for row in imported.iter().chain(exported.iter()) {
+        let key = (
+            text(row, 2), // fk_schema_name
+            text(row, 3), // fk_table_name
+            text(row, 0), // fk_name
+            text(row, 1), // key_sequence
+        );
+        if seen_rows.insert(key) {
+            deduped.push(row.clone());
+        }
+    }
+    let mut links = Vec::new();
+    for (_, rows) in grouped(&deduped, &[2, 3, 0]) {
+        links.push(ForeignKey {
+            from: named(&text(rows[0], 2), &text(rows[0], 3)),
+            columns: in_order(&rows, 1, 4),
+            to: named(&text(rows[0], 5), &text(rows[0], 6)),
+            references: in_order(&rows, 1, 7),
+        });
+    }
+    links
 }
 
 struct SfRelation {
@@ -202,6 +330,7 @@ impl Attached {
         remote_sql: &str,
         filter: &str,
     ) -> Result<Vec<Row>, DatabaseError> {
+        self.refresh_statement_timeout(clock)?;
         let query = if filter.is_empty() {
             format!("SELECT {projection} FROM {}", self.remote_call(remote_sql))
         } else {
@@ -214,52 +343,140 @@ impl Attached {
     }
 
     /// List tables, views, and columns using `SHOW` commands alone so no warehouse starts.
+    fn sf_is_schema_scoped(&self) -> bool {
+        self.connection
+            .schema
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+    }
+
+    fn sf_list_schemas(
+        &self,
+        clock: &Clock,
+        page_size: usize,
+    ) -> Result<Vec<String>, DatabaseError> {
+        let scope = match self.sf_database() {
+            Some(db) => format!("IN DATABASE {}", sf_ident(db)),
+            None => String::new(),
+        };
+        let rows = page_show_rows(page_size, 0, |after| {
+            let mut sql = format!("SHOW SCHEMAS {scope}");
+            let trimmed = sql.trim_end().to_string();
+            sql = match after {
+                Some(cursor) => format!("{trimmed} LIMIT {page_size} FROM {}", sf_literal(cursor)),
+                None => format!("{trimmed} LIMIT {page_size}"),
+            };
+            self.sf_select(clock, "\"name\"::VARCHAR", &sql, "")
+        })?;
+        Ok(rows
+            .into_iter()
+            .map(|r| text(&r, 0))
+            .filter(|s| !s.eq_ignore_ascii_case("INFORMATION_SCHEMA"))
+            .collect())
+    }
+
+    fn sf_list_kind(
+        &self,
+        clock: &Clock,
+        show_verb: &str,
+        projection: &str,
+        page_size: usize,
+    ) -> Result<Vec<Row>, DatabaseError> {
+        let scope = self.sf_scope_clause();
+        let non_info = "upper(\"schema_name\") <> 'INFORMATION_SCHEMA'";
+        let first_cmd = format!(
+            "{} LIMIT {page_size}",
+            format!("{show_verb} {scope}").trim_end()
+        );
+        // Fetch unfiltered first page count by projecting all rows, filtering
+        // INFORMATION_SCHEMA afterwards so the cap detection sees the true SHOW row count.
+        let first_raw = self.sf_select(clock, projection, &first_cmd, "")?;
+        let hit_cap = first_raw.len() >= page_size;
+        if !hit_cap {
+            return Ok(first_raw
+                .into_iter()
+                .filter(|r| !text(r, 0).eq_ignore_ascii_case("INFORMATION_SCHEMA"))
+                .collect());
+        }
+        // Hit Snowflake's SHOW page cap: page deterministically within each schema using
+        // `LIMIT n FROM '<last_name>'` so no object is silently truncated.
+        if self.sf_is_schema_scoped() {
+            return page_show_rows(page_size, 1, |after| {
+                let base = format!("{show_verb} {scope}");
+                let base = base.trim_end();
+                let sql = match after {
+                    Some(cursor) => format!("{base} LIMIT {page_size} FROM {}", sf_literal(cursor)),
+                    None => format!("{base} LIMIT {page_size}"),
+                };
+                self.sf_select(clock, projection, &sql, non_info)
+            });
+        }
+        let schemas = self.sf_list_schemas(clock, page_size)?;
+        let mut all = Vec::new();
+        for schema in schemas {
+            let schema_scope = self.sf_schema_scope(&schema);
+            let rows = page_show_rows(page_size, 1, |after| {
+                let sql = match after {
+                    Some(cursor) => format!(
+                        "{show_verb} {schema_scope} LIMIT {page_size} FROM {}",
+                        sf_literal(cursor)
+                    ),
+                    None => format!("{show_verb} {schema_scope} LIMIT {page_size}"),
+                };
+                self.sf_select(clock, projection, &sql, non_info)
+            })?;
+            all.extend(rows);
+        }
+        Ok(all)
+    }
+
     pub(super) fn snowflake_list(
         &self,
         clock: &Clock,
     ) -> Result<(Vec<Row>, Vec<Row>), DatabaseError> {
+        let page_size = SNOWFLAKE_SHOW_PAGE_SIZE;
         let scope = self.sf_scope_clause();
-        let non_info = "upper(\"schema_name\") <> 'INFORMATION_SCHEMA'";
-        let show_tables = format!("SHOW TABLES {scope}");
-        let mut tables = self.sf_select(
+        let mut tables = self.sf_list_kind(
             clock,
+            "SHOW TABLES",
             "\"schema_name\"::VARCHAR, \"name\"::VARCHAR, 'BASE TABLE'::VARCHAR, \
              \"rows\"::VARCHAR, \"bytes\"::VARCHAR",
-            show_tables.trim_end(),
-            non_info,
+            page_size,
         )?;
-        let show_views = format!("SHOW VIEWS {scope}");
-        let views = self.sf_select(
+        let views = self.sf_list_kind(
             clock,
+            "SHOW VIEWS",
             "\"schema_name\"::VARCHAR, \"name\"::VARCHAR, 'VIEW'::VARCHAR, \
              NULL::VARCHAR, NULL::VARCHAR",
-            show_views.trim_end(),
-            non_info,
+            page_size,
         )?;
         tables.extend(views);
 
-        // `SHOW COLUMNS` also runs without a warehouse; if a very large database hits
-        // Snowflake's 10,000-row SHOW cap or denies column listing at database scope,
-        // keep the table list intact and let `describe` fetch one table's columns.
-        let show_columns = format!("SHOW COLUMNS {scope}");
+        // `SHOW COLUMNS` runs without a warehouse, but Snowflake caps it at 10,000 rows
+        // (and its `FROM` cursor paginates by column name, not table name). If the
+        // listing hits the cap or the role is denied database-wide `SHOW COLUMNS`, drop
+        // the partial column list rather than returning truncated columns per table;
+        // `describe` still reads every column of one table via `SHOW COLUMNS IN TABLE`.
+        // Network, auth, timeout and cancellation errors propagate (fail closed).
+        let show_columns = format!(
+            "{} LIMIT {page_size}",
+            format!("SHOW COLUMNS {scope}").trim_end()
+        );
         let columns = match self.sf_select(
             clock,
             "\"schema_name\"::VARCHAR, \"table_name\"::VARCHAR, \
              row_number() OVER (PARTITION BY \"schema_name\", \"table_name\")::VARCHAR, \
              \"column_name\"::VARCHAR",
-            show_columns.trim_end(),
-            non_info,
+            &show_columns,
+            "",
         ) {
-            Ok(rows) => rows,
-            Err(e)
-                if matches!(
-                    e.code,
-                    DatabaseErrorCode::TimeLimit | DatabaseErrorCode::Cancelled
-                ) =>
-            {
-                return Err(e);
-            }
-            Err(_) => Vec::new(),
+            Ok(rows) if rows.len() >= page_size => Vec::new(),
+            Ok(rows) => rows
+                .into_iter()
+                .filter(|r| !text(r, 0).eq_ignore_ascii_case("INFORMATION_SCHEMA"))
+                .collect(),
+            Err(e) if is_sf_missing_or_denied(&e) => Vec::new(),
+            Err(e) => return Err(e),
         };
         Ok((tables, columns))
     }
@@ -282,22 +499,19 @@ impl Attached {
                 &format!("SHOW TABLES LIKE {like} {scope}"),
                 "",
             );
-            if let Ok(rows) = table_rows {
-                if let Some(row) = pick_matching_row(&rows, name) {
-                    return Ok(Some(SfRelation {
-                        schema: text(row, 0),
-                        name: text(row, 1),
-                        kind: TableKind::Table,
-                        estimated_rows: count(row, 2),
-                    }));
+            match table_rows {
+                Ok(rows) => {
+                    if let Some(row) = pick_matching_row(&rows, name) {
+                        return Ok(Some(SfRelation {
+                            schema: text(row, 0),
+                            name: text(row, 1),
+                            kind: TableKind::Table,
+                            estimated_rows: count(row, 2),
+                        }));
+                    }
                 }
-            } else if let Err(e) = table_rows
-                && matches!(
-                    e.code,
-                    DatabaseErrorCode::TimeLimit | DatabaseErrorCode::Cancelled
-                )
-            {
-                return Err(e);
+                Err(e) if is_sf_missing_or_denied(&e) => {}
+                Err(e) => return Err(e),
             }
 
             let view_rows = self.sf_select(
@@ -306,22 +520,19 @@ impl Attached {
                 &format!("SHOW VIEWS LIKE {like} {scope}"),
                 "",
             );
-            if let Ok(rows) = view_rows {
-                if let Some(row) = pick_matching_row(&rows, name) {
-                    return Ok(Some(SfRelation {
-                        schema: text(row, 0),
-                        name: text(row, 1),
-                        kind: TableKind::View,
-                        estimated_rows: None,
-                    }));
+            match view_rows {
+                Ok(rows) => {
+                    if let Some(row) = pick_matching_row(&rows, name) {
+                        return Ok(Some(SfRelation {
+                            schema: text(row, 0),
+                            name: text(row, 1),
+                            kind: TableKind::View,
+                            estimated_rows: None,
+                        }));
+                    }
                 }
-            } else if let Err(e) = view_rows
-                && matches!(
-                    e.code,
-                    DatabaseErrorCode::TimeLimit | DatabaseErrorCode::Cancelled
-                )
-            {
-                return Err(e);
+                Err(e) if is_sf_missing_or_denied(&e) => {}
+                Err(e) => return Err(e),
             }
             Ok(None)
         };
@@ -394,25 +605,22 @@ impl Attached {
         let mut primary_key = Vec::new();
         let mut unique_keys = Vec::new();
         let mut links: Vec<ForeignKey> = Vec::new();
+        let mut constraints_unverified = false;
 
         if kind == TableKind::Table {
-            let ok_or_empty =
+            let mut ok_or_unverified =
                 |res: Result<Vec<Row>, DatabaseError>| -> Result<Vec<Row>, DatabaseError> {
                     match res {
                         Ok(rows) => Ok(rows),
-                        Err(e)
-                            if matches!(
-                                e.code,
-                                DatabaseErrorCode::TimeLimit | DatabaseErrorCode::Cancelled
-                            ) =>
-                        {
-                            Err(e)
+                        Err(e) if is_sf_missing_or_denied(&e) => {
+                            constraints_unverified = true;
+                            Ok(Vec::new())
                         }
-                        Err(_) => Ok(Vec::new()),
+                        Err(e) => Err(e),
                     }
                 };
 
-            let pk_rows = ok_or_empty(self.sf_select(
+            let pk_rows = ok_or_unverified(self.sf_select(
                 clock,
                 "\"constraint_name\"::VARCHAR, \"key_sequence\"::VARCHAR, \"column_name\"::VARCHAR",
                 &format!("SHOW PRIMARY KEYS IN TABLE {full}"),
@@ -424,7 +632,7 @@ impl Attached {
                 primary_key = in_order(&rows, 1, 2);
             }
 
-            let uq_rows = ok_or_empty(self.sf_select(
+            let uq_rows = ok_or_unverified(self.sf_select(
                 clock,
                 "\"constraint_name\"::VARCHAR, \"key_sequence\"::VARCHAR, \"column_name\"::VARCHAR",
                 &format!("SHOW UNIQUE KEYS IN TABLE {full}"),
@@ -438,30 +646,19 @@ impl Attached {
             let fk_proj = "\"fk_name\"::VARCHAR, \"key_sequence\"::VARCHAR, \
                            \"fk_schema_name\"::VARCHAR, \"fk_table_name\"::VARCHAR, \"fk_column_name\"::VARCHAR, \
                            \"pk_schema_name\"::VARCHAR, \"pk_table_name\"::VARCHAR, \"pk_column_name\"::VARCHAR";
-            let mut fk_rows = ok_or_empty(self.sf_select(
+            let imported = ok_or_unverified(self.sf_select(
                 clock,
                 fk_proj,
                 &format!("SHOW IMPORTED KEYS IN TABLE {full}"),
                 "",
             ))?;
-            fk_rows.extend(ok_or_empty(self.sf_select(
+            let exported = ok_or_unverified(self.sf_select(
                 clock,
                 fk_proj,
                 &format!("SHOW EXPORTED KEYS IN TABLE {full}"),
                 "",
-            ))?);
-            let mut seen_fk = BTreeSet::new();
-            for (key, rows) in grouped(&fk_rows, &[2, 3, 0]) {
-                if !seen_fk.insert(key) {
-                    continue;
-                }
-                links.push(ForeignKey {
-                    from: named(&text(rows[0], 2), &text(rows[0], 3)),
-                    columns: in_order(&rows, 1, 4),
-                    to: named(&text(rows[0], 5), &text(rows[0], 6)),
-                    references: in_order(&rows, 1, 7),
-                });
-            }
+            ))?;
+            links = snowflake_foreign_keys(&imported, &exported);
         }
 
         let (foreign_keys, referenced_by) = both_ways(links, &named(&actual_schema, &actual_name));
@@ -482,7 +679,7 @@ impl Attached {
             estimated_rows,
             block_sample: kind == TableKind::Table,
             whole_numbers,
-            constraints_unverified: false,
+            constraints_unverified,
         })
     }
 
@@ -512,7 +709,8 @@ impl Attached {
     }
 
     /// Sample up to `rows` rows from a Snowflake table using `SAMPLE (N ROWS)`, falling
-    /// back to `LIMIT` for views or when `SAMPLE` returns nothing on a non-empty table.
+    /// back to `LIMIT` for views, tables where Snowflake rejects `SAMPLE`, or when `SAMPLE`
+    /// returns nothing on a non-empty table.
     pub(super) fn take_snowflake(
         &self,
         clock: &Clock,
@@ -522,13 +720,17 @@ impl Attached {
     ) -> Result<(u64, &'static str), DatabaseError> {
         let table = sf_table(self.sf_database(), facts.schema(), &facts.description.name);
         if facts.kind == TableKind::Table {
-            let taken = self.copy_remote(
+            match self.copy_remote(
                 clock,
                 &format!("SELECT * FROM {table} SAMPLE ({rows} ROWS)"),
                 path,
-            )?;
-            if taken > 0 || facts.estimated_rows == Some(0) {
-                return Ok((taken, "sample"));
+            ) {
+                Ok(taken) if taken > 0 || facts.estimated_rows == Some(0) => {
+                    return Ok((taken, "sample"));
+                }
+                Ok(_) => {}
+                Err(e) if should_fallback_from_sample(&e) => {}
+                Err(e) => return Err(e),
             }
         }
         let taken =
@@ -579,5 +781,164 @@ mod tests {
             parse_sf_data_type(r#"{"type":"VARIANT","nullable":true}"#),
             ("VARIANT".to_string(), false, true)
         );
+    }
+
+    fn row(vals: &[&str]) -> Row {
+        vals.iter().map(|v| Some((*v).to_string())).collect()
+    }
+
+    #[test]
+    fn self_referencing_foreign_key_is_not_doubled_and_composite_keys_keep_order() {
+        // Snowflake returns a self-referencing FK from BOTH SHOW IMPORTED KEYS and
+        // SHOW EXPORTED KEYS.
+        let self_fk = row(&[
+            "FK_EMP_MGR",
+            "1",
+            "HR",
+            "EMPLOYEE",
+            "MANAGER_ID",
+            "HR",
+            "EMPLOYEE",
+            "ID",
+        ]);
+        // A real 2-column composite FK on another constraint.
+        let comp_2 = row(&[
+            "FK_ORDER_ITEM",
+            "2",
+            "SALES",
+            "ORDER_LINE",
+            "LINE_NO",
+            "SALES",
+            "ORDER_HDR",
+            "LINE_NO",
+        ]);
+        let comp_1 = row(&[
+            "FK_ORDER_ITEM",
+            "1",
+            "SALES",
+            "ORDER_LINE",
+            "ORDER_ID",
+            "SALES",
+            "ORDER_HDR",
+            "ID",
+        ]);
+        let links = snowflake_foreign_keys(&[self_fk.clone(), comp_2, comp_1], &[self_fk]);
+        let (foreign_keys, referenced_by) = both_ways(links.clone(), &named("HR", "EMPLOYEE"));
+        assert_eq!(
+            foreign_keys.len(),
+            1,
+            "expected 1 self FK: {foreign_keys:?}"
+        );
+        assert_eq!(foreign_keys[0].columns, vec!["MANAGER_ID"]);
+        assert_eq!(foreign_keys[0].references, vec!["ID"]);
+        assert_eq!(
+            referenced_by.len(),
+            1,
+            "expected 1 self referenced_by: {referenced_by:?}"
+        );
+        assert_eq!(referenced_by[0].columns, vec!["MANAGER_ID"]);
+        assert_eq!(referenced_by[0].references, vec!["ID"]);
+
+        let (order_fks, _) = both_ways(links, &named("SALES", "ORDER_LINE"));
+        assert_eq!(order_fks.len(), 1);
+        assert_eq!(order_fks[0].columns, vec!["ORDER_ID", "LINE_NO"]);
+        assert_eq!(order_fks[0].references, vec!["ID", "LINE_NO"]);
+    }
+
+    #[test]
+    fn metadata_error_classification_fails_closed_on_network_and_auth_errors() {
+        assert!(is_sf_missing_or_denied(&DatabaseError::new(
+            DatabaseErrorCode::Failed,
+            "SQL compilation error: Schema 'DB.missing' does not exist or not authorized."
+        )));
+        assert!(is_sf_missing_or_denied(&DatabaseError::new(
+            DatabaseErrorCode::Failed,
+            "Insufficient privileges to operate on table 'ORDERS'"
+        )));
+        assert!(is_sf_missing_or_denied(&DatabaseError::new(
+            DatabaseErrorCode::NotFound,
+            "not found"
+        )));
+        for code in [
+            DatabaseErrorCode::Unreachable,
+            DatabaseErrorCode::SignIn,
+            DatabaseErrorCode::TimeLimit,
+            DatabaseErrorCode::Cancelled,
+        ] {
+            assert!(
+                !is_sf_missing_or_denied(&DatabaseError::new(
+                    code,
+                    "connection dropped or does not exist or not authorized"
+                )),
+                "{code:?} must never be swallowed as missing/denied"
+            );
+        }
+        assert!(!is_sf_missing_or_denied(&DatabaseError::new(
+            DatabaseErrorCode::Failed,
+            "IO Error: unexpected EOF while reading from Snowflake"
+        )));
+    }
+
+    #[test]
+    fn sample_fallback_retries_rejection_but_fails_fast_on_transient_or_auth_errors() {
+        assert!(should_fallback_from_sample(&DatabaseError::new(
+            DatabaseErrorCode::Failed,
+            "SQL compilation error: SAMPLE clause is not supported on this table type"
+        )));
+        for code in [
+            DatabaseErrorCode::TimeLimit,
+            DatabaseErrorCode::Cancelled,
+            DatabaseErrorCode::SignIn,
+            DatabaseErrorCode::Unreachable,
+            DatabaseErrorCode::NotFound,
+            DatabaseErrorCode::Refused,
+        ] {
+            assert!(
+                !should_fallback_from_sample(&DatabaseError::new(code, "boom")),
+                "{code:?} must not fall back to LIMIT"
+            );
+        }
+    }
+
+    #[test]
+    fn page_show_rows_crosses_page_boundary_and_stops_on_short_page_or_stuck_cursor() {
+        let all_rows = [
+            row(&["PUBLIC", "ALPHA"]),
+            row(&["PUBLIC", "BETA"]),
+            row(&["PUBLIC", "GAMMA"]),
+            row(&["PUBLIC", "DELTA"]),
+            row(&["PUBLIC", "EPSILON"]),
+        ];
+        let mut seen_cursors: Vec<Option<String>> = Vec::new();
+        let fetched = page_show_rows(2, 1, |after| {
+            seen_cursors.push(after.map(str::to_string));
+            let start = match after {
+                None => 0,
+                Some(cur) => all_rows
+                    .iter()
+                    .position(|r| text(r, 1) == cur)
+                    .map(|i| i + 1)
+                    .unwrap_or(all_rows.len()),
+            };
+            let end = (start + 2).min(all_rows.len());
+            Ok(all_rows[start..end].to_vec())
+        })
+        .unwrap();
+        let names: Vec<String> = fetched.iter().map(|r| text(r, 1)).collect();
+        assert_eq!(names, vec!["ALPHA", "BETA", "GAMMA", "DELTA", "EPSILON"]);
+        assert_eq!(
+            seen_cursors,
+            vec![None, Some("BETA".to_string()), Some("DELTA".to_string())]
+        );
+
+        // Stuck cursor guard prevents infinite loops if a server repeats the same tail.
+        let mut calls = 0usize;
+        let stuck = page_show_rows(2, 1, |_after| {
+            calls += 1;
+            Ok(vec![row(&["PUBLIC", "A"]), row(&["PUBLIC", "B"])])
+        })
+        .unwrap();
+        assert_eq!(calls, 2);
+        assert_eq!(stuck.len(), 4);
     }
 }

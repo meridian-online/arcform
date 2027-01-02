@@ -1020,7 +1020,7 @@ fn dispatch_database(
             ),
             DatabaseCmd::Serve { .. } => unreachable!(),
         };
-        let opened = crate::database::open_target(
+        let opened = crate::database::open_target_with(
             target.connection.as_deref(),
             target.connection_json.as_deref(),
             target.dir.as_deref(),
@@ -1030,6 +1030,11 @@ fn dispatch_database(
                     *seconds
                 }
                 _ => Limits::default().seconds,
+            },
+            crate::database::OpenTargetOptions {
+                secret_updates: target.secret_updates.as_deref(),
+                allow_env_set: true,
+                warn_on_rotation: target.secret_updates.is_none(),
             },
         )?;
         let encode = |value: serde_json::Value| format!("{value:#}");

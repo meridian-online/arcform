@@ -311,6 +311,20 @@ fn attach_connections(
     on_hand: &ExtensionsOnHand,
     pg: PostgresSession<'_>,
 ) -> Attachments {
+    attach_connections_with(conn, manifest, dir, env, process_env, on_hand, pg, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn attach_connections_with(
+    conn: &Connection,
+    manifest: &crate::manifest::Manifest,
+    dir: &Path,
+    env: &HashMap<String, String>,
+    process_env: &dyn Fn(&str) -> Option<String>,
+    on_hand: &ExtensionsOnHand,
+    pg: PostgresSession<'_>,
+    allow_snowflake: bool,
+) -> Attachments {
     let options = |installed: Option<BTreeSet<String>>| PreludeOptions {
         mode: PreludeMode::BestEffort,
         force_read_only: true,
@@ -338,6 +352,28 @@ fn attach_connections(
             .is_some_and(|c| c.r#type == crate::connection::ConnectionType::Mongodb)
         {
             skip(&name, crate::connection::mongodb_sql_refusal(&name));
+            continue;
+        }
+        // Snowflake needs its pinned ADBC driver path (which inspection must neither
+        // download nor set in the process environment) and OAuth refresh-token exchange
+        // (whose rotated token inspection has no channel to save). Skip it up front in
+        // `arc sql query` / `arc table describe`, while `attach_one_read_only` (called by
+        // `arc database`, which prepares both) passes `allow_snowflake = true`.
+        if !allow_snowflake
+            && one
+                .connections
+                .get(&name)
+                .is_some_and(|c| c.r#type == crate::connection::ConnectionType::Snowflake)
+        {
+            skip(
+                &name,
+                format!(
+                    "connection '{name}' is Snowflake, which arc sql query and arc table \
+                     describe do not attach (it requires the pinned ADBC driver and OAuth \
+                     token handling); use `arc database query --connection {name}` or a \
+                     Protocol step"
+                ),
+            );
             continue;
         }
         // Built first as though every extension were installed, so an extension `arc run`
@@ -452,7 +488,8 @@ pub(crate) fn attach_one_read_only(
     let manifest = one_connection_manifest(name, connection, pins);
     let on_hand = ExtensionsOnHand::read(conn);
     let process_env = |var: &str| std::env::var(var).ok();
-    let attached = attach_connections(conn, &manifest, dir, env, &process_env, &on_hand, pg);
+    let attached =
+        attach_connections_with(conn, &manifest, dir, env, &process_env, &on_hand, pg, true);
     match attached.skipped.into_iter().next() {
         Some(skipped) => Err(skipped.reason),
         None => Ok(attached.secrets),
@@ -2777,6 +2814,28 @@ mod tests {
         assert!(
             err.contains("mongodb_read"),
             "expected refusal pointing at mongodb_read: {err}"
+        );
+    }
+
+    #[test]
+    fn inspection_skips_snowflake_with_actionable_message_and_keeps_local_queries_working() {
+        let dir = protocol(
+            "connections:\n  wh:\n    type: snowflake\n    host: acme-acct\n    \
+             database: ANALYTICS\n    credentials:\n      refresh_token: SF_RT\n\
+             steps: []\n",
+            "CREATE TABLE local AS SELECT 42 AS n;",
+        );
+
+        // Local queries still work even though Snowflake is declared.
+        let ok = query(dir.path(), "SELECT n FROM local", 10, None).unwrap();
+        assert_eq!(ok["results"][0]["rows"], json!([[42]]), "{ok}");
+
+        // Querying Snowflake points at `arc database query` or a Protocol step.
+        let answer = query(dir.path(), "SELECT * FROM wh.public.orders", 10, None).unwrap();
+        let err = statement_error(&answer);
+        assert!(
+            err.contains("arc database query"),
+            "expected actionable Snowflake skip message: {err}"
         );
     }
 }

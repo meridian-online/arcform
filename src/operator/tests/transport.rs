@@ -135,6 +135,7 @@ fn a_transport_operator_is_described_in_every_build_and_runs_only_with_its_featu
                 offline: false,
                 assets: crate::local_assets::run_plan::AssetRunOptions::default(),
                 forwarded_secrets: &std::sync::Mutex::new(Vec::new()),
+                rotated_secrets: None,
                 secrets: ResolvedStepSecrets::empty(),
                 strip_env: no_strip_env(),
                 scrubber: no_scrubber(),

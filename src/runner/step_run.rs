@@ -1888,7 +1888,7 @@ impl StepRun<'_> {
             .and_then(|op| Ok((op, self.pack_plan.resolved_for_step(&step.name)?)))
             .and_then(|(op, packs)| {
                 let with = step.with.clone().unwrap_or(serde_yaml::Value::Null);
-                let (step_env_owned, step_secrets) =
+                let (mut step_env_owned, mut step_secrets) =
                     if operator::pinned_script::runs_a_carried_script(op.name()) {
                         (
                             Some(env_with_step_secrets(
@@ -1907,6 +1907,17 @@ impl StepRun<'_> {
                                 .resolve_step_secrets(reqs.iter().map(|r| r.env_var.as_str())),
                         )
                     };
+                let replaced = self.session.replaced_secrets();
+                if !replaced.is_empty() {
+                    step_secrets.overlay_existing(replaced);
+                    if let Some(ref mut env_map) = step_env_owned {
+                        for var in &step.secrets {
+                            if let Some(val) = replaced.get(var) {
+                                env_map.insert(var.clone(), val.clone());
+                            }
+                        }
+                    }
+                }
                 let op_env = step_env_owned.as_ref().unwrap_or(&progress.env_map);
                 let connection = match op.connection(&with) {
                     Some(uses) => {
@@ -1956,6 +1967,7 @@ impl StepRun<'_> {
                     }
                     None => None,
                 };
+                let child_rotated = std::sync::Mutex::new(std::collections::BTreeMap::new());
                 let ctx = operator::OpContext {
                     dir: self.dir,
                     db_path: self.db_path,
@@ -1975,6 +1987,7 @@ impl StepRun<'_> {
                         || crate::local_assets::run_plan::offline_from_env(),
                     assets: self.assets,
                     forwarded_secrets: self.forwarded_secrets,
+                    rotated_secrets: Some(&child_rotated),
                     secrets: &step_secrets,
                     strip_env: self.all_declared_secret_vars,
                     scrubber: self.scrubber,
@@ -1989,6 +2002,20 @@ impl StepRun<'_> {
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .take()
                 });
+                drop(ctx);
+                let drained_rotated = std::mem::take(
+                    &mut *child_rotated
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                );
+                let rotated_merge = self.session.merge_rotated_secrets(drained_rotated);
+                self.session
+                    .sync_scrubber(self.scrubber, Some(self.stream), &mut None);
+                let ran = match (ran, rotated_merge) {
+                    (Ok(out), Ok(())) => Ok(out),
+                    (Err(e), _) => Err(self.scrubber.scrub_error(e)),
+                    (Ok(_), Err(e)) => Err(e),
+                };
                 match made {
                     Some(made) => {
                         let recorded = self

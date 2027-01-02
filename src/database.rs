@@ -40,7 +40,7 @@ pub(crate) mod mongodb;
 mod mssql;
 mod sample;
 pub(crate) mod serve;
-mod snowflake;
+pub(crate) mod snowflake;
 pub(crate) mod types;
 
 pub(crate) use bigquery::{
@@ -339,6 +339,14 @@ impl ConnectionHandle {
             Self::MongoDb(_) => true,
         }
     }
+
+    #[cfg(feature = "mcp")]
+    pub(super) fn rotated_secret_var(&self) -> Option<&str> {
+        match self {
+            Self::Attached(attached) => attached.rotated_secret_var.as_deref(),
+            Self::MongoDb(_) => None,
+        }
+    }
 }
 
 impl Remote for ConnectionHandle {
@@ -434,6 +442,22 @@ pub(super) fn open_handle(
     )
 }
 
+/// Options controlling Snowflake refresh-token rotation and process-level driver setup
+/// when opening a one-shot `arc database` target.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct OpenTargetOptions<'a> {
+    /// Optional path where rotated Snowflake refresh tokens are written atomically
+    /// (mode 0600 on Unix, refusing symlinks). Validated before exchanging any token.
+    pub(crate) secret_updates: Option<&'a Path>,
+    /// Whether this call is running on a strictly single-threaded startup path before any
+    /// DuckDB instance or helper thread exists, so setting `SNOWFLAKE_ADBC_DRIVER_PATH` in
+    /// the process environment is sound.
+    pub(crate) allow_env_set: bool,
+    /// Emit a stderr warning naming the variable when a refresh token rotates and no
+    /// `secret_updates` file was provided.
+    pub(crate) warn_on_rotation: bool,
+}
+
 fn open_handle_with(
     name: &str,
     connection: &Connection,
@@ -443,12 +467,35 @@ fn open_handle_with(
     application_name: Option<String>,
     pins: crate::engine::ExtensionPins,
 ) -> Result<ConnectionHandle, DatabaseError> {
+    open_handle_with_opts(
+        name,
+        connection,
+        secrets,
+        dir,
+        seconds,
+        application_name,
+        pins,
+        OpenTargetOptions::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open_handle_with_opts(
+    name: &str,
+    connection: &Connection,
+    secrets: &SecretResolver,
+    dir: &Path,
+    seconds: u64,
+    application_name: Option<String>,
+    pins: crate::engine::ExtensionPins,
+    opts: OpenTargetOptions<'_>,
+) -> Result<ConnectionHandle, DatabaseError> {
     if connection.r#type == ConnectionType::Mongodb {
         let env = secrets.connection_env_map();
         return mongodb::MongoDb::open(name, connection, &env, seconds)
             .map(|m| ConnectionHandle::MongoDb(Box::new(m)));
     }
-    open_attached_with(
+    open_attached_with_opts(
         name,
         connection,
         secrets.connection_env_map(),
@@ -457,6 +504,7 @@ fn open_handle_with(
         application_name,
         pins,
         false,
+        opts,
     )
     .map(|a| ConnectionHandle::Attached(Box::new(a)))
 }
@@ -519,7 +567,7 @@ fn open_attached_with(
     pins: crate::engine::ExtensionPins,
     offline: bool,
 ) -> Result<Attached, DatabaseError> {
-    open_attached_with_probe(
+    open_attached_with_opts(
         name,
         connection,
         env,
@@ -528,10 +576,37 @@ fn open_attached_with(
         application_name,
         pins,
         offline,
+        OpenTargetOptions::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open_attached_with_opts(
+    name: &str,
+    connection: &Connection,
+    env: HashMap<String, String>,
+    dir: &Path,
+    seconds: u64,
+    application_name: Option<String>,
+    pins: crate::engine::ExtensionPins,
+    offline: bool,
+    opts: OpenTargetOptions<'_>,
+) -> Result<Attached, DatabaseError> {
+    open_attached_inner(
+        name,
+        connection,
+        env,
+        dir,
+        seconds,
+        application_name,
+        pins,
+        offline,
+        opts,
         answers,
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn open_attached_with_probe(
     name: &str,
@@ -542,6 +617,33 @@ fn open_attached_with_probe(
     application_name: Option<String>,
     pins: crate::engine::ExtensionPins,
     offline: bool,
+    probe: impl FnOnce(Kind, &Connection, u64) -> Result<(), DatabaseError>,
+) -> Result<Attached, DatabaseError> {
+    open_attached_inner(
+        name,
+        connection,
+        env,
+        dir,
+        seconds,
+        application_name,
+        pins,
+        offline,
+        OpenTargetOptions::default(),
+        probe,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open_attached_inner(
+    name: &str,
+    connection: &Connection,
+    env: HashMap<String, String>,
+    dir: &Path,
+    seconds: u64,
+    application_name: Option<String>,
+    pins: crate::engine::ExtensionPins,
+    offline: bool,
+    opts: OpenTargetOptions<'_>,
     probe: impl FnOnce(Kind, &Connection, u64) -> Result<(), DatabaseError>,
 ) -> Result<Attached, DatabaseError> {
     if let Some(reason) = crate::connection::apple_silicon_refusal(connection.r#type) {
@@ -591,12 +693,28 @@ fn open_attached_with_probe(
     // One-shot `arc database` commands using Snowflake browser OAuth exchange the
     // refresh token into an access token here (`arc database serve` does it with a
     // session-scoped TokenCache before calling `open_handle`).
+    let mut rotated_secret_var: Option<String> = None;
     if kind == Kind::Snowflake
         && let Some(env_var) = connection.credentials.get("refresh_token").cloned()
         && !["password", "private_key", "token"]
             .iter()
             .any(|slot| connection.credentials.contains_key(*slot))
     {
+        // Validate `--secret-updates` BEFORE calling Snowflake so an unusable target
+        // refuses immediately without rotating and losing the refresh token.
+        if let Some(path) = opts.secret_updates {
+            crate::connection::snowflake_signin::validate_secret_updates_path(path).map_err(
+                |e| {
+                    DatabaseError::new(
+                        DatabaseErrorCode::Refused,
+                        format!(
+                            "cannot write rotated Snowflake credential to {}: {e}",
+                            path.display()
+                        ),
+                    )
+                },
+            )?;
+        }
         let account = connection.host.as_deref().ok_or_else(|| {
             DatabaseError::new(
                 DatabaseErrorCode::Refused,
@@ -609,8 +727,27 @@ fn open_attached_with_probe(
         extra_secrets.push(rt);
         extra_secrets.push(access.token.clone());
         if let Some(new_rt) = access.replaced {
-            extra_secrets.push(new_rt);
-            crate::terminal::eprintln_warning(crate::runner::snowflake_replaced_warning(&env_var));
+            extra_secrets.push(new_rt.clone());
+            rotated_secret_var = Some(env_var.clone());
+            if let Some(path) = opts.secret_updates {
+                let mut map = BTreeMap::new();
+                map.insert(env_var.clone(), new_rt);
+                crate::connection::snowflake_signin::write_secret_updates(path, &map).map_err(
+                    |e| {
+                        DatabaseError::new(
+                            DatabaseErrorCode::Failed,
+                            format!(
+                                "could not write rotated Snowflake credential to {}: {e}",
+                                path.display()
+                            ),
+                        )
+                    },
+                )?;
+            } else if opts.warn_on_rotation {
+                crate::terminal::eprintln_warning(crate::runner::snowflake_replaced_warning(
+                    &env_var,
+                ));
+            }
         }
         connection.credentials.remove("refresh_token");
         let synthetic_var = "__ARC_SNOWFLAKE_ACCESS_TOKEN";
@@ -620,7 +757,15 @@ fn open_attached_with_probe(
         env.insert(synthetic_var.to_string(), access.token);
     }
     if kind == Kind::Snowflake {
-        snowflake::ensure_process_snowflake_driver(offline)?;
+        if opts.allow_env_set {
+            snowflake::ensure_process_snowflake_driver_single_threaded(offline)?;
+        } else if !snowflake::has_valid_process_snowflake_driver() {
+            return Err(DatabaseError::new(
+                DatabaseErrorCode::Failed,
+                "Snowflake ADBC driver path is not configured for this process; set \
+                 SNOWFLAKE_ADBC_DRIVER_PATH or install the Snowflake driver pack first",
+            ));
+        }
     }
     // A read-only attach of a file that is not there would be refused in DuckDB's words,
     // or, for SQLite, could make the file.
@@ -673,6 +818,7 @@ fn open_attached_with_probe(
         application_name,
         cancel: RefCell::new(None),
         pins,
+        rotated_secret_var,
     };
     attached.attach()?;
     Ok(attached)
@@ -693,6 +839,9 @@ fn remaining_attach_budget(seconds: u64, tried: Duration) -> Result<Duration, Da
 pub(crate) struct OpenedTarget {
     pub(crate) attached: ConnectionHandle,
     pub(crate) protocol_db: Option<PathBuf>,
+    /// Variable name whose Snowflake OAuth refresh token was rotated during opening, if any.
+    #[cfg(feature = "mcp")]
+    pub(crate) rotated_secret_var: Option<String>,
 }
 
 /// Open the database an `arc database` command names: the connection `connection`
@@ -700,12 +849,13 @@ pub(crate) struct OpenedTarget {
 /// body of one `connections:` entry. `dir` is the current folder when it is not given.
 /// `secrets` is what `--secrets-stdin` read, which credentials are looked for in after
 /// the environment and before the Protocol's `dotenv:` files.
-pub(crate) fn open_target(
+pub(crate) fn open_target_with(
     connection: Option<&str>,
     connection_json: Option<&str>,
     dir: Option<&Path>,
     secrets: Option<crate::secrets::SecretInput>,
     seconds: u64,
+    opts: OpenTargetOptions<'_>,
 ) -> Result<OpenedTarget, DatabaseError> {
     let refused = |message: String| DatabaseError::new(DatabaseErrorCode::Refused, message);
     let dir = dir.unwrap_or(Path::new("."));
@@ -727,7 +877,7 @@ pub(crate) fn open_target(
             };
             let dotenv = crate::runner::load_dotenv_files(dir, &manifest.dotenv);
             let resolver = SecretResolver::new(secrets, dotenv);
-            let attached = open_handle_with(
+            let attached = open_handle_with_opts(
                 name,
                 declared,
                 &resolver,
@@ -735,13 +885,18 @@ pub(crate) fn open_target(
                 seconds,
                 None,
                 manifest.extensions.clone(),
+                opts,
             )?;
+            #[cfg(feature = "mcp")]
+            let rotated_secret_var = attached.rotated_secret_var().map(str::to_string);
             let protocol_db = crate::protocol_read::protocol_db_path(dir)
                 .ok()
                 .filter(|path| path.is_file());
             Ok(OpenedTarget {
                 attached,
                 protocol_db,
+                #[cfg(feature = "mcp")]
+                rotated_secret_var,
             })
         }
         (None, Some(json)) => {
@@ -757,10 +912,23 @@ pub(crate) fn open_target(
                 ))
             })?;
             let resolver = SecretResolver::new(secrets, HashMap::new());
-            let attached = open_handle(STANDALONE_NAME, &declared, &resolver, dir, seconds, None)?;
+            let attached = open_handle_with_opts(
+                STANDALONE_NAME,
+                &declared,
+                &resolver,
+                dir,
+                seconds,
+                None,
+                crate::engine::ExtensionPins::new(),
+                opts,
+            )?;
+            #[cfg(feature = "mcp")]
+            let rotated_secret_var = attached.rotated_secret_var().map(str::to_string);
             Ok(OpenedTarget {
                 attached,
                 protocol_db: None,
+                #[cfg(feature = "mcp")]
+                rotated_secret_var,
             })
         }
         (None, None) => Err(refused(
@@ -819,6 +987,9 @@ pub(crate) struct Attached {
     cancel: RefCell<Option<Arc<AtomicBool>>>,
     /// Extension pins from the Protocol's manifest (empty for standalone connections).
     pins: crate::engine::ExtensionPins,
+    /// Variable name whose Snowflake OAuth refresh token was rotated during opening, if any.
+    #[cfg_attr(not(feature = "mcp"), allow(dead_code))]
+    rotated_secret_var: Option<String>,
 }
 
 /// When a request must have finished by, and whether a caller cancelled it.
@@ -892,6 +1063,9 @@ impl Attached {
                         .div_ceil(1_000)
                         .clamp(1, i32::MAX as u64);
                     self.statement_timeout_ms.set(secs.saturating_mul(1_000));
+                } else if self.kind == Kind::Snowflake {
+                    // Force the first Snowflake statement to arm STATEMENT_TIMEOUT_IN_SECONDS.
+                    self.statement_timeout_ms.set(0);
                 }
                 self.attached.set(true);
                 Ok(())
@@ -917,12 +1091,13 @@ impl Attached {
         }
     }
 
-    /// Set the limit SQL Server's (`mssql_query_timeout`, in whole seconds) or
-    /// Databricks' (`dbx_statement_timeout_ms`) extension gives a statement to what is
-    /// left on `clock`, before each one, so sequential catalogue or sample queries cannot
-    /// each run for the initial full limit.
+    /// Set the limit SQL Server's (`mssql_query_timeout`, in whole seconds), Databricks'
+    /// (`dbx_statement_timeout_ms`), or Snowflake's (`ALTER SESSION SET
+    /// STATEMENT_TIMEOUT_IN_SECONDS`) gives a statement to what is left on `clock`, before
+    /// each one, so sequential catalogue or sample queries cannot each run for the initial
+    /// full limit and Snowflake cancels timed-out statements on the server.
     pub(super) fn refresh_statement_timeout(&self, clock: &Clock) -> Result<(), DatabaseError> {
-        if !matches!(self.kind, Kind::Mssql | Kind::Databricks) {
+        if !matches!(self.kind, Kind::Mssql | Kind::Databricks | Kind::Snowflake) {
             return Ok(());
         }
         if clock.is_cancelled() {
@@ -939,7 +1114,21 @@ impl Attached {
                 .map_err(|e| map_cancel(clock, self.failure(&e.to_string())));
         }
         let secs = left_ms.div_ceil(1_000).clamp(1, i32::MAX as u64);
-        self.statement_timeout_ms.set(secs.saturating_mul(1_000));
+        let secs_ms = secs.saturating_mul(1_000);
+        if self.kind == Kind::Snowflake {
+            if self.statement_timeout_ms.get() == secs_ms {
+                return Ok(());
+            }
+            let call = self.remote_call(&format!(
+                "ALTER SESSION SET STATEMENT_TIMEOUT_IN_SECONDS = {secs}"
+            ));
+            self.guarded(clock, |conn| {
+                conn.execute_batch(&format!("SELECT * FROM {call};"))
+            })?;
+            self.statement_timeout_ms.set(secs_ms);
+            return Ok(());
+        }
+        self.statement_timeout_ms.set(secs_ms);
         self.conn
             .execute_batch(&format!("SET mssql_query_timeout = {secs};"))
             .map_err(|e| map_cancel(clock, self.failure(&e.to_string())))
@@ -1010,7 +1199,7 @@ impl Attached {
         if clock.is_cancelled() {
             return Err(cancelled_error());
         }
-        if matches!(self.kind, Kind::Mssql | Kind::Databricks) {
+        if matches!(self.kind, Kind::Mssql | Kind::Databricks | Kind::Snowflake) {
             return self.refresh_statement_timeout(clock);
         }
         if self.kind != Kind::Postgres {
@@ -1455,6 +1644,7 @@ pub(super) fn query_duckdb_many(
     let mut all_secrets = Vec::new();
     let mut has_mssql = false;
     let mut has_databricks = false;
+    let mut snowflake_aliases: Vec<String> = Vec::new();
     let no_pins = crate::engine::ExtensionPins::new();
     for (name, connection) in req.connections {
         if connection.r#type == ConnectionType::Mongodb {
@@ -1485,8 +1675,12 @@ pub(super) fn query_duckdb_many(
                 ));
             }
         };
-        if kind == Kind::Snowflake {
-            snowflake::ensure_process_snowflake_driver(false)?;
+        if kind == Kind::Snowflake && !snowflake::has_valid_process_snowflake_driver() {
+            return Err(DatabaseError::new(
+                DatabaseErrorCode::Failed,
+                "Snowflake ADBC driver path is not configured for this process; set \
+                 SNOWFLAKE_ADBC_DRIVER_PATH or install the Snowflake driver pack first",
+            ));
         }
         if let Some(path) = connection.path.as_deref()
             && connection.r#type.is_local_file(Some(path))
@@ -1558,6 +1752,9 @@ pub(super) fn query_duckdb_many(
             has_mssql = true;
         }
         has_databricks |= kind == Kind::Databricks;
+        if kind == Kind::Snowflake {
+            snowflake_aliases.push(name.clone());
+        }
     }
     // Enforce the byte cap, inspect Protocol views/macros on a separate local-only
     // connection, and rewrite any referenced BigQuery views/external tables before
@@ -1621,6 +1818,26 @@ pub(super) fn query_duckdb_many(
             .clamp(1, i32::MAX as u64);
         mssql_timeout_ms = secs.saturating_mul(1_000);
         if let Err(e) = conn.execute_batch(&format!("SET mssql_query_timeout = {secs};")) {
+            let err = map_cancel(&clock, failed(&e.to_string(), &all_secrets));
+            if err.code == DatabaseErrorCode::TimeLimit {
+                return Ok(time_stopped());
+            }
+            return Err(err);
+        }
+    }
+    for sf_alias in &snowflake_aliases {
+        let secs = u64::try_from(left.as_millis())
+            .unwrap_or(u64::MAX)
+            .div_ceil(1_000)
+            .clamp(1, i32::MAX as u64);
+        let stmt_sql = format!("ALTER SESSION SET STATEMENT_TIMEOUT_IN_SECONDS = {secs}");
+        let secret_name = format!("__arc_conn_{sf_alias}");
+        let call = format!(
+            "SELECT * FROM snowflake_query({}, {});",
+            literal(&stmt_sql),
+            literal(&secret_name)
+        );
+        if let Err(e) = conn.execute_batch(&call) {
             let err = map_cancel(&clock, failed(&e.to_string(), &all_secrets));
             if err.code == DatabaseErrorCode::TimeLimit {
                 return Ok(time_stopped());
@@ -1900,6 +2117,8 @@ fn says_timed_out(message: &str) -> bool {
     let lower = message.to_lowercase();
     [
         "statement timeout",
+        "statement or warehouse timeout",
+        "000630 (57014)",
         "maximum statement execution time exceeded",
         "mssql query timed out",
         "interrupted!",

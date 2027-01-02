@@ -2706,3 +2706,269 @@ fn mid_run_snowflake_token_rotation_updates_run_scrubber_and_stream() {
         "{stream_text}"
     );
 }
+
+#[cfg(feature = "http-fetch")]
+#[test]
+fn unusable_secret_updates_path_is_refused_before_any_snowflake_exchange() {
+    let dir = tempfile::tempdir().unwrap();
+    setup_project(
+        dir.path(),
+        r#"name: sf_bad_updates
+dotenv: [.env]
+connections:
+  warehouse:
+    type: snowflake
+    host: acme-test
+    database: ANALYTICS
+    credentials:
+      refresh_token: SF_RT_BAD_UPDATES
+steps:
+  - name: pull
+    sql: pull.sql
+    connection: warehouse
+"#,
+        &[
+            (".env", "SF_RT_BAD_UPDATES=rt_initial_value_999\n"),
+            ("pull.sql", RECENT_ORDERS),
+        ],
+    );
+
+    // Mock server that must NEVER be contacted because validation happens before exchange.
+    let (base, hits, _srv) = spawn_snowflake_oauth_server(vec![]);
+    let missing_target = dir.path().join("missing/dir/new.json");
+
+    let engine = MockEngine::new();
+    let state = MockStateBackend::new();
+    let err = run_with_request(
+        dir.path(),
+        &engine,
+        &state,
+        RunRequest {
+            overrides: RunOverrides {
+                secret_updates: Some(missing_target),
+                ..Default::default()
+            },
+            snowflake_oauth_base: Some(base),
+            ..Default::default()
+        },
+    )
+    .expect_err("missing parent dir for --secret-updates must fail before exchange");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("missing/dir/new.json"),
+        "error should name the unusable path: {msg}"
+    );
+    assert_eq!(
+        hits.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "OAuth token endpoint must not be contacted when --secret-updates is unusable"
+    );
+}
+
+#[cfg(all(unix, feature = "http-fetch"))]
+#[test]
+fn generated_sql_naming_snowflake_receives_driver_env_mid_run() {
+    let dir = tempfile::tempdir().unwrap();
+    setup_project(
+        dir.path(),
+        r#"name: sf_generated_sql
+dotenv: [.env]
+connections:
+  warehouse:
+    type: snowflake
+    host: acme-test
+    database: ANALYTICS
+    credentials:
+      token: SF_ACCESS_TOK
+steps:
+  - name: write_sql
+    command: "mkdir -p models && printf 'CREATE TABLE pulled AS SELECT * FROM warehouse.public.orders;' > models/pull.sql"
+    produces: [models/pull.sql]
+  - name: pull
+    depends_on: [write_sql]
+    sql: models/pull.sql
+"#,
+        &[(".env", "SF_ACCESS_TOK=tok_midrun_driver_check\n")],
+    );
+
+    let manifest = Manifest::load(dir.path()).unwrap();
+    let dotenv = load_dotenv_files(dir.path(), &manifest.dotenv);
+    let resolver = crate::secrets::SecretResolver::new(None, dotenv);
+    let mut session = ConnectionSession::new_with_updates(
+        &manifest,
+        dir.path(),
+        &dir.path().join("db.duckdb"),
+        &resolver,
+        None,
+        None,
+    );
+    // Simulate step 1 having not generated `models/pull.sql` yet during planning:
+    // `snowflake_driver_path` starts as `None`, then step 1 writes `models/pull.sql`
+    // naming `warehouse`, and `for_step_sql` runs with `no_download: true`.
+    session.set_asset_options(crate::local_assets::run_plan::AssetRunOptions {
+        no_download: true,
+        ..Default::default()
+    });
+    assert!(session.snowflake_driver_path.is_none());
+
+    // Write the generated SQL file mid-run.
+    std::fs::create_dir_all(dir.path().join("models")).unwrap();
+    let sql_path = dir.path().join("models/pull.sql");
+    std::fs::write(
+        &sql_path,
+        "CREATE TABLE pulled AS SELECT * FROM warehouse.public.orders;",
+    )
+    .unwrap();
+
+    // If the host already has the pinned Snowflake driver pack installed, `for_step_sql`
+    // resolves it cleanly with `no_download: true` even when `snowflake_driver_path` was
+    // `None` at start. Otherwise, `no_download: true` fails closed with
+    // `LocalAssetDownloadRefused` rather than silently omitting the env var.
+    let mut extensions = ExtensionRecheck::default();
+    let step = manifest
+        .leaves()
+        .into_iter()
+        .find(|s| s.name == "pull")
+        .expect("pull step");
+    let engine = MockEngine::new();
+    let res = session.for_step_sql(&manifest, step, &sql_path, &engine, &mut extensions);
+    match res {
+        Ok(sql_session) => {
+            assert!(
+                sql_session
+                    .env_vars
+                    .contains_key(crate::local_assets::catalogue::SNOWFLAKE_DRIVER_ENV),
+                "mid-run discovered Snowflake step must receive SNOWFLAKE_ADBC_DRIVER_PATH: {:?}",
+                sql_session.env_vars
+            );
+        }
+        Err(Error::LocalAssetDownloadRefused { pack_ids, .. }) => {
+            assert!(
+                pack_ids.contains("snowflake-driver"),
+                "expected clear offline/no-download refusal for snowflake driver: {pack_ids}"
+            );
+        }
+        Err(other) => panic!("unexpected error: {other}"),
+    }
+}
+
+#[cfg(feature = "http-fetch")]
+#[test]
+fn run_protocol_child_rotated_secret_reaches_parent_updates_file_and_next_step() {
+    use crate::contract::{ChecksSummary, ChildRunInfo};
+    use crate::operator::test_run_hook;
+
+    let parent_dir = tempfile::tempdir().unwrap();
+    let child_dir = parent_dir.path().join("child");
+    std::fs::create_dir_all(&child_dir).unwrap();
+    setup_project(&child_dir, "name: child_sf\nsteps: []\n", &[]);
+    let parent_yaml = r#"name: parent_sf
+dotenv: [.env]
+steps:
+  - name: sub_one
+    op: run_protocol@1
+    with:
+      protocol: ./child
+      secrets: [SF_CHILD_RT]
+  - name: sub_two
+    depends_on: [sub_one]
+    op: run_protocol@1
+    with:
+      protocol: ./child
+      secrets: [SF_CHILD_RT]
+"#;
+    setup_project(
+        parent_dir.path(),
+        parent_yaml,
+        &[(".env", "SF_CHILD_RT=rt_child_old_111\n")],
+    );
+    let updates_file = parent_dir.path().join("parent_updates.json");
+    let seen_in_step_two = std::rc::Rc::new(std::cell::RefCell::new(None::<String>));
+    let seen_ref = std::rc::Rc::clone(&seen_in_step_two);
+
+    let ok_info = ChildRunInfo {
+        protocol: "child".to_string(),
+        protocol_name: "child_sf".to_string(),
+        revision: None,
+        source_hash: "0".repeat(64),
+        run_id: "r1".to_string(),
+        log_path: "build/.arcform/subflows/sub_one/work/build/.arcform/runs/r1.json".to_string(),
+        outcome: "passed".to_string(),
+        checks: ChecksSummary::default(),
+        flagged_checks: Vec::new(),
+        failed_step: None,
+    };
+
+    test_run_hook::with(
+        move |_with, ctx| {
+            if ctx.step_name == "sub_one" {
+                assert_eq!(ctx.optional_secret("SF_CHILD_RT"), Some("rt_child_old_111"));
+                // Simulate the child run rotating SF_CHILD_RT via its private --secret-updates.
+                if let Some(sink) = ctx.rotated_secrets {
+                    sink.lock().unwrap().insert(
+                        "SF_CHILD_RT".to_string(),
+                        "rt_child_rotated_222".to_string(),
+                    );
+                }
+                return Ok(crate::engine::StepOutput {
+                    stderr: String::new(),
+                    stdout: None,
+                    report: None,
+                    child_run: Some(ok_info.clone()),
+                });
+            }
+            *seen_ref.borrow_mut() = ctx.optional_secret("SF_CHILD_RT").map(str::to_string);
+            // Simulate step 2 rotating again AND failing: the parent must STILL persist the
+            // rotated token into its `--secret-updates` file!
+            if let Some(sink) = ctx.rotated_secrets {
+                sink.lock().unwrap().insert(
+                    "SF_CHILD_RT".to_string(),
+                    "rt_child_rotated_333".to_string(),
+                );
+            }
+            Err(Error::ChildRunFailed {
+                step: "sub_two".to_string(),
+                code: 1,
+                message: "child failed while leaking rt_child_rotated_333".to_string(),
+                child_run: None,
+                retryable: false,
+            })
+        },
+        || {
+            let engine = MockEngine::new();
+            let state = MockStateBackend::new();
+            let err = run_with_request(
+                parent_dir.path(),
+                &engine,
+                &state,
+                RunRequest {
+                    overrides: RunOverrides {
+                        secret_updates: Some(updates_file.clone()),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )
+            .expect_err("step 2 failed");
+            // Error must be step 2's ChildRunFailed and scrub the rotated token!
+            assert!(
+                err.to_string().contains("sub_two"),
+                "expected sub_two failure, got: {err}"
+            );
+            assert!(
+                !err.to_string().contains("rt_child_rotated_333"),
+                "failing child rotated token leaked in parent error: {err}"
+            );
+        },
+    );
+
+    // Step 2 received step 1's rotated refresh token instead of the stale initial token.
+    assert_eq!(
+        seen_in_step_two.borrow().as_deref(),
+        Some("rt_child_rotated_222")
+    );
+    // Parent's `--secret-updates` file holds step 2's rotated token even though step 2 failed.
+    let saved: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&updates_file).unwrap()).unwrap();
+    assert_eq!(saved["SF_CHILD_RT"], "rt_child_rotated_333");
+}

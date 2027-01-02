@@ -747,6 +747,9 @@ struct ConnectionSession {
     /// Path to the verified Snowflake ADBC driver library from the local asset pack,
     /// injected as `SNOWFLAKE_ADBC_DRIVER_PATH` only into processes that attach Snowflake.
     snowflake_driver_path: Option<PathBuf>,
+    /// Asset download policy for the run, honoured if a Snowflake need is first discovered
+    /// mid-run (e.g. from generated SQL).
+    asset_options: crate::local_assets::run_plan::AssetRunOptions,
 }
 
 /// Warning printed to stderr when Snowflake rotates a refresh token during a run without
@@ -784,7 +787,10 @@ impl ConnectionSession {
             std::collections::BTreeSet::new()
         };
         if names.is_empty() {
-            return Self::default();
+            return ConnectionSession {
+                secret_updates,
+                ..Self::default()
+            };
         }
         let definitions = crate::connection::Definitions::from_database(db_path, &names);
         ConnectionSession {
@@ -800,24 +806,101 @@ impl ConnectionSession {
             resolved_secrets: Vec::new(),
             synced_scrubber_len: 0,
             snowflake_driver_path: None,
+            asset_options: crate::local_assets::run_plan::AssetRunOptions::default(),
         }
+    }
+
+    fn set_asset_options(&mut self, options: crate::local_assets::run_plan::AssetRunOptions) {
+        self.asset_options = options;
     }
 
     fn set_snowflake_driver_path(&mut self, path: Option<PathBuf>) {
         self.snowflake_driver_path = path;
     }
 
-    fn inject_snowflake_driver_env(&self, prelude: &mut crate::connection::ConnectionPrelude) {
+    pub(super) fn replaced_secrets(&self) -> &std::collections::BTreeMap<String, String> {
+        self.snowflake_tokens.replaced_secrets()
+    }
+
+    /// Merge rotated Snowflake refresh tokens reported back by a `run_protocol` child run
+    /// into this session's token cache, lookup, scrubber list, and `--secret-updates` file
+    /// (or emit the variable-name-only warning when `--secret-updates` was not passed).
+    pub(super) fn merge_rotated_secrets(
+        &mut self,
+        updates: std::collections::BTreeMap<String, String>,
+    ) -> Result<()> {
+        if updates.is_empty() {
+            return Ok(());
+        }
+        let mut newly_warned = Vec::new();
+        for (var, new_rt) in updates {
+            self.resolved_secrets.push(new_rt.clone());
+            self.lookup.insert(var.clone(), new_rt.clone());
+            self.snowflake_tokens
+                .record_external_replacement(var.clone(), new_rt);
+            if self.secret_updates.is_none() && self.warned_replaced.insert(var.clone()) {
+                newly_warned.push(var);
+            }
+        }
+        if let Some(ref path) = self.secret_updates {
+            crate::connection::snowflake_signin::write_secret_updates(
+                path,
+                self.snowflake_tokens.replaced_secrets(),
+            )
+            .map_err(|e| Error::ConnectionUnavailable {
+                connection: "snowflake".to_string(),
+                reason: format!(
+                    "could not write rotated Snowflake credential to {}: {e}",
+                    path.display()
+                ),
+            })?;
+        } else {
+            for var in newly_warned {
+                terminal::eprintln_warning(snowflake_replaced_warning(&var));
+            }
+        }
+        Ok(())
+    }
+
+    fn inject_snowflake_driver_env(
+        &mut self,
+        prelude: &mut crate::connection::ConnectionPrelude,
+    ) -> Result<()> {
         let attaches_snowflake = prelude
             .descriptors
             .iter()
             .any(|d| d.r#type == crate::connection::ConnectionType::Snowflake);
-        if attaches_snowflake && let Some(ref driver) = self.snowflake_driver_path {
+        if !attaches_snowflake {
+            return Ok(());
+        }
+        if self.snowflake_driver_path.is_none() {
+            // A Snowflake need discovered mid-run (for example from a SQL file generated
+            // by an earlier step) resolves the pinned driver pack here while honouring
+            // the run's offline and `--no-download-assets` policy.
+            let no_download = self.asset_options.offline
+                || self.asset_options.no_download
+                || crate::local_assets::run_plan::offline_from_env();
+            let resolved = if let Some(existing) =
+                std::env::var_os(crate::local_assets::catalogue::SNOWFLAKE_DRIVER_ENV)
+                    .filter(|v| !v.is_empty() && Path::new(v).is_file())
+            {
+                PathBuf::from(existing)
+            } else if let Some(installed) =
+                crate::local_assets::run_plan::installed_snowflake_driver_path()
+            {
+                installed
+            } else {
+                crate::local_assets::run_plan::ensure_snowflake_driver_path(no_download)?
+            };
+            self.snowflake_driver_path = Some(resolved);
+        }
+        if let Some(ref driver) = self.snowflake_driver_path {
             prelude.env_vars.insert(
                 crate::local_assets::catalogue::SNOWFLAKE_DRIVER_ENV.to_string(),
                 driver.display().to_string(),
             );
         }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -872,6 +955,20 @@ impl ConnectionSession {
                 // Let `prelude_for` / `check_missing_secrets` report the unset variable.
                 continue;
             };
+
+            // Validate `--secret-updates` before calling Snowflake so an unusable target
+            // refuses the run without exchanging and losing a rotated refresh token.
+            if let Some(ref path) = self.secret_updates {
+                crate::connection::snowflake_signin::validate_secret_updates_path(path).map_err(
+                    |e| Error::ConnectionUnavailable {
+                        connection: name.clone(),
+                        reason: format!(
+                            "cannot write rotated Snowflake credential to {}: {e}",
+                            path.display()
+                        ),
+                    },
+                )?;
+            }
 
             let resolved = self
                 .snowflake_tokens
@@ -1317,8 +1414,8 @@ impl ConnectionSession {
         };
         let (mut prelude, resolved_own) = build(&own, false)?;
         let (mut sources, resolved_others) = build(&others, true)?;
-        self.inject_snowflake_driver_env(&mut prelude);
-        self.inject_snowflake_driver_env(&mut sources);
+        self.inject_snowflake_driver_env(&mut prelude)?;
+        self.inject_snowflake_driver_env(&mut sources)?;
         let mut scrub = connection_scrub_list(
             resolved_own.as_ref().map_or(manifest, |(m, _)| m),
             resolved_own.as_ref().map_or(&self.lookup, |(_, l)| l),
@@ -1442,7 +1539,7 @@ impl ConnectionSession {
             let eff_manifest = resolved.as_ref().map_or(manifest, |(m, _)| m);
             self.check_extensions(eff_manifest, &prelude, engine, extensions)?;
         }
-        self.inject_snowflake_driver_env(&mut prelude);
+        self.inject_snowflake_driver_env(&mut prelude)?;
         let statements: Vec<&str> = prelude
             .install_statements
             .iter()
@@ -2600,6 +2697,20 @@ pub(crate) fn run_with_request(
     // anything is initialised, so the refusal leaves no run behind.
     crate::block::refuse_unbuilt(&manifest)?;
 
+    // Validate `--secret-updates` up front before any OAuth exchange (in this run or a
+    // child `run_protocol` run) can rotate a refresh token.
+    if let Some(ref path) = overrides.secret_updates {
+        crate::connection::snowflake_signin::validate_secret_updates_path(path).map_err(|e| {
+            Error::ConnectionUnavailable {
+                connection: "snowflake".to_string(),
+                reason: format!(
+                    "cannot write rotated Snowflake credential to {}: {e}",
+                    path.display()
+                ),
+            }
+        })?;
+    }
+
     // Load any existing views/macros from the Protocol's database BEFORE `state.init()`
     // opens it read-write, then plan which connections each step and hook needs.
     let mut session = ConnectionSession::new_with_updates(
@@ -2610,6 +2721,7 @@ pub(crate) fn run_with_request(
         engine_version.as_ref(),
         overrides.secret_updates.clone(),
     );
+    session.set_asset_options(assets);
     #[cfg(test)]
     session.set_snowflake_oauth_base(snowflake_oauth_base);
     let mut planned_connections = session.plan_needs(&manifest, dir, &step_sqls)?;

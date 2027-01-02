@@ -3634,6 +3634,7 @@ mod tests {
             offline: false,
             assets: crate::local_assets::run_plan::AssetRunOptions::default(),
             forwarded_secrets: &std::sync::Mutex::new(Vec::new()),
+            rotated_secrets: None,
             secrets: super::super::ResolvedStepSecrets::empty(),
             strip_env: super::super::no_strip_env(),
             scrubber: super::super::no_scrubber(),

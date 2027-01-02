@@ -377,6 +377,9 @@ fn error_result(message: String) -> Value {
 /// Serve MCP over stdio until stdin closes. One JSON-RPC message per line in, one
 /// response line per request out.
 pub(crate) fn serve() -> Result<()> {
+    // Point `SNOWFLAKE_ADBC_DRIVER_PATH` at an already-installed pinned driver pack while
+    // `arc mcp` is strictly single-threaded before any tool call spawns DuckDB threads.
+    crate::database::snowflake::set_installed_snowflake_driver_at_startup();
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
     let mut out = stdout.lock();

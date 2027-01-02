@@ -589,6 +589,18 @@ impl Session {
             rotated_secrets: HashMap::new(),
         };
 
+        // Prepare the pinned Snowflake ADBC driver once before opening ANY connection so
+        // `std::env::set_var` runs while the process is strictly single-threaded (before
+        // any DuckDB instance or helper thread exists).
+        if session
+            .connections
+            .values()
+            .any(|c| c.r#type == ConnectionType::Snowflake)
+        {
+            let offline = crate::local_assets::run_plan::offline_from_env();
+            super::snowflake::ensure_process_snowflake_driver_single_threaded(offline)?;
+        }
+
         let names: Vec<String> = session.connections.keys().cloned().collect();
         for name in names {
             let conn = session.connections.get(&name).expect("exists").clone();

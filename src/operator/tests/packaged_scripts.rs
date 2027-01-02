@@ -834,6 +834,7 @@ fn dlt_refusal(yaml: &str) -> String {
         offline: false,
         assets: crate::local_assets::run_plan::AssetRunOptions::default(),
         forwarded_secrets: &std::sync::Mutex::new(Vec::new()),
+        rotated_secrets: None,
         secrets: ResolvedStepSecrets::empty(),
         strip_env: no_strip_env(),
         scrubber: no_scrubber(),

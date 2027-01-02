@@ -207,6 +207,16 @@ impl ResolvedStepSecrets {
             .map(String::as_str)
             .filter(|v| !v.trim().is_empty())
     }
+
+    /// Overlay rotated secret values onto keys this step already declared, never adding
+    /// undeclared variables.
+    pub(crate) fn overlay_existing(&mut self, updates: &BTreeMap<String, String>) {
+        for (k, v) in updates {
+            if self.values.contains_key(k) {
+                self.values.insert(k.clone(), v.clone());
+            }
+        }
+    }
 }
 
 /// Execution context handed to an operator's [`Operator::run`].
@@ -254,6 +264,9 @@ pub struct OpContext<'a> {
     pub assets: crate::local_assets::run_plan::AssetRunOptions,
     /// Secret values forwarded by `run_protocol` so `public_record` scrubs them.
     pub forwarded_secrets: &'a std::sync::Mutex<Vec<String>>,
+    /// Rotated secret updates (`env_var -> new_value`) reported back by a `run_protocol`
+    /// child run so the parent updates its cache, lookup, scrubber and `--secret-updates`.
+    pub(crate) rotated_secrets: Option<&'a std::sync::Mutex<BTreeMap<String, String>>>,
     /// Resolved secrets declared for this step (never another step's secrets).
     #[allow(dead_code)]
     pub secrets: &'a ResolvedStepSecrets,

@@ -838,6 +838,7 @@ fn without_parent(error: DatabaseError) -> Result<(), DatabaseError> {
         "permission was denied",
         "access denied",
         "[insufficient_permissions]",
+        "insufficient privileges",
     ]);
     let gone = says(&[
         "[table_or_view_not_found]",
@@ -845,6 +846,7 @@ fn without_parent(error: DatabaseError) -> Result<(), DatabaseError> {
         "not found: table",
         "not found: dataset",
         "invalid object name",
+        "does not exist or not authorized",
     ]) || (says(&["relation \"", "table"])
         && says(&["does not exist", "doesn't exist"]));
     if forbidden || gone {
@@ -988,6 +990,8 @@ mod tests {
              view `shop`.`gone` cannot be found. SQLSTATE: 42P01; line 1 pos 14 (HTTP 200)",
             "IO Error: Databricks error BAD_REQUEST: [SCHEMA_NOT_FOUND] The schema `shop` \
              cannot be found. (HTTP 200)",
+            "IO Error: SQL compilation error: Object 'DB.SCHEMA.NAME' does not exist or not authorized.",
+            "IO Error: Insufficient privileges to operate on table 'CUSTOMERS'",
         ] {
             assert_eq!(without_parent(failed(message)), Ok(()), "{message}");
         }
@@ -999,6 +1003,8 @@ mod tests {
             "IO Error: Databricks error BAD_REQUEST: [UNRESOLVED_COLUMN.WITH_SUGGESTION] A \
              column with name `nope` cannot be resolved. SQLSTATE: 42703 (HTTP 200)",
             "IO Error: Databricks transport error during submit: Timeout was reached",
+            "IO Error: SQL compilation error: syntax error line 1 at position 7 unexpected 'FROM'",
+            "IO Error: No active warehouse selected in the current session.",
         ] {
             assert_eq!(
                 without_parent(failed(message)),

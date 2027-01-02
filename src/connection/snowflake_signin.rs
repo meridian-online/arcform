@@ -1047,6 +1047,88 @@ impl TokenCache {
     pub(crate) fn replaced_secrets(&self) -> &BTreeMap<String, String> {
         &self.replaced_secrets
     }
+
+    /// Record a rotated refresh token learned from a child `run_protocol` run so future
+    /// refreshes use the newest token and `--secret-updates` receives it.
+    pub(crate) fn record_external_replacement(&mut self, env_var: String, new_rt: String) {
+        self.replaced_secrets
+            .insert(env_var.clone(), new_rt.clone());
+        for ((_, cached_var), entry) in &mut self.entries {
+            if cached_var == &env_var {
+                entry.current_refresh_token = new_rt.clone();
+            }
+        }
+    }
+}
+
+/// Check that `--secret-updates` `path` can be written atomically BEFORE exchanging any
+/// refresh token, so a mistyped path, missing folder, directory, symlink or unwritable
+/// parent refuses the run without rotating and losing a refresh token.
+pub(crate) fn validate_secret_updates_path(path: &Path) -> std::io::Result<()> {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "refusing to write --secret-updates through symbolic link {}",
+                    path.display()
+                ),
+            ));
+        }
+        if meta.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "--secret-updates target {} is a directory, not a file",
+                    path.display()
+                ),
+            ));
+        }
+    }
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let suffix = random_token_32().unwrap_or_else(|_| format!("{}", std::process::id()));
+    let probe_name = format!(
+        ".arc-secret-updates-probe-{}-{}.tmp",
+        std::process::id(),
+        &suffix[..suffix.len().min(12)]
+    );
+    let probe_path = parent.join(probe_name);
+
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+
+    let file = options.open(&probe_path)?;
+    drop(file);
+    let _ = std::fs::remove_file(&probe_path);
+    Ok(())
+}
+
+/// Read a JSON object of rotated secrets from a private temp file written by a child run.
+/// Returns an empty map if the file was never created (no token rotated).
+pub(crate) fn read_secret_updates(path: &Path) -> std::io::Result<BTreeMap<String, String>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "refusing to read secret updates through symbolic link {}",
+                    path.display()
+                ),
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(e) => return Err(e),
+    }
+    let bytes = std::fs::read(path)?;
+    serde_json::from_slice(&bytes)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
 /// Atomically write replaced secrets as JSON to `path` at mode `0600` on Unix.
@@ -1683,5 +1765,30 @@ mod tests {
             second_form.get("refresh_token").map(String::as_str),
             Some("rt_shared_2")
         );
+    }
+
+    #[test]
+    fn validate_secret_updates_path_checks_parent_dir_and_symlink_before_exchange() {
+        let dir = tempfile::tempdir().unwrap();
+        let valid = dir.path().join("updates.json");
+        validate_secret_updates_path(&valid).unwrap();
+        assert!(
+            !valid.exists(),
+            "probe must not leave target file behind before rotation"
+        );
+
+        let missing = dir.path().join("missing/dir/updates.json");
+        assert!(validate_secret_updates_path(&missing).is_err());
+
+        assert!(validate_secret_updates_path(dir.path()).is_err());
+
+        #[cfg(unix)]
+        {
+            let real = dir.path().join("real.json");
+            std::fs::write(&real, "{}\n").unwrap();
+            let link = dir.path().join("link.json");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            assert!(validate_secret_updates_path(&link).is_err());
+        }
     }
 }

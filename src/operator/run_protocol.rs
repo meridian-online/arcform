@@ -303,7 +303,7 @@ impl Operator for RunProtocol {
             }
             vals
         };
-        let child_scrubber = ctx.scrubber.merged_with(&forwarded_values);
+        let mut child_scrubber = ctx.scrubber.merged_with(&forwarded_values);
 
         let resolved_inputs = resolve_parent_inputs(&cfg, &child_manifest, ctx)?;
 
@@ -373,6 +373,12 @@ impl Operator for RunProtocol {
         };
         let stdin_payload = build_secrets_stdin_payload(&resolved_secrets)?;
 
+        // Private mode-0700 temp directory for any Snowflake refresh-token rotations the
+        // child run writes via `--secret-updates`, merged back into the parent on both
+        // success and failure.
+        let child_updates_dir = crate::inspect::ScratchDir::new()?;
+        let child_updates_path = child_updates_dir.path().join("updates.json");
+
         let mut cmd = build_child_command(ChildCommandSpec {
             executable: &crate::shell::arc_executable(),
             work_dir: &canon_work_dir,
@@ -381,6 +387,7 @@ impl Operator for RunProtocol {
             cfg: &cfg,
             resolved_inputs: &resolved_inputs,
             forwarded_secret_names: &forwarded_secret_names,
+            secret_updates: Some(&child_updates_path),
             next_stack: &next_stack,
             next_depth,
             force: ctx.force,
@@ -390,8 +397,36 @@ impl Operator for RunProtocol {
             assets: ctx.assets,
         });
 
-        let (status, stderr_tail) =
-            execute_child_command(&mut cmd, stdin_payload, ctx.timeout, ctx.step_name)?;
+        let exec_res = execute_child_command(&mut cmd, stdin_payload, ctx.timeout, ctx.step_name);
+
+        // Harvest any rotated secrets the child persisted BEFORE returning any error or
+        // formatting stderr, so rotated tokens reach the parent's cache, scrubber and
+        // `--secret-updates` file even when the child fails or times out.
+        if let Ok(updates) =
+            crate::connection::snowflake_signin::read_secret_updates(&child_updates_path)
+            && !updates.is_empty()
+        {
+            let new_vals: Vec<String> = updates.values().cloned().collect();
+            {
+                let mut forwarded = ctx
+                    .forwarded_secrets
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                forwarded.extend(new_vals.iter().cloned());
+            }
+            child_scrubber = child_scrubber.merged_with(&new_vals);
+            if let Some(sink) = ctx.rotated_secrets {
+                let mut guard = sink
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                for (var, val) in updates {
+                    guard.insert(var, val);
+                }
+            }
+        }
+        drop(child_updates_dir);
+
+        let (status, stderr_tail) = exec_res?;
 
         finalize_child_run_with_scrubber(
             ctx,
@@ -910,6 +945,7 @@ struct ChildCommandSpec<'a> {
     cfg: &'a RunProtocolConfig,
     resolved_inputs: &'a [(String, PathBuf)],
     forwarded_secret_names: &'a [String],
+    secret_updates: Option<&'a Path>,
     next_stack: &'a str,
     next_depth: usize,
     force: bool,
@@ -984,6 +1020,9 @@ fn build_child_command(spec: ChildCommandSpec<'_>) -> Command {
         for name in spec.forwarded_secret_names {
             cmd.arg(format!("--forwarded-secret={name}"));
         }
+    }
+    if let Some(updates_path) = spec.secret_updates {
+        cmd.arg("--secret-updates").arg(updates_path);
     }
 
     cmd.env_clear();
@@ -1837,6 +1876,7 @@ mod tests {
             offline: false,
             assets: crate::local_assets::run_plan::AssetRunOptions::default(),
             forwarded_secrets,
+            rotated_secrets: None,
             secrets: crate::operator::ResolvedStepSecrets::empty(),
             strip_env: crate::operator::no_strip_env(),
             scrubber: crate::operator::no_scrubber(),
@@ -2782,6 +2822,7 @@ allow_publish: false
             cfg: &cfg,
             resolved_inputs: &[("hts_json".to_string(), input_path.clone())],
             forwarded_secret_names: &forwarded_names,
+            secret_updates: None,
             next_stack: "/a\x1f/b",
             next_depth: 1,
             force: true,
@@ -2882,6 +2923,7 @@ allow_publish: false
             cfg: &pub_cfg,
             resolved_inputs: &[],
             forwarded_secret_names: &[],
+            secret_updates: None,
             next_stack: "/a\x1f/b",
             next_depth: 1,
             force: false,
@@ -2932,6 +2974,7 @@ allow_publish: false
             cfg: &cfg,
             resolved_inputs: &[],
             forwarded_secret_names: &[],
+            secret_updates: None,
             next_stack: "/a",
             next_depth: 1,
             force: false,
@@ -2980,6 +3023,7 @@ allow_publish: false
             cfg: &cfg,
             resolved_inputs: &[],
             forwarded_secret_names: &[],
+            secret_updates: None,
             next_stack: "/a",
             next_depth: 1,
             force: false,

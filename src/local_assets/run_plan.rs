@@ -673,6 +673,19 @@ impl PackPlan {
     }
 }
 
+/// Return the installed host Snowflake ADBC driver library path without downloading
+/// anything, or `None` if no pack is published for this host or it is not yet installed.
+pub(crate) fn installed_snowflake_driver_path() -> Option<PathBuf> {
+    let (pack_id, lib_name) = snowflake_driver_pack_for_host()?;
+    let catalogue = PackCatalogue::from_env().ok()?;
+    let store = AssetStore::from_env().ok()?;
+    let def = catalogue.get(pack_id)?;
+    let installed = store.resolve_installed(pack_id, None, def.policy).ok()??;
+    store.fast_check(&installed).ok()?;
+    let lib = installed.data_dir().join(lib_name);
+    lib.is_file().then_some(lib)
+}
+
 /// Ensure the host's pinned Snowflake ADBC driver pack is installed and return the path
 /// to its shared library (`libadbc_driver_snowflake.{dylib,so}`), for standalone callers
 /// such as `arc database` that run outside `arc run`.

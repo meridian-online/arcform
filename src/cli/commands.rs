@@ -501,6 +501,11 @@ pub struct DatabaseTarget {
     #[arg(long)]
     pub(super) secrets_stdin: bool,
 
+    /// Write rotated Snowflake OAuth refresh tokens to this JSON file (mode 0600 on Unix,
+    /// written atomically; refuses symbolic links).
+    #[arg(long, value_name = "FILE")]
+    pub(super) secret_updates: Option<PathBuf>,
+
     /// Print the answer as JSON on stdout, and an error as
     /// `{"error": "<code>", "message": "..."}` with exit 1.
     #[arg(long)]
