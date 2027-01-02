@@ -1508,12 +1508,15 @@ fn run_list_block(
                     .steps
                     .get(&inner.name)
                     .unwrap_or(&default_sa);
+                let conn_type = crate::connection::resolved_step_connection(run.manifest, inner)
+                    .map(|(_, kind)| kind);
                 let filled_sql = match crate::block::fill_sql_detailed(
                     &inner.name,
                     raw_sql,
                     item,
                     sa,
                     Some(run.engine),
+                    conn_type,
                 ) {
                     Ok(f) => f,
                     Err(err) => {

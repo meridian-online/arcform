@@ -877,17 +877,54 @@ pub(crate) fn fill_sql(
     item: &Item,
     assets: &crate::asset::StepAssets,
 ) -> Result<String> {
-    fill_sql_detailed(step_name, sql, item, assets, None).map(|f| f.sql)
+    fill_sql_detailed(step_name, sql, item, assets, None, None).map(|f| f.sql)
 }
 
-/// Like [`fill_sql`], also returning the concrete local paths filled into string literals
-/// and accepting an explicit engine for tokenization.
+/// Escape `value` as a single-quoted SQL string literal for `connection`'s dialect.
+///
+/// Local DuckDB SQL and standard-SQL connections use single-quote doubling (`'` -> `''`).
+/// Remote passthrough dialects that treat `\` as an escape character inside single-quoted
+/// strings escape backslashes first (`\` -> `\\`): BigQuery and Databricks use `\'` (and
+/// escape `\r`/`\n`) because `''` does not escape a quote there, while MySQL and Snowflake
+/// use `''` so `\\''` cannot break out of a string literal in either default mode or MySQL's
+/// `NO_BACKSLASH_ESCAPES` mode.
+fn quote_sql_string_literal(
+    value: &str,
+    connection: Option<crate::connection::ConnectionType>,
+) -> String {
+    use crate::connection::ConnectionType;
+    let escaped = match connection {
+        Some(ConnectionType::Bigquery | ConnectionType::Databricks) => {
+            let mut out = String::with_capacity(value.len());
+            for ch in value.chars() {
+                match ch {
+                    '\\' => out.push_str("\\\\"),
+                    '\'' => out.push_str("\\'"),
+                    '\r' => out.push_str("\\r"),
+                    '\n' => out.push_str("\\n"),
+                    other => out.push(other),
+                }
+            }
+            out
+        }
+        Some(ConnectionType::Snowflake | ConnectionType::Mysql) => {
+            value.replace('\\', "\\\\").replace('\'', "''")
+        }
+        _ => value.replace('\'', "''"),
+    };
+    format!("'{escaped}'")
+}
+
+/// Like [`fill_sql`], also returning the concrete local paths filled into string literals,
+/// accepting an explicit engine for tokenization and an optional target connection dialect
+/// for SQL string-literal escaping.
 pub(crate) fn fill_sql_detailed(
     step_name: &str,
     sql: &str,
     item: &Item,
     assets: &crate::asset::StepAssets,
     engine: Option<&dyn crate::engine::Engine>,
+    connection: Option<crate::connection::ConnectionType>,
 ) -> Result<FilledSql> {
     let file_tokens = tokenize_sql_for_fill(step_name, sql, engine)?;
 
@@ -966,7 +1003,7 @@ pub(crate) fn fill_sql_detailed(
                             ),
                         });
                     };
-                    let quoted = format!("'{}'", filled.replace('\'', "''"));
+                    let quoted = quote_sql_string_literal(&filled, connection);
                     replacements.push((file_start..(file_end_last + 1), quoted));
                 }
                 i = next_i;
@@ -4435,5 +4472,102 @@ steps:
         let allowed = Manifest::from_yaml_str(allowed_yaml).unwrap();
         let graph = crate::asset::AssetGraph::build(&allowed, dir.path());
         refuse_list_table_clashes(&allowed, &graph).unwrap();
+    }
+
+    #[test]
+    fn fill_sql_detailed_escapes_string_literals_per_connection_dialect() {
+        use crate::connection::{ConnectionType, extract_passthrough_query};
+        use crate::introspect::{dialect_for_engine, parse_sql_guarded};
+        use sqlparser::ast::{Expr, SelectItem, SetExpr, Statement, Value};
+
+        let assets = crate::asset::StepAssets::default();
+        let sql = "SELECT * FROM items WHERE name = '{{name}}'";
+        let payloads = ["O'Brien", "foo\\", "a\\' OR 1=1 -- ", "line1\nline2\\"];
+        let dialects = [
+            ConnectionType::Mysql,
+            ConnectionType::Bigquery,
+            ConnectionType::Snowflake,
+            ConnectionType::Databricks,
+            ConnectionType::Postgres,
+            ConnectionType::Sqlite,
+        ];
+
+        for conn_type in dialects {
+            for payload in payloads {
+                let mut values = IndexMap::new();
+                values.insert("k".to_string(), serde_json::json!("k1"));
+                values.insert("name".to_string(), serde_json::json!(payload));
+                let item = Item {
+                    key: "k1".to_string(),
+                    values,
+                };
+                let filled = fill_sql_detailed("pull", sql, &item, &assets, None, Some(conn_type))
+                    .expect("fill_sql_detailed should succeed");
+                let query = extract_passthrough_query(&filled.sql, "pull", conn_type)
+                    .unwrap_or_else(|e| {
+                        panic!(
+                            "{conn_type:?} rejected filled SQL for payload {payload:?}: {}\n{e}",
+                            filled.sql
+                        )
+                    });
+                let dialect = dialect_for_engine(conn_type.passthrough_dialect());
+                let stmts = parse_sql_guarded(dialect.as_ref(), &query.remote_sql).unwrap();
+                assert_eq!(stmts.len(), 1, "{conn_type:?}: {}", query.remote_sql);
+                let Statement::Query(q) = &stmts[0] else {
+                    panic!("{conn_type:?}: expected query, got {:?}", stmts[0]);
+                };
+                let SetExpr::Select(sel) = q.body.as_ref() else {
+                    panic!("{conn_type:?}: expected SELECT, got {:?}", q.body);
+                };
+                assert_eq!(
+                    sel.projection,
+                    vec![SelectItem::Wildcard(Default::default())]
+                );
+                let Some(Expr::BinaryOp { right, .. }) = sel.selection.as_ref() else {
+                    panic!(
+                        "{conn_type:?}: payload {payload:?} broke out of single equality predicate: {}",
+                        query.remote_sql
+                    );
+                };
+                assert!(
+                    matches!(
+                        right.as_ref(),
+                        Expr::Value(v) if matches!(v.value, Value::SingleQuotedString(_))
+                    ),
+                    "{conn_type:?}: expected single-quoted literal for {payload:?}, got {right:?} in {}",
+                    query.remote_sql
+                );
+            }
+        }
+        // Check exact escaping format for BigQuery/Databricks vs MySQL/Snowflake vs standard SQL.
+        let mut values = IndexMap::new();
+        values.insert("k".to_string(), serde_json::json!("k1"));
+        values.insert("name".to_string(), serde_json::json!("a\\'b\nc"));
+        let item = Item {
+            key: "k1".to_string(),
+            values,
+        };
+        assert_eq!(
+            quote_sql_string_literal("a\\'b\nc", Some(ConnectionType::Bigquery)),
+            "'a\\\\\\'b\\nc'"
+        );
+        assert_eq!(
+            quote_sql_string_literal("a\\'b\nc", Some(ConnectionType::Databricks)),
+            "'a\\\\\\'b\\nc'"
+        );
+        assert_eq!(
+            quote_sql_string_literal("a\\'b", Some(ConnectionType::Snowflake)),
+            "'a\\\\''b'"
+        );
+        assert_eq!(
+            quote_sql_string_literal("a\\'b", Some(ConnectionType::Mysql)),
+            "'a\\\\''b'"
+        );
+        assert_eq!(
+            fill_sql_detailed("pull", "SELECT '{{name}}'", &item, &assets, None, None)
+                .unwrap()
+                .sql,
+            "SELECT 'a\\''b\nc'"
+        );
     }
 }

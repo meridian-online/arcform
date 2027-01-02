@@ -2122,7 +2122,16 @@ impl StepRun<'_> {
             .steps
             .get(&step.name)
             .unwrap_or(&default_sa);
-        crate::block::fill_sql_detailed(&step.name, sql_text, item, sa, Some(self.engine))
+        let conn_type =
+            crate::connection::resolved_step_connection(self.manifest, step).map(|(_, kind)| kind);
+        crate::block::fill_sql_detailed(
+            &step.name,
+            sql_text,
+            item,
+            sa,
+            Some(self.engine),
+            conn_type,
+        )
     }
 
     /// Read and fill a list item's SQL or check file from `self.dir` (falling back to
@@ -2611,12 +2620,16 @@ impl StepRun<'_> {
                                 path: source.path.clone(),
                                 source: e,
                             })?;
+                        let conn_type =
+                            crate::connection::resolved_step_connection(self.manifest, step)
+                                .map(|(_, kind)| kind);
                         let filled = crate::block::fill_sql_detailed(
                             &step.name,
                             &raw_sql,
                             item,
                             step_assets,
                             Some(self.engine),
+                            conn_type,
                         )?;
                         let query = check::check_query_from_text(
                             self.manifest,
@@ -2699,12 +2712,16 @@ impl StepRun<'_> {
                             path: source.path.clone(),
                             source: e,
                         })?;
+                    let conn_type =
+                        crate::connection::resolved_step_connection(self.manifest, step)
+                            .map(|(_, kind)| kind);
                     let filled = crate::block::fill_sql_detailed(
                         &step.name,
                         &raw_sql,
                         item,
                         step_assets,
                         Some(self.engine),
+                        conn_type,
                     )?;
                     let step_session = StepSqlSession::for_step(
                         step,
