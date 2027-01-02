@@ -3642,6 +3642,18 @@ steps:
     session.record_sql("CREATE VIEW v AS SELECT * FROM up.t;");
     session.set_snowflake_driver_path(Some(fake_driver));
 
+    // When `export` is skipped (not in `will_run`), preflight does not refuse.
+    let mut export_needs = crate::connection::Needs::none();
+    export_needs.insert("up");
+    let step_needs_map = HashMap::from([("export".to_string(), export_needs)]);
+    session
+        .preflight_write_operator_snowflake_sources(
+            &manifest,
+            &std::collections::HashSet::new(),
+            &step_needs_map,
+        )
+        .expect("skipped database_write step must not fail Snowflake source driver preflight");
+
     let engine = MockEngine::new();
     engine
         .statically_linked

@@ -1434,7 +1434,7 @@ impl ConnectionSession {
         sets: &[crate::connection::Needs],
     ) -> Result<()> {
         use crate::connection::{ConnectionType, IMPLICIT_ENGINE_ALIAS};
-        if self.snowflake_driver_path.is_some() || !self.has_connections() || sets.is_empty() {
+        if self.snowflake_driver_path.is_some() {
             return Ok(());
         }
         let implicit_sf =
@@ -1445,9 +1445,6 @@ impl ConnectionSession {
             crate::local_assets::catalogue::SNOWFLAKE_DRIVER_ENV
         );
         for needs in sets {
-            if needs.is_empty() {
-                continue;
-            }
             if let Some((name, _)) = manifest.connections.iter().find(|(name, conn)| {
                 conn.r#type == ConnectionType::Snowflake && needs.includes(name)
             }) {
@@ -1499,19 +1496,13 @@ impl ConnectionSession {
         step_needs: &HashMap<String, crate::connection::Needs>,
     ) -> Result<()> {
         use crate::connection::ConnectionType;
-        if !self.has_connections() {
-            return Ok(());
-        }
         for step in manifest.in_run_order() {
             if !will_run.contains(&step.name) {
                 continue;
             }
-            let Some(uses) = crate::operator::step_connection(step) else {
+            let Some(uses) = crate::operator::step_connection(step).filter(|u| u.writes) else {
                 continue;
             };
-            if !uses.writes {
-                continue;
-            }
             let Some(needs) = step_needs.get(&step.name) else {
                 continue;
             };
