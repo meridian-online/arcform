@@ -13269,3 +13269,262 @@ steps:
         "secret leaked into run log:\n{log_str}"
     );
 }
+
+#[test]
+fn partial_failure_after_first_item_sql_republishes_on_recovery() {
+    let site = Site::start();
+    site.page("/ACME.csv", 200, "price\n10\n");
+    site.page("/APEX.csv", 200, "price\n20\n");
+    let after = r#"  - name: total_prices
+    sql: total.sql
+"#;
+    let manifest = stacked_companies_manifest(&site, "[ACME, APEX]", "", after);
+    let dir = folder(&[
+        ("arcform.yaml", &manifest),
+        ("read_company.sql", READ_COMPANY_SQL),
+        (
+            "total.sql",
+            "CREATE OR REPLACE TABLE totals AS SELECT sum(price) AS total FROM prices",
+        ),
+    ]);
+
+    // Run 1: both items succeed and publish to `main.prices`.
+    run_ok(dir.path());
+    assert_eq!(
+        rows(dir.path(), "SELECT ticker, price FROM prices ORDER BY 1"),
+        [["ACME", "10"], ["APEX", "20"]]
+    );
+    assert_eq!(rows(dir.path(), "SELECT total FROM totals"), [["30"]]);
+
+    // Run 2: ACME updates (kept into `_arcform_blocks`), then APEX fails transiently before SQL.
+    // `main.prices` must keep run 1's rows while the block fails.
+    site.page("/ACME.csv", 200, "price\n15\n");
+    site.page("/APEX.csv", 500, "server error");
+    let (code, stdout, stderr) = run(dir.path());
+    assert_ne!(code, Some(0), "run 2: stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(
+        rows(dir.path(), "SELECT ticker, price FROM prices ORDER BY 1"),
+        [["ACME", "10"], ["APEX", "20"]]
+    );
+
+    // Run 3: APEX recovers with unchanged bytes. Both items' SQL steps skip as fresh,
+    // yet `publish_tables` must still publish ACME's updated rows from `_arcform_blocks`.
+    site.page("/APEX.csv", 200, "price\n20\n");
+    run_ok(dir.path());
+    assert_eq!(
+        rows(dir.path(), "SELECT ticker, price FROM prices ORDER BY 1"),
+        [["ACME", "15"], ["APEX", "20"]]
+    );
+    assert_eq!(rows(dir.path(), "SELECT total FROM totals"), [["35"]]);
+
+    // Run 4: genuinely unchanged re-run skips publishing and skips the downstream reader.
+    run_ok(dir.path());
+    assert_eq!(state_of(dir.path(), "total_prices"), "skipped");
+}
+
+#[test]
+fn an_items_view_reads_its_own_scratch_table_not_mains_previous_run() {
+    let site = Site::start();
+    site.page("/ACME.csv", 200, "price\n10\n");
+    site.page("/APEX.csv", 200, "price\n20\n");
+    let manifest = stacked_companies_manifest(&site, "[ACME, APEX]", "", "");
+    let dir = folder(&[
+        ("arcform.yaml", &manifest),
+        (
+            "read_company.sql",
+            "CREATE OR REPLACE TABLE raw_one AS SELECT price FROM read_csv('build/companies/{{ticker}}.csv');\n\
+             CREATE OR REPLACE VIEW doubled AS SELECT price * 2 AS price2 FROM raw_one;",
+        ),
+    ]);
+
+    // Run 1: `main.raw_one` does not exist yet; `keep_item` must resolve `raw_one` inside
+    // `_arcform_item` when reading `_arcform_item.doubled`.
+    run_ok(dir.path());
+    assert_eq!(
+        rows(dir.path(), "SELECT ticker, price FROM raw_one ORDER BY 1"),
+        [["ACME", "10"], ["APEX", "20"]]
+    );
+    assert_eq!(
+        rows(dir.path(), "SELECT ticker, price2 FROM doubled ORDER BY 1"),
+        [["ACME", "20"], ["APEX", "40"]]
+    );
+
+    // Run 2: `main.raw_one` now holds Run 1's stacked rows. Updating ACME must read
+    // `_arcform_item.raw_one` (15 -> 30), not stale stacked rows from `main.raw_one`.
+    site.page("/ACME.csv", 200, "price\n15\n");
+    run_ok(dir.path());
+    assert_eq!(
+        rows(dir.path(), "SELECT ticker, price FROM raw_one ORDER BY 1"),
+        [["ACME", "15"], ["APEX", "20"]]
+    );
+    assert_eq!(
+        rows(dir.path(), "SELECT ticker, price2 FROM doubled ORDER BY 1"),
+        [["ACME", "30"], ["APEX", "40"]]
+    );
+}
+
+#[test]
+fn a_check_query_error_on_second_item_marks_check_failed_in_summary() {
+    let site = Site::start();
+    site.page("/ACME.csv", 200, "price\n10\n");
+    site.page("/APEX.csv", 200, "wrong_col\n20\n");
+    let manifest = format!(
+        r#"name: p
+db: build/p.duckdb
+steps:
+  - name: company_files
+    for_each: {{ values: [ACME, APEX], key: ticker }}
+    steps:
+      - name: fetch_company
+        op: http_fetch@1
+        with: {{ url: "{site}/{{{{ticker}}}}.csv", out: "build/{{{{ticker}}}}.csv" }}
+      - name: read_company
+        sql: read_company.sql
+      - name: check_price
+        check: check_price.sql
+        severity: warn
+        risk: "negative price"
+"#,
+        site = site.url
+    );
+    let dir = folder(&[
+        ("arcform.yaml", &manifest),
+        (
+            "read_company.sql",
+            "CREATE OR REPLACE TABLE raw_one AS SELECT * FROM read_csv('build/{{ticker}}.csv')",
+        ),
+        (
+            "check_price.sql",
+            "SELECT price FROM raw_one WHERE price < 0",
+        ),
+    ]);
+
+    let (code, stdout, stderr) = run(dir.path());
+    assert_ne!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let run_log = log(dir.path());
+    assert_eq!(
+        run_log["run"]["checks"]["failed"], 1,
+        "errored check on item 2 must count as failed even with severity: warn:\n{run_log}"
+    );
+    assert_eq!(run_log["run"]["checks"]["passed"], 0);
+    let check_step = entry(&run_log, "check_price");
+    assert_eq!(check_step["status"]["state"], "failed");
+    assert_eq!(check_step["check"]["success"], false);
+    assert!(
+        check_step["check"]["error"].is_string(),
+        "check step must record the query error:\n{check_step}"
+    );
+}
+
+#[test]
+fn a_broken_precondition_on_a_list_sql_step_fails_the_item() {
+    let manifest = r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each: { values: [ACME], key: ticker }
+    steps:
+      - name: make_one
+        sql: make_one.sql
+      - name: make_two
+        sql: make_two.sql
+        preconditions:
+          - tool:
+              name: definitely_no_such_tool_arcform_test
+              version: "$ARC_TOOL --version"
+"#;
+    let dir = folder(&[
+        ("arcform.yaml", manifest),
+        (
+            "make_one.sql",
+            "CREATE OR REPLACE TABLE one AS SELECT 1 AS v",
+        ),
+        (
+            "make_two.sql",
+            "CREATE OR REPLACE TABLE two AS SELECT v * 2 AS v2 FROM one",
+        ),
+    ]);
+
+    // Step 1 (`make_one`) is Due so `force_run_sql` is true for Step 2 (`make_two`).
+    // Step 2's broken `tool:` precondition must still fail the item rather than being
+    // bypassed by `force_run_sql`.
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(2), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(state_of(dir.path(), "make_two"), "failed");
+    assert_eq!(
+        rows(
+            dir.path(),
+            "SELECT ticker, outcome, failed_step FROM items_items"
+        ),
+        [["ACME", "failed", "make_two"]]
+    );
+
+    // Also verify when the FIRST SQL step itself has the broken precondition.
+    let first_broken = r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each: { values: [ACME], key: ticker }
+    steps:
+      - name: make_one
+        sql: make_one.sql
+        preconditions:
+          - tool:
+              name: definitely_no_such_tool_arcform_test
+              version: "$ARC_TOOL --version"
+"#;
+    let dir2 = folder(&[
+        ("arcform.yaml", first_broken),
+        (
+            "make_one.sql",
+            "CREATE OR REPLACE TABLE one AS SELECT 1 AS v",
+        ),
+    ]);
+    let (code, stdout, stderr) = run(dir2.path());
+    assert_eq!(code, Some(2), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(state_of(dir2.path(), "make_one"), "failed");
+    assert_eq!(
+        rows(
+            dir2.path(),
+            "SELECT ticker, outcome, failed_step FROM items_items"
+        ),
+        [["ACME", "failed", "make_one"]]
+    );
+}
+
+#[test]
+fn copy_partition_by_directory_without_trailing_slash_is_tracked_and_cleaned() {
+    let manifest_for = |values: &str| {
+        format!(
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: exports
+    for_each: {{ values: [{values}], key: ticker }}
+    steps:
+      - name: export_one
+        sql: export_one.sql
+"#
+        )
+    };
+    let dir = folder(&[
+        ("arcform.yaml", &manifest_for("ACME, APEX")),
+        (
+            "export_one.sql",
+            "COPY (SELECT '{{ticker}}' AS k, 1 AS v) TO 'build/out/{{ticker}}' (FORMAT PARQUET, PARTITION_BY (k))",
+        ),
+    ]);
+
+    run_ok(dir.path());
+    assert!(dir.path().join("build/out/ACME").is_dir());
+    assert!(dir.path().join("build/out/APEX").is_dir());
+
+    // Removing ACME from the list must clean up its partitioned directory output.
+    std::fs::write(dir.path().join("arcform.yaml"), manifest_for("APEX")).unwrap();
+    run_ok(dir.path());
+    assert!(
+        !dir.path().join("build/out/ACME").exists(),
+        "removed item's PARTITION_BY directory should have been cleaned up"
+    );
+    assert!(dir.path().join("build/out/APEX").is_dir());
+}

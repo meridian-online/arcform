@@ -2266,6 +2266,7 @@ fn run_list_block(
     // a previous run died mid-item before `keep_item` committed, force that item's SQL
     // steps to run again and clear any leftover scratch tables before item 1 starts.
     let inflight_state_key = item_sql_inflight_key(&block.name);
+    let pub_state_key = list_tables_published_key(&block.name);
     let prev_inflight_key: Option<String> = if has_any_sql_inner {
         match run.state.get_step_state(&inflight_state_key) {
             Ok(Some(st)) if !st.artifact_hash.is_empty() => Some(st.artifact_hash),
@@ -2735,16 +2736,19 @@ fn run_list_block(
                 held: held.not_found.as_ref(),
                 earlier_steps: &earlier_for_question,
             };
+            let mut preflight_freshness = None;
             if filled.sql_file().is_some() {
                 if !item_sql_started {
                     if !item_sql_due {
-                        item_sql_due = run.item_sql_chain_due(
+                        let (due, first) = run.item_sql_chain_due(
                             item,
                             &filled_steps[step_idx..],
                             &owned,
                             &question,
                             progress,
                         );
+                        item_sql_due = due;
+                        preflight_freshness = first;
                     }
                     if item_sql_due {
                         item_sql_started = true;
@@ -2801,7 +2805,10 @@ fn run_list_block(
                     item,
                     &list.not_found,
                     &owned,
-                    item_sql_due,
+                    super::step_run::ItemSqlMode {
+                        force_run_sql: item_sql_due,
+                        preflight_freshness,
+                    },
                     progress,
                 ),
             };
@@ -3099,8 +3106,13 @@ fn run_list_block(
             let item_ok =
                 pipeline_timed_out.is_none() && item_failed_step.is_none() && !item_not_found;
             if item_ok {
-                match crate::block_tables::keep_item(run.db_path, block, item, &sql_table_producers)
-                {
+                // Invalidate the published marker before `keep_item` writes to
+                // `_arcform_blocks`, so if a later item fails before `publish_tables`
+                // runs, the next recovery run still republishes this item's new rows.
+                let keep_res = run.state.clear_step_state(&pub_state_key).and_then(|_| {
+                    crate::block_tables::keep_item(run.db_path, block, item, &sql_table_producers)
+                });
+                match keep_res {
                     Ok(kept) => {
                         any_item_kept_tables |= kept;
                     }
@@ -4420,65 +4432,74 @@ fn run_list_block(
         && counts.failed == 0
         && !rollback_not_found
         && inner_state_err.is_none()
-        && crate::block_tables::block_has_staged_tables(run.db_path, &block.name)
     {
-        let done_keys: Vec<String> = items
-            .iter()
-            .zip(&item_states)
-            .filter(|(_, st)| st.outcome == "done")
-            .map(|(it, _)| it.key.clone())
-            .collect();
-        let pub_state_key = list_tables_published_key(&block.name);
-        let pub_sig =
-            crate::state::content_hash(&serde_json::to_vec(&done_keys).unwrap_or_default());
-        let prior_pub_sig = run
-            .state
-            .get_step_state(&pub_state_key)
-            .ok()
-            .flatten()
-            .filter(|s| s.status == StepStatus::Success)
-            .map(|s| s.artifact_hash);
-        let overwritten_any_sql = block.only_if.is_some()
-            && inner_steps.iter().any(|inner| {
-                inner.sql.is_some()
-                    && remade_by_another_condition(
-                        run.manifest,
-                        run.asset_graph,
-                        run.state,
-                        block,
-                        &inner.name,
-                        this_run(progress),
-                    )
-                    .unwrap_or(true)
-            });
-        let need_publish = any_item_kept_tables
-            || run.force
-            || prior_pub_sig.as_deref() != Some(pub_sig.as_str())
-            || overwritten_any_sql;
-        if need_publish {
-            match crate::block_tables::publish_tables(
-                run.db_path,
-                block,
-                &done_keys,
-                &sql_table_producers,
-            ) {
-                Ok(_published) => {
-                    tables_republished = true;
-                    if let Err(err) = run.state.record_step(
-                        &pub_state_key,
-                        RanWith {
-                            sql_hash: "list:tables",
-                            artifact_hash: &pub_sig,
-                            ..RanWith::default()
-                        },
-                        StepStatus::Success,
-                    ) {
+        match crate::block_tables::block_has_staged_tables(run.db_path, &block.name) {
+            Ok(true) => {
+                let done_keys: Vec<String> = items
+                    .iter()
+                    .zip(&item_states)
+                    .filter(|(_, st)| st.outcome == "done")
+                    .map(|(it, _)| it.key.clone())
+                    .collect();
+                let pub_sig =
+                    crate::state::content_hash(&serde_json::to_vec(&done_keys).unwrap_or_default());
+                match run.state.get_step_state(&pub_state_key) {
+                    Err(err) => {
                         inner_state_err = Some(run.scrubber.scrub_error(err));
                     }
+                    Ok(prior_row) => {
+                        let prior_pub_sig = prior_row
+                            .filter(|s| s.status == StepStatus::Success)
+                            .map(|s| s.artifact_hash);
+                        let overwritten_any_sql = block.only_if.is_some()
+                            && inner_steps.iter().any(|inner| {
+                                inner.sql.is_some()
+                                    && remade_by_another_condition(
+                                        run.manifest,
+                                        run.asset_graph,
+                                        run.state,
+                                        block,
+                                        &inner.name,
+                                        this_run(progress),
+                                    )
+                                    .unwrap_or(true)
+                            });
+                        let need_publish = any_item_kept_tables
+                            || run.force
+                            || prior_pub_sig.as_deref() != Some(pub_sig.as_str())
+                            || overwritten_any_sql;
+                        if need_publish {
+                            match crate::block_tables::publish_tables(
+                                run.db_path,
+                                block,
+                                &done_keys,
+                                &sql_table_producers,
+                            ) {
+                                Ok(_published) => {
+                                    tables_republished = true;
+                                    if let Err(err) = run.state.record_step(
+                                        &pub_state_key,
+                                        RanWith {
+                                            sql_hash: "list:tables",
+                                            artifact_hash: &pub_sig,
+                                            ..RanWith::default()
+                                        },
+                                        StepStatus::Success,
+                                    ) {
+                                        inner_state_err = Some(run.scrubber.scrub_error(err));
+                                    }
+                                }
+                                Err(err) => {
+                                    inner_state_err = Some(run.scrubber.scrub_error(err));
+                                }
+                            }
+                        }
+                    }
                 }
-                Err(err) => {
-                    inner_state_err = Some(run.scrubber.scrub_error(err));
-                }
+            }
+            Ok(false) => {}
+            Err(err) => {
+                inner_state_err = Some(run.scrubber.scrub_error(err));
             }
         }
     }

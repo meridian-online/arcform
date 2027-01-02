@@ -2045,13 +2045,14 @@ impl StepRun<'_> {
         owned: &ItemOwned<'_>,
         question: &ItemQuestion<'_>,
         progress: &Progress,
-    ) -> bool {
+    ) -> (bool, Option<ItemFreshness>) {
         let Some(last_sql_idx) = remaining.iter().rposition(|s| s.sql_file().is_some()) else {
-            return false;
+            return (false, None);
         };
         let mut left = owned.earlier_steps.to_vec();
         let mut given = question.earlier_steps.to_vec();
-        for step in &remaining[..=last_sql_idx] {
+        let mut first_freshness: Option<ItemFreshness> = None;
+        for (idx, step) in remaining[..=last_sql_idx].iter().enumerate() {
             let owned = ItemOwned {
                 earlier_steps: &left,
                 ..*owned
@@ -2063,25 +2064,40 @@ impl StepRun<'_> {
             let mut files = Vec::new();
             if step.wait.is_none() {
                 let hashes = self.item_step_hashes(step, item, progress);
-                let ItemFreshness::Fresh(made) =
-                    self.item_freshness(step, item, &hashes, &owned, progress)
-                else {
-                    return true;
-                };
-                files.extend(
-                    made.into_iter()
-                        .filter(|f| !f.is_sidecar)
-                        .map(|f| (f.path, f.hash)),
-                );
+                match self.item_freshness(step, item, &hashes, &owned, progress) {
+                    ItemFreshness::Fresh(made) => {
+                        files.extend(
+                            made.iter()
+                                .filter(|f| !f.is_sidecar)
+                                .map(|f| (f.path.clone(), f.hash.clone())),
+                        );
+                        if idx == 0 {
+                            first_freshness = Some(ItemFreshness::Fresh(made));
+                        }
+                    }
+                    ItemFreshness::Due => {
+                        if idx == 0 {
+                            first_freshness = Some(ItemFreshness::Due);
+                        }
+                        return (true, first_freshness);
+                    }
+                    err_freshness @ (ItemFreshness::Unread(_)
+                    | ItemFreshness::PreconditionFailed(_)) => {
+                        if idx == 0 {
+                            first_freshness = Some(err_freshness);
+                        }
+                        return (false, first_freshness);
+                    }
+                }
             }
             let Ok((ran, asked)) = self.item_marks(step, item, &files, &owned, &question, progress)
             else {
-                return true;
+                return (false, first_freshness);
             };
             left.push(ran);
             given.push(asked);
         }
-        false
+        (false, first_freshness)
     }
 
     /// Fill `{{column}}` placeholders inside quoted string literals of `sql_text` for a
@@ -2286,9 +2302,13 @@ impl StepRun<'_> {
         item: &crate::block::Item,
         not_found: &[crate::block::NotFound],
         owned: &ItemOwned<'_>,
-        force_run_sql: bool,
+        sql_mode: ItemSqlMode,
         progress: &mut Progress,
     ) -> ItemStepRun {
+        let ItemSqlMode {
+            force_run_sql,
+            preflight_freshness,
+        } = sql_mode;
         let preexisting_unowned_dirs = owned.preexisting_dirs;
         let same_list_table_producers = owned.table_producers;
         let item_key = item.key.as_str();
@@ -2330,59 +2350,75 @@ impl StepRun<'_> {
         let is_prior_owned = |norm: &str, is_dir: bool| owned.has(self.dir, norm, is_dir);
         let is_prior_owned_file = |norm: &str| is_prior_owned(norm, false);
 
-        // A failure to decide ends the item, as a failure to run does.
-        let undecided = |err: Error, state_touched: bool| ItemStepRun {
-            entry: contract::ItemStep {
-                step: step.name.clone(),
-                state: "failed".to_string(),
-                attempts: 0,
-                start_sec: None,
-                duration_sec: None,
-                check: None,
-                child_run: None,
-            },
-            files: Vec::new(),
-            asked: false,
-            not_found: false,
-            state_touched,
-            packs: Vec::new(),
-            check: None,
-            child_run: None,
-            error: Some(err),
+        // A check whose query did not run counts as failed, whatever its severity.
+        let check_not_run = |err: &Error,
+                             scrubber: &crate::secrets::SecretScrubber|
+         -> Option<contract::CheckSection> {
+            step.is_check().then(|| {
+                let mut c = check::not_run(step, err);
+                scrubber.scrub_check_section(&mut c);
+                c
+            })
         };
+
+        // A failure to decide ends the item, as a failure to run does.
+        let undecided =
+            |err: Error, state_touched: bool, scrubber: &crate::secrets::SecretScrubber| {
+                let check = check_not_run(&err, scrubber);
+                ItemStepRun {
+                    entry: contract::ItemStep {
+                        step: step.name.clone(),
+                        state: "failed".to_string(),
+                        attempts: 0,
+                        start_sec: None,
+                        duration_sec: None,
+                        check: check.clone(),
+                        child_run: None,
+                    },
+                    files: Vec::new(),
+                    asked: false,
+                    not_found: false,
+                    state_touched,
+                    packs: Vec::new(),
+                    check,
+                    child_run: None,
+                    error: Some(err),
+                }
+            };
         let force_this_sql = force_run_sql && step.sql_file().is_some();
-        if !force_this_sql {
-            match self.item_freshness(step, item, &hashes, owned, progress) {
-                ItemFreshness::Due => {}
-                ItemFreshness::Fresh(files) => {
-                    return ItemStepRun {
-                        entry: contract::ItemStep {
-                            step: step.name.clone(),
-                            state: "skipped".to_string(),
-                            attempts: 0,
-                            start_sec: None,
-                            duration_sec: None,
-                            check: None,
-                            child_run: None,
-                        },
-                        files,
-                        asked: asked_by_precondition(step),
-                        not_found: false,
-                        state_touched: false,
-                        packs: Vec::new(),
+        let freshness = preflight_freshness
+            .unwrap_or_else(|| self.item_freshness(step, item, &hashes, owned, progress));
+        match freshness {
+            ItemFreshness::Due => {}
+            ItemFreshness::Fresh(_) if force_this_sql => {}
+            ItemFreshness::Fresh(files) => {
+                return ItemStepRun {
+                    entry: contract::ItemStep {
+                        step: step.name.clone(),
+                        state: "skipped".to_string(),
+                        attempts: 0,
+                        start_sec: None,
+                        duration_sec: None,
                         check: None,
                         child_run: None,
-                        error: None,
-                    };
-                }
-                ItemFreshness::Unread(err) => {
-                    return undecided(self.scrubber.scrub_error(err), false);
-                }
-                ItemFreshness::PreconditionFailed(err) => {
-                    let err = self.scrubber.scrub_error(err);
-                    record_failed_step_state(self.state, &state_key, sql_hash, self.scrubber);
-                    return undecided(err, true);
-                }
+                    },
+                    files,
+                    asked: asked_by_precondition(step),
+                    not_found: false,
+                    state_touched: false,
+                    packs: Vec::new(),
+                    check: None,
+                    child_run: None,
+                    error: None,
+                };
+            }
+            ItemFreshness::Unread(err) => {
+                return undecided(self.scrubber.scrub_error(err), false, self.scrubber);
+            }
+            ItemFreshness::PreconditionFailed(err) => {
+                let err = self.scrubber.scrub_error(err);
+                record_failed_step_state(self.state, &state_key, sql_hash, self.scrubber);
+                return undecided(err, true, self.scrubber);
             }
         }
 
@@ -2725,14 +2761,12 @@ impl StepRun<'_> {
                         timeout: remaining_timeout,
                         ..sql_run
                     };
-                    for (rel, kind) in &write_paths {
+                    for (rel, _) in &write_paths {
                         let full = self.dir.join(rel);
-                        let parent = match kind {
-                            crate::asset_kind::AssetKind::Directory => Some(full.as_path()),
-                            _ => full.parent(),
-                        };
-                        if let Some(p) = parent {
-                            let _ = std::fs::create_dir_all(p);
+                        // Create only the parent directory, never the leaf directory for
+                        // `AssetKind::Directory` (DuckDB creates or populates it itself).
+                        if let Some(parent) = full.parent() {
+                            let _ = std::fs::create_dir_all(parent);
                         }
                     }
                     execute_prepared_sql(&sql_run, &prepared, self.extensions)
@@ -2798,6 +2832,8 @@ impl StepRun<'_> {
                         Err(err) => {
                             let err = self.scrubber.scrub_error(err);
                             let elapsed = step_start.elapsed().as_secs_f64();
+                            let check =
+                                check_section.or_else(|| check_not_run(&err, self.scrubber));
                             return ItemStepRun {
                                 entry: contract::ItemStep {
                                     step: step.name.clone(),
@@ -2805,7 +2841,7 @@ impl StepRun<'_> {
                                     attempts: attempt,
                                     start_sec: Some(start_sec),
                                     duration_sec: Some(elapsed),
-                                    check: None,
+                                    check: check.clone(),
                                     child_run: None,
                                 },
                                 files,
@@ -2813,7 +2849,7 @@ impl StepRun<'_> {
                                 not_found: false,
                                 state_touched: false,
                                 packs: Vec::new(),
-                                check: None,
+                                check,
                                 child_run: output.child_run,
                                 error: Some(err),
                             };
@@ -2852,6 +2888,7 @@ impl StepRun<'_> {
                     ) {
                         let err = self.scrubber.scrub_error(err);
                         let elapsed = step_start.elapsed().as_secs_f64();
+                        let check = check_section.or_else(|| check_not_run(&err, self.scrubber));
                         return ItemStepRun {
                             entry: contract::ItemStep {
                                 step: step.name.clone(),
@@ -2859,7 +2896,7 @@ impl StepRun<'_> {
                                 attempts: attempt,
                                 start_sec: Some(start_sec),
                                 duration_sec: Some(elapsed),
-                                check: None,
+                                check: check.clone(),
                                 child_run: None,
                             },
                             files,
@@ -2867,7 +2904,7 @@ impl StepRun<'_> {
                             not_found: false,
                             state_touched: true,
                             packs: pack_usages,
-                            check: None,
+                            check,
                             child_run: output.child_run,
                             error: Some(err),
                         };
@@ -3021,6 +3058,11 @@ impl StepRun<'_> {
                     {
                         record_failed_step_state(self.state, &state_key, sql_hash, self.scrubber);
                         let elapsed = step_start.elapsed().as_secs_f64();
+                        let err = Error::PipelineTimeout {
+                            step: step.name.clone(),
+                            elapsed_sec: self.pipeline_start.elapsed().as_secs_f64(),
+                        };
+                        let check = check_not_run(&err, self.scrubber);
                         return ItemStepRun {
                             entry: contract::ItemStep {
                                 step: step.name.clone(),
@@ -3028,7 +3070,7 @@ impl StepRun<'_> {
                                 attempts: attempt,
                                 start_sec: Some(start_sec),
                                 duration_sec: Some(elapsed),
-                                check: None,
+                                check: check.clone(),
                                 child_run: None,
                             },
                             files: dirty_outputs(),
@@ -3036,12 +3078,9 @@ impl StepRun<'_> {
                             not_found: false,
                             state_touched: true,
                             packs: Vec::new(),
-                            check: None,
+                            check,
                             child_run: None,
-                            error: Some(Error::PipelineTimeout {
-                                step: step.name.clone(),
-                                elapsed_sec: self.pipeline_start.elapsed().as_secs_f64(),
-                            }),
+                            error: Some(err),
                         };
                     }
                     let retry = effective_retry.is_some_and(|p| p.retries(None, ""));
@@ -3056,6 +3095,7 @@ impl StepRun<'_> {
                     let e = self.scrubber.scrub_error(e);
                     record_failed_step_state(self.state, &state_key, sql_hash, self.scrubber);
                     let elapsed = step_start.elapsed().as_secs_f64();
+                    let check = check_not_run(&e, self.scrubber);
                     return ItemStepRun {
                         entry: contract::ItemStep {
                             step: step.name.clone(),
@@ -3063,7 +3103,7 @@ impl StepRun<'_> {
                             attempts: attempt,
                             start_sec: Some(start_sec),
                             duration_sec: Some(elapsed),
-                            check: None,
+                            check: check.clone(),
                             child_run: None,
                         },
                         files: dirty_outputs(),
@@ -3071,7 +3111,7 @@ impl StepRun<'_> {
                         not_found: false,
                         state_touched: true,
                         packs: Vec::new(),
-                        check: None,
+                        check,
                         child_run: None,
                         error: Some(e),
                     };
@@ -3087,6 +3127,7 @@ impl StepRun<'_> {
         };
         record_failed_step_state(self.state, &state_key, sql_hash, self.scrubber);
         let elapsed = step_start.elapsed().as_secs_f64();
+        let check = check_not_run(&err, self.scrubber);
         ItemStepRun {
             entry: contract::ItemStep {
                 step: step.name.clone(),
@@ -3094,7 +3135,7 @@ impl StepRun<'_> {
                 attempts: attempts_made,
                 start_sec: Some(start_sec),
                 duration_sec: Some(elapsed),
-                check: None,
+                check: check.clone(),
                 child_run: None,
             },
             files: dirty_outputs(),
@@ -3102,7 +3143,7 @@ impl StepRun<'_> {
             not_found: false,
             state_touched: true,
             packs: Vec::new(),
-            check: None,
+            check,
             child_run,
             error: Some(err),
         }
@@ -3457,7 +3498,13 @@ struct ItemStepHashes {
 }
 
 /// Whether an item's step may be passed over.
-enum ItemFreshness {
+#[derive(Default)]
+pub(super) struct ItemSqlMode {
+    pub(super) force_run_sql: bool,
+    pub(super) preflight_freshness: Option<ItemFreshness>,
+}
+
+pub(super) enum ItemFreshness {
     /// It may, and these are the files it made before.
     Fresh(Vec<ProducedFile>),
     Due,
@@ -4779,7 +4826,7 @@ mod tests {
                 table_producers: &HashMap::new(),
                 earlier_steps: &[],
             },
-            false,
+            ItemSqlMode::default(),
             &mut progress,
         )
     }

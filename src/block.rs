@@ -10,10 +10,10 @@
 //! an item's value goes, and [`stand_in`] puts a value the step's operator accepts in its
 //! place so the step can be checked and its files named.
 //!
-//! This version of arc runs waits, and `only_if:` and `for_each:` blocks (for files,
-//! commands and operators; SQL inside a list is still refused), and reads and checks block
-//! `retry:`: [`refuse_unbuilt`] stops a run that holds an unbuilt setting, naming the
-//! setting it can't run yet.
+//! This version of arc runs waits, `only_if:` blocks, and `for_each:` blocks (for files,
+//! commands, operators, SQL, and checks), and reads and checks block `retry:`:
+//! [`refuse_unbuilt`] stops a run that holds an unbuilt setting (block `retry:`, or
+//! `{{column}}` inside a wait's `query`), naming the setting it can't run yet.
 
 use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
@@ -756,8 +756,10 @@ fn match_local_sql_asset(
     let pat_dir =
         crate::manifest::normalize_declared_path(&as_pattern(decoded, AssetKind::Directory))
             .to_lowercase();
-    let matches_in = |names: &BTreeSet<String>| -> Vec<String> {
+    let matches_in = |names: &BTreeSet<String>| -> (Vec<String>, bool, bool) {
         let mut matched = Vec::new();
+        let mut matched_file = false;
+        let mut matched_dir = false;
         for name in names {
             let kind = assets
                 .declared_kind
@@ -771,8 +773,18 @@ fn match_local_sql_asset(
                 continue;
             }
             let norm = crate::manifest::normalize_declared_path(name).to_lowercase();
-            if norm == pat_file || norm == pat_dir {
+            if norm == pat_file {
                 matched.push(name.clone());
+                if kind == AssetKind::Directory {
+                    matched_dir = true;
+                } else {
+                    matched_file = true;
+                }
+                continue;
+            }
+            if norm == pat_dir {
+                matched.push(name.clone());
+                matched_dir = true;
                 continue;
             }
             // `AssetGraph::link_reads_to_lists` collapses a file read inside a list's
@@ -785,14 +797,28 @@ fn match_local_sql_asset(
                 && (pat_file == prefix || pat_file.starts_with(&format!("{prefix}/")))
             {
                 matched.push(name.clone());
+                if pat_file == prefix {
+                    matched_dir = true;
+                } else {
+                    matched_file = true;
+                }
             }
         }
-        matched
+        (matched, matched_file, matched_dir)
     };
-    let matched_reads = matches_in(&assets.reads);
-    let matched_writes = matches_in(&assets.produces);
-    let read = (!matched_reads.is_empty()).then_some(raw_kind);
-    let write = (!matched_writes.is_empty()).then_some(raw_kind);
+    let (matched_reads, read_file, read_dir) = matches_in(&assets.reads);
+    let (matched_writes, write_file, write_dir) = matches_in(&assets.produces);
+    let resolve_kind = |matched: &[String], is_file: bool, is_dir: bool| -> Option<AssetKind> {
+        if matched.is_empty() {
+            None
+        } else if is_dir && !is_file {
+            Some(AssetKind::Directory)
+        } else {
+            Some(raw_kind)
+        }
+    };
+    let read = resolve_kind(&matched_reads, read_file, read_dir);
+    let write = resolve_kind(&matched_writes, write_file, write_dir);
     (read, write, matched_reads)
 }
 

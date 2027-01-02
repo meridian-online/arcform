@@ -227,9 +227,28 @@ pub(crate) fn keep_item(
             [],
             |r| r.get(0),
         )
-        .unwrap_or(false);
+        .map_err(|e| Error::BlockFailed {
+            step: block.name.clone(),
+            reason: format!(
+                "block '{}': could not check staging metadata for '{}': {e}",
+                block.name, item.key
+            ),
+        })?;
     if item_tables.is_empty() && !has_meta {
         return Ok(false);
+    }
+
+    // Match the execution search path so views inside `_arcform_item` resolve unqualified
+    // references to tables in `_arcform_item` before falling back to `main`.
+    if !item_tables.is_empty() {
+        conn.execute_batch("SET search_path='_arcform_item,main';")
+            .map_err(|e| Error::BlockFailed {
+                step: block.name.clone(),
+                reason: format!(
+                    "block '{}': could not set search_path to keep item '{}': {e}",
+                    block.name, item.key
+                ),
+            })?;
     }
 
     let list_key = block
@@ -392,9 +411,8 @@ pub(crate) fn keep_item(
             }
             if let Some(storages) = table_storages.get(old_tk) {
                 for st in storages {
-                    if let Ok(cols) = describe_relation(&conn, "_arcform_blocks", st, &block.name)
-                        && let Some((key_col, _)) = cols.first()
-                    {
+                    let cols = describe_relation(&conn, "_arcform_blocks", st, &block.name)?;
+                    if let Some((key_col, _)) = cols.first() {
                         conn.execute(
                             &format!(
                                 "DELETE FROM _arcform_blocks.{} WHERE {} = ?1",
@@ -419,9 +437,8 @@ pub(crate) fn keep_item(
             // Delete this item's prior rows across every shape of this table.
             if let Some(storages) = table_storages.get(&tbl.table_key) {
                 for st in storages {
-                    if let Ok(cols) = describe_relation(&conn, "_arcform_blocks", st, &block.name)
-                        && let Some((key_col, _)) = cols.first()
-                    {
+                    let cols = describe_relation(&conn, "_arcform_blocks", st, &block.name)?;
+                    if let Some((key_col, _)) = cols.first() {
                         conn.execute(
                             &format!(
                                 "DELETE FROM _arcform_blocks.{} WHERE {} = ?1",
@@ -564,7 +581,13 @@ pub(crate) fn publish_tables(
             [],
             |r| r.get(0),
         )
-        .unwrap_or(false);
+        .map_err(|e| Error::BlockFailed {
+            step: block.name.clone(),
+            reason: format!(
+                "block '{}': could not check staging metadata: {e}",
+                block.name
+            ),
+        })?;
     if !has_meta {
         return Ok(Vec::new());
     }
@@ -750,9 +773,8 @@ pub(crate) fn publish_tables(
 
         for shapes in all_tables.values().map(|(_, s)| s) {
             for storage in shapes.values() {
-                if let Ok(cols) = describe_relation(&conn, "_arcform_blocks", storage, &block.name)
-                    && let Some((key_col, _)) = cols.first()
-                {
+                let cols = describe_relation(&conn, "_arcform_blocks", storage, &block.name)?;
+                if let Some((key_col, _)) = cols.first() {
                     conn.execute(
                         &format!(
                             "DELETE FROM _arcform_blocks.{} \
@@ -832,13 +854,17 @@ pub(crate) fn publish_tables(
 
 /// Whether `block` has any staged tables in `_arcform_blocks` (so a run knows if stacked
 /// tables exist to publish or prune even when no SQL step ran on a re-run).
-pub(crate) fn block_has_staged_tables(db: &Path, block_name: &str) -> bool {
+pub(crate) fn block_has_staged_tables(db: &Path, block_name: &str) -> Result<bool> {
     if !db.exists() {
-        return false;
+        return Ok(false);
     }
-    let Ok(conn) = crate::scratch_duckdb::open(db) else {
-        return false;
-    };
+    let conn = crate::scratch_duckdb::open(db).map_err(|e| Error::BlockFailed {
+        step: block_name.to_string(),
+        reason: format!(
+            "block '{block_name}': could not open database {} to check staged tables: {e}",
+            db.display()
+        ),
+    })?;
     let has_meta: bool = conn
         .query_row(
             "SELECT count(*) > 0 FROM information_schema.tables \
@@ -848,16 +874,22 @@ pub(crate) fn block_has_staged_tables(db: &Path, block_name: &str) -> bool {
             [],
             |r| r.get(0),
         )
-        .unwrap_or(false);
+        .map_err(|e| Error::BlockFailed {
+            step: block_name.to_string(),
+            reason: format!("block '{block_name}': could not check staging metadata: {e}"),
+        })?;
     if !has_meta {
-        return false;
+        return Ok(false);
     }
     conn.query_row(
         "SELECT count(*) > 0 FROM _arcform_blocks._arcform_block_tables WHERE block = ?1",
         [block_name],
         |r| r.get(0),
     )
-    .unwrap_or(false)
+    .map_err(|e| Error::BlockFailed {
+        step: block_name.to_string(),
+        reason: format!("block '{block_name}': could not count staged tables: {e}"),
+    })
 }
 
 /// Write (or replace) `main."<block>_items"` with one row per item in `items`:
@@ -1652,5 +1684,59 @@ steps:
                 "table {tbl} must fail naming column {col}: {msg}"
             );
         }
+    }
+
+    #[test]
+    fn staged_table_helpers_fail_closed_on_unreadable_db_or_missing_storage() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Missing DB is legitimately empty.
+        let absent = dir.path().join("absent.duckdb");
+        assert!(!block_has_staged_tables(&absent, "items").unwrap());
+
+        // Corrupt/unreadable DB file fails closed instead of returning false.
+        let corrupt = dir.path().join("corrupt.duckdb");
+        std::fs::write(&corrupt, b"not a duckdb database").unwrap();
+        assert!(block_has_staged_tables(&corrupt, "items").is_err());
+
+        // Missing registered staging storage table fails closed during publish_tables.
+        let db = dir.path().join("staged.duckdb");
+        let conn = duckdb::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE SCHEMA _arcform_blocks;
+             CREATE TABLE _arcform_blocks._arcform_block_tables (
+                 block VARCHAR, table_key VARCHAR, table_name VARCHAR,
+                 shape VARCHAR, storage_name VARCHAR
+             );
+             CREATE TABLE _arcform_blocks._arcform_block_items (
+                 block VARCHAR, table_key VARCHAR, item_key VARCHAR, shape VARCHAR
+             );
+             INSERT INTO _arcform_blocks._arcform_block_tables
+             VALUES ('items', 'prices', 'prices', 's1', 'missing_storage');
+             INSERT INTO _arcform_blocks._arcform_block_items
+             VALUES ('items', 'prices', 'ACME', 's1');",
+        )
+        .unwrap();
+        drop(conn);
+
+        assert!(block_has_staged_tables(&db, "items").unwrap());
+        let block = crate::manifest::Manifest::from_yaml_str(
+            r#"name: p
+steps:
+  - name: items
+    for_each: { values: [ACME], key: ticker }
+    steps:
+      - name: s
+        command: "true"
+"#,
+        )
+        .unwrap()
+        .top_level_steps()[0]
+            .clone();
+        let err = publish_tables(&db, &block, &["ACME".to_string()], &HashMap::new()).unwrap_err();
+        assert!(
+            err.to_string().contains("missing_storage"),
+            "missing staging table must fail closed: {err}"
+        );
     }
 }
