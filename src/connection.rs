@@ -27,7 +27,7 @@ pub(crate) use needs::{
     step_needs, step_reaches_via_definitions,
 };
 pub(crate) use passthrough::{
-    PassthroughRejection, databricks_write_refusal, extract_passthrough_query,
+    ByteOffsets, PassthroughRejection, databricks_write_refusal, extract_passthrough_query,
     extract_passthrough_select, extract_passthrough_select_classified, extract_single_select,
     placed_tokens, query_writes, render_check_passthrough_expr, render_passthrough_sql,
     render_passthrough_sql_in_schema,

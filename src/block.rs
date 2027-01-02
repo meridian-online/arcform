@@ -836,33 +836,6 @@ fn passthrough_tokenizer_connection(
     }
 }
 
-/// Line-start byte offsets for mapping `sqlparser` 1-based `(line, column)` locations into
-/// UTF-8 byte offsets of `sql`.
-struct SqlByteOffsets<'a> {
-    sql: &'a str,
-    lines: Vec<usize>,
-}
-
-impl<'a> SqlByteOffsets<'a> {
-    fn new(sql: &'a str) -> Self {
-        let after_each_newline = sql.match_indices('\n').map(|(at, _)| at + 1);
-        Self {
-            sql,
-            lines: std::iter::once(0).chain(after_each_newline).collect(),
-        }
-    }
-
-    fn of(&self, at: sqlparser::tokenizer::Location) -> usize {
-        let index = |from_one: u64| (from_one as usize).saturating_sub(1);
-        let end = self.sql.len();
-        let start = self.lines.get(index(at.line)).map_or(end, |start| *start);
-        self.sql[start..]
-            .char_indices()
-            .nth(index(at.column))
-            .map_or(end, |(within, _)| start + within)
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PassthroughLiteralKind {
     PlainSingle,
@@ -881,10 +854,11 @@ struct PassthroughLiteral {
 }
 
 /// Tokenize `sql` in `conn_type`'s own SQL dialect using `sqlparser::tokenizer::Tokenizer`,
-/// refusing any `{{column}}` placeholder outside supported single-quoted/dollar-quoted
-/// string literals (including double-quoted literals and executable MySQL `/*! ... */`
-/// hint comments, while skipping ordinary comments), and returning all supported string
-/// literals with their exact byte ranges, decoded values, and literal forms.
+/// stripping a single leading UTF-8 BOM (matching `extract_passthrough_query`), refusing any
+/// `{{column}}` placeholder outside supported single-quoted/dollar-quoted string literals
+/// (including double-quoted literals and executable MySQL/Athena `/*! ... */` hint comments,
+/// while skipping ordinary comments), and returning all supported string literals with their
+/// exact byte ranges in `sql`, decoded values, and literal forms.
 fn scan_passthrough_sql_literals(
     step_name: &str,
     sql: &str,
@@ -892,14 +866,30 @@ fn scan_passthrough_sql_literals(
     for_validation: bool,
 ) -> Result<Vec<PassthroughLiteral>> {
     use sqlparser::tokenizer::{Token, Tokenizer, Whitespace};
+    use std::borrow::Cow;
 
+    let (bom_len, scan_sql) = match sql.strip_prefix('\u{feff}') {
+        Some(rest) => ('\u{feff}'.len_utf8(), rest),
+        None => (0, sql),
+    };
     let dialect = crate::introspect::dialect_for_engine(conn_type.passthrough_dialect());
-    let tokens = Tokenizer::new(dialect.as_ref(), sql)
+    // Dialects with `supports_multiline_comment_hints()` (MySQL and Athena's GenericDialect)
+    // expand `/*! ... */` into inner tokens with shifted spans. Mask `/*!` to the same-length
+    // 3-byte `/* ` before tokenizing (matching `placed_tokens`), then inspect the unmasked
+    // `sql` slice on each `MultiLineComment` so placeholders inside executable hints are
+    // refused and ordinary string literals containing `/*!` keep their exact unmasked bytes.
+    let masked: Cow<'_, str> =
+        if dialect.supports_multiline_comment_hints() && scan_sql.contains("/*!") {
+            Cow::Owned(scan_sql.replace("/*!", "/* "))
+        } else {
+            Cow::Borrowed(scan_sql)
+        };
+    let tokens = Tokenizer::new(dialect.as_ref(), masked.as_ref())
         .tokenize_with_location()
         .map_err(|e| {
             Error::SqlReader(format!("step '{step_name}': could not tokenize SQL: {e}"))
         })?;
-    let offsets = SqlByteOffsets::new(sql);
+    let offsets = crate::connection::ByteOffsets::new(scan_sql);
 
     let refuse_outside = |col: &str| {
         let msg = format!(
@@ -937,8 +927,8 @@ fn scan_passthrough_sql_literals(
         if matches!(tws.token, Token::EOF) {
             break;
         }
-        let start = offsets.of(tws.span.start);
-        let end = offsets.of(tws.span.end);
+        let start = bom_len + offsets.of(tws.span.start);
+        let end = bom_len + offsets.of(tws.span.end);
         let raw_slice = sql.get(start..end).unwrap_or("");
 
         match tws.token {
@@ -952,20 +942,18 @@ fn scan_passthrough_sql_literals(
                 continue;
             }
             Token::Whitespace(Whitespace::MultiLineComment(_)) => {
-                // MySQL conditional comments `/*! ... */` execute as SQL; treat them as
-                // executable code rather than comments so placeholders inside are refused.
+                check_run(run_start, run_end)?;
+                run_start = None;
+                prev_raw_prefix_end = None;
+                // Executable MySQL/Athena conditional hints `/*! ... */` were masked to
+                // `/*  ... */` above so their spans stay exact; refuse any placeholder
+                // inside an unmasked `/*!` hint while skipping ordinary `/* ... */` comments.
                 if dialect.supports_multiline_comment_hints() && raw_slice.starts_with("/*!") {
-                    if run_start.is_none() {
-                        run_start = Some(start);
-                    }
-                    run_end = end;
-                    prev_raw_prefix_end = None;
                     after_e_literal = false;
                     saw_newline_since_e = false;
-                } else {
-                    check_run(run_start, run_end)?;
-                    run_start = None;
-                    prev_raw_prefix_end = None;
+                    if let Some((_, col)) = placeholders(raw_slice).first() {
+                        return Err(refuse_outside(col));
+                    }
                 }
                 continue;
             }
@@ -1273,9 +1261,10 @@ fn fill_passthrough_sql_literal(
             {
                 let prefix = &raw_sql_slice[..quote_idx];
                 let body = &raw_sql_slice[quote_idx + 1..raw_sql_slice.len() - 1];
+                let (_, uses_bs) = escape_sql_value_for_dialect("", Some(conn_type));
                 let (new_body, _) =
-                    substitute_in_literal_body(step_name, body, item, safe_path, false, |v| {
-                        Ok(v.replace('\'', "''"))
+                    substitute_in_literal_body(step_name, body, item, safe_path, uses_bs, |v| {
+                        Ok(escape_sql_value_for_dialect(v, Some(conn_type)).0)
                     })?;
                 return Ok(format!("{prefix}'{new_body}'"));
             }
@@ -1459,11 +1448,12 @@ fn substitute_in_literal_body(
     safe_path: bool,
     check_odd_backslash: bool,
     mut escape_val: impl FnMut(&str) -> Result<String>,
-) -> Result<(String, bool)> {
+) -> Result<(String, usize)> {
     let found = placeholders(body);
     if found.is_empty() {
-        return Ok((body.to_string(), false));
+        return Ok((body.to_string(), 0));
     }
+    let count = found.len();
     let mut out = String::with_capacity(body.len());
     let mut at = 0;
     for (range, column) in found {
@@ -1494,7 +1484,7 @@ fn substitute_in_literal_body(
         at = range.end;
     }
     out.push_str(&body[at..]);
-    Ok((out, true))
+    Ok((out, count))
 }
 
 /// Fill `{{column}}` placeholders inside one tokenized SQL string literal (`tokens[i..next_i]`),
@@ -1508,6 +1498,7 @@ fn fill_sql_literal(
     batch: &crate::duckdb_tokens::BatchTokens,
     i: usize,
     next_i: usize,
+    expected_placeholders: usize,
     filled_decoded: &str,
     item: &Item,
     safe_path: bool,
@@ -1597,7 +1588,8 @@ fn fill_sql_literal(
         tokens[i].word.starts_with(['E', 'e']) && tokens[i].word.as_bytes().get(1) == Some(&b'\'');
     let mut out = String::with_capacity(raw_sql_slice.len());
     let mut cursor = 0;
-    let mut replaced_any = false;
+    let mut replaced_count: usize = 0;
+    let mut span_ok = true;
     for tok in &tokens[i..next_i] {
         if tok.is_comment() {
             continue;
@@ -1609,13 +1601,13 @@ fn fill_sql_literal(
                 .checked_sub(1)
                 .and_then(|last| batch.origin.at(tok.start + last)),
         ) else {
-            replaced_any = false;
+            span_ok = false;
             break;
         };
         let rel_start = tok_file_start.saturating_sub(file_start);
         let rel_end = (tok_file_end_last + 1).saturating_sub(file_start);
         if rel_end > raw_sql_slice.len() || rel_start < cursor {
-            replaced_any = false;
+            span_ok = false;
             break;
         }
         out.push_str(&raw_sql_slice[cursor..rel_start]);
@@ -1627,7 +1619,7 @@ fn fill_sql_literal(
             let prefix = &chunk[..quote_idx];
             let body = &chunk[quote_idx + 1..chunk.len() - 1];
             let uses_bs = is_e_literal || escape_sql_value_for_dialect("", connection).1;
-            let (new_body, did_replace) =
+            let (new_body, count) =
                 substitute_in_literal_body(step_name, body, item, safe_path, uses_bs, |v| {
                     if is_e_literal {
                         Ok(crate::database::my_escape(v)
@@ -1637,7 +1629,7 @@ fn fill_sql_literal(
                         Ok(escape_sql_value_for_dialect(v, connection).0)
                     }
                 })?;
-            replaced_any |= did_replace;
+            replaced_count += count;
             if rel_start == 0 && prefix.is_empty() && connection == Some(ConnectionType::Mssql) {
                 out.push('N');
             }
@@ -1650,7 +1642,7 @@ fn fill_sql_literal(
         }
         cursor = rel_end;
     }
-    if replaced_any {
+    if span_ok && replaced_count == expected_placeholders {
         out.push_str(&raw_sql_slice[cursor..]);
         return Ok(out);
     }
@@ -1758,7 +1750,8 @@ pub(crate) fn fill_sql_detailed(
                 {
                     check_run(run_start, run_end)?;
                     run_start = None;
-                    if !placeholders(&decoded).is_empty() {
+                    let decoded_placeholders = placeholders(&decoded);
+                    if !decoded_placeholders.is_empty() {
                         let (read_kind, write_kind, matched_reads) =
                             match_local_sql_asset(&decoded, assets);
                         let safe_path = read_kind.is_some() || write_kind.is_some();
@@ -1810,6 +1803,7 @@ pub(crate) fn fill_sql_detailed(
                             batch,
                             i,
                             next_i,
+                            decoded_placeholders.len(),
                             &filled,
                             item,
                             safe_path,
@@ -5711,5 +5705,146 @@ steps:
                 "{conn_type:?} must not substitute inside -- comment between \\' literals"
             );
         }
+
+        // 9. National strings `N'{{name}}'` on MySQL/Snowflake/Redshift escape backslashes
+        //    and quotes according to the connection dialect and guard odd trailing `\`.
+        let national_sql = "SELECT * FROM items WHERE name = N'{{name}}'";
+        for payload in ["foo\\", "a\\' OR 1=1 -- "] {
+            let filled = fill_sql_detailed(
+                "pull",
+                national_sql,
+                &item_for(&[("name", payload)]),
+                &assets,
+                None,
+                Some(ConnectionType::Mysql),
+            )
+            .unwrap();
+            let query =
+                extract_passthrough_query(&filled.sql, "pull", ConnectionType::Mysql).unwrap();
+            let dialect = dialect_for_engine(ConnectionType::Mysql.passthrough_dialect());
+            let stmts = parse_sql_guarded(dialect.as_ref(), &query.remote_sql).unwrap();
+            let Statement::Query(q) = &stmts[0] else {
+                panic!("expected query, got {:?}", stmts[0]);
+            };
+            let SetExpr::Select(sel) = q.body.as_ref() else {
+                panic!("expected SELECT, got {:?}", q.body);
+            };
+            let Some(Expr::BinaryOp { right, .. }) = sel.selection.as_ref() else {
+                panic!(
+                    "MySQL N'...' broke out for {payload:?}: {}",
+                    query.remote_sql
+                );
+            };
+            assert!(
+                matches!(
+                    right.as_ref(),
+                    Expr::Value(v) if matches!(v.value, Value::NationalStringLiteral(_))
+                ),
+                "expected NationalStringLiteral for {payload:?}, got {right:?} in {}",
+                query.remote_sql
+            );
+        }
+        assert!(
+            fill_sql_detailed(
+                "pull",
+                r"SELECT N'prefix\{{name}}'",
+                &item_for(&[("name", "' OR 1=1 -- ")]),
+                &assets,
+                None,
+                Some(ConnectionType::Mysql),
+            )
+            .is_err(),
+            "MySQL N'...' must refuse placeholder after unescaped backslash"
+        );
+
+        // 10. Executable MySQL/Athena `/*! ... */` hints containing placeholders are refused
+        //     while hints without placeholders and ordinary `/* {{ignored}} */` comments pass.
+        for conn_type in [ConnectionType::Mysql, ConnectionType::Athena] {
+            for hint_sql in [
+                "SELECT * FROM t /*!50000 WHERE id = {{id}} */",
+                "SELECT * FROM t /*! WHERE ticker = '{{ticker}}' */",
+                "SELECT * FROM t /*!50000 WHERE ticker = '{{ticker}}.AX' */",
+            ] {
+                assert!(
+                    refuse_sql_placeholders_outside_quotes("pull", hint_sql, None, Some(conn_type))
+                        .is_err(),
+                    "{conn_type:?} must refuse placeholder inside executable hint: {hint_sql}"
+                );
+                assert!(
+                    fill_sql_detailed(
+                        "pull",
+                        hint_sql,
+                        &item_for(&[("id", "1"), ("ticker", "ACME")]),
+                        &assets,
+                        None,
+                        Some(conn_type),
+                    )
+                    .is_err(),
+                    "{conn_type:?} fill must refuse placeholder inside executable hint: {hint_sql}"
+                );
+            }
+            let ok_hint = "SELECT /*!40001 SQL_NO_CACHE */ * FROM t /* {{ignored}} */ WHERE ticker = '{{ticker}}'";
+            refuse_sql_placeholders_outside_quotes("pull", ok_hint, None, Some(conn_type)).unwrap();
+            let filled = fill_sql_detailed(
+                "pull",
+                ok_hint,
+                &ticker_item,
+                &assets,
+                None,
+                Some(conn_type),
+            )
+            .unwrap();
+            assert_eq!(
+                filled.sql,
+                "SELECT /*!40001 SQL_NO_CACHE */ * FROM t /* {{ignored}} */ WHERE ticker = 'ACME'"
+            );
+        }
+
+        // 11. Single leading UTF-8 BOM is accepted on passthrough connections; double BOM fails.
+        let bom_sql = "\u{feff}SELECT * FROM orders WHERE ticker = '{{ticker}}'";
+        for conn_type in [ConnectionType::Mysql, ConnectionType::Postgres] {
+            refuse_sql_placeholders_outside_quotes("pull", bom_sql, None, Some(conn_type)).unwrap();
+            let filled = fill_sql_detailed(
+                "pull",
+                bom_sql,
+                &ticker_item,
+                &assets,
+                None,
+                Some(conn_type),
+            )
+            .unwrap();
+            assert_eq!(
+                filled.sql,
+                "\u{feff}SELECT * FROM orders WHERE ticker = 'ACME'"
+            );
+            let double_bom = format!("\u{feff}{bom_sql}");
+            let double_filled = fill_sql_detailed(
+                "pull",
+                &double_bom,
+                &ticker_item,
+                &assets,
+                None,
+                Some(conn_type),
+            )
+            .unwrap();
+            assert!(
+                extract_passthrough_query(&double_filled.sql, "pull", conn_type).is_err(),
+                "{conn_type:?} must preserve second BOM so passthrough refuses double BOM"
+            );
+        }
+
+        // 12. Continued DuckDB string literal with one intact placeholder and one split across
+        //     a newline falls back cleanly so both placeholders are substituted.
+        let split_cont = "SELECT '{{a}}'\n'{{b'\n'c}}'";
+        let filled = fill_sql_detailed(
+            "pull",
+            split_cont,
+            &item_for(&[("a", "one"), ("bc", "two")]),
+            &assets,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(filled.sql, "SELECT 'onetwo'");
     }
 }
