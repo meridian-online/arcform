@@ -813,13 +813,512 @@ fn tokenize_sql_for_fill(
     res.map_err(|r| Error::SqlReader(format!("step '{step_name}': could not tokenize SQL: {r}")))
 }
 
+/// Whether `connection` runs as a non-DuckDB passthrough dialect whose SQL must be
+/// tokenized with `sqlparser` in that connection's dialect rather than DuckDB's
+/// `sql_tokenize` (keeping DuckDB's tokenizer for local DuckDB SQL and DuckDB-executed
+/// connections: `duckdb`, `sqlite`, `ducklake`, `motherduck`).
+fn passthrough_tokenizer_connection(
+    connection: Option<crate::connection::ConnectionType>,
+) -> Option<crate::connection::ConnectionType> {
+    use crate::connection::ConnectionType;
+    match connection {
+        Some(
+            c @ (ConnectionType::Postgres
+            | ConnectionType::Mysql
+            | ConnectionType::Mssql
+            | ConnectionType::Bigquery
+            | ConnectionType::Databricks
+            | ConnectionType::Snowflake
+            | ConnectionType::Athena
+            | ConnectionType::Redshift),
+        ) => Some(c),
+        _ => None,
+    }
+}
+
+/// Line-start byte offsets for mapping `sqlparser` 1-based `(line, column)` locations into
+/// UTF-8 byte offsets of `sql`.
+struct SqlByteOffsets<'a> {
+    sql: &'a str,
+    lines: Vec<usize>,
+}
+
+impl<'a> SqlByteOffsets<'a> {
+    fn new(sql: &'a str) -> Self {
+        let after_each_newline = sql.match_indices('\n').map(|(at, _)| at + 1);
+        Self {
+            sql,
+            lines: std::iter::once(0).chain(after_each_newline).collect(),
+        }
+    }
+
+    fn of(&self, at: sqlparser::tokenizer::Location) -> usize {
+        let index = |from_one: u64| (from_one as usize).saturating_sub(1);
+        let end = self.sql.len();
+        let start = self.lines.get(index(at.line)).map_or(end, |start| *start);
+        self.sql[start..]
+            .char_indices()
+            .nth(index(at.column))
+            .map_or(end, |(within, _)| start + within)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PassthroughLiteralKind {
+    PlainSingle,
+    National,
+    Escaped,
+    DollarQuoted,
+    TripleSingle,
+    RawSingle,
+    TripleRawSingle,
+}
+
+struct PassthroughLiteral {
+    range: std::ops::Range<usize>,
+    decoded: String,
+    kind: PassthroughLiteralKind,
+}
+
+/// Tokenize `sql` in `conn_type`'s own SQL dialect using `sqlparser::tokenizer::Tokenizer`,
+/// refusing any `{{column}}` placeholder outside supported single-quoted/dollar-quoted
+/// string literals (including double-quoted literals and executable MySQL `/*! ... */`
+/// hint comments, while skipping ordinary comments), and returning all supported string
+/// literals with their exact byte ranges, decoded values, and literal forms.
+fn scan_passthrough_sql_literals(
+    step_name: &str,
+    sql: &str,
+    conn_type: crate::connection::ConnectionType,
+    for_validation: bool,
+) -> Result<Vec<PassthroughLiteral>> {
+    use sqlparser::tokenizer::{Token, Tokenizer, Whitespace};
+
+    let dialect = crate::introspect::dialect_for_engine(conn_type.passthrough_dialect());
+    let tokens = Tokenizer::new(dialect.as_ref(), sql)
+        .tokenize_with_location()
+        .map_err(|e| {
+            Error::SqlReader(format!("step '{step_name}': could not tokenize SQL: {e}"))
+        })?;
+    let offsets = SqlByteOffsets::new(sql);
+
+    let refuse_outside = |col: &str| {
+        let msg = format!(
+            "step '{step_name}': {{{{{col}}}}} can only be used inside a quoted string in SQL"
+        );
+        if for_validation {
+            Error::ManifestValidation(msg)
+        } else {
+            Error::BlockFailed {
+                step: step_name.to_string(),
+                reason: msg,
+            }
+        }
+    };
+
+    let mut run_start: Option<usize> = None;
+    let mut run_end: usize = 0;
+    let check_run = |start: Option<usize>, end: usize| -> Result<()> {
+        if let Some(s) = start
+            && s < end
+            && let Some(slice) = sql.get(s..end)
+            && let Some((_, col)) = placeholders(slice).first()
+        {
+            return Err(refuse_outside(col));
+        }
+        Ok(())
+    };
+
+    let mut literals: Vec<PassthroughLiteral> = Vec::new();
+    let mut prev_raw_prefix_end: Option<usize> = None;
+    let mut after_e_literal = false;
+    let mut saw_newline_since_e = false;
+
+    for tws in tokens {
+        if matches!(tws.token, Token::EOF) {
+            break;
+        }
+        let start = offsets.of(tws.span.start);
+        let end = offsets.of(tws.span.end);
+        let raw_slice = sql.get(start..end).unwrap_or("");
+
+        match tws.token {
+            Token::Whitespace(Whitespace::SingleLineComment { .. }) => {
+                check_run(run_start, run_end)?;
+                run_start = None;
+                prev_raw_prefix_end = None;
+                if after_e_literal {
+                    saw_newline_since_e = true;
+                }
+                continue;
+            }
+            Token::Whitespace(Whitespace::MultiLineComment(_)) => {
+                // MySQL conditional comments `/*! ... */` execute as SQL; treat them as
+                // executable code rather than comments so placeholders inside are refused.
+                if dialect.supports_multiline_comment_hints() && raw_slice.starts_with("/*!") {
+                    if run_start.is_none() {
+                        run_start = Some(start);
+                    }
+                    run_end = end;
+                    prev_raw_prefix_end = None;
+                    after_e_literal = false;
+                    saw_newline_since_e = false;
+                } else {
+                    check_run(run_start, run_end)?;
+                    run_start = None;
+                    prev_raw_prefix_end = None;
+                }
+                continue;
+            }
+            Token::Whitespace(ws) => {
+                if after_e_literal && matches!(ws, Whitespace::Newline) {
+                    saw_newline_since_e = true;
+                }
+                prev_raw_prefix_end = None;
+                continue;
+            }
+            Token::DoubleQuotedString(_)
+            | Token::TripleDoubleQuotedString(_)
+            | Token::DoubleQuotedRawStringLiteral(_)
+            | Token::TripleDoubleQuotedRawStringLiteral(_)
+            | Token::DoubleQuotedByteStringLiteral(_)
+            | Token::TripleDoubleQuotedByteStringLiteral(_) => {
+                check_run(run_start, run_end)?;
+                run_start = None;
+                prev_raw_prefix_end = None;
+                after_e_literal = false;
+                saw_newline_since_e = false;
+                if let Some((_, col)) = placeholders(raw_slice).first() {
+                    return Err(refuse_outside(col));
+                }
+                continue;
+            }
+            Token::SingleQuotedString(decoded) => {
+                check_run(run_start, run_end)?;
+                run_start = None;
+                let is_raw = prev_raw_prefix_end == Some(start);
+                let is_e_cont = after_e_literal && saw_newline_since_e;
+                let kind = if is_raw {
+                    PassthroughLiteralKind::RawSingle
+                } else if is_e_cont {
+                    PassthroughLiteralKind::Escaped
+                } else {
+                    PassthroughLiteralKind::PlainSingle
+                };
+                literals.push(PassthroughLiteral {
+                    range: start..end,
+                    decoded,
+                    kind,
+                });
+                prev_raw_prefix_end = None;
+                after_e_literal = is_e_cont;
+                saw_newline_since_e = false;
+                continue;
+            }
+            Token::SingleQuotedByteStringLiteral(decoded) => {
+                check_run(run_start, run_end)?;
+                run_start = None;
+                literals.push(PassthroughLiteral {
+                    range: start..end,
+                    decoded,
+                    kind: PassthroughLiteralKind::PlainSingle,
+                });
+                prev_raw_prefix_end = None;
+                after_e_literal = false;
+                saw_newline_since_e = false;
+                continue;
+            }
+            Token::NationalStringLiteral(decoded) => {
+                check_run(run_start, run_end)?;
+                run_start = None;
+                literals.push(PassthroughLiteral {
+                    range: start..end,
+                    decoded,
+                    kind: PassthroughLiteralKind::National,
+                });
+                prev_raw_prefix_end = None;
+                after_e_literal = false;
+                saw_newline_since_e = false;
+                continue;
+            }
+            Token::EscapedStringLiteral(decoded) => {
+                check_run(run_start, run_end)?;
+                run_start = None;
+                literals.push(PassthroughLiteral {
+                    range: start..end,
+                    decoded,
+                    kind: PassthroughLiteralKind::Escaped,
+                });
+                prev_raw_prefix_end = None;
+                after_e_literal = true;
+                saw_newline_since_e = false;
+                continue;
+            }
+            Token::DollarQuotedString(dq) => {
+                check_run(run_start, run_end)?;
+                run_start = None;
+                literals.push(PassthroughLiteral {
+                    range: start..end,
+                    decoded: dq.value,
+                    kind: PassthroughLiteralKind::DollarQuoted,
+                });
+                prev_raw_prefix_end = None;
+                after_e_literal = false;
+                saw_newline_since_e = false;
+                continue;
+            }
+            Token::TripleSingleQuotedString(decoded)
+            | Token::TripleSingleQuotedByteStringLiteral(decoded) => {
+                check_run(run_start, run_end)?;
+                run_start = None;
+                literals.push(PassthroughLiteral {
+                    range: start..end,
+                    decoded,
+                    kind: PassthroughLiteralKind::TripleSingle,
+                });
+                prev_raw_prefix_end = None;
+                after_e_literal = false;
+                saw_newline_since_e = false;
+                continue;
+            }
+            Token::SingleQuotedRawStringLiteral(decoded) => {
+                check_run(run_start, run_end)?;
+                run_start = None;
+                literals.push(PassthroughLiteral {
+                    range: start..end,
+                    decoded,
+                    kind: PassthroughLiteralKind::RawSingle,
+                });
+                prev_raw_prefix_end = None;
+                after_e_literal = false;
+                saw_newline_since_e = false;
+                continue;
+            }
+            Token::TripleSingleQuotedRawStringLiteral(decoded) => {
+                check_run(run_start, run_end)?;
+                run_start = None;
+                literals.push(PassthroughLiteral {
+                    range: start..end,
+                    decoded,
+                    kind: PassthroughLiteralKind::TripleRawSingle,
+                });
+                prev_raw_prefix_end = None;
+                after_e_literal = false;
+                saw_newline_since_e = false;
+                continue;
+            }
+            Token::Word(w)
+                if w.quote_style.is_none()
+                    && matches!(
+                        conn_type,
+                        crate::connection::ConnectionType::Bigquery
+                            | crate::connection::ConnectionType::Databricks
+                    )
+                    && matches!(
+                        w.value.as_str(),
+                        "r" | "R" | "rb" | "rB" | "Rb" | "RB" | "br" | "bR" | "Br" | "BR"
+                    ) =>
+            {
+                if run_start.is_none() {
+                    run_start = Some(start);
+                }
+                run_end = end;
+                prev_raw_prefix_end = Some(end);
+                after_e_literal = false;
+                saw_newline_since_e = false;
+            }
+            _ => {
+                if run_start.is_none() {
+                    run_start = Some(start);
+                }
+                run_end = end;
+                prev_raw_prefix_end = None;
+                after_e_literal = false;
+                saw_newline_since_e = false;
+            }
+        }
+    }
+    check_run(run_start, run_end)?;
+    Ok(literals)
+}
+
+/// Fill `{{column}}` placeholders inside one passthrough string literal token, preserving
+/// the author's original literal form and static text while escaping only substituted item
+/// values for `conn_type`'s dialect.
+fn fill_passthrough_sql_literal(
+    step_name: &str,
+    raw_sql_slice: &str,
+    kind: PassthroughLiteralKind,
+    filled_decoded: &str,
+    item: &Item,
+    safe_path: bool,
+    conn_type: crate::connection::ConnectionType,
+) -> Result<String> {
+    use crate::connection::ConnectionType;
+
+    match kind {
+        PassthroughLiteralKind::DollarQuoted => {
+            if raw_sql_slice.starts_with('$')
+                && let Some(close) = raw_sql_slice[1..].find('$')
+            {
+                let tag = &raw_sql_slice[..close + 2];
+                if raw_sql_slice.len() >= 2 * tag.len() && raw_sql_slice.ends_with(tag) {
+                    let body = &raw_sql_slice[tag.len()..raw_sql_slice.len() - tag.len()];
+                    let (new_body, _) =
+                        substitute_in_literal_body(step_name, body, item, safe_path, false, |v| {
+                            Ok(v.to_string())
+                        })?;
+                    let assembled = format!("{new_body}{tag}");
+                    if assembled.find(tag) == Some(new_body.len()) {
+                        return Ok(format!("{tag}{assembled}"));
+                    }
+                    return Ok(quote_sql_string_literal(filled_decoded, Some(conn_type)));
+                }
+            }
+            Ok(quote_sql_string_literal(filled_decoded, Some(conn_type)))
+        }
+        PassthroughLiteralKind::RawSingle => {
+            if let Some(quote_idx) = raw_sql_slice.find('\'')
+                && raw_sql_slice.ends_with('\'')
+                && raw_sql_slice.len() >= quote_idx + 2
+            {
+                let prefix = &raw_sql_slice[..quote_idx];
+                let body = &raw_sql_slice[quote_idx + 1..raw_sql_slice.len() - 1];
+                let (new_body, _) =
+                    substitute_in_literal_body(step_name, body, item, safe_path, true, |v| {
+                        if v.contains(['\'', '\r', '\n']) || v.ends_with('\\') {
+                            return Err(Error::BlockFailed {
+                                step: step_name.to_string(),
+                                reason: format!(
+                                    "step '{step_name}': item '{}' holds a quote, newline, or \
+                                     trailing backslash that cannot be safely filled into a raw \
+                                     SQL string literal",
+                                    item.key
+                                ),
+                            });
+                        }
+                        Ok(v.to_string())
+                    })?;
+                return Ok(format!("{prefix}'{new_body}'"));
+            }
+            Err(Error::BlockFailed {
+                step: step_name.to_string(),
+                reason: format!("step '{step_name}': could not read raw SQL string literal"),
+            })
+        }
+        PassthroughLiteralKind::TripleRawSingle => {
+            if let Some(quote_idx) = raw_sql_slice.find("'''")
+                && raw_sql_slice.ends_with("'''")
+                && raw_sql_slice.len() >= quote_idx + 6
+            {
+                let prefix = &raw_sql_slice[..quote_idx];
+                let body = &raw_sql_slice[quote_idx + 3..raw_sql_slice.len() - 3];
+                let (new_body, _) =
+                    substitute_in_literal_body(step_name, body, item, safe_path, true, |v| {
+                        if v.contains(['\'', '\r', '\n']) || v.ends_with('\\') {
+                            return Err(Error::BlockFailed {
+                                step: step_name.to_string(),
+                                reason: format!(
+                                    "step '{step_name}': item '{}' holds a quote, newline, or \
+                                     trailing backslash that cannot be safely filled into a raw \
+                                     SQL string literal",
+                                    item.key
+                                ),
+                            });
+                        }
+                        Ok(v.to_string())
+                    })?;
+                return Ok(format!("{prefix}'''{new_body}'''"));
+            }
+            Err(Error::BlockFailed {
+                step: step_name.to_string(),
+                reason: format!("step '{step_name}': could not read raw SQL string literal"),
+            })
+        }
+        PassthroughLiteralKind::TripleSingle => {
+            if let Some(quote_idx) = raw_sql_slice.find("'''")
+                && raw_sql_slice.ends_with("'''")
+                && raw_sql_slice.len() >= quote_idx + 6
+            {
+                let prefix = &raw_sql_slice[..quote_idx];
+                let body = &raw_sql_slice[quote_idx + 3..raw_sql_slice.len() - 3];
+                let (new_body, _) =
+                    substitute_in_literal_body(step_name, body, item, safe_path, true, |v| {
+                        Ok(crate::database::bq_escape(v))
+                    })?;
+                return Ok(format!("{prefix}'''{new_body}'''"));
+            }
+            Ok(quote_sql_string_literal(filled_decoded, Some(conn_type)))
+        }
+        PassthroughLiteralKind::Escaped => {
+            if let Some(quote_idx) = raw_sql_slice.find('\'')
+                && raw_sql_slice.ends_with('\'')
+                && raw_sql_slice.len() >= quote_idx + 2
+            {
+                let prefix = &raw_sql_slice[..quote_idx];
+                let body = &raw_sql_slice[quote_idx + 1..raw_sql_slice.len() - 1];
+                let (new_body, _) =
+                    substitute_in_literal_body(step_name, body, item, safe_path, true, |v| {
+                        Ok(crate::database::my_escape(v)
+                            .replace('\n', "\\n")
+                            .replace('\r', "\\r"))
+                    })?;
+                return Ok(format!("{prefix}'{new_body}'"));
+            }
+            Ok(quote_sql_string_literal(filled_decoded, Some(conn_type)))
+        }
+        PassthroughLiteralKind::National => {
+            if let Some(quote_idx) = raw_sql_slice.find('\'')
+                && raw_sql_slice.ends_with('\'')
+                && raw_sql_slice.len() >= quote_idx + 2
+            {
+                let prefix = &raw_sql_slice[..quote_idx];
+                let body = &raw_sql_slice[quote_idx + 1..raw_sql_slice.len() - 1];
+                let (new_body, _) =
+                    substitute_in_literal_body(step_name, body, item, safe_path, false, |v| {
+                        Ok(v.replace('\'', "''"))
+                    })?;
+                return Ok(format!("{prefix}'{new_body}'"));
+            }
+            Ok(quote_sql_string_literal(filled_decoded, Some(conn_type)))
+        }
+        PassthroughLiteralKind::PlainSingle => {
+            if let Some(quote_idx) = raw_sql_slice.find('\'')
+                && raw_sql_slice.ends_with('\'')
+                && raw_sql_slice.len() >= quote_idx + 2
+            {
+                let prefix = &raw_sql_slice[..quote_idx];
+                let body = &raw_sql_slice[quote_idx + 1..raw_sql_slice.len() - 1];
+                let (_, uses_bs) = escape_sql_value_for_dialect("", Some(conn_type));
+                let (new_body, _) =
+                    substitute_in_literal_body(step_name, body, item, safe_path, uses_bs, |v| {
+                        Ok(escape_sql_value_for_dialect(v, Some(conn_type)).0)
+                    })?;
+                let mssql_prefix = if prefix.is_empty() && conn_type == ConnectionType::Mssql {
+                    "N"
+                } else {
+                    ""
+                };
+                return Ok(format!("{mssql_prefix}{prefix}'{new_body}'"));
+            }
+            Ok(quote_sql_string_literal(filled_decoded, Some(conn_type)))
+        }
+    }
+}
+
 /// Refuse any `{{column}}` placeholder that appears in `sql` outside a quoted string
-/// literal or SQL comment, using DuckDB's own tokens from [`crate::duckdb_tokens`].
+/// literal or SQL comment. Uses `sqlparser` in `connection`'s dialect for non-DuckDB
+/// passthrough connections, and DuckDB's own tokens from [`crate::duckdb_tokens`] for
+/// local DuckDB SQL and DuckDB-executed connections.
 pub(crate) fn refuse_sql_placeholders_outside_quotes(
     step_name: &str,
     sql: &str,
     engine: Option<&dyn crate::engine::Engine>,
+    connection: Option<crate::connection::ConnectionType>,
 ) -> Result<()> {
+    if let Some(conn_type) = passthrough_tokenizer_connection(connection) {
+        let _ = scan_passthrough_sql_literals(step_name, sql, conn_type, true)?;
+        return Ok(());
+    }
     let file_tokens = tokenize_sql_for_fill(step_name, sql, engine)?;
     for batch in &file_tokens.batches {
         let tokens = &batch.tokens;
@@ -1171,115 +1670,164 @@ pub(crate) fn fill_sql_detailed(
     engine: Option<&dyn crate::engine::Engine>,
     connection: Option<crate::connection::ConnectionType>,
 ) -> Result<FilledSql> {
-    let file_tokens = tokenize_sql_for_fill(step_name, sql, engine)?;
-
     let mut replacements: Vec<(std::ops::Range<usize>, String)> = Vec::new();
     let mut local_read_paths: Vec<(String, AssetKind)> = Vec::new();
     let mut local_write_paths: Vec<(String, AssetKind)> = Vec::new();
     let mut replaced_graph_reads: BTreeSet<String> = BTreeSet::new();
 
-    for batch in &file_tokens.batches {
-        let tokens = &batch.tokens;
-        let mut i = 0;
-        let mut run_start: Option<usize> = None;
-        let mut run_end: usize = 0;
-        let check_run = |start: Option<usize>, end: usize| -> Result<()> {
-            if let Some(s) = start
-                && s < end
-                && let Some(slice) = batch.text.get(s..end)
-                && let Some((_, col)) = placeholders(slice).first()
-            {
+    if let Some(conn_type) = passthrough_tokenizer_connection(connection) {
+        let literals = scan_passthrough_sql_literals(step_name, sql, conn_type, false)?;
+        for lit in literals {
+            let Some(raw_sql_slice) = sql.get(lit.range.clone()) else {
+                continue;
+            };
+            if placeholders(raw_sql_slice).is_empty() {
+                continue;
+            }
+            let (read_kind, write_kind, matched_reads) =
+                match_local_sql_asset(&lit.decoded, assets);
+            let safe_path = read_kind.is_some() || write_kind.is_some();
+            let filled = fill_string(step_name, &lit.decoded, item, safe_path)?;
+            if filled.contains('\0') {
                 return Err(Error::BlockFailed {
                     step: step_name.to_string(),
                     reason: format!(
-                        "step '{step_name}': {{{{{col}}}}} can only be used inside a quoted string in SQL"
+                        "step '{step_name}': item '{}' holds a NUL byte that cannot be written \
+                         into SQL",
+                        item.key
                     ),
                 });
             }
-            Ok(())
-        };
-
-        while i < tokens.len() {
-            let tok = &tokens[i];
-            if tok.is_comment() {
-                check_run(run_start, run_end)?;
-                run_start = None;
-                i += 1;
-                continue;
+            if let Some(rk) = read_kind {
+                local_read_paths.push((filled.clone(), rk));
+                replaced_graph_reads.extend(matched_reads);
             }
-            if crate::duckdb_tokens::opens_string_literal(&tok.word)
-                && let Some((decoded, next_i)) =
-                    crate::duckdb_tokens::decode_string_literal(batch.text.as_bytes(), tokens, i)
-            {
-                check_run(run_start, run_end)?;
-                run_start = None;
-                if !placeholders(&decoded).is_empty() {
-                    let (read_kind, write_kind, matched_reads) =
-                        match_local_sql_asset(&decoded, assets);
-                    let safe_path = read_kind.is_some() || write_kind.is_some();
-                    let filled = fill_string(step_name, &decoded, item, safe_path)?;
-                    if filled.contains('\0') {
-                        return Err(Error::BlockFailed {
-                            step: step_name.to_string(),
-                            reason: format!(
-                                "step '{step_name}': item '{}' holds a NUL byte that cannot be \
-                                 written into SQL",
-                                item.key
-                            ),
-                        });
-                    }
-                    if let Some(rk) = read_kind {
-                        local_read_paths.push((filled.clone(), rk));
-                        replaced_graph_reads.extend(matched_reads);
-                    }
-                    if let Some(wk) = write_kind {
-                        local_write_paths.push((filled.clone(), wk));
-                    }
-                    let b_start = tok.start;
-                    let last_tok = &tokens[next_i - 1];
-                    let b_end = last_tok.start + last_tok.word.len();
-                    let (Some(file_start), Some(file_end_last)) =
-                        (batch.origin.at(b_start), batch.origin.at(b_end - 1))
-                    else {
-                        return Err(Error::BlockFailed {
-                            step: step_name.to_string(),
-                            reason: format!(
-                                "step '{step_name}': could not map SQL string literal back to file"
-                            ),
-                        });
-                    };
-                    let Some(raw_sql_slice) = sql.get(file_start..(file_end_last + 1)) else {
-                        return Err(Error::BlockFailed {
-                            step: step_name.to_string(),
-                            reason: format!(
-                                "step '{step_name}': could not map SQL string literal back to file"
-                            ),
-                        });
-                    };
-                    let quoted = fill_sql_literal(
-                        step_name,
-                        raw_sql_slice,
-                        file_start,
-                        batch,
-                        i,
-                        next_i,
-                        &filled,
-                        item,
-                        safe_path,
-                        connection,
-                    )?;
-                    replacements.push((file_start..(file_end_last + 1), quoted));
-                }
-                i = next_i;
-                continue;
+            if let Some(wk) = write_kind {
+                local_write_paths.push((filled.clone(), wk));
             }
-            if run_start.is_none() {
-                run_start = Some(tok.start);
-            }
-            run_end = tok.start + tok.word.len();
-            i += 1;
+            let quoted = fill_passthrough_sql_literal(
+                step_name,
+                raw_sql_slice,
+                lit.kind,
+                &filled,
+                item,
+                safe_path,
+                conn_type,
+            )?;
+            replacements.push((lit.range, quoted));
         }
-        check_run(run_start, run_end)?;
+    } else {
+        let file_tokens = tokenize_sql_for_fill(step_name, sql, engine)?;
+
+        for batch in &file_tokens.batches {
+            let tokens = &batch.tokens;
+            let mut i = 0;
+            let mut run_start: Option<usize> = None;
+            let mut run_end: usize = 0;
+            let check_run = |start: Option<usize>, end: usize| -> Result<()> {
+                if let Some(s) = start
+                    && s < end
+                    && let Some(slice) = batch.text.get(s..end)
+                    && let Some((_, col)) = placeholders(slice).first()
+                {
+                    return Err(Error::BlockFailed {
+                        step: step_name.to_string(),
+                        reason: format!(
+                            "step '{step_name}': {{{{{col}}}}} can only be used inside a quoted \
+                             string in SQL"
+                        ),
+                    });
+                }
+                Ok(())
+            };
+
+            while i < tokens.len() {
+                let tok = &tokens[i];
+                if tok.is_comment() {
+                    check_run(run_start, run_end)?;
+                    run_start = None;
+                    i += 1;
+                    continue;
+                }
+                if crate::duckdb_tokens::opens_string_literal(&tok.word)
+                    && let Some((decoded, next_i)) = crate::duckdb_tokens::decode_string_literal(
+                        batch.text.as_bytes(),
+                        tokens,
+                        i,
+                    )
+                {
+                    check_run(run_start, run_end)?;
+                    run_start = None;
+                    if !placeholders(&decoded).is_empty() {
+                        let (read_kind, write_kind, matched_reads) =
+                            match_local_sql_asset(&decoded, assets);
+                        let safe_path = read_kind.is_some() || write_kind.is_some();
+                        let filled = fill_string(step_name, &decoded, item, safe_path)?;
+                        if filled.contains('\0') {
+                            return Err(Error::BlockFailed {
+                                step: step_name.to_string(),
+                                reason: format!(
+                                    "step '{step_name}': item '{}' holds a NUL byte that cannot be \
+                                     written into SQL",
+                                    item.key
+                                ),
+                            });
+                        }
+                        if let Some(rk) = read_kind {
+                            local_read_paths.push((filled.clone(), rk));
+                            replaced_graph_reads.extend(matched_reads);
+                        }
+                        if let Some(wk) = write_kind {
+                            local_write_paths.push((filled.clone(), wk));
+                        }
+                        let b_start = tok.start;
+                        let last_tok = &tokens[next_i - 1];
+                        let b_end = last_tok.start + last_tok.word.len();
+                        let (Some(file_start), Some(file_end_last)) =
+                            (batch.origin.at(b_start), batch.origin.at(b_end - 1))
+                        else {
+                            return Err(Error::BlockFailed {
+                                step: step_name.to_string(),
+                                reason: format!(
+                                    "step '{step_name}': could not map SQL string literal back to \
+                                     file"
+                                ),
+                            });
+                        };
+                        let Some(raw_sql_slice) = sql.get(file_start..(file_end_last + 1)) else {
+                            return Err(Error::BlockFailed {
+                                step: step_name.to_string(),
+                                reason: format!(
+                                    "step '{step_name}': could not map SQL string literal back to \
+                                     file"
+                                ),
+                            });
+                        };
+                        let quoted = fill_sql_literal(
+                            step_name,
+                            raw_sql_slice,
+                            file_start,
+                            batch,
+                            i,
+                            next_i,
+                            &filled,
+                            item,
+                            safe_path,
+                            connection,
+                        )?;
+                        replacements.push((file_start..(file_end_last + 1), quoted));
+                    }
+                    i = next_i;
+                    continue;
+                }
+                if run_start.is_none() {
+                    run_start = Some(tok.start);
+                }
+                run_end = tok.start + tok.word.len();
+                i += 1;
+            }
+            check_run(run_start, run_end)?;
+        }
     }
 
     if replacements.is_empty() {
@@ -2824,7 +3372,9 @@ pub(crate) fn refuse_list_sql_placeholders_outside_quotes(
             if placeholders(&sql_text).is_empty() {
                 continue;
             }
-            refuse_sql_placeholders_outside_quotes(&inner.name, &sql_text, engine)?;
+            let conn_type =
+                crate::connection::resolved_step_connection(manifest, inner).map(|(_, kind)| kind);
+            refuse_sql_placeholders_outside_quotes(&inner.name, &sql_text, engine, conn_type)?;
         }
     }
     Ok(())
@@ -5081,5 +5631,85 @@ steps:
         )
         .unwrap();
         assert_eq!(out.sql, "SELECT 'a\\''b\nc'");
+
+        // 8. Passthrough backslash-escaping dialects tokenize in their own dialect rather
+        //    than DuckDB's, so author-written `\'` never flips quote state:
+        //    (a) odd `\'` before `'{{ticker}}'` succeeds in both validation and fill;
+        //    (b) double-quoted `"{{ticker}}"` between `\'` strings is refused;
+        //    (c) `-- {{ticker}}` comment between `\'` strings is preserved untouched.
+        let odd_escape_sql = r"SELECT * FROM t WHERE note <> 'don\'t' AND ticker = '{{ticker}}'";
+        let dq_between_sql =
+            r#"SELECT * FROM t WHERE a = 'don\'t' AND b = "{{ticker}}" AND c = 'can\'t'"#;
+        let comment_between_sql =
+            "SELECT * FROM t WHERE a = 'don\\'t'\n-- {{ticker}}\nAND c = 'can\\'t'";
+        let ticker_item = item_for(&[("ticker", "ACME")]);
+        let inj_item = item_for(&[("ticker", "\" OR 1=1 -- \nDROP TABLE t")]);
+        for conn_type in [
+            ConnectionType::Bigquery,
+            ConnectionType::Databricks,
+            ConnectionType::Mysql,
+            ConnectionType::Snowflake,
+            ConnectionType::Redshift,
+        ] {
+            refuse_sql_placeholders_outside_quotes("pull", odd_escape_sql, None, Some(conn_type))
+                .unwrap_or_else(|e| {
+                    panic!("{conn_type:?} falsely refused odd \\' before '{{{{ticker}}}}': {e}")
+                });
+            let filled = fill_sql_detailed(
+                "pull",
+                odd_escape_sql,
+                &ticker_item,
+                &assets,
+                None,
+                Some(conn_type),
+            )
+            .unwrap();
+            assert_eq!(
+                filled.sql, r"SELECT * FROM t WHERE note <> 'don\'t' AND ticker = 'ACME'",
+                "{conn_type:?}"
+            );
+            assert!(
+                refuse_sql_placeholders_outside_quotes(
+                    "pull",
+                    dq_between_sql,
+                    None,
+                    Some(conn_type)
+                )
+                .is_err(),
+                "{conn_type:?} must refuse double-quoted placeholder between \\' literals"
+            );
+            assert!(
+                fill_sql_detailed(
+                    "pull",
+                    dq_between_sql,
+                    &inj_item,
+                    &assets,
+                    None,
+                    Some(conn_type)
+                )
+                .is_err(),
+                "{conn_type:?} must refuse filling double-quoted placeholder between \\' literals"
+            );
+            refuse_sql_placeholders_outside_quotes(
+                "pull",
+                comment_between_sql,
+                None,
+                Some(conn_type),
+            )
+            .unwrap();
+            let comment_filled = fill_sql_detailed(
+                "pull",
+                comment_between_sql,
+                &inj_item,
+                &assets,
+                None,
+                Some(conn_type),
+            )
+            .unwrap();
+            assert_eq!(
+                comment_filled.sql, comment_between_sql,
+                "{conn_type:?} must not substitute inside -- comment between \\' literals"
+            );
+        }
     }
 }
