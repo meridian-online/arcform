@@ -1398,8 +1398,7 @@ impl ConnectionSession {
             if !present {
                 return Err(unavailable(format!(
                     "credentials.{slot} names {var}, which is set in neither dotenv: nor the \
-                     environment; set it, or remove the slot to let the snowflake extension use \
-                     ambient auth"
+                     environment; set it before running this step"
                 )));
             }
         }
@@ -1407,6 +1406,13 @@ impl ConnectionSession {
             .into_iter()
             .filter(|slot| conn.credentials.contains_key(*slot))
             .collect();
+        if auth_slots.is_empty() {
+            return Err(unavailable(
+                "a snowflake connection needs one of credentials.refresh_token, \
+                 credentials.token, credentials.private_key or credentials.password"
+                    .to_string(),
+            ));
+        }
         if auth_slots.len() > 1 {
             return Err(unavailable(format!(
                 "a snowflake connection takes only one of password, private_key, token or \

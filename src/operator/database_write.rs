@@ -1095,6 +1095,13 @@ impl Write<'_> {
         let here = self.address();
         let answer_dir = crate::engine::AnswerDir::new()
             .ok_or_else(|| Stop::Failed("create private temporary directory".to_string()))?;
+        // Write `auth.json` first so `answer_dir` is tightened to owner-only mode 0700
+        // before DuckDB exports `rows.parquet` into it.
+        let auth_bytes = serde_json::to_vec(&auth_payload)
+            .map_err(|e| Stop::Failed(format!("serialise Snowflake credentials: {e}")))?;
+        let auth_file = answer_dir
+            .write_private_file("auth.json", &auth_bytes)
+            .map_err(|e| Stop::Failed(format!("write Snowflake credentials file: {e}")))?;
         let parquet_path = answer_dir.path().join("rows.parquet");
 
         let conn = self.open_session()?;
@@ -1176,11 +1183,6 @@ impl Write<'_> {
             "timeout_seconds": timeout_seconds,
         });
 
-        let auth_bytes = serde_json::to_vec(&auth_payload)
-            .map_err(|e| Stop::Failed(format!("serialise Snowflake credentials: {e}")))?;
-        let auth_file = answer_dir
-            .write_private_file("auth.json", &auth_bytes)
-            .map_err(|e| Stop::Failed(format!("write Snowflake credentials file: {e}")))?;
         let req_bytes = serde_json::to_vec(&request_payload)
             .map_err(|e| Stop::Failed(format!("serialise Snowflake write request: {e}")))?;
         let req_file = answer_dir
@@ -1220,6 +1222,13 @@ impl Write<'_> {
                     return Err(Stop::Unsure(scrub_local(&reason)));
                 }
                 return Err(Stop::TimedOut);
+            }
+            Err(CapturedProcessError::ExitedWithOpenPipe) => {
+                return Err(Stop::Unsure(format!(
+                    "the Snowflake helper exited cleanly for {resolved}, but its output pipe \
+                     remained open past the step's time limit, so look at {resolved} before \
+                     running this again"
+                )));
             }
             Err(CapturedProcessError::Spawn(source)) => {
                 if source.kind() == std::io::ErrorKind::NotFound {

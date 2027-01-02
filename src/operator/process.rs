@@ -77,12 +77,23 @@ where
 /// whether a write was undone or left ambiguous.
 pub(super) enum CapturedProcessError {
     Spawn(std::io::Error),
-    Failed { stdout: String, stderr: String },
-    TimedOut { stdout: String },
+    Failed {
+        stdout: String,
+        stderr: String,
+    },
+    TimedOut {
+        stdout: String,
+    },
+    /// The child exited with status 0, but an output pipe stayed open past the step
+    /// deadline so the final report could not be read. Callers must treat this as an
+    /// unconfirmed write rather than a clean retryable timeout.
+    ExitedWithOpenPipe,
 }
 
 /// Like [`run_process_within`] in [`OutputMode::Capture`], but sets `PYTHONUNBUFFERED=1`
-/// (unless overridden) and returns any captured stdout/stderr on failure or timeout.
+/// (unless overridden), terminates the full descendant tree on timeout via
+/// [`crate::engine::wait_with_timeout_on_all`], and returns any captured stdout/stderr on
+/// failure or timeout.
 pub(super) fn run_process_capture_preserving(
     program: &str,
     args: &[String],
@@ -105,7 +116,7 @@ pub(super) fn run_process_capture_preserving(
     let started = std::time::Instant::now();
     let stdout = crate::engine::CapturedPipe::start(child.stdout.take());
     let stderr = crate::engine::CapturedPipe::start(child.stderr.take());
-    let status = match crate::engine::wait_with_timeout(&mut child, timeout, name) {
+    let status = match crate::engine::wait_with_timeout_on_all(&mut child, timeout, name) {
         Ok(status) => status,
         Err(Error::StepTimeout { .. }) => {
             let out_bytes = stdout.finish_failed();
@@ -140,15 +151,11 @@ pub(super) fn run_process_capture_preserving(
     let left_out = timeout.map(|limit| limit.saturating_sub(started.elapsed()));
     let Some(out_bytes) = stdout.finish(left_out) else {
         let _ = stderr.finish_failed();
-        return Err(CapturedProcessError::TimedOut {
-            stdout: String::new(),
-        });
+        return Err(CapturedProcessError::ExitedWithOpenPipe);
     };
     let left_err = timeout.map(|limit| limit.saturating_sub(started.elapsed()));
     let Some(err_bytes) = stderr.finish(left_err) else {
-        return Err(CapturedProcessError::TimedOut {
-            stdout: ctx.scrubber.scrub(&String::from_utf8_lossy(&out_bytes)),
-        });
+        return Err(CapturedProcessError::ExitedWithOpenPipe);
     };
     Ok(StepOutput {
         stderr: ctx.scrubber.scrub(&String::from_utf8_lossy(&err_bytes)),
