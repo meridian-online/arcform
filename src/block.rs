@@ -869,8 +869,10 @@ pub(crate) fn refuse_sql_placeholders_outside_quotes(
 /// Fill `{{column}}` placeholders inside quoted string literals of `sql` for `item`,
 /// encoding values with [`path_safe`] when the literal matches a local file, folder, or
 /// pattern asset template of `assets`, escaping only the substituted values for the
-/// step's connection dialect while preserving the author's static text and literal form,
-/// and refusing any `{{column}}` outside a quoted string.
+/// literal form and step's connection dialect while preserving the author's static text
+/// and literal form where safe (falling back to a dialect-escaped single-quoted literal
+/// when a dollar-quoted literal's assembled body would form its closing tag), and
+/// refusing any `{{column}}` outside a quoted string.
 #[allow(dead_code)]
 pub(crate) fn fill_sql(
     step_name: &str,
@@ -882,8 +884,9 @@ pub(crate) fn fill_sql(
 }
 
 /// Escape `value` as a whole single-quoted SQL string literal for `connection`'s dialect,
-/// delegating to the per-database literal helpers. Used as a fallback only when a
-/// placeholder spans across a continued string literal split over multiple tokens.
+/// delegating to the per-database literal helpers. Used as a fallback when a placeholder
+/// spans across a continued string literal split over multiple tokens, or when a
+/// dollar-quoted literal's assembled body would contain its closing tag.
 fn quote_sql_string_literal(
     value: &str,
     connection: Option<crate::connection::ConnectionType>,
