@@ -138,6 +138,56 @@ pub(crate) fn number_repeated_names(columns: &mut [Column]) -> Vec<(String, Stri
 pub(crate) struct Loader {
     op: &'static str,
     conn: duckdb::Connection,
+    next_stage: std::cell::Cell<usize>,
+}
+
+/// One staged table inside a [`Loader`] transaction, backed by its own temporary table
+/// and appender so a multi-table step can stream rows into several destinations at once.
+pub(crate) struct StagedTable<'a> {
+    op: &'static str,
+    conn: &'a duckdb::Connection,
+    output: String,
+    temp_name: String,
+    appender: duckdb::Appender<'a>,
+    rows: usize,
+}
+
+impl StagedTable<'_> {
+    pub(crate) fn push(&mut self, row: Vec<Value>) -> Result<()> {
+        self.rows += 1;
+        self.appender
+            .append_row(duckdb::appender_params_from_iter(row))
+            .map_err(|e| {
+                failed(
+                    self.op,
+                    format!("row {} of '{}': {e}", self.rows, self.output),
+                )
+            })
+    }
+
+    pub(crate) fn commit(mut self) -> Result<usize> {
+        let err = |e: duckdb::Error| failed(self.op, format!("write table '{}': {e}", self.output));
+        self.appender.flush().map_err(err)?;
+        drop(self.appender);
+        if let (Some(schema), _) = split_table_ref(&self.output) {
+            self.conn
+                .execute_batch(&format!(
+                    "CREATE SCHEMA IF NOT EXISTS {};",
+                    quote_ident(schema)
+                ))
+                .map_err(err)?;
+        }
+        self.conn
+            .execute_batch(&format!(
+                "CREATE OR REPLACE TABLE {} AS SELECT * FROM temp.{};\n\
+                 DROP TABLE temp.{};",
+                quote_table_ref(&self.output),
+                self.temp_name,
+                self.temp_name,
+            ))
+            .map_err(err)?;
+        Ok(self.rows)
+    }
 }
 
 impl Loader {
@@ -146,7 +196,45 @@ impl Loader {
             .map_err(|e| failed(op, format!("open db {}: {e}", db_path.display())))?;
         conn.execute_batch("BEGIN TRANSACTION;")
             .map_err(|e| failed(op, format!("begin transaction: {e}")))?;
-        Ok(Loader { op, conn })
+        Ok(Loader {
+            op,
+            conn,
+            next_stage: std::cell::Cell::new(0),
+        })
+    }
+
+    /// Open a temporary staging table and appender targeting `output` within this
+    /// transaction. Call [`StagedTable::commit`] to replace `output` once all rows are
+    /// appended.
+    pub(crate) fn stage(&self, output: &str, columns: &[Column]) -> Result<StagedTable<'_>> {
+        let err = |e: duckdb::Error| failed(self.op, format!("write table '{output}': {e}"));
+        let stage_id = self.next_stage.get();
+        self.next_stage.set(stage_id + 1);
+        let temp_name = format!("__arc_load_{stage_id}");
+        let definitions: Vec<String> = columns
+            .iter()
+            .map(|c| format!("{} {}", quote_ident(&c.name), c.sql_type))
+            .collect();
+        // Loaded beside the output and then copied, since an appender cannot name a
+        // table by the reference a step gives.
+        self.conn
+            .execute_batch(&format!(
+                "CREATE OR REPLACE TEMP TABLE {temp_name} ({});",
+                definitions.join(", ")
+            ))
+            .map_err(err)?;
+        let appender = self
+            .conn
+            .appender_to_catalog_and_db(&temp_name, "temp", "main")
+            .map_err(err)?;
+        Ok(StagedTable {
+            op: self.op,
+            conn: &self.conn,
+            output: output.to_string(),
+            temp_name,
+            appender,
+            rows: 0,
+        })
     }
 
     /// Replace the table `output` with `columns` and the rows `fill` appends, in the
@@ -157,49 +245,9 @@ impl Loader {
         columns: &[Column],
         fill: impl FnOnce(&mut dyn FnMut(Vec<Value>) -> Result<()>) -> Result<()>,
     ) -> Result<usize> {
-        let err = |e: duckdb::Error| failed(self.op, format!("write table '{output}': {e}"));
-        if let (Some(schema), _) = split_table_ref(output) {
-            self.conn
-                .execute_batch(&format!(
-                    "CREATE SCHEMA IF NOT EXISTS {};",
-                    quote_ident(schema)
-                ))
-                .map_err(err)?;
-        }
-        let definitions: Vec<String> = columns
-            .iter()
-            .map(|c| format!("{} {}", quote_ident(&c.name), c.sql_type))
-            .collect();
-        // Loaded beside the output and then copied, since an appender cannot name a
-        // table by the reference a step gives.
-        self.conn
-            .execute_batch(&format!(
-                "CREATE OR REPLACE TEMP TABLE __arc_load ({});",
-                definitions.join(", ")
-            ))
-            .map_err(err)?;
-        let mut rows = 0;
-        {
-            let mut appender = self
-                .conn
-                .appender_to_catalog_and_db("__arc_load", "temp", "main")
-                .map_err(err)?;
-            fill(&mut |row| {
-                rows += 1;
-                appender
-                    .append_row(duckdb::appender_params_from_iter(row))
-                    .map_err(|e| failed(self.op, format!("row {rows} of '{output}': {e}")))
-            })?;
-            appender.flush().map_err(err)?;
-        }
-        self.conn
-            .execute_batch(&format!(
-                "CREATE OR REPLACE TABLE {} AS SELECT * FROM temp.__arc_load;\n\
-                 DROP TABLE temp.__arc_load;",
-                quote_table_ref(output)
-            ))
-            .map_err(err)?;
-        Ok(rows)
+        let mut staged = self.stage(output, columns)?;
+        fill(&mut |row| staged.push(row))?;
+        staged.commit()
     }
 
     pub(crate) fn finish(self) -> Result<()> {

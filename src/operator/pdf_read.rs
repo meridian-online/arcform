@@ -187,15 +187,35 @@ mod read {
         x1: f64,
         top: f64,
         bottom: f64,
-        last_x0: f64,
+        /// Visual baseline origin of the last glyph appended to this word.
+        last_origin: (f64, f64),
+        /// Visual baseline point where the next glyph is expected to start
+        /// (after the last glyph's advance and `Tc` character spacing).
+        expected_next: (f64, f64),
+        /// Unit vector along this word's visual baseline direction.
+        dir: (f64, f64),
         font_size: f64,
         stream_order: usize,
     }
 
-    /// Output device that collects positioned words for one page in visual top-down coordinates
-    /// (points from the page's top-left corner after applying `/Rotate`).
+    #[derive(Debug, Clone, Copy)]
+    struct GlyphGeom {
+        x0: f64,
+        x1: f64,
+        top: f64,
+        bottom: f64,
+        origin: (f64, f64),
+        expected_next: (f64, f64),
+        dir: (f64, f64),
+        font_size: f64,
+    }
+
+    /// Output device that collects positioned words for one page in visual top-down
+    /// coordinates (points from the page's top-left corner after applying `/Rotate` and
+    /// `/UserUnit`).
     struct LayoutCollector {
         rotation: i32,
+        user_unit: f64,
         line_tolerance: f64,
         media_box: MediaBox,
         page_width: f64,
@@ -206,9 +226,10 @@ mod read {
     }
 
     impl LayoutCollector {
-        fn new(rotation: i32, line_tolerance: f64) -> Self {
+        fn new(rotation: i32, user_unit: f64, line_tolerance: f64) -> Self {
             Self {
                 rotation,
+                user_unit,
                 line_tolerance,
                 media_box: MediaBox {
                     llx: 0.0,
@@ -233,48 +254,62 @@ mod read {
         }
 
         /// Map a point `(px, py)` in PDF user space (bottom-left origin) to visual page
-        /// coordinates `(vx, vy)` (top-left origin) after applying `/Rotate`.
+        /// coordinates `(vx, vy)` in points (top-left origin) after `/Rotate` and `/UserUnit`.
         fn to_visual(&self, px: f64, py: f64) -> (f64, f64) {
             let mb = self.media_box;
-            match self.rotation {
+            let (vx, vy) = match self.rotation {
                 90 => (py - mb.lly, px - mb.llx),
                 180 => (mb.urx - px, py - mb.lly),
                 270 => (mb.ury - py, mb.urx - px),
                 _ => (px - mb.llx, mb.ury - py),
-            }
+            };
+            (vx * self.user_unit, vy * self.user_unit)
         }
 
-        fn push_piece(
-            &mut self,
-            piece: &str,
-            x0: f64,
-            x1: f64,
-            top: f64,
-            bottom: f64,
-            font_size: f64,
-        ) {
+        /// Map a displacement vector `(dx, dy)` in PDF user space into visual page space.
+        fn to_visual_vec(&self, dx: f64, dy: f64) -> (f64, f64) {
+            let (vx, vy) = match self.rotation {
+                90 => (dy, dx),
+                180 => (-dx, dy),
+                270 => (-dy, -dx),
+                _ => (dx, -dy),
+            };
+            (vx * self.user_unit, vy * self.user_unit)
+        }
+
+        fn push_piece(&mut self, piece: &str, g: GlyphGeom) {
             let can_join = if let Some(cur) = &self.current {
-                let base_size = cur.font_size.max(font_size);
-                let y_tol = if base_size > 0.0 {
+                let base_size = cur.font_size.max(g.font_size);
+                let perp_tol = if base_size > 0.0 {
                     (base_size * 0.5).min(self.line_tolerance.max(0.5))
                 } else {
                     self.line_tolerance.max(0.5)
                 };
-                let max_x_gap = if base_size > 0.0 {
+                let max_gap = if base_size > 0.0 {
                     (base_size * 0.15).max(0.5)
                 } else {
                     1.0
                 };
-                let min_x_gap = if base_size > 0.0 {
+                let min_gap = if base_size > 0.0 {
                     -(base_size * 0.5).max(0.5)
                 } else {
                     -1.0
                 };
-                let x_gap = x0 - cur.x1;
-                (top - cur.top).abs() <= y_tol
-                    && x_gap <= max_x_gap
-                    && x_gap >= min_x_gap
-                    && x0 >= cur.last_x0 - 0.5
+                let dot_dir = cur.dir.0 * g.dir.0 + cur.dir.1 * g.dir.1;
+                let (ux, uy) = cur.dir;
+                let (px, py) = (-uy, ux);
+                let dx_next = g.origin.0 - cur.expected_next.0;
+                let dy_next = g.origin.1 - cur.expected_next.1;
+                let along_gap = dx_next * ux + dy_next * uy;
+                let perp_diff = (dx_next * px + dy_next * py).abs();
+                let dx_last = g.origin.0 - cur.last_origin.0;
+                let dy_last = g.origin.1 - cur.last_origin.1;
+                let along_from_last = dx_last * ux + dy_last * uy;
+                dot_dir > 0.95
+                    && perp_diff <= perp_tol
+                    && along_gap <= max_gap
+                    && along_gap >= min_gap
+                    && along_from_last >= -0.5
             } else {
                 false
             };
@@ -282,24 +317,27 @@ mod read {
             if can_join {
                 let cur = self.current.as_mut().expect("checked Some");
                 cur.text.push_str(piece);
-                cur.x0 = cur.x0.min(x0);
-                cur.x1 = cur.x1.max(x1);
-                cur.top = cur.top.min(top);
-                cur.bottom = cur.bottom.max(bottom);
-                cur.last_x0 = x0;
-                cur.font_size = cur.font_size.max(font_size);
+                cur.x0 = cur.x0.min(g.x0);
+                cur.x1 = cur.x1.max(g.x1);
+                cur.top = cur.top.min(g.top);
+                cur.bottom = cur.bottom.max(g.bottom);
+                cur.last_origin = g.origin;
+                cur.expected_next = g.expected_next;
+                cur.font_size = cur.font_size.max(g.font_size);
             } else {
                 self.flush();
                 let order = self.next_order;
                 self.next_order += 1;
                 self.current = Some(RawWord {
                     text: piece.to_string(),
-                    x0,
-                    x1,
-                    top,
-                    bottom,
-                    last_x0: x0,
-                    font_size,
+                    x0: g.x0,
+                    x1: g.x1,
+                    top: g.top,
+                    bottom: g.bottom,
+                    last_origin: g.origin,
+                    expected_next: g.expected_next,
+                    dir: g.dir,
+                    font_size: g.font_size,
                     stream_order: order,
                 });
             }
@@ -401,8 +439,8 @@ mod read {
                 urx: media_box.llx.max(media_box.urx),
                 ury: media_box.lly.max(media_box.ury),
             };
-            let raw_w = self.media_box.urx - self.media_box.llx;
-            let raw_h = self.media_box.ury - self.media_box.lly;
+            let raw_w = (self.media_box.urx - self.media_box.llx) * self.user_unit;
+            let raw_h = (self.media_box.ury - self.media_box.lly) * self.user_unit;
             (self.page_width, self.page_height) = match self.rotation {
                 90 | 270 => (raw_h, raw_w),
                 _ => (raw_w, raw_h),
@@ -419,7 +457,7 @@ mod read {
             &mut self,
             trm: &Transform,
             width: f64,
-            _spacing: f64,
+            spacing: f64,
             font_size: f64,
             ch: &str,
         ) -> std::result::Result<(), OutputError> {
@@ -429,6 +467,7 @@ mod read {
             }
             if !font_size.is_finite()
                 || !width.is_finite()
+                || !spacing.is_finite()
                 || !trm.m11.is_finite()
                 || !trm.m12.is_finite()
                 || !trm.m21.is_finite()
@@ -453,15 +492,42 @@ mod read {
                 top = top.min(vy);
                 bottom = bottom.max(vy);
             }
-            let eff_font_size = (trm.m21 * font_size).hypot(trm.m22 * font_size);
+            let origin = self.to_visual(trm.m31, trm.m32);
+            let next_local = adv + spacing;
+            let expected_next = self.to_visual(
+                trm.m11 * next_local + trm.m31,
+                trm.m12 * next_local + trm.m32,
+            );
+            let (dvx, dvy) = self.to_visual_vec(trm.m11, trm.m12);
+            let dlen = dvx.hypot(dvy);
+            let dir = if dlen > 0.0 && dlen.is_finite() {
+                (dvx / dlen, dvy / dlen)
+            } else {
+                (1.0, 0.0)
+            };
+            let eff_font_size = (trm.m21 * font_size).hypot(trm.m22 * font_size) * self.user_unit;
             if !x0.is_finite()
                 || !x1.is_finite()
                 || !top.is_finite()
                 || !bottom.is_finite()
+                || !origin.0.is_finite()
+                || !origin.1.is_finite()
+                || !expected_next.0.is_finite()
+                || !expected_next.1.is_finite()
                 || !eff_font_size.is_finite()
             {
                 return Ok(());
             }
+            let geom = GlyphGeom {
+                x0,
+                x1,
+                top,
+                bottom,
+                origin,
+                expected_next,
+                dir,
+                font_size: eff_font_size,
+            };
 
             if ch.chars().any(char::is_whitespace) {
                 let starts_ws = ch.chars().next().is_some_and(char::is_whitespace);
@@ -473,13 +539,13 @@ mod read {
                     if i > 0 {
                         self.flush();
                     }
-                    self.push_piece(part, x0, x1, top, bottom, eff_font_size);
+                    self.push_piece(part, geom);
                 }
                 if ends_ws {
                     self.flush();
                 }
             } else {
-                self.push_piece(ch, x0, x1, top, bottom, eff_font_size);
+                self.push_piece(ch, geom);
             }
             Ok(())
         }
@@ -593,6 +659,29 @@ mod read {
         0
     }
 
+    /// Read a page's `/UserUnit` scaling factor (PDF 1.6+, default `1.0`).
+    fn page_user_unit(document: &Document, object_id: ObjectId) -> f64 {
+        let Ok(dict) = document.get_dictionary(object_id) else {
+            return 1.0;
+        };
+        let Ok(raw) = dict.get(b"UserUnit") else {
+            return 1.0;
+        };
+        let Ok((_, obj)) = document.dereference(raw) else {
+            return 1.0;
+        };
+        let unit = match obj {
+            pdf_extract::Object::Real(f) => f64::from(*f),
+            pdf_extract::Object::Integer(i) => *i as f64,
+            _ => return 1.0,
+        };
+        if unit.is_finite() && unit > 0.0 {
+            unit
+        } else {
+            1.0
+        }
+    }
+
     /// Extract the positioned words and printed lines of one page. Used directly by tests.
     #[cfg(test)]
     pub(super) fn extract_page_layout(
@@ -601,8 +690,11 @@ mod read {
         object_id: ObjectId,
         line_tolerance: f64,
     ) -> std::result::Result<(Vec<PositionedWord>, Vec<PrintedLine>), OutputError> {
-        let mut collector =
-            LayoutCollector::new(page_rotation(document, object_id), line_tolerance);
+        let mut collector = LayoutCollector::new(
+            page_rotation(document, object_id),
+            page_user_unit(document, object_id),
+            line_tolerance,
+        );
         output_doc_page(document, &mut collector, page)?;
         let page_i32 = i32::try_from(page).unwrap_or(i32::MAX);
         Ok(collector.finish(page_i32))
@@ -725,15 +817,51 @@ mod read {
             Column::new("modified_at", "TIMESTAMP"),
         ];
 
+        let word_columns = [
+            Column::new("page", "INTEGER"),
+            Column::new("line", "INTEGER"),
+            Column::new("word", "INTEGER"),
+            Column::new("text", "VARCHAR"),
+            Column::new("x0", "DOUBLE"),
+            Column::new("x1", "DOUBLE"),
+            Column::new("top", "DOUBLE"),
+            Column::new("bottom", "DOUBLE"),
+            Column::new("font_size", "DOUBLE"),
+            Column::new("page_width", "DOUBLE"),
+            Column::new("page_height", "DOUBLE"),
+        ];
+        let line_columns = [
+            Column::new("page", "INTEGER"),
+            Column::new("line", "INTEGER"),
+            Column::new("text", "VARCHAR"),
+            Column::new("x0", "DOUBLE"),
+            Column::new("x1", "DOUBLE"),
+            Column::new("top", "DOUBLE"),
+            Column::new("bottom", "DOUBLE"),
+            Column::new("word_count", "INTEGER"),
+            Column::new("page_width", "DOUBLE"),
+            Column::new("page_height", "DOUBLE"),
+        ];
+
         let want_layout = cfg.words.is_some() || cfg.lines.is_some();
-        let mut all_words = Vec::new();
-        let mut all_lines = Vec::new();
         let mut unread = Vec::new();
 
         let loader = Loader::open(NAME, ctx.db_path)?;
-        loader.table(&cfg.output, &page_columns, |push| {
+        {
+            let mut pages_stage = loader.stage(&cfg.output, &page_columns)?;
+            let mut words_stage = cfg
+                .words
+                .as_deref()
+                .map(|table| loader.stage(table, &word_columns))
+                .transpose()?;
+            let mut lines_stage = cfg
+                .lines
+                .as_deref()
+                .map(|table| loader.stage(table, &line_columns))
+                .transpose()?;
+
             // Page by page: reading them together stops, with no error, at the first
-            // page that fails.
+            // page that fails; streaming each page's rows keeps memory bounded to one page.
             for (page, object_id) in pages {
                 let page_i32 = i32::try_from(page).unwrap_or(i32::MAX);
                 let read = no_panic(NAME, path, || {
@@ -741,6 +869,7 @@ mod read {
                     let layout = want_layout.then(|| {
                         LayoutCollector::new(
                             page_rotation(&document, object_id),
+                            page_user_unit(&document, object_id),
                             cfg.line_tolerance,
                         )
                     });
@@ -755,11 +884,38 @@ mod read {
                 let content = match read {
                     Ok((content, extracted)) => {
                         if let Some((words, lines)) = extracted {
-                            if cfg.words.is_some() {
-                                all_words.extend(words);
+                            if let Some(stage) = words_stage.as_mut() {
+                                for w in words {
+                                    stage.push(vec![
+                                        Value::Int(w.page),
+                                        Value::Int(w.line),
+                                        Value::Int(w.word),
+                                        Value::Text(w.text),
+                                        Value::Double(w.x0),
+                                        Value::Double(w.x1),
+                                        Value::Double(w.top),
+                                        Value::Double(w.bottom),
+                                        Value::Double(w.font_size),
+                                        Value::Double(w.page_width),
+                                        Value::Double(w.page_height),
+                                    ])?;
+                                }
                             }
-                            if cfg.lines.is_some() {
-                                all_lines.extend(lines);
+                            if let Some(stage) = lines_stage.as_mut() {
+                                for l in lines {
+                                    stage.push(vec![
+                                        Value::Int(l.page),
+                                        Value::Int(l.line),
+                                        Value::Text(l.text),
+                                        Value::Double(l.x0),
+                                        Value::Double(l.x1),
+                                        Value::Double(l.top),
+                                        Value::Double(l.bottom),
+                                        Value::Int(l.word_count),
+                                        Value::Double(l.page_width),
+                                        Value::Double(l.page_height),
+                                    ])?;
+                                }
                             }
                         }
                         Some(content)
@@ -786,77 +942,17 @@ mod read {
                     Value::Int(page_count),
                 ];
                 row.extend(described.iter().cloned());
-                push(row)?;
+                pages_stage.push(row)?;
             }
-            Ok(())
-        })?;
 
-        if let Some(words_table) = &cfg.words {
-            let word_columns = [
-                Column::new("page", "INTEGER"),
-                Column::new("line", "INTEGER"),
-                Column::new("word", "INTEGER"),
-                Column::new("text", "VARCHAR"),
-                Column::new("x0", "DOUBLE"),
-                Column::new("x1", "DOUBLE"),
-                Column::new("top", "DOUBLE"),
-                Column::new("bottom", "DOUBLE"),
-                Column::new("font_size", "DOUBLE"),
-                Column::new("page_width", "DOUBLE"),
-                Column::new("page_height", "DOUBLE"),
-            ];
-            loader.table(words_table, &word_columns, |push| {
-                for w in all_words {
-                    push(vec![
-                        Value::Int(w.page),
-                        Value::Int(w.line),
-                        Value::Int(w.word),
-                        Value::Text(w.text),
-                        Value::Double(w.x0),
-                        Value::Double(w.x1),
-                        Value::Double(w.top),
-                        Value::Double(w.bottom),
-                        Value::Double(w.font_size),
-                        Value::Double(w.page_width),
-                        Value::Double(w.page_height),
-                    ])?;
-                }
-                Ok(())
-            })?;
+            pages_stage.commit()?;
+            if let Some(stage) = words_stage {
+                stage.commit()?;
+            }
+            if let Some(stage) = lines_stage {
+                stage.commit()?;
+            }
         }
-
-        if let Some(lines_table) = &cfg.lines {
-            let line_columns = [
-                Column::new("page", "INTEGER"),
-                Column::new("line", "INTEGER"),
-                Column::new("text", "VARCHAR"),
-                Column::new("x0", "DOUBLE"),
-                Column::new("x1", "DOUBLE"),
-                Column::new("top", "DOUBLE"),
-                Column::new("bottom", "DOUBLE"),
-                Column::new("word_count", "INTEGER"),
-                Column::new("page_width", "DOUBLE"),
-                Column::new("page_height", "DOUBLE"),
-            ];
-            loader.table(lines_table, &line_columns, |push| {
-                for l in all_lines {
-                    push(vec![
-                        Value::Int(l.page),
-                        Value::Int(l.line),
-                        Value::Text(l.text),
-                        Value::Double(l.x0),
-                        Value::Double(l.x1),
-                        Value::Double(l.top),
-                        Value::Double(l.bottom),
-                        Value::Int(l.word_count),
-                        Value::Double(l.page_width),
-                        Value::Double(l.page_height),
-                    ])?;
-                }
-                Ok(())
-            })?;
-        }
-
         loader.finish()?;
         Ok(step_output(if unread.is_empty() {
             String::new()
@@ -879,6 +975,7 @@ mod read {
             media_box: [f64; 4],
             page_rotate: Option<i64>,
             parent_rotate: Option<i64>,
+            user_unit: Option<f32>,
             stream: &[u8],
         ) -> Document {
             let mut doc = Document::with_version("1.4");
@@ -908,6 +1005,9 @@ mod read {
             };
             if let Some(rot) = page_rotate {
                 page_dict.set("Rotate", rot);
+            }
+            if let Some(unit) = user_unit {
+                page_dict.set("UserUnit", Object::Real(unit));
             }
             let page_id = doc.add_object(page_dict);
             let mut pages_dict = dictionary! {
@@ -967,7 +1067,7 @@ BT
 (SECOND LINE) Tj
 ET
 ";
-            let doc = synthetic_pdf([0.0, 0.0, 612.0, 792.0], None, None, stream);
+            let doc = synthetic_pdf([0.0, 0.0, 612.0, 792.0], None, None, None, stream);
             let (&page, &oid) = doc.get_pages().iter().next().unwrap();
 
             let (words, lines) = extract_page_layout(&doc, page, oid, 2.0).unwrap();
@@ -991,7 +1091,7 @@ ET
         }
 
         #[test]
-        fn layout_normalises_nonzero_mediabox_and_inherited_rotation() {
+        fn layout_normalises_nonzero_mediabox_and_rotations() {
             // Non-zero MediaBox [-20, 10, 580, 410] => 600 x 400 raw page.
             let stream = b"\
 BT
@@ -1002,7 +1102,7 @@ BT
 (BETA) Tj
 ET
 ";
-            let doc = synthetic_pdf([-20.0, 10.0, 580.0, 410.0], None, None, stream);
+            let doc = synthetic_pdf([-20.0, 10.0, 580.0, 410.0], None, None, None, stream);
             let (&page, &oid) = doc.get_pages().iter().next().unwrap();
             let (words, lines) = extract_page_layout(&doc, page, oid, 2.0).unwrap();
             assert_eq!(lines.len(), 1);
@@ -1014,10 +1114,8 @@ ET
             assert!((words[0].top - 48.0).abs() < 1e-6);
             assert!((words[0].bottom - 60.0).abs() < 1e-6);
 
-            // Inherited /Rotate 90 swaps page dimensions (600x400 -> 400x600). Text
-            // drawn upright for a 90-degree clockwise page advances along +y (0 1 -1 0 Tm),
-            // which projects to visual left-to-right on one printed line.
-            let rotated_stream = b"\
+            // Inherited /Rotate 90 with compensated text matrix (0 1 -1 0 Tm).
+            let compensated = b"\
 BT
 /F1 12 Tf
 0 1 -1 0 100 50 Tm
@@ -1026,8 +1124,13 @@ BT
 (BETA) Tj
 ET
 ";
-            let rotated =
-                synthetic_pdf([-20.0, 10.0, 580.0, 410.0], None, Some(90), rotated_stream);
+            let rotated = synthetic_pdf(
+                [-20.0, 10.0, 580.0, 410.0],
+                None,
+                Some(90),
+                None,
+                compensated,
+            );
             let (&rpage, &roid) = rotated.get_pages().iter().next().unwrap();
             let (rwords, rlines) = extract_page_layout(&rotated, rpage, roid, 2.0).unwrap();
             assert_eq!(rwords.len(), 2);
@@ -1040,6 +1143,77 @@ ET
                 assert!(w.x0 >= 0.0 && w.x1 <= w.page_width, "{w:?}");
                 assert!(w.top >= 0.0 && w.bottom <= w.page_height, "{w:?}");
             }
+
+            // Ordinary horizontal text matrix on /Rotate 90: letters advance downwards
+            // along the transformed baseline and still assemble into whole words.
+            let rot90_horiz =
+                synthetic_pdf([-20.0, 10.0, 580.0, 410.0], Some(90), None, None, stream);
+            let (&p90, &o90) = rot90_horiz.get_pages().iter().next().unwrap();
+            let (w90, _) = extract_page_layout(&rot90_horiz, p90, o90, 2.0).unwrap();
+            let texts90: Vec<&str> = w90.iter().map(|w| w.text.as_str()).collect();
+            assert_eq!(texts90, ["ALPHA", "BETA"]);
+            assert!(w90[0].top < w90[1].top);
+
+            // Ordinary horizontal text matrix on /Rotate 180: letters keep character order
+            // ("ALPHA", "BETA") rather than splitting or reversing.
+            let rot180_horiz =
+                synthetic_pdf([-20.0, 10.0, 580.0, 410.0], Some(180), None, None, stream);
+            let (&p180, &o180) = rot180_horiz.get_pages().iter().next().unwrap();
+            let (w180, l180) = extract_page_layout(&rot180_horiz, p180, o180, 2.0).unwrap();
+            assert_eq!(l180.len(), 1);
+            let texts180: Vec<&str> = w180.iter().map(|w| w.text.as_str()).collect();
+            assert_eq!(texts180, ["BETA", "ALPHA"]);
+        }
+
+        #[test]
+        fn layout_preserves_tracked_words_while_splitting_spaces_and_columns() {
+            // 2pt character spacing (`2 Tc`) on a 10pt font exceeds 15% of font size,
+            // yet `(TOTAL AMOUNT)` must remain two words and the positioned `VALUE` a third.
+            let stream = b"\
+BT
+/F1 10 Tf
+2 Tc
+1 0 0 1 40 700 Tm
+(TOTAL AMOUNT) Tj
+1 0 0 1 250 700 Tm
+(VALUE) Tj
+ET
+";
+            let doc = synthetic_pdf([0.0, 0.0, 612.0, 792.0], None, None, None, stream);
+            let (&page, &oid) = doc.get_pages().iter().next().unwrap();
+            let (words, lines) = extract_page_layout(&doc, page, oid, 2.0).unwrap();
+            let texts: Vec<&str> = words.iter().map(|w| w.text.as_str()).collect();
+            assert_eq!(texts, ["TOTAL", "AMOUNT", "VALUE"]);
+            assert_eq!(lines.len(), 1);
+            assert_eq!(lines[0].text, "TOTAL AMOUNT VALUE");
+        }
+
+        #[test]
+        fn layout_scales_coordinates_font_size_and_line_tolerance_by_user_unit() {
+            // MediaBox [0, 0, 300, 200] with /UserUnit 2 => 600 x 400 points.
+            // Two words separated by 1.5 user units are 3.0 points apart, so they sit
+            // on separate lines under the default 2.0pt tolerance.
+            let stream = b"\
+BT
+/F1 10 Tf
+1 0 0 1 25 150 Tm
+(FIRST) Tj
+1 0 0 1 25 148.5 Tm
+(SECOND) Tj
+ET
+";
+            let doc = synthetic_pdf([0.0, 0.0, 300.0, 200.0], None, None, Some(2.0), stream);
+            let (&page, &oid) = doc.get_pages().iter().next().unwrap();
+            let (words, lines) = extract_page_layout(&doc, page, oid, 2.0).unwrap();
+            assert_eq!(lines.len(), 2);
+            assert_eq!(lines[0].text, "FIRST");
+            assert_eq!(lines[1].text, "SECOND");
+            assert!((words[0].page_width - 600.0).abs() < 1e-6);
+            assert!((words[0].page_height - 400.0).abs() < 1e-6);
+            assert!((words[0].x0 - 50.0).abs() < 1e-6);
+            assert!((words[0].font_size - 20.0).abs() < 1e-6);
+            // top diff = 1.5 * 2.0 = 3.0pt.
+            assert!(((words[1].top - words[0].top) - 3.0).abs() < 1e-6);
         }
     }
 }

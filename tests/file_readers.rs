@@ -717,7 +717,7 @@ fn pdf_read_writes_positioned_words_and_printed_lines_tables() {
 
 #[test]
 fn pdf_read_extracts_columnar_layout_for_sql_parsing() {
-    // Minimal 1-page PDF with two columns ("OLD" at x=50, "NEW" at x=150, "UNIT" at x=280),
+    // Minimal 1-page PDF with three columns ("OLD" at x=50, "NEW" at x=150, "UNIT" at x=280),
     // drawn out of column order and with a 1.5pt baseline offset on row 1's unit cell.
     let stream = "\
 BT
@@ -821,21 +821,73 @@ fn pdf_read_keeps_earlier_words_and_lines_tables_when_a_later_run_fails() {
         }),
     );
     protocol.run();
+    assert_eq!(protocol.query("SELECT count(*) FROM pages"), ["3"]);
     assert_eq!(protocol.query("SELECT count(*) FROM words"), ["4"]);
     assert_eq!(protocol.query("SELECT count(*) FROM lines"), ["2"]);
 
-    // Damage page 3's font reference and re-run under default `on_error: fail`.
-    let mut report = std::fs::read(fixtures().join("report.pdf")).unwrap();
+    // 1. Failure during page extraction leaves all three tables unchanged.
+    let mut damaged = std::fs::read(fixtures().join("report.pdf")).unwrap();
     let font = b"/F1 3 0 R";
-    let last = report.windows(font.len()).rposition(|w| w == font).unwrap();
-    report[last..last + font.len()].copy_from_slice(b"/F1 1 0 R");
-    std::fs::write(protocol.dir().join("raw/report.pdf"), &report).unwrap();
+    let last = damaged
+        .windows(font.len())
+        .rposition(|w| w == font)
+        .unwrap();
+    damaged[last..last + font.len()].copy_from_slice(b"/F1 1 0 R");
+    std::fs::write(protocol.dir().join("raw/report.pdf"), &damaged).unwrap();
 
     let said = protocol.failing_run();
     assert!(said.contains("page 3 of"), "{said}");
     assert_eq!(protocol.query("SELECT count(*) FROM pages"), ["3"]);
     assert_eq!(protocol.query("SELECT count(*) FROM words"), ["4"]);
     assert_eq!(protocol.query("SELECT count(*) FROM lines"), ["2"]);
+
+    // 2. Failure after `pages` and `words` have been replaced inside the transaction
+    // (`lines` collides with an existing VIEW) rolls back both earlier replacements too.
+    let stream = "BT /F1 10 Tf 1 0 0 1 10 100 Tm (NEW) Tj ET\n";
+    let mut single_page = Vec::new();
+    single_page.extend_from_slice(b"%PDF-1.4\n");
+    let mut offsets = vec![0usize];
+    let mut push_obj = |body: &str| {
+        offsets.push(single_page.len());
+        single_page.extend_from_slice(body.as_bytes());
+    };
+    push_obj("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+    push_obj("2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
+    push_obj(
+        "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] \
+         /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>\nendobj\n",
+    );
+    push_obj("4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n");
+    push_obj(&format!(
+        "5 0 obj\n<< /Length {} >>\nstream\n{stream}endstream\nendobj\n",
+        stream.len()
+    ));
+    let xref_pos = single_page.len();
+    single_page
+        .extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len()).as_bytes());
+    for off in &offsets[1..] {
+        single_page.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+    }
+    single_page.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n",
+            offsets.len()
+        )
+        .as_bytes(),
+    );
+    std::fs::write(protocol.dir().join("raw/report.pdf"), &single_page).unwrap();
+    let conn = duckdb::Connection::open(protocol.dir().join("readers.duckdb")).unwrap();
+    conn.execute_batch("DROP TABLE lines; CREATE VIEW lines AS SELECT 1 AS v;")
+        .unwrap();
+    drop(conn);
+
+    let said = protocol.failing_run();
+    assert!(said.contains("write table 'lines'"), "{said}");
+    assert_eq!(protocol.query("SELECT count(*) FROM pages"), ["3"]);
+    assert_eq!(
+        protocol.query("SELECT page, text FROM words ORDER BY page, line, word"),
+        ["1,Rainfall", "1,report", "3,Closing", "3,notes"]
+    );
 }
 
 // ---------------------------------------------------------------- evtx_read

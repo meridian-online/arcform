@@ -5,7 +5,7 @@ Loads the text of a PDF into a DuckDB table, a row for each page, and optionally
 ## What is loaded
 
 - `text` is the page's text layer. A page with none, such as a scan, has empty `text` and contributes no rows to `words` or `lines`: the operator does not recognise characters in images.
-- `words` holds one row per word (`page`, `line`, `word`, `text`, `x0`, `x1`, `top`, `bottom`, `font_size`, `page_width`, `page_height`), ordered by page, printed line and left-to-right position. All coordinates are in PDF points measured from the visual top-left corner of the page's `MediaBox` after applying any inherited `/Rotate`.
+- `words` holds one row per word (`page`, `line`, `word`, `text`, `x0`, `x1`, `top`, `bottom`, `font_size`, `page_width`, `page_height`), ordered by page, printed line and left-to-right position. All coordinates are in PDF points measured from the visual top-left corner of the page's `MediaBox` after applying any inherited `/Rotate` and page `/UserUnit`.
 - `lines` holds one row per printed line (`page`, `line`, `text`, `x0`, `x1`, `top`, `bottom`, `word_count`, `page_width`, `page_height`), joining each line's words with single spaces in left-to-right order.
 - `line_tolerance` (default `2.0` points) controls how far apart vertically two words' `top` coordinates may sit and still belong to the same printed line.
 - `created_at` and `modified_at` are in UTC, or `NULL` where the document gives no date or one that cannot be read. A date with no offset is taken as UTC.
