@@ -1918,6 +1918,75 @@ fn is_duckdb_file_path_function(fn_lc: &str) -> bool {
             ))
 }
 
+/// Whether `word_lc` (lowercased) is a DuckDB `PIVOT`/`UNPIVOT` keyword (including the
+/// `PIVOT_WIDER`/`PIVOT_LONGER` synonyms recognised by `duckdb_lineage`).
+fn is_pivot_keyword(word_lc: &str) -> bool {
+    matches!(
+        word_lc,
+        "pivot" | "unpivot" | "pivot_wider" | "pivot_longer"
+    )
+}
+
+/// Whether `tokens[from_idx]` (known to be `"from"`, case-insensitively) introduces a SQL
+/// `FROM` table-reference clause rather than an `IS [NOT] DISTINCT FROM` predicate or a
+/// scalar `EXTRACT`/`TRIM`/`BTRIM`/`LTRIM`/`RTRIM`/`SUBSTRING`/`OVERLAY` argument.
+fn is_table_from_keyword(tokens: &[crate::duckdb_tokens::Token], from_idx: usize) -> bool {
+    let prev_non_comment = |mut idx: usize| -> Option<(usize, &str)> {
+        while idx > 0 {
+            idx -= 1;
+            if !tokens[idx].is_comment() {
+                return Some((idx, tokens[idx].word.as_str()));
+            }
+        }
+        None
+    };
+    if let Some((di, dw)) = prev_non_comment(from_idx)
+        && dw.eq_ignore_ascii_case("distinct")
+        && let Some((bi, bw)) = prev_non_comment(di)
+        && (bw.eq_ignore_ascii_case("is")
+            || (bw.eq_ignore_ascii_case("not")
+                && prev_non_comment(bi).is_some_and(|(_, w)| w.eq_ignore_ascii_case("is"))))
+    {
+        return false;
+    }
+    let mut pdepth = 0usize;
+    let mut scan = from_idx;
+    while let Some((si, sw)) = prev_non_comment(scan) {
+        scan = si;
+        if sw == ")" {
+            pdepth += 1;
+        } else if sw == "(" {
+            if pdepth == 0 {
+                if let Some((_, fn_word)) = prev_non_comment(si) {
+                    let fn_lc = unquote_duckdb_ident(fn_word).to_ascii_lowercase();
+                    if matches!(
+                        fn_lc.as_str(),
+                        "extract" | "trim" | "btrim" | "ltrim" | "rtrim" | "substring" | "overlay"
+                    ) {
+                        return false;
+                    }
+                }
+                break;
+            }
+            pdepth -= 1;
+        } else if sw == ";" && pdepth == 0 {
+            break;
+        }
+    }
+    true
+}
+
+/// Whether `tokens[idx]` (`word`) introduces a DuckDB table or file reference (`FROM` in
+/// table position, `JOIN`, `USING`, `PIVOT`, `UNPIVOT`, `PIVOT_WIDER`, `PIVOT_LONGER`).
+fn is_table_intro_keyword(tokens: &[crate::duckdb_tokens::Token], idx: usize, word: &str) -> bool {
+    let lc = word.to_ascii_lowercase();
+    if lc == "from" {
+        is_table_from_keyword(tokens, idx)
+    } else {
+        matches!(lc.as_str(), "join" | "using") || is_pivot_keyword(&lc)
+    }
+}
+
 /// Whether a comma at `comma_idx` separates entries in a `FROM`/`JOIN`/`USING` table list
 /// (rather than `VALUES`, `SELECT`, `WITH`, a function call, or another non-table clause).
 fn comma_is_in_from_clause(tokens: &[crate::duckdb_tokens::Token], comma_idx: usize) -> bool {
@@ -1942,12 +2011,15 @@ fn comma_is_in_from_clause(tokens: &[crate::duckdb_tokens::Token], comma_idx: us
             "}" => cdepth += 1,
             "(" => {
                 if pdepth == 0 && bdepth == 0 && cdepth == 0 {
-                    return prev_non_comment(si).is_some_and(|(_, w)| {
-                        matches!(
-                            w.to_ascii_lowercase().as_str(),
-                            "from" | "join" | "using" | "pivot" | "unpivot"
-                        )
-                    });
+                    let mut outer = si;
+                    while let Some((pi, pw)) = prev_non_comment(outer) {
+                        if pw == "(" {
+                            outer = pi;
+                            continue;
+                        }
+                        return is_table_intro_keyword(tokens, pi, pw);
+                    }
+                    return false;
                 }
                 pdepth = pdepth.saturating_sub(1);
             }
@@ -1966,10 +2038,16 @@ fn comma_is_in_from_clause(tokens: &[crate::duckdb_tokens::Token], comma_idx: us
             ";" if pdepth == 0 && bdepth == 0 && cdepth == 0 => return false,
             _ if pdepth == 0 && bdepth == 0 && cdepth == 0 => {
                 let lc = sw.to_ascii_lowercase();
-                if matches!(lc.as_str(), "from" | "join" | "using") {
+                if lc == "from" {
+                    if is_table_from_keyword(tokens, si) {
+                        return true;
+                    }
+                    continue;
+                }
+                if matches!(lc.as_str(), "join" | "using") {
                     return true;
                 }
-                if matches!(lc.as_str(), "pivot" | "unpivot") {
+                if is_pivot_keyword(&lc) {
                     // SQL-standard table-suffix `<table_expr> PIVOT (...)` / `UNPIVOT (...)`
                     // continues the enclosing `FROM` list; statement-form `PIVOT <src> ON ...`
                     // starts a statement or subquery and terminates the scan.
@@ -2133,21 +2211,24 @@ fn is_table_function_position(tokens: &[crate::duckdb_tokens::Token], fn_idx: us
         return false;
     };
     let prev_lc = prev_w.to_ascii_lowercase();
-    if matches!(
-        prev_lc.as_str(),
-        "from" | "join" | "using" | "pivot" | "unpivot" | "call" | "lateral"
-    ) {
+    if is_table_intro_keyword(tokens, prev_i, prev_w)
+        || matches!(prev_lc.as_str(), "call" | "lateral")
+    {
         return true;
     }
     if prev_w == "(" {
-        return match prev_non_comment(prev_i) {
-            Some((comma_i, ",")) => comma_is_in_from_clause(tokens, comma_i),
-            Some((_, w)) => matches!(
-                w.to_ascii_lowercase().as_str(),
-                "from" | "join" | "using" | "pivot" | "unpivot"
-            ),
-            None => false,
-        };
+        let mut outer = prev_i;
+        while let Some((pi, pw)) = prev_non_comment(outer) {
+            if pw == "(" {
+                outer = pi;
+                continue;
+            }
+            if pw == "," {
+                return comma_is_in_from_clause(tokens, pi);
+            }
+            return is_table_intro_keyword(tokens, pi, pw);
+        }
+        return false;
     }
     if prev_w == "," {
         return comma_is_in_from_clause(tokens, prev_i);
@@ -2573,7 +2654,7 @@ fn duckdb_literal_path_position(
             _ => DuckDbPathPos::None,
         };
     }
-    if matches!(prev_lc.as_str(), "join" | "using" | "pivot" | "unpivot") {
+    if is_table_intro_keyword(tokens, prev_idx, prev_word) {
         return DuckDbPathPos::TableRead;
     }
     // Only `COPY ... TO '<path>'` and `EXPORT DATABASE <db> TO '<path>'` (including under
@@ -2659,50 +2740,6 @@ fn duckdb_literal_path_position(
         }
         return DuckDbPathPos::None;
     }
-    // `FROM '...'` is a table/file path unless it is `IS [NOT] DISTINCT FROM` or inside
-    // `EXTRACT`/`TRIM`/`SUBSTRING`/`OVERLAY`.
-    if prev_lc == "from" {
-        if let Some((di, dw)) = prev_non_comment(prev_idx)
-            && dw.eq_ignore_ascii_case("distinct")
-            && let Some((bi, bw)) = prev_non_comment(di)
-            && (bw.eq_ignore_ascii_case("is")
-                || (bw.eq_ignore_ascii_case("not")
-                    && prev_non_comment(bi).is_some_and(|(_, w)| w.eq_ignore_ascii_case("is"))))
-        {
-            return DuckDbPathPos::None;
-        }
-        let mut pdepth = 0usize;
-        let mut scan = prev_idx;
-        while let Some((si, sw)) = prev_non_comment(scan) {
-            scan = si;
-            if sw == ")" {
-                pdepth += 1;
-            } else if sw == "(" {
-                if pdepth == 0 {
-                    if let Some((_, fn_word)) = prev_non_comment(si) {
-                        let fn_lc = fn_word.to_ascii_lowercase();
-                        if matches!(
-                            fn_lc.as_str(),
-                            "extract"
-                                | "trim"
-                                | "btrim"
-                                | "ltrim"
-                                | "rtrim"
-                                | "substring"
-                                | "overlay"
-                        ) {
-                            return DuckDbPathPos::None;
-                        }
-                    }
-                    break;
-                }
-                pdepth -= 1;
-            } else if sw == ";" && pdepth == 0 {
-                break;
-            }
-        }
-        return DuckDbPathPos::TableRead;
-    }
 
     // Comma-separated (`FROM a, 'data.csv'`) or parenthesised (`FROM ('data.csv')`,
     // `FROM a, ('data.csv')`, `FROM ('data.csv' JOIN b ON true)`) table/file literals.
@@ -2729,8 +2766,7 @@ fn duckdb_literal_path_position(
                     DuckDbPathPos::None
                 };
             }
-            let lc = pw.to_ascii_lowercase();
-            return if matches!(lc.as_str(), "from" | "join" | "using" | "pivot" | "unpivot") {
+            return if is_table_intro_keyword(tokens, pi, pw) {
                 DuckDbPathPos::TableRead
             } else {
                 DuckDbPathPos::None
@@ -4676,7 +4712,19 @@ pub(crate) fn refuse_list_sql_isolation_escape(
             let Some(stmt) = batch_sql.get(start..end) else {
                 continue;
             };
-            let words = sql_statement_words(stmt);
+            let raw_words = sql_statement_words(stmt);
+            let mut slice = raw_words.as_slice();
+            // Strip leading `PREPARE <name> [...] AS` wrappers so prepared isolation escapes
+            // (`PREPARE p AS SET search_path = 'main'`, `PREPARE p AS CALL set_search_path(...)`)
+            // are refused identically to unwrapped statements.
+            while slice.first().map(String::as_str) == Some("prepare") {
+                if let Some(as_pos) = slice.iter().skip(2).position(|w| w == "as") {
+                    slice = &slice[as_pos + 3..];
+                } else {
+                    break;
+                }
+            }
+            let words = slice;
             let Some(first) = words.first() else {
                 continue;
             };
@@ -8064,6 +8112,11 @@ steps:
             "SELECT * FROM (PIVOT (SELECT * FROM raw) ON a, ('/b'))",
             "SELECT * FROM a, b JOIN c ON b.path = '/api/v1'",
             "SELECT * FROM (a JOIN b ON a.path = '/api/v1')",
+            "SELECT a IS DISTINCT FROM b, '/api/v1' AS path FROM t",
+            "SELECT a IS DISTINCT FROM b, 'changed' AS status FROM t",
+            "SELECT a IS DISTINCT FROM b, read_metric(x) FROM raw",
+            "SELECT x IS DISTINCT FROM ('/api/v1')",
+            "SELECT TRIM('/' FROM ('/api/v1'))",
         ] {
             let f =
                 fill_sql_detailed("s", valid_sql, &raw_item, &empty_assets, None, None).unwrap();
@@ -8074,6 +8127,63 @@ steps:
                 f.local_write_paths
             );
         }
+        let distinct_from_placeholder = fill_sql_detailed(
+            "s",
+            "SELECT a IS DISTINCT FROM b, '{{col}}' AS label FROM t",
+            &raw_item,
+            &empty_assets,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(
+            distinct_from_placeholder
+                .sql
+                .contains(", 'Price/Unit' AS label"),
+            "{}",
+            distinct_from_placeholder.sql
+        );
+        assert!(distinct_from_placeholder.local_read_paths.is_empty());
+        // `PIVOT_LONGER` / `PIVOT_WIDER` and double-parenthesised `FROM ((...))` stay enforced.
+        for pivot_synonym_sql in [
+            "PIVOT_LONGER 'data/{{src}}.csv' INCLUDE NULLS ON a, b",
+            "PIVOT_WIDER 'data/{{src}}.csv' ON col USING sum(val)",
+            "PIVOT_LONGER 'data/escape.csv' INCLUDE NULLS ON a, b",
+            "SELECT * FROM ((glob('data/{{src}}.csv')))",
+            "SELECT * FROM ((glob('../' || 'outside/*.csv')))",
+            "SELECT * FROM ((a, '../outside.csv'))",
+        ] {
+            let f = fill_sql_detailed(
+                "s",
+                pivot_synonym_sql,
+                &traversal_item,
+                &empty_assets,
+                None,
+                None,
+            )
+            .unwrap();
+            assert!(
+                !f.local_read_paths.is_empty(),
+                "pivot synonym / double-paren FROM `{pivot_synonym_sql}` must record local_read_paths"
+            );
+            assert!(
+                !f.sql.contains("../../other"),
+                "traversal value must be path_safe encoded for `{pivot_synonym_sql}`: {}",
+                f.sql
+            );
+        }
+        assert!(
+            fill_sql_detailed(
+                "s",
+                "SELECT * FROM ((glob(concat('../', 'outside/*.csv'))))",
+                &traversal_item,
+                &empty_assets,
+                None,
+                None,
+            )
+            .is_err(),
+            "double-parenthesised dynamic glob must fail closed"
+        );
         let similar_placeholder = fill_sql_detailed(
             "s",
             "SELECT * FROM raw WHERE path SIMILAR TO '/api/{{col}}'",

@@ -15802,6 +15802,14 @@ fn list_sql_refuses_static_sniff_and_import_database_outside_folder_and_preserve
             "pivot_suffix_comma_glob_outside",
             "CREATE OR REPLACE TABLE s AS SELECT * FROM (SELECT 'a' AS k, 1 AS v) raw PIVOT (sum(v) FOR k IN ('a')) AS p, glob('../outside*.csv');",
         ),
+        (
+            "double_paren_glob_concat_outside",
+            "CREATE OR REPLACE TABLE s AS SELECT * FROM ((glob('../' || 'outside*.csv')));",
+        ),
+        (
+            "double_paren_comma_outside",
+            "CREATE OR REPLACE TABLE s AS SELECT * FROM (((SELECT 1 AS a), '../outside.csv'));",
+        ),
     ] {
         let proto = outer.path().join(label);
         std::fs::create_dir_all(&proto).unwrap();
@@ -15831,20 +15839,53 @@ steps:
         );
     }
 
-    // 1a. Computed/parenthesised `COPY ... TO (<expr>)` and `EXPORT DATABASE (<expr>)` are
-    // refused inside lists so writes cannot bypass literal path containment.
-    for (label, sql) in [
+    // 1a. Computed/parenthesised `COPY ... TO (<expr>)` (including under `PREPARE ... AS`)
+    // and prepared qualified writes / remote publishes are refused inside lists.
+    for (label, sql, expected_substr) in [
         (
             "copy_paren_outside",
             "COPY (SELECT 1) TO ('../outside.csv');",
+            "computed file path",
         ),
         (
             "copy_concat_outside",
             "COPY (SELECT 1) TO ('../' || 'outside.csv');",
+            "computed file path",
         ),
         (
             "copy_getvariable_outside",
             "SET VARIABLE p = '../outside.csv';\nCOPY (SELECT 1) TO (getvariable('p'));",
+            "computed file path",
+        ),
+        (
+            "prepare_copy_paren_outside",
+            "PREPARE p AS COPY (SELECT 1) TO ('../outside.csv');\nEXECUTE p;",
+            "computed file path",
+        ),
+        (
+            "prepare_copy_concat_outside",
+            "PREPARE p AS COPY (SELECT 1) TO ('../' || 'outside.csv');\nEXECUTE p;",
+            "computed file path",
+        ),
+        (
+            "prepare_copy_param_outside",
+            "PREPARE p AS COPY (SELECT 1) TO $1;\nEXECUTE p('../outside.csv');",
+            "computed file path",
+        ),
+        (
+            "prepare_qualified_main_write",
+            "PREPARE p AS CREATE OR REPLACE TABLE main.leaked AS SELECT 1 AS v;\nEXECUTE p;",
+            "main.leaked",
+        ),
+        (
+            "prepare_remote_publish",
+            "PREPARE p AS COPY (SELECT 1) TO 's3://bucket/out.csv';\nEXECUTE p;",
+            "publishes",
+        ),
+        (
+            "prepare_search_path_escape",
+            "PREPARE p AS SET search_path = 'main';\nEXECUTE p;",
+            "search_path",
         ),
     ] {
         let proto = outer.path().join(label);
@@ -15870,16 +15911,25 @@ steps:
             "case '{label}' should be refused:\nstdout:\n{stdout}\nstderr:\n{stderr}"
         );
         assert!(
-            stderr.contains("computed file path"),
-            "case '{label}' expected computed file path refusal, got:\n{stderr}"
+            stderr.contains(expected_substr),
+            "case '{label}' expected '{expected_substr}', got:\n{stderr}"
         );
     }
 
-    // 1a-symlink. Unmodeled in-folder `UNPIVOT 'data/escape.csv' INCLUDE NULLS ON a, b`
-    // pointing through a symlink outside the Protocol folder is refused before DuckDB runs.
+    // 1a-symlink. Unmodeled in-folder `UNPIVOT` and `PIVOT_LONGER` pointing through a symlink
+    // outside the Protocol folder are refused before DuckDB runs.
     #[cfg(unix)]
-    {
-        let proto = outer.path().join("unpivot_symlink");
+    for (label, sql) in [
+        (
+            "unpivot_symlink",
+            "CREATE OR REPLACE TABLE s AS UNPIVOT 'data/escape.csv' INCLUDE NULLS ON a, b;",
+        ),
+        (
+            "pivot_longer_symlink",
+            "CREATE OR REPLACE TABLE s AS PIVOT_LONGER 'data/escape.csv' INCLUDE NULLS ON a, b;",
+        ),
+    ] {
+        let proto = outer.path().join(label);
         std::fs::create_dir_all(proto.join("data")).unwrap();
         std::os::unix::fs::symlink(
             outer.path().join("outside.csv"),
@@ -15899,20 +15949,16 @@ steps:
 "#,
         )
         .unwrap();
-        std::fs::write(
-            proto.join("s.sql"),
-            "CREATE OR REPLACE TABLE s AS UNPIVOT 'data/escape.csv' INCLUDE NULLS ON a, b;",
-        )
-        .unwrap();
+        std::fs::write(proto.join("s.sql"), sql).unwrap();
         let (code, stdout, stderr) = run(&proto);
         assert_ne!(
             code,
             Some(0),
-            "unpivot symlink should be refused:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            "case '{label}' should be refused:\nstdout:\n{stdout}\nstderr:\n{stderr}"
         );
         assert!(
             stderr.contains("leaves the Protocol's folder"),
-            "expected root escape refusal for unpivot symlink, got:\n{stderr}"
+            "case '{label}' expected root escape refusal, got:\n{stderr}"
         );
     }
 

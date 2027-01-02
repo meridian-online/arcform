@@ -3063,6 +3063,14 @@ fn extract_from_statement_in_scope(
             assets.touches_session_or_catalog = true;
         }
 
+        Statement::Prepare { statement, .. } => {
+            extract_from_statement_in_scope(statement, assets, naming, scope);
+            // Keep `PREPARE` as `StatementForm::Other` so steps holding prepared statements
+            // remain marked opaque for re-baselining while still surfacing writes and
+            // unresolved file destinations.
+            assets.form = StatementForm::Other;
+        }
+
         // Other mutating DDL/DML statements. `CALL f(...)` runs a table/procedure
         // function whose arguments can read files or invoke dynamic SQL, while the
         // procedure name itself is never recorded as a table.

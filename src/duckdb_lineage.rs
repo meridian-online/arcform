@@ -549,6 +549,8 @@ fn frame_from(w: &mut Words) -> Option<Frame> {
         export(w)
     } else if w.eat("explain") {
         explain(w)
+    } else if w.eat("prepare") {
+        prepare(w)
     } else if w.is(0, "with") {
         with_pivot(w)
     } else if eat_pivot(w) {
@@ -1326,6 +1328,38 @@ fn explain(w: &mut Words) -> Option<Frame> {
         queries: vec![query],
         explained: true,
         session_only: true,
+        ..Frame::empty(Form::Query)
+    })
+}
+
+/// `PREPARE <name> [(type, ...)] AS <stmt>`. Frames the inner statement so writes,
+/// qualified targets, and non-literal `COPY`/`EXPORT` destinations are visible to
+/// lineage and list-SQL containment checks. Consumes repeated `PREPARE` prefixes
+/// iteratively so nested prefixes cannot overflow the stack.
+fn prepare(w: &mut Words) -> Option<Frame> {
+    loop {
+        w.ident()?;
+        if w.is(0, "(") {
+            w.group()?;
+        }
+        if !w.eat("as") {
+            return None;
+        }
+        if !w.eat("prepare") {
+            break;
+        }
+    }
+    w.word(0)?;
+    let inner_at = w.at;
+    if let Some(inner) = frame_from(w) {
+        return Some(inner);
+    }
+    w.at = inner_at;
+    let query = w
+        .rest_without_nested_pivots()
+        .unwrap_or_else(|| w.rest().to_string());
+    Some(Frame {
+        queries: vec![query],
         ..Frame::empty(Form::Query)
     })
 }
