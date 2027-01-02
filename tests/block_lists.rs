@@ -17118,4 +17118,49 @@ steps:
         [["orig"]],
         "same-list operator table main.out_a must not be overwritten by colliding SQL step"
     );
+
+    // 8. When a conditional `only_if:` list block generates different tables across items
+    //    (item 1 writes `t_a`, item 2 rewrites the SQL file to write `t_b`), `t_a` stays
+    //    tracked in `sql_table_producers` and `progress.yes_blocks` so a later conditional
+    //    block that also answers yes and writes `t_a` is refused.
+    let cond_runtime_collision_dir = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: first_list
+    only_if: "SELECT true"
+    for_each: { values: [a, b], key: id }
+    steps:
+      - name: gen_sql
+        command: 'printf "CREATE OR REPLACE TABLE t_%s AS SELECT 1 AS v;\n" "$ARC_ITEM_ID" > make_t.sql'
+      - name: make_t
+        sql: make_t.sql
+  - name: second_cond
+    only_if: "SELECT true"
+    steps:
+      - name: clash_t
+        sql: clash_t.sql
+"#,
+        ),
+        (
+            "make_t.sql",
+            "CREATE OR REPLACE TABLE placeholder_t AS SELECT 1 AS v;",
+        ),
+        (
+            "clash_t.sql",
+            "CREATE OR REPLACE TABLE t_a AS SELECT 2 AS v;",
+        ),
+    ]);
+    let (code, stdout, stderr) = run(cond_runtime_collision_dir.path());
+    assert_ne!(
+        code,
+        Some(0),
+        "second conditional block colliding with item 1's runtime-generated table t_a must fail:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("t_a"),
+        "expected collision error naming t_a, got:\n{stderr}"
+    );
 }

@@ -985,7 +985,7 @@ fn scan_passthrough_sql_literals(
                 }
                 continue;
             }
-            Token::Whitespace(Whitespace::MultiLineComment(_)) => {
+            Token::Whitespace(Whitespace::MultiLineComment(comment)) => {
                 check_run(run_start, run_end)?;
                 run_start = None;
                 prev_raw_prefix_end = None;
@@ -998,6 +998,8 @@ fn scan_passthrough_sql_literals(
                     if let Some((_, col)) = placeholders(raw_slice).first() {
                         return Err(refuse_outside(col));
                     }
+                } else if after_e_literal && comment.contains(['\n', '\r']) {
+                    saw_newline_since_e = true;
                 }
                 continue;
             }
@@ -1088,9 +1090,13 @@ fn scan_passthrough_sql_literals(
             Token::DollarQuotedString(dq) => {
                 check_run(run_start, run_end)?;
                 run_start = None;
+                let tag_len = dq.tag.as_deref().map_or(0, str::len) + 2;
+                let decoded = raw_slice
+                    .get(tag_len..raw_slice.len().saturating_sub(tag_len))
+                    .map_or(dq.value, str::to_string);
                 literals.push(PassthroughLiteral {
                     range: start..end,
-                    decoded: dq.value,
+                    decoded,
                     kind: PassthroughLiteralKind::DollarQuoted,
                 });
                 prev_raw_prefix_end = None;
@@ -1098,8 +1104,25 @@ fn scan_passthrough_sql_literals(
                 saw_newline_since_e = false;
                 continue;
             }
-            Token::TripleSingleQuotedString(decoded)
-            | Token::TripleSingleQuotedByteStringLiteral(decoded) => {
+            Token::TripleSingleQuotedString(decoded) => {
+                check_run(run_start, run_end)?;
+                run_start = None;
+                let kind = if prev_raw_prefix_end == Some(start) {
+                    PassthroughLiteralKind::TripleRawSingle
+                } else {
+                    PassthroughLiteralKind::TripleSingle
+                };
+                literals.push(PassthroughLiteral {
+                    range: start..end,
+                    decoded,
+                    kind,
+                });
+                prev_raw_prefix_end = None;
+                after_e_literal = false;
+                saw_newline_since_e = false;
+                continue;
+            }
+            Token::TripleSingleQuotedByteStringLiteral(decoded) => {
                 check_run(run_start, run_end)?;
                 run_start = None;
                 literals.push(PassthroughLiteral {
@@ -1203,7 +1226,7 @@ fn fill_passthrough_sql_literal(
                     if assembled.find(tag) == Some(new_body.len()) {
                         return Ok(format!("{tag}{assembled}"));
                     }
-                    return Ok(quote_sql_string_literal(filled_decoded, Some(conn_type)));
+                    return Ok(quote_sql_string_literal(&new_body, Some(conn_type)));
                 }
             }
             Ok(quote_sql_string_literal(filled_decoded, Some(conn_type)))
@@ -7710,6 +7733,66 @@ steps:
         .unwrap();
         assert_eq!(out.sql, "SELECT '''a\\\\\\'b'''");
 
+        // BigQuery/Databricks raw triple-quoted literals with word prefixes (`rb'''...'''`,
+        // `r'''...'''`) preserve backslashes verbatim and reject unsafe raw values.
+        for (conn_type, sql_tpl) in [
+            (ConnectionType::Bigquery, "SELECT rb'''{{val}}'''"),
+            (ConnectionType::Databricks, "SELECT r'''{{val}}'''"),
+        ] {
+            let out = fill_sql_detailed(
+                "pull",
+                sql_tpl,
+                &item_for(&[("val", r"a\nb")]),
+                &assets,
+                None,
+                Some(conn_type),
+            )
+            .unwrap();
+            assert!(
+                out.sql.ends_with(r"'''a\nb'''"),
+                "{:?}: {}",
+                conn_type,
+                out.sql
+            );
+            assert!(
+                fill_sql_detailed(
+                    "pull",
+                    sql_tpl,
+                    &item_for(&[("val", r"bad\")]),
+                    &assets,
+                    None,
+                    Some(conn_type),
+                )
+                .is_err()
+            );
+        }
+
+        // PostgreSQL `E'...'` followed by a multiline comment containing a newline continues
+        // as an escaped literal; a single-line block comment without newline stays plain.
+        let pg_cont_comment = fill_sql_detailed(
+            "pull",
+            "SELECT E'prefix:' /*\n*/ '{{val}}'",
+            &item_for(&[("val", r"foo\")]),
+            &assets,
+            None,
+            Some(ConnectionType::Postgres),
+        )
+        .unwrap();
+        assert_eq!(pg_cont_comment.sql, "SELECT E'prefix:' /*\n*/ 'foo\\\\'");
+        let pg_inline_comment = fill_sql_detailed(
+            "pull",
+            "SELECT E'prefix:' /* inline */ '{{val}}'",
+            &item_for(&[("val", r"foo\")]),
+            &assets,
+            None,
+            Some(ConnectionType::Postgres),
+        )
+        .unwrap();
+        assert_eq!(
+            pg_inline_comment.sql,
+            r"SELECT E'prefix:' /* inline */ 'foo\'"
+        );
+
         // 4. Dollar-quoted strings preserve literal backslashes on safe values and fall
         //    back to dialect-escaped single-quoted strings when the assembled body would
         //    form the closing tag (inside a value, at the closing boundary, across static
@@ -7756,6 +7839,12 @@ steps:
                 vec![("name", "bad$$inj")],
                 Some(ConnectionType::Snowflake),
                 r"SELECT 'a\\b bad$$inj'",
+            ),
+            (
+                "SELECT $$/*! {{val}}$$",
+                vec![("val", "US$")],
+                Some(ConnectionType::Athena),
+                "SELECT '/*! US$'",
             ),
         ] {
             let out = fill_sql_detailed("pull", tpl, &item_for(&pairs), &assets, None, conn_type)

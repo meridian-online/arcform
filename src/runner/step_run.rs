@@ -2386,7 +2386,7 @@ impl StepRun<'_> {
             )?;
         }
         if let Some(surviving) = updated_surviving {
-            *sql_table_producers = surviving;
+            sql_table_producers.extend(surviving);
         }
         runtime_step_assets.insert(step.name.clone(), fresh_sa.clone());
         Ok((fresh_sa, filled))

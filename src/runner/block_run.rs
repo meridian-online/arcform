@@ -4768,6 +4768,15 @@ fn run_list_block(
                 .list_active_tables
                 .push((block.name.clone(), tbl.clone()));
         }
+        if let Some(yb) = progress
+            .yes_blocks
+            .iter_mut()
+            .find(|yb| yb.name == block.name)
+        {
+            for tbl in sql_table_producers.keys() {
+                yb.assets.push((tbl.clone(), AssetKind::Table));
+            }
+        }
     }
 
     // Stack every `done` item's tables from `_arcform_blocks` into `main` in one
