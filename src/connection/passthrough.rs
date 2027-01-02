@@ -1186,11 +1186,18 @@ pub(crate) fn snowflake_write_refusal(
         .map(|(name, _)| name.as_str())
         .collect();
     let refusal = |name: &str| {
-        format!(
-            "connection '{name}' is read-only, and snowflake_query would still run a \
+        if name == super::IMPLICIT_ENGINE_ALIAS {
+            "connection '_engine' is read-only, and snowflake_query would still run a \
              statement that writes there. Give it one read-only SELECT query written out \
-             as a string, or put the query in a step of its own with connection: {name}"
-        )
+             as a string, or put the query in a sql: step of its own with no connection:"
+                .to_string()
+        } else {
+            format!(
+                "connection '{name}' is read-only, and snowflake_query would still run a \
+                 statement that writes there. Give it one read-only SELECT query written out \
+                 as a string, or put the query in a step of its own with connection: {name}"
+            )
+        }
     };
     if !sql.to_ascii_lowercase().contains("snowflake_query") {
         return None;
@@ -1280,6 +1287,8 @@ pub(crate) fn snowflake_write_refusal(
     }
     None
 }
+
+/// The table function that runs a query on a connection of `conn_type` and returns its
 /// rows, called on `remote_sql`; `None` for the types DuckDB reads itself.
 fn passthrough_call(
     conn_alias: &str,
@@ -2431,7 +2440,9 @@ mod tests {
         )
         .expect("implicit snowflake engine must refuse write");
         assert!(
-            implicit_err.contains("connection '_engine' is read-only"),
+            implicit_err.contains("connection '_engine' is read-only")
+                && implicit_err.contains("no connection:")
+                && !implicit_err.contains("connection: _engine"),
             "{implicit_err}"
         );
         assert_eq!(

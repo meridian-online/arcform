@@ -1424,6 +1424,67 @@ impl ConnectionSession {
         Ok(())
     }
 
+    /// Verify that `SNOWFLAKE_ADBC_DRIVER_PATH` in arc's own process environment already
+    /// matches `self.snowflake_driver_path`, because `database_write@1` attaches source
+    /// connections in-process and cannot pass per-process environment variables to DuckDB.
+    fn check_write_operator_snowflake_source_driver(&self, sf_source_name: &str) -> Result<()> {
+        let env_name = crate::local_assets::catalogue::SNOWFLAKE_DRIVER_ENV;
+        let expected = self.snowflake_driver_path.as_deref();
+        let current = std::env::var_os(env_name);
+        let matches = expected.is_some_and(|exp| current.as_deref() == Some(exp.as_os_str()));
+        if !matches {
+            let hint = expected
+                .map(|p| format!(" (for example `{env_name}={}`)", p.display()))
+                .unwrap_or_default();
+            return Err(Error::ConnectionUnavailable {
+                connection: sf_source_name.to_string(),
+                reason: format!(
+                    "database_write reads Snowflake source '{sf_source_name}' in-process, \
+                     which requires {env_name} to be set in the environment{hint}"
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    /// Check before step 1 (and before any Snowflake OAuth exchange) that any due
+    /// `database_write@1` step whose planned needs include a Snowflake source connection
+    /// has a matching `SNOWFLAKE_ADBC_DRIVER_PATH` in arc's own process environment.
+    fn preflight_write_operator_snowflake_sources(
+        &self,
+        manifest: &Manifest,
+        will_run: &std::collections::HashSet<String>,
+        step_needs: &HashMap<String, crate::connection::Needs>,
+    ) -> Result<()> {
+        use crate::connection::ConnectionType;
+        if !self.has_connections() {
+            return Ok(());
+        }
+        for step in manifest.in_run_order() {
+            if !will_run.contains(&step.name) {
+                continue;
+            }
+            let Some(uses) = crate::operator::step_connection(step) else {
+                continue;
+            };
+            if !uses.writes {
+                continue;
+            }
+            let Some(needs) = step_needs.get(&step.name) else {
+                continue;
+            };
+            for (conn_name, conn) in &manifest.connections {
+                if conn.r#type == ConnectionType::Snowflake
+                    && needs.includes(conn_name)
+                    && !conn_name.eq_ignore_ascii_case(uses.name)
+                {
+                    self.check_write_operator_snowflake_source_driver(conn_name)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Exchange Snowflake `credentials.refresh_token` credentials for due connection sets
     /// once all local pre-step-1 checks (connection preludes, extensions, required secrets,
     /// and local asset packs) have passed, so an expired or revoked sign-in still refuses
@@ -1619,23 +1680,7 @@ impl ConnectionSession {
                 .iter()
                 .find(|d| d.r#type == crate::connection::ConnectionType::Snowflake)
         {
-            let env_name = crate::local_assets::catalogue::SNOWFLAKE_DRIVER_ENV;
-            let expected = self.snowflake_driver_path.as_deref();
-            let current = std::env::var_os(env_name);
-            let matches = expected.is_some_and(|exp| current.as_deref() == Some(exp.as_os_str()));
-            if !matches {
-                let hint = expected
-                    .map(|p| format!(" (for example `{env_name}={}`)", p.display()))
-                    .unwrap_or_default();
-                return Err(Error::ConnectionUnavailable {
-                    connection: sf_source.name.clone(),
-                    reason: format!(
-                        "database_write reads Snowflake source '{}' in-process, which requires \
-                         {env_name} to be set in the environment{hint}",
-                        sf_source.name
-                    ),
-                });
-            }
+            self.check_write_operator_snowflake_source_driver(&sf_source.name)?;
             true
         } else {
             false
@@ -3194,6 +3239,13 @@ pub(crate) fn run_with_request(
     let resolved_sf_driver = crate::local_assets::run_plan::process_snowflake_driver_path()
         .or_else(|| pack_plan.snowflake_driver_path());
     session.set_snowflake_driver_path(resolved_sf_driver);
+    session
+        .preflight_write_operator_snowflake_sources(
+            &manifest,
+            &will_run,
+            &planned_connections.steps,
+        )
+        .map_err(refuse)?;
 
     // Exchange Snowflake `credentials.refresh_token` credentials only after every local
     // pre-step-1 check (connections, extensions, required secrets, and local asset packs)

@@ -3537,7 +3537,7 @@ fn database_write_reading_snowflake_source_refuses_missing_process_driver_before
         r#"name: sf_source_db_write
 dotenv: [.env]
 connections:
-  warehouse:
+  up:
     type: snowflake
     host: acme-test
     database: ANALYTICS
@@ -3548,24 +3548,18 @@ connections:
     path: dst.sqlite
     read_only: false
 steps:
-  - name: mk_view
-    sql: mk_view.sql
+  - name: prep
+    command: echo prep
   - name: export
-    depends_on: [mk_view]
+    depends_on: [prep]
     op: database_write@1
     with:
-      table: v_orders
+      table: up.orders
       connection: dst
       into: out_orders
       mode: replace
 "#,
-        &[
-            (
-                "mk_view.sql",
-                "CREATE VIEW v_orders AS SELECT * FROM warehouse.public.orders;",
-            ),
-            (".env", "SF_SRC_WRITE_RT=rt_db_write_must_not_rotate\n"),
-        ],
+        &[(".env", "SF_SRC_WRITE_RT=rt_db_write_must_not_rotate\n")],
     );
 
     let (base, hits, _srv) = spawn_snowflake_oauth_server(vec![(
@@ -3573,6 +3567,63 @@ steps:
         r#"{"access_token":"at_unused","refresh_token":"rt_unused","expires_in":600}"#,
     )]);
 
+    // Supply a distinct path that does NOT match process env `SNOWFLAKE_ADBC_DRIVER_PATH`.
+    let empty_assets = tempfile::tempdir().unwrap();
+    let fake_driver = dir.path().join("unmatched_libadbc_driver_snowflake.dylib");
+    std::fs::write(&fake_driver, b"fake").unwrap();
+
+    // 1. Full `run_with_request` refuses before step 1 (zero steps run, zero OAuth hits)
+    //    when planning sees `export` (database_write@1) reading `up.orders`.
+    let run_engine = MockEngine::new();
+    run_engine
+        .statically_linked
+        .borrow_mut()
+        .insert("snowflake".into());
+    run_engine
+        .statically_linked
+        .borrow_mut()
+        .insert("sqlite".into());
+    let run_err = run_with_request(
+        dir.path(),
+        &run_engine,
+        &MockStateBackend::new(),
+        RunRequest {
+            assets: AssetRunOptions {
+                no_download: true,
+                offline: true,
+                ..Default::default()
+            },
+            snowflake_oauth_base: Some(base.clone()),
+            assets_dir: Some(empty_assets.path().to_path_buf()),
+            snowflake_driver_path: Some(fake_driver.clone()),
+            ..Default::default()
+        },
+    )
+    .expect_err("full run must refuse database_write reading Snowflake before step 1 and OAuth");
+    let run_msg = run_err.to_string();
+    assert!(
+        run_msg.contains(crate::local_assets::catalogue::SNOWFLAKE_DRIVER_ENV),
+        "error must name SNOWFLAKE_ADBC_DRIVER_PATH, got: {run_msg}"
+    );
+    assert!(
+        !run_msg.contains("credential"),
+        "error must not call driver path a credential: {run_msg}"
+    );
+    assert!(
+        !run_engine
+            .calls
+            .borrow()
+            .iter()
+            .any(|c| matches!(c, MockCall::Command { .. } | MockCall::Sql { .. })),
+        "no upstream step may execute when database_write Snowflake source lacks process driver"
+    );
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "full run must not contact Snowflake OAuth when database_write source lacks process driver"
+    );
+
+    // 2. Mid-run `for_operator` also refuses before OAuth for views discovered mid-run.
     let manifest = Manifest::load(dir.path()).unwrap();
     let dotenv = load_dotenv_files(dir.path(), &manifest.dotenv);
     let resolver = crate::secrets::SecretResolver::new(None, dotenv);
@@ -3580,11 +3631,8 @@ steps:
     let mut session =
         ConnectionSession::new_with_updates(&manifest, dir.path(), &db_path, &resolver, None, None);
     session.set_snowflake_oauth_base(Some(base));
-    // Record the view definition `v_orders -> warehouse` as `mk_view` would during a run.
-    session.record_sql("CREATE VIEW v_orders AS SELECT * FROM warehouse.public.orders;");
-    // Supply a distinct path that does NOT match process env `SNOWFLAKE_ADBC_DRIVER_PATH`.
-    let fake_driver = dir.path().join("unmatched_libadbc_driver_snowflake.dylib");
-    std::fs::write(&fake_driver, b"fake").unwrap();
+    // Record the view definition `v -> up` as `mk_view` would during a run.
+    session.record_sql("CREATE VIEW v AS SELECT * FROM up.t;");
     session.set_snowflake_driver_path(Some(fake_driver));
 
     let engine = MockEngine::new();
@@ -3600,7 +3648,7 @@ steps:
     let uses = crate::operator::ConnectionUse {
         name: "dst",
         writes: true,
-        reads: Some("v_orders"),
+        reads: Some("v"),
     };
     let Err(err) = session.for_operator(&manifest, &uses, &db_path, &engine, &mut extensions)
     else {
