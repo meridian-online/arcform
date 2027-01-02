@@ -127,15 +127,16 @@ fn describe_relation(
     Ok(cols)
 }
 
-/// Short deterministic hash of a table's column names (lowercased) and DuckDB types, sorted.
+/// Short deterministic hash of a table's list key (encoded as a distinct leading entry so
+/// switching `for_each.key` to another column of the same type always produces a new shape)
+/// and sorted non-key column names (lowercased) and DuckDB types.
 fn shape_hash(list_key: &str, non_key_cols: &[(String, String)]) -> String {
-    let mut pairs: Vec<(String, String)> = Vec::with_capacity(non_key_cols.len() + 1);
-    pairs.push((list_key.to_lowercase(), "VARCHAR".to_string()));
+    let mut pairs: Vec<(String, String)> = Vec::with_capacity(non_key_cols.len());
     for (name, ty) in non_key_cols {
         pairs.push((name.to_lowercase(), ty.clone()));
     }
     pairs.sort();
-    let mut buf = String::new();
+    let mut buf = format!("key\x1f{}\n", list_key.to_lowercase());
     for (name, ty) in pairs {
         buf.push_str(&name);
         buf.push('\x1f');

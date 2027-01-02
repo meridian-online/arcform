@@ -2060,49 +2060,75 @@ pub(crate) fn database_session_objects(
         }
     }
     let empty_temps = std::collections::HashSet::new();
-    let mut session = SessionCatalog::default();
+    let mut caller_schemas: BTreeSet<String> = BTreeSet::from(["main".to_string()]);
+    for (schema, _, _) in &stored_views {
+        caller_schemas.insert(schema.clone());
+    }
+    // DuckDB expands macros under the caller's search path (`main` for list steps, or the
+    // owning schema `S` first when called from a stored view in `S`), so classify macros
+    // per calling schema and return the `main` macro set alongside all session views.
+    let mut macros_by_schema: HashMap<String, std::collections::HashSet<String>> = HashMap::new();
+    let mut session_views: std::collections::HashSet<(String, String)> =
+        std::collections::HashSet::new();
     loop {
         let mut changed = false;
-        for (name, body) in &macros {
-            // DuckDB expands macros under the caller's search path (`_arcform_item,main`
-            // in list steps), not the schema where the macro was defined.
-            if !session.macros.contains(name)
-                && macro_body_needs_session(
-                    body,
-                    &empty_temps,
-                    &session,
-                    conn_names,
-                    defs,
-                    Some(&catalog_relations),
-                    "main",
-                )
-            {
-                session.macros.insert(name.clone());
-                changed = true;
+        for caller_schema in &caller_schemas {
+            let probe = SessionCatalog {
+                macros: macros_by_schema
+                    .get(caller_schema)
+                    .cloned()
+                    .unwrap_or_default(),
+                views: session_views.clone(),
+            };
+            for (name, body) in &macros {
+                if !probe.macros.contains(name)
+                    && macro_body_needs_session(
+                        body,
+                        &empty_temps,
+                        &probe,
+                        conn_names,
+                        defs,
+                        Some(&catalog_relations),
+                        caller_schema,
+                    )
+                {
+                    macros_by_schema
+                        .entry(caller_schema.clone())
+                        .or_default()
+                        .insert(name.clone());
+                    changed = true;
+                }
             }
         }
         for (schema, name, body) in &stored_views {
             let key = (schema.clone(), name.clone());
-            if !session.views.contains(&key)
-                && macro_body_needs_session(
+            if !session_views.contains(&key) {
+                let probe = SessionCatalog {
+                    macros: macros_by_schema.get(schema).cloned().unwrap_or_default(),
+                    views: session_views.clone(),
+                };
+                if macro_body_needs_session(
                     body,
                     &empty_temps,
-                    &session,
+                    &probe,
                     conn_names,
                     defs,
                     Some(&catalog_relations),
                     schema,
-                )
-            {
-                session.views.insert(key);
-                changed = true;
+                ) {
+                    session_views.insert(key);
+                    changed = true;
+                }
             }
         }
         if !changed {
             break;
         }
     }
-    Ok(session)
+    Ok(SessionCatalog {
+        macros: macros_by_schema.remove("main").unwrap_or_default(),
+        views: session_views,
+    })
 }
 
 /// Whether a lowercased quoted identifier rendered by DuckDB's `macro_definition` after
@@ -4115,6 +4141,8 @@ mod tests {
              CREATE TABLE main.prices AS SELECT 10 AS price;
              CREATE VIEW staging.prices AS SELECT * FROM read_csv('{csv_sql}', header=true);
              CREATE VIEW staging.summary AS SELECT sum(price) AS total FROM prices;
+             CREATE MACRO staging.m_prices() AS TABLE SELECT price FROM prices;
+             CREATE VIEW staging.summary_via_macro AS SELECT sum(price) AS total FROM staging.m_prices();
              CREATE TABLE staging.main_env_v AS SELECT 1 AS x;
              CREATE VIEW staging.pure_shadow AS SELECT x FROM main_env_v;
              CREATE VIEW main_env_v AS SELECT current_setting('threads') AS cur_threads;
@@ -4135,6 +4163,7 @@ mod tests {
         assert!(found.macros.contains("subq_comma_file"));
         assert!(found.macros.contains("dyn_macro"));
         assert!(found.macros.contains("m_reads_main_env"));
+        assert!(!found.macros.contains("m_prices"));
         assert!(!found.macros.contains("pure_double"));
         assert!(!found.macros.contains("quoted_table"));
         assert!(!found.macros.contains("catalog_csv_table"));
@@ -4164,6 +4193,11 @@ mod tests {
                 .contains(&("staging".to_string(), "summary".to_string()))
         );
         assert!(
+            found
+                .views
+                .contains(&("staging".to_string(), "summary_via_macro".to_string()))
+        );
+        assert!(
             !found
                 .views
                 .contains(&("staging".to_string(), "pure_shadow".to_string()))
@@ -4175,16 +4209,18 @@ mod tests {
         );
 
         // Views reading a session-dependent view (bare `main`, `main.`-qualified, or
-        // `staging.`-qualified including chained `staging.summary`) need materialisation,
-        // while a bare read of `main.prices` alongside `staging.prices`, a pure `staging`
-        // view shadowing `main_env_v`, a column with the same name, or a pure `main` view
-        // does not.
+        // `staging.`-qualified including chained `staging.summary` and `staging.summary_via_macro`)
+        // need materialisation, while a bare read of `main.prices` alongside `staging.prices`,
+        // calling `staging.m_prices()` directly from `main`, a pure `staging` view shadowing
+        // `main_env_v`, a column with the same name, or a pure `main` view does not.
         let list_views = item_created_views(
             "CREATE VIEW v_reads_env AS SELECT * FROM main_env_v;\n\
              CREATE VIEW v_reads_qual_env AS SELECT * FROM main.main_chained_v;\n\
              CREATE VIEW v_reads_staging_csv AS SELECT * FROM staging.prices;\n\
              CREATE VIEW v_reads_staging_summary AS SELECT * FROM staging.summary;\n\
+             CREATE VIEW v_reads_staging_summary_macro AS SELECT * FROM staging.summary_via_macro;\n\
              CREATE VIEW v_reads_staging_macro AS SELECT * FROM staging.m_reads_main_env();\n\
+             CREATE VIEW v_reads_staging_m_prices AS SELECT * FROM staging.m_prices();\n\
              CREATE VIEW v_reads_staging_pure AS SELECT * FROM staging.pure_shadow;\n\
              CREATE VIEW v_reads_main_prices AS SELECT * FROM prices;\n\
              CREATE VIEW v_col_same_name AS SELECT main_env_v FROM \"MyTable\";\n\
@@ -4207,7 +4243,9 @@ mod tests {
                 ("v_reads_qual_env", true),
                 ("v_reads_staging_csv", true),
                 ("v_reads_staging_summary", true),
+                ("v_reads_staging_summary_macro", true),
                 ("v_reads_staging_macro", true),
+                ("v_reads_staging_m_prices", false),
                 ("v_reads_staging_pure", false),
                 ("v_reads_main_prices", false),
                 ("v_col_same_name", false),

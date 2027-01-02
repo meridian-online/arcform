@@ -14698,3 +14698,68 @@ steps:
         [["ACME", "37"]]
     );
 }
+
+#[test]
+fn switching_for_each_key_to_another_varchar_column_preserves_stacked_rows() {
+    let manifest_for = |key: &str| {
+        format!(
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: securities
+    for_each:
+      key: {key}
+      values:
+        - {{ ticker: ACME, isin: US0000000001, price: 10 }}
+        - {{ ticker: APEX, isin: US0000000002, price: 25 }}
+    steps:
+      - name: load_sec
+        sql: load_sec.sql
+"#
+        )
+    };
+    let dir = folder(&[
+        ("arcform.yaml", &manifest_for("ticker")),
+        (
+            "load_sec.sql",
+            "CREATE OR REPLACE TABLE quotes AS \
+             SELECT '{{ticker}}' AS ticker, '{{isin}}' AS isin, CAST('{{price}}' AS BIGINT) AS price;",
+        ),
+    ]);
+
+    run_ok(dir.path());
+    assert_eq!(
+        rows(dir.path(), "SELECT column_name FROM (DESCRIBE quotes)"),
+        [["ticker"], ["isin"], ["price"]]
+    );
+    assert_eq!(
+        rows(
+            dir.path(),
+            "SELECT ticker, isin, price FROM quotes ORDER BY 1"
+        ),
+        [
+            ["ACME", "US0000000001", "10"],
+            ["APEX", "US0000000002", "25"]
+        ]
+    );
+
+    // Switch `for_each.key` from `ticker` to `isin` (both VARCHAR columns present in
+    // `quotes`): the new key must produce a distinct staging shape so all rows survive
+    // with `isin` as the first column.
+    std::fs::write(dir.path().join("arcform.yaml"), manifest_for("isin")).unwrap();
+    run_ok(dir.path());
+    assert_eq!(
+        rows(dir.path(), "SELECT column_name FROM (DESCRIBE quotes)"),
+        [["isin"], ["ticker"], ["price"]]
+    );
+    assert_eq!(
+        rows(
+            dir.path(),
+            "SELECT isin, ticker, price FROM quotes ORDER BY 1"
+        ),
+        [
+            ["US0000000001", "ACME", "10"],
+            ["US0000000002", "APEX", "25"]
+        ]
+    );
+}
