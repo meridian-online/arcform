@@ -12,7 +12,9 @@ arc lake edge-check --lake https://lake.example/ --reference-index fda/ndc
 
 ## What it reads
 
-The catalogue's `meta.descriptors` names every table and its readable copy, and each snapshot's commit info names the run log of the run that published it, as `arc lake descriptor` reads them. Every table's readable copy is downloaded once, into a scratch folder removed when the check ends, as `<path>?v=<a nonce for this check>` (joined with `&` when the path already has a query string), following no redirect, so no cache in front of the lake can answer from an earlier request. The lake is then asked which publish accounts for a copy of the length read, so the plain address is never read. A copy the lake cannot place counts as unread. Every check of that table then reads the downloaded file, and a foreign key into a table whose copy was not read is a crash, not drift.
+The catalogue's `meta.descriptors` names every table and its readable copy, and each snapshot's commit info names the run log of the run that published it, as `arc lake descriptor` reads them.
+
+Every table's readable copy is downloaded once into a scratch folder removed when the check ends, as `<path>?v=<nonce>` (joined with `&` when the path already has a query string), following no redirect so no cache in front of the lake can answer from an earlier request. The lake is then asked which publish accounts for a copy of the length read, so the plain address is never read. A copy the lake cannot place counts as unread. Every check of that table then reads the downloaded file, and a foreign key into a table whose copy was not read is a crash, not drift.
 
 `--protocols DIR` (repeatable) ties each table to the Protocol whose `ducklake_write` step publishes it, and names the address a table not yet in the lake will be published at. `--readme` names the README whose Markdown tables with a `rows` column state each table's size.
 
@@ -49,19 +51,30 @@ Every check runs whatever the others find. A check returning rows is a finding q
 - **Main disagrees**: a finding against a repository file that has not changed in git since the table was published, such as a row count a republish moved past its rounding, or a finding about the repository alone (a README row naming an address nobody publishes). Fixed in the repository in a batch.
 - **Awaiting publish**: the same comparison when the file changed in git after the table's publish, or the table is not published yet: the gap between a merge and its publish.
 
-A Protocol's check that finds something is awaiting publish when a repository file it reads, itself or through the steps before it, changed in git after the publish; the SQL, the `script:` of a `uv`, `bun` or `uvr` step or the child Protocol of the check and of those steps counts (a script a `command:` runs only when the step's `depends_on:` names it), as do the lines of `arcform.yaml` that define them, but not the rest of that file. A step whose SQL makes a macro, a schema or the like counts for every check after it, since arc cannot tell which use it. Otherwise it is drift when it reads only tables the lake serves (its Protocol's own tables and other tables' readable copies) and files in its Protocol's folder, and main disagrees when it reads a shared input: a file outside that folder, such as a list of reasons, rejections or notices, or the descriptors of other tables. A contract's SQL outside the folder dates a finding and is not a shared input.
+A Protocol's check that finds something is awaiting publish when a repository file it reads (itself or through the steps before it) changed in git after the publish. The SQL, the `script:` of a `uv`, `bun` or `uvr` step, or the child Protocol of the check and of those steps counts (a script a `command:` runs counts only when the step's `depends_on:` names it), as do the lines of `arcform.yaml` that define them, but not the rest of that file. A step whose SQL makes a macro, a schema or the like counts for every check after it, since arc cannot tell which use it.
+
+Otherwise the finding is drift when it reads only tables the lake serves (its Protocol's own tables and other tables' readable copies) and files in its Protocol's folder, and main disagrees when it reads a shared input: a file outside that folder, such as a list of reasons, rejections or notices, or the descriptors of other tables. A contract's SQL outside the folder dates a finding and is not a shared input.
 
 A finding is dated by its own lines where it has them: a README row by the last commit that touched that line (`git log -L`), and a published table with no row by the last commit whose changed lines name its object (`git log -G`), which is its row's removal. A README that differs from HEAD, or a line git cannot follow, is dated by the whole file. Dating needs a full git checkout; a shallow one is refused (exit 2).
 
 ## Outputs
 
-- Standard output: a summary table of each check's status (0 clean, 1 findings, 2 a crash), the notes, and every finding by kind. It is also appended to `$GITHUB_STEP_SUMMARY` when that is set.
-- `--json`: `{checks, drift, main_disagrees, awaiting_publish, notes}`, each finding `{check, detail, tables, inputs, crash, kind, published_at, last_change_at}`.
-- `--alert`: the drift, as the body of an alert issue. `--report`: the other two kinds, as the body of a weekly report, quoting the `arc lake row-counts --write` command when a row count is in main disagrees. Each is cut to fit a GitHub issue.
+| Output | What it writes |
+|---|---|
+| Standard output | Summary table of each check's status (`0` clean, `1` findings, `2` crash), the notes, and every finding by kind. Also appended to `$GITHUB_STEP_SUMMARY` when set. |
+| `--json <file>` | `{checks, drift, main_disagrees, awaiting_publish, notes}`, each finding `{check, detail, tables, inputs, crash, kind, published_at, last_change_at}`. |
+| `--alert <file>` | Drift findings formatted as the body of an alert issue, truncated to fit a GitHub issue. |
+| `--report <file>` | `main_disagrees` and `awaiting_publish` findings formatted as a weekly report, quoting `arc lake row-counts --write` when a row count is in `main_disagrees`, truncated to fit a GitHub issue. |
 
-Exit codes: 0 no drift, 1 drift, 2 the check could not run (a catalogue that cannot be read or stores nothing, no git history, a README with no `rows` table or a malformed row).
+### Exit codes
 
-`arc lake row-counts` counts each README row as agreeing, stale, unreadable or linking no served copy (a table not published yet), and says each count. A stale or unreadable figure exits 1 without `--write`; with it, a stale figure is rewritten in the form it was written, every other byte kept, and an unreadable one still exits 1. A row linking no served copy is reported and does not fail. A table whose copy cannot be read exits 2, so no count is written from a lake it could not read whole.
+| Code | `arc lake check` | `arc lake row-counts` |
+|---|---|---|
+| `0` | No drift found. | All linked rows agree (or stale figures were rewritten with `--write`), and every linked copy was readable. Rows linking no served copy do not fail. |
+| `1` | One or more drift findings. | One or more stale figures (without `--write`), or an unreadable figure (even with `--write`). |
+| `2` | The check could not run (unreadable or empty catalogue, no git history, or a README with no `rows` table or a malformed row). | A table's readable copy could not be read, so no count is written from an incomplete lake. |
+
+`arc lake row-counts` counts each README row as agreeing, stale, unreadable or linking no served copy (a table not published yet), and prints each count. With `--write`, each stale figure is rewritten in the form it was written with every other byte kept.
 
 ## Edge cache handover
 

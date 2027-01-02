@@ -39,13 +39,18 @@ The script reads `release.yml` without a YAML library, so it understands only th
 | `release` | `tag-guard`, `build`, `finetype-community` | Requires all eight files and checks each checksum, then creates the GitHub release with `body: ${{ needs.tag-guard.outputs.notes }}` and `fail_on_unmatched_files: true`. |
 | `publish-crates` | `release` | Publishes `arcform` (`cargo publish --locked --no-verify`, since the `build` legs have already built and tested this source and verifying would need a system libduckdb the runner lacks) when crates.io's API answers 404 for its version, and skips it when the version is already there. Any answer other than 200 or 404 stops the job. |
 | `update-install-site` | `release` | Sends `scripts/install.sh` to `meridian-online/install` as an `update-install-script` dispatch carrying the tag and repository. |
-| `publish-skills` | `tag-guard`, `release` | Replaces `skills/` in `meridian-online/data-analysis-skills` with the tag's `skills/` and commits "Skills from arc <tag>". It commits nothing when the skills are unchanged, and does nothing when the newest such commit there names a higher version than the tag (it searches the target's full history, not just its tip), so re-running an older tag cannot roll the skills back. Runs one at a time. |
+| `publish-skills` | `tag-guard`, `release` | Replaces `skills/` in `meridian-online/data-analysis-skills` with the tag's `skills/` and commits "Skills from arc <tag>". It commits nothing when the skills are unchanged, and does nothing when the newest such commit there names a higher version than the tag (it searches the target's full history rather than its tip alone), so re-running an older tag cannot roll the skills back. Runs one at a time. |
 
 The Linux binaries are built on Ubuntu 22.04, so they need glibc 2.35 or later. Older systems build from source with `cargo install arcform --locked --features mcp,bundled-duckdb,opendal`.
 
 ## The release, step by step
 
-1. **On a branch**, bump `version` in `Cargo.toml` (and the `**Version:**` line in `CLAUDE.md`, and the exact `=X.Y.Z` library snippet in `docs/ARCHITECTURE.md`, `src/lib.rs` and `src/spec.rs`, which `tests/public_surface.rs` checks), then refresh `Cargo.lock` with `cargo metadata --format-version 1 > /dev/null` and check it with `cargo metadata --locked --format-version 1 > /dev/null`: every build leg uses `--locked`, so a stale lock fails the tag. Move `CHANGELOG.md`'s `[Unreleased]` items under `## [X.Y.Z] - YYYY-MM-DD`, leaving an empty `[Unreleased]` above it, and update the link definitions at the foot of the file: `[Unreleased]: https://github.com/meridian-online/arcform/compare/vX.Y.Z...HEAD`, and a new `[X.Y.Z]: https://github.com/meridian-online/arcform/releases/tag/vX.Y.Z` above the previous version's. Set `metadata.arc_version` in each `skills/*/SKILL.md` to the new version and run `python3 scripts/generate-plugins.py`, which writes it into each agent's plugin manifest; `tests/skills.rs` and `tests/plugin_manifests.rs` fail CI until both match. Run `python3 scripts/check_release_tag.py --tag vX.Y.Z` to see the guard accept it.
+1. **Prepare the version bump on a branch:**
+   - Bump `version` in `Cargo.toml`, the `**Version:**` line in `CLAUDE.md`, and the exact `=X.Y.Z` library snippet in `docs/ARCHITECTURE.md`, `src/lib.rs` and `src/spec.rs` (checked by `tests/public_surface.rs`).
+   - Refresh `Cargo.lock` with `cargo metadata --format-version 1 > /dev/null` and verify it with `cargo metadata --locked --format-version 1 > /dev/null`: every build leg uses `--locked`, so a stale lock fails the tag.
+   - Move `CHANGELOG.md`'s `[Unreleased]` items under `## [X.Y.Z] - YYYY-MM-DD`, leaving an empty `[Unreleased]` above it, and update the link definitions at the foot of the file: `[Unreleased]: https://github.com/meridian-online/arcform/compare/vX.Y.Z...HEAD`, and a new `[X.Y.Z]: https://github.com/meridian-online/arcform/releases/tag/vX.Y.Z` above the previous version's.
+   - Set `metadata.arc_version` in each `skills/*/SKILL.md` to the new version and run `python3 scripts/generate-plugins.py`, which writes it into each agent's plugin manifest (`tests/skills.rs` and `tests/plugin_manifests.rs` fail CI until both match).
+   - Run `python3 scripts/check_release_tag.py --tag vX.Y.Z` to confirm the guard accepts it.
 2. **Open a pull request** and wait for CI. `release-guard` rehearses the tag against the bumped tree; the `bundled` and `package` jobs build the release binary and package the crate.
 3. **Hugh merges it and pushes the tag** from `main`: `git tag vX.Y.Z && git push origin vX.Y.Z`.
 4. **Watch the release workflow** (`gh run watch`) until all seven jobs are green, then check the release page lists eight assets.
@@ -61,7 +66,7 @@ The Linux binaries are built on Ubuntu 22.04, so they need glibc 2.35 or later. 
 
 Moving the tag is Hugh's step, as pushing it was. Delete it on GitHub and locally, then tag the fixed `main` and push again:
 
-```bash
+```sh
 git push --delete origin vX.Y.Z && git tag -d vX.Y.Z
 git switch main && git pull --ff-only
 git tag vX.Y.Z && git push origin vX.Y.Z

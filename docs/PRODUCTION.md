@@ -1,6 +1,6 @@
 # Running arc in production
 
-How to run one Protocol in development, staging and production without editing it between them, how to schedule it, and how its retries behave. `arc run` runs a Protocol once and exits: whatever starts it (cron, a systemd timer, a CI job, a hosted runner) owns the schedule.
+Run one Protocol across development, staging and production without editing it between environments, schedule it externally, and configure retries and time limits. `arc run` runs a Protocol once and exits: whatever starts it (cron, a systemd timer, a CI job, or a hosted runner) owns the schedule.
 
 ## Targets
 
@@ -37,17 +37,28 @@ A target sets four things, and nothing else:
 
 A target's name is a lower-case letter followed by lower-case letters, digits, `-` and `_`, since it becomes part of a database's file name.
 
-**Parameter order.** A parameter takes the first value found in: `--param`, the target's `params:`, the dotenv files (the target's when it names them), the parameter's `default`. A target's values rank above dotenv so the value that picks, say, a publish destination is in the manifest and reviewed with it: a stray key in `.env.prod` cannot redirect a production publish.
+### Parameter precedence and databases
 
-**One database per target.** Each target keeps its own working database and run state, so a development run never writes into the database a production run reads, and freshness skips never cross targets. Before any run of a manifest that declares targets, arc works out every target's database, and the one a run on no target would use, canonicalising the part of each path that exists so a symbolic link cannot hide a match. Two that are the same file are refused. So a manifest with a top-level `db:` gives each target its own `db:`.
+- **Parameter order.** A parameter takes the first value found in: `--param`, the target's `params:`, the dotenv files (the target's when it names them), and the parameter's `default`. A target's values rank above dotenv so the value that picks, say, a publish destination is in the manifest and reviewed with it: a stray key in `.env.prod` cannot redirect a production publish.
+- **One database per target.** Each target keeps its own working database and run state, so a development run never writes into the database a production run reads, and freshness skips never cross targets. Before any run of a manifest that declares targets, arc works out every target's database, and the one a run on no target would use, canonicalising the part of each path that exists so a symbolic link cannot hide a match. Two that resolve to the same file are refused, so a manifest with a top-level `db:` must give each target its own `db:`.
 
-**Reading a target.** The verbs that read a Protocol's database or run state take a target as `arc run` does, from `--target`, else `ARC_TARGET`: `arc table describe`, `arc table profile`, `arc table validate`, `arc sql query`, `arc chart check` and `arc step describe` (which also sees the target's parameter values and dotenv files). With neither, they read the database a run on no target uses. The `arc mcp` tools that do the same (`table_describe`, `table_profile`, `table_validate`, `sql_query`, `chart_check`, `step_describe`) take a `target` argument, else `ARC_TARGET` from the server's environment, the same variable `protocol_run`'s child `arc run` reads. A target the manifest does not declare is refused. In the library, `protocol_db_path_for_target` and `check_charts_for_target` do the same; `protocol_db_path` and `check_charts` read a run on no target.
+### Reading a target and its run logs
 
-**Run logs of every target** go into `build/.arcform/runs/`, and each says its target. Given a target, `arc runs show` and the `arc mcp` tool `run_checks` take the newest run on it, and `arc runs show` refuses a run id of a run on another target, or on none. Given `--target` (CLI) or `target` (MCP), else `ARC_TARGET`, `arc report write`, `arc report check`, `report_write` and `report_check` validate the bound report against the newest run on that target and that target's database (refusing a target that has not run yet). With no target they take the newest run of any target, so a Protocol only ever run on `prod` still resolves its newest run, and check the report's bindings, tables and charts against the database of the target that run was on.
+- **Querying a target's database.** The verbs that read a Protocol's database or run state take a target as `arc run` does, from `--target`, else `ARC_TARGET`: `arc table describe`, `arc table profile`, `arc table validate`, `arc sql query`, `arc chart check` and `arc step describe` (which also sees the target's parameter values and dotenv files). With neither, they read the database a run on no target uses. The matching `arc mcp` tools (`table_describe`, `table_profile`, `table_validate`, `sql_query`, `chart_check`, `step_describe`) take a `target` argument, else `ARC_TARGET` from the server's environment (the same variable `protocol_run`'s child `arc run` reads). An undeclared target is refused. In the library, `protocol_db_path_for_target` and `check_charts_for_target` take a target; `protocol_db_path` and `check_charts` read a run on no target.
+- **Run logs and reports.** Run logs of every target go into `build/.arcform/runs/`, and each records its target. Given a target, `arc runs show` and the `arc mcp` tool `run_checks` take the newest run on it, and `arc runs show` refuses a run id from another target or from none. Given `--target` (CLI) or `target` (MCP), else `ARC_TARGET`, `arc report write`, `arc report check`, `report_write` and `report_check` validate the bound report against the newest run on that target and that target's database (refusing a target that has not run yet). With no target they take the newest run of any target, so a Protocol only ever run on `prod` still resolves its newest run and validates bindings, tables and charts against that run's target database.
+- **Where the target is recorded.** A run on a target names it in its run log (`run.target`), on the status stream's `run_complete` line, in the `notify:` webhook's body, and in a `ducklake_write` snapshot's commit metadata. Each parameter's `source` in the run log reads `target` when the target's `params:` gave its value, and every step and hook receives `ARC_TARGET`. A run on no target writes none of these, so its records read as they did before targets existed.
 
-**What records the target.** A run on a target names it in its run log (`run.target`), on the status stream's `run_complete` line, in the `notify:` webhook's body and in a `ducklake_write` snapshot's commit metadata. Each parameter's `source` in the run log reads `target` when the target's `params:` gave its value. Every step and hook gets `ARC_TARGET`. A run on no target writes none of these, so its records read as they did before targets existed.
+### Secrets
 
-**Secrets.** A target holds no secrets: it lists dotenv files, a database path, a publish mode and parameter values that are not secret. Keep secrets in environment variables declared under top-level `secrets:`, step/hook `secrets:`, operator `headers_env:` / `auth:` / `credential:`, `connections.<name>.credentials`, or `notify:`. `arc` resolves them in order (process environment > `--secrets-stdin` or `0600` `--secrets-file` > target or top-level `dotenv:`), strips every other declared secret from child processes, scrubs sensitive values from output and run logs, and lets you verify availability without printing values via `arc secrets check --target <name> [--runnable] [--publish] [--json]`. A value that resolves a parameter, from any source, is passed as `ARC_PARAM_<NAME>` to the processes arc starts to do the Protocol's work (`command:` steps, hooks, precondition commands and tool version probes, SQL steps' DuckDB process and subprocess operators), so a secret never belongs in a parameter.
+A target holds no secrets: it lists dotenv files, a database path, a publish mode and parameter values that are not secret. Keep secrets in environment variables declared under top-level `secrets:`, step or hook `secrets:`, operator `headers_env:` / `auth:` / `credential:`, `connections.<name>.credentials`, or `notify:`.
+
+`arc` resolves secrets in order (process environment, then `--secrets-stdin` or `0600` `--secrets-file`, then target or top-level `dotenv:`), strips every other declared secret from child processes, and scrubs sensitive values from output and run logs. Verify availability without printing values:
+
+```sh
+arc secrets check --target prod --runnable --publish
+```
+
+A value that resolves a parameter, from any source, is passed as `ARC_PARAM_<NAME>` to the processes arc starts to do the Protocol's work (`command:` steps, hooks, precondition commands and tool version probes, SQL steps' DuckDB process and subprocess operators), so a secret never belongs in a parameter.
 
 ## The run contract
 
@@ -106,23 +117,29 @@ A step retries only when it, or `defaults:`, declares `retry:`. Without one, a f
 
 ```yaml
 retry:
-  max_attempts: 4       # including the first
-  backoff_sec: 2        # waits 4, 8, 16 ... seconds before attempts 2, 3, 4: backoff_sec * 2^(attempt - 1)
-  max_backoff_sec: 60   # no single wait longer than this
-  jitter: 0.2           # each wait moves at random by up to 20% either way
+  max_attempts: 4
+  backoff_sec: 2
+  max_backoff_sec: 60
+  jitter: 0.2
   on: [75, io, http, timeout]
 ```
 
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `max_attempts` | integer | none (required in `retry:`) | Total attempts including the first. |
+| `backoff_sec` | number | `0` | Base delay in seconds. Wait before attempt `n` (for `n >= 2`) is `backoff_sec * 2^(n - 1)` (with `backoff_sec: 2`, attempts 2, 3 and 4 wait 4, 8 and 16 seconds). |
+| `max_backoff_sec` | number | none (uncapped) | Maximum single wait in seconds after jitter. Also caps `Retry-After` waits (which default to a 60-second cap when unset). |
+| `jitter` | number (`0` to `1`) | `0` | Randomises each wait by up to that fraction either way, spreading out Protocols that failed on one source together. |
+| `on` | list | empty (every retryable failure) | Narrows which failures trigger another attempt (see below). |
+
 - **What is retried.** A step that exits non-zero or runs out of time. A refusal before the step runs, a failed `error` check and a step arc could not start are never retried.
-- **`on:`** narrows which failures get another attempt. Empty (the default): every retryable failure. Otherwise a failure must match one entry, or the step fails at its first attempt:
+- **`on:` matchers.** When `on:` is non-empty, a failure must match one entry or the step fails on its first attempt:
   - an exit code, such as `75`, for a command step or an operator's process;
-  - `timeout`, a step that ran out of time;
-  - `http`, also a fetch whose source refused: an HTTP status of 400 or more for `http_fetch` and `dlt`, and a store with no such object for `opendal_fetch`, whose client gives arc no status for any other refusal;
-  - `io`, `http`, `network`, `connection`, `transaction`, `out_of_memory` or `interrupt`: DuckDB's error type: the first `<Type> Error:` header on a line of the failure's message, at the line's start (`IO Error: ...`) or after the `<context>: ` prefixes an operator adds (`ducklake_write: attach the catalogue: IO Error: ...`). A header after a quote, or after another header, is part of that error's text and does not count. A SQL step's failure always carries a header; an operator's carries one when DuckDB raised the error.
-- **`jitter:`** is a fraction between 0 and 1, default 0. It spreads out Protocols that failed on one source together, so they do not retry it together.
-- **`max_backoff_sec:`** caps each wait after jitter. Unset: no cap.
-- **`Retry-After`:** when a server refuses an `http_fetch` with this header, arc waits as long as it asks before the next attempt, if that is longer than the backoff. The wait stops at `max_backoff_sec`, or at 60 seconds when that is unset.
-- **A wait that would outlast the run's own `timeout_sec` is not started.** The step fails with the failure it has.
+  - `timeout`, for a step that ran out of time;
+  - `http`, also matching a fetch whose source refused: an HTTP status of 400 or more for `http_fetch` and `dlt`, and a store with no such object for `opendal_fetch`, whose client gives arc no status for any other refusal;
+  - `io`, `http`, `network`, `connection`, `transaction`, `out_of_memory` or `interrupt`: DuckDB's error type, read from the first `<Type> Error:` header on a line of the failure's message, at the line's start (`IO Error: ...`) or after the `<context>: ` prefixes an operator adds (`ducklake_write: attach the catalogue: IO Error: ...`). A header after a quote, or after another header, is part of that error's text and does not count. A SQL step's failure always carries a header; an operator's carries one when DuckDB raised the error.
+- **`Retry-After`:** when a server refuses an `http_fetch` with this header, arc waits as long as it asks before the next attempt if that is longer than the backoff, capped at `max_backoff_sec` (or 60 seconds when unset).
+- **Run time limit:** a wait that would outlast the run's own `timeout_sec` is not started; the step fails with the failure it has.
 
 The run log's `attempts` for a step is the attempts it made, which `on:` can end before `max_attempts`.
 
@@ -137,7 +154,9 @@ A SQL step is stopped by ending its DuckDB process, so the statement it was runn
 
 ## Promotion
 
-Promote code, never data. The commit that ran green on `staging` is the commit that runs on `prod`. A run log names the target, the SHA-256 of the manifest it ran, and, when the Protocol's folder is in a git checkout, the git commit and whether the tree was dirty (`run.protocol.git`). The manifest's hash does not cover the SQL files beside it, but the commit does: compare `run.protocol.git.commit` in the staging and prod records, and treat `dirty: true` as a run from uncommitted changes. A Protocol run outside a checkout records no commit, so have the scheduler record it. For a Protocol published to a registry, pass `--protocol-ref <namespace>/<name>@<commit>` and the run log names it in `run.protocol.reference`; `arc registry run` records its own. arc does not copy a staging lake's snapshots into production. A DuckLake snapshot belongs to one catalogue, and re-running a Protocol is cheap for the data arc handles.
+Promote code, never data: the commit that ran green on `staging` is the commit that runs on `prod`. A run log names the target, the SHA-256 of the manifest it ran, and, when the Protocol's folder is in a git checkout, the git commit and whether the tree was dirty (`run.protocol.git`). The manifest's hash does not cover the SQL files beside it, whereas the commit does: compare `run.protocol.git.commit` in the staging and prod records, and treat `dirty: true` as a run from uncommitted changes.
+
+A Protocol run outside a checkout records no commit, so have the scheduler record it. For a Protocol published to a registry, pass `--protocol-ref <namespace>/<name>@<commit>` and the run log names it in `run.protocol.reference`; `arc registry run` records its own. arc does not copy a staging lake's snapshots into production: a DuckLake snapshot belongs to one catalogue, and re-running a Protocol is cheap for the data arc handles.
 
 ## Backfills
 
