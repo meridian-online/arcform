@@ -4576,6 +4576,7 @@ mod tests {
             scrubber: &scrubber,
             parent_inputs: &parent_inputs,
             connection: None,
+            rotated_secrets: None,
         };
         let connection: Connection = serde_yaml::from_str(
             "type: databricks\nhost: https://shop.example\ndatabase: sales\nread_only: false\n",
