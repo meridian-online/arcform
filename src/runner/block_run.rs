@@ -1401,10 +1401,20 @@ fn run_list_block(
             raw_sql_files.insert(inner.name.clone(), text);
         }
     }
+    let mut refreshed_sqls: std::collections::BTreeMap<String, crate::introspect::StepSql> =
+        std::collections::BTreeMap::new();
+    let mut effective_graph_override: Option<crate::asset::AssetGraph> = None;
+    let conn_catalog = crate::connection::connection_catalog(run.manifest);
+    let declared_conn_files: std::collections::HashSet<String> = conn_catalog
+        .values()
+        .filter_map(|t| match t {
+            crate::connection::ConnectionAssetTarget::LocalFile(p) => {
+                Some(crate::manifest::normalize_declared_path(p).to_lowercase())
+            }
+            crate::connection::ConnectionAssetTarget::Remote => None,
+        })
+        .collect();
     if any_sql_changed_from_graph {
-        let conn_catalog = crate::connection::connection_catalog(run.manifest);
-        let mut refreshed_sqls: std::collections::BTreeMap<String, crate::introspect::StepSql> =
-            std::collections::BTreeMap::new();
         let mut effective_graph = run.asset_graph.clone();
         for inner in inner_steps {
             let Some(text) = raw_sql_files.get(&inner.name) else {
@@ -1509,28 +1519,20 @@ fn run_list_block(
                 condition_info,
             ));
         }
+        effective_graph_override = Some(effective_graph);
     }
-    let mut sql_table_producers: HashMap<String, String> = HashMap::new();
-    for inner in inner_steps {
-        if inner.sql.is_some()
-            && let Some(sa) = runtime_step_assets
-                .get(&inner.name)
-                .or_else(|| run.asset_graph.steps.get(&inner.name))
-        {
-            for created in &sa.creates {
-                if sa
-                    .declared_kind
-                    .get(created)
-                    .copied()
-                    .unwrap_or(AssetKind::Table)
-                    == AssetKind::Table
-                {
-                    let norm = crate::block::normalize_local_table_ident(created);
-                    sql_table_producers.insert(norm, inner.name.clone());
-                }
-            }
-        }
-    }
+    let effective_step_sqls = if any_sql_changed_from_graph {
+        &refreshed_sqls
+    } else {
+        run.step_sqls
+    };
+    let effective_graph = effective_graph_override.as_ref().unwrap_or(run.asset_graph);
+    let mut sql_table_producers: HashMap<String, String> = crate::block::surviving_item_sql_tables(
+        inner_steps,
+        &raw_sql_files,
+        effective_step_sqls,
+        effective_graph,
+    );
     let mut forbidden_tables: std::collections::HashSet<String> = std::collections::HashSet::new();
     if let Some(src) = &list_source_table {
         forbidden_tables.insert(src.clone());
@@ -1678,7 +1680,10 @@ fn run_list_block(
                     }
                 }
                 for (tpl, kind) in &sa.sql_read_templates {
-                    if crate::block::placeholders(tpl).is_empty() {
+                    if crate::block::placeholders(tpl).is_empty()
+                        && !declared_conn_files
+                            .contains(&crate::manifest::normalize_declared_path(tpl).to_lowercase())
+                    {
                         step_local_paths.push((
                             tpl.clone(),
                             true,
@@ -1688,7 +1693,10 @@ fn run_list_block(
                     }
                 }
                 for (tpl, kind) in &sa.sql_write_templates {
-                    if crate::block::placeholders(tpl).is_empty() {
+                    if crate::block::placeholders(tpl).is_empty()
+                        && !declared_conn_files
+                            .contains(&crate::manifest::normalize_declared_path(tpl).to_lowercase())
+                    {
                         step_local_paths.push((
                             tpl.clone(),
                             false,
@@ -2586,7 +2594,7 @@ fn run_list_block(
                 });
             }
         }
-        if pipeline_timed_out.is_some() {
+        if pipeline_timed_out.is_some() || inflight_state_err.is_some() {
             if let Some(held) = held_answers.get(&rec_key) {
                 next_answers.insert(rec_key.clone(), held.clone());
             }
@@ -2976,7 +2984,7 @@ fn run_list_block(
         let mut item_sql_due = false;
         let mut item_sql_started = false;
         let mut item_sql_step_indices: Vec<usize> = Vec::new();
-        let mut item_sql_step_deadline: Option<Instant> = None;
+        let mut item_sql_producer_budgets: HashMap<String, Duration> = HashMap::new();
         let mut item_session_catalog = base_session_catalog.clone();
 
         for (step_idx, filled) in filled_steps.iter().enumerate() {
@@ -3091,14 +3099,6 @@ fn run_list_block(
                     run.run_item_wait(filled, item, later, &owned, &question, progress)
                 }
                 None => {
-                    if filled.sql.is_some()
-                        && let Some(t) = filled.timeout_sec
-                        && let Ok(dur) = Duration::try_from_secs_f64(t)
-                        && let Some(cand) = Instant::now().checked_add(dur)
-                        && item_sql_step_deadline.is_none_or(|existing| cand < existing)
-                    {
-                        item_sql_step_deadline = Some(cand);
-                    }
                     let has_later_table_mutator =
                         filled_steps[step_idx + 1..].iter().any(|later| {
                             later.sql.is_some()
@@ -3120,6 +3120,7 @@ fn run_list_block(
                             runtime_step_assets: &mut runtime_step_assets,
                             sql_table_producers: &mut sql_table_producers,
                             forbidden_tables: &forbidden_tables,
+                            producer_budgets: &mut item_sql_producer_budgets,
                         },
                         progress,
                     )
@@ -3424,30 +3425,12 @@ fn run_list_block(
                 }
             };
             if item_ok {
-                let keep_timeout = {
-                    let pipe_dl = run
+                let keep_timeouts = crate::block_tables::KeepTimeouts {
+                    pipeline_deadline: run
                         .pipeline_timeout
-                        .and_then(|pt| run.pipeline_start.checked_add(pt));
-                    match (pipe_dl, item_sql_step_deadline) {
-                        (Some(p_dl), Some(s_dl)) if p_dl <= s_dl => {
-                            Some(crate::block_tables::KeepTimeout {
-                                deadline: p_dl,
-                                is_pipeline: true,
-                                pipeline_start: run.pipeline_start,
-                            })
-                        }
-                        (Some(p_dl), None) => Some(crate::block_tables::KeepTimeout {
-                            deadline: p_dl,
-                            is_pipeline: true,
-                            pipeline_start: run.pipeline_start,
-                        }),
-                        (_, Some(s_dl)) => Some(crate::block_tables::KeepTimeout {
-                            deadline: s_dl,
-                            is_pipeline: false,
-                            pipeline_start: run.pipeline_start,
-                        }),
-                        (None, None) => None,
-                    }
+                        .and_then(|pt| run.pipeline_start.checked_add(pt)),
+                    pipeline_start: run.pipeline_start,
+                    producer_budgets: item_sql_producer_budgets,
                 };
                 // Invalidate the published marker before `keep_item` writes to
                 // `_arcform_blocks` so if a later item fails before `publish_tables` runs,
@@ -3459,7 +3442,7 @@ fn run_list_block(
                         item,
                         &sql_table_producers,
                         &forbidden_tables,
-                        keep_timeout,
+                        Some(&keep_timeouts),
                     )
                 });
                 match keep_res {
@@ -4054,11 +4037,8 @@ fn run_list_block(
             );
         }
 
-        if inflight_state_err.is_some() {
-            break;
-        }
-
         if pipeline_timed_out.is_none()
+            && inflight_state_err.is_none()
             && idx + 1 < total
             && (item_ran_a_step || item_asked_a_source)
             && let Some(pause) = list.pause_sec
@@ -4555,7 +4535,7 @@ fn run_list_block(
             }
             pending_hashed.extend(pending_not_found_hashes.iter().cloned());
             pending_hashed.extend(pending_moved_hashes.iter().cloned());
-            if pipeline_timed_out.is_none() && counts.failed == 0 {
+            if pipeline_timed_out.is_none() && counts.failed == 0 && inner_state_err.is_none() {
                 for (old_key, old) in prior_outputs {
                     for rec in old.files {
                         candidates.push((old_key.clone(), rec, None));
@@ -8359,6 +8339,7 @@ steps:
         // records the BigQuery view-probe note into `block_notes` before SQL execution.
         let engine = crate::engine::mock::MockEngine::new();
         engine.set_failure(1, "mock bq execution stopped");
+        let empty_step_sqls = std::collections::BTreeMap::new();
         let mut run = StepRun {
             manifest: &manifest,
             dir: dir.path(),
@@ -8368,6 +8349,7 @@ steps:
             engine: &engine,
             state: &state,
             asset_graph: &graph,
+            step_sqls: &empty_step_sqls,
             staleness: &staleness,
             descriptors: &descriptors,
             step_needs: &step_needs,

@@ -1752,3 +1752,115 @@ fn a_run_stops_when_it_cant_tell_whether_a_block_was_written_over() {
         run(dir.path(), &engine, &state, false).unwrap();
     }
 }
+
+/// When clearing `:item_sql_inflight:<block>` fails after item 1 succeeds, remaining items
+/// must be marked `not_run` and keep their previously recorded files on disk rather than
+/// being treated as removed items and deleted during cleanup.
+#[test]
+fn inflight_clear_error_preserves_unvisited_item_files_and_marks_not_run() {
+    struct FailsClear {
+        inner: MockStateBackend,
+        fail_prefix: &'static str,
+        armed: std::cell::Cell<bool>,
+    }
+    impl StateBackend for FailsClear {
+        fn init(&self) -> Result<()> {
+            self.inner.init()
+        }
+        fn get_step_state(&self, step_name: &str) -> Result<Option<crate::state::StepState>> {
+            self.inner.get_step_state(step_name)
+        }
+        fn record_step(
+            &self,
+            step_name: &str,
+            ran_with: RanWith<'_>,
+            status: StepStatus,
+        ) -> Result<()> {
+            self.inner.record_step(step_name, ran_with, status)
+        }
+        fn clear_step_state(&self, step_name: &str) -> Result<bool> {
+            if self.armed.get() && step_name.starts_with(self.fail_prefix) {
+                return Err(Error::StateBackend("inflight clear locked".to_string()));
+            }
+            self.inner.clear_step_state(step_name)
+        }
+        fn start_run(&self) -> Result<String> {
+            self.inner.start_run()
+        }
+        fn finish_run(
+            &self,
+            run_id: &str,
+            steps_executed: usize,
+            outcome: &str,
+            total_retries: usize,
+        ) -> Result<()> {
+            self.inner
+                .finish_run(run_id, steps_executed, outcome, total_retries)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    setup_project(
+        dir.path(),
+        r#"name: t
+db: build/t.duckdb
+steps:
+  - name: seed
+    sql: seed.sql
+  - name: items
+    for_each: { values: [ACME, APEX], key: ticker }
+    steps:
+      - name: export_one
+        op: parquet_export@1
+        with:
+          input: seed
+          dest: "build/{{ticker}}.parquet"
+      - name: write_one
+        sql: write_one.sql
+"#,
+        &[
+            ("seed.sql", "CREATE OR REPLACE TABLE seed AS SELECT 1 AS v;"),
+            (
+                "write_one.sql",
+                "CREATE OR REPLACE TABLE prices AS SELECT '{{ticker}}' AS k, 1 AS v;",
+            ),
+        ],
+    );
+    let state = FailsClear {
+        inner: MockStateBackend::new(),
+        fail_prefix: ":item_sql_inflight:",
+        armed: std::cell::Cell::new(false),
+    };
+    let engine = crate::engine::DuckDbEngine;
+
+    // Run 1 succeeds and writes both `build/ACME.parquet` and `build/APEX.parquet`.
+    run(dir.path(), &engine, &state, false).unwrap();
+    assert!(dir.path().join("build/ACME.parquet").exists());
+    assert!(dir.path().join("build/APEX.parquet").exists());
+
+    // Run 2 forces execution with `:item_sql_inflight:` clear armed to fail after item 1.
+    state.armed.set(true);
+    let err = run(dir.path(), &engine, &state, true).unwrap_err();
+    assert!(err.to_string().contains("inflight clear locked"), "{err}");
+
+    // Item 2 was not visited, so its file must survive and `items_items` must mark it `not_run`.
+    assert!(
+        dir.path().join("build/APEX.parquet").exists(),
+        "unvisited item's file must not be deleted as removed"
+    );
+    let conn = duckdb::Connection::open(dir.path().join("build/t.duckdb")).unwrap();
+    let outcomes: Vec<(String, String)> = conn
+        .prepare("SELECT ticker, outcome FROM items_items ORDER BY ticker")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    assert_eq!(
+        outcomes,
+        vec![
+            ("ACME".to_string(), "done".to_string()),
+            ("APEX".to_string(), "not_run".to_string()),
+        ]
+    );
+}

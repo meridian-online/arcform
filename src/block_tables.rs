@@ -66,13 +66,16 @@ pub(crate) fn clear_item(db: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Deadline information for interrupting in-process live-view evaluation inside
-/// [`keep_item`] when a step timeout or top-level pipeline deadline expires.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct KeepTimeout {
-    pub(crate) deadline: Instant,
-    pub(crate) is_pipeline: bool,
+/// Deadline and per-producer remaining step budgets for interrupting in-process
+/// live-view evaluation inside [`keep_item`] when a producing step's timeout or the
+/// top-level pipeline deadline expires.
+#[derive(Debug, Clone)]
+pub(crate) struct KeepTimeouts {
+    pub(crate) pipeline_deadline: Option<Instant>,
     pub(crate) pipeline_start: Instant,
+    /// Remaining `timeout_sec` budget per SQL step name, measured when that step finished
+    /// so later unrelated steps of the item do not consume an earlier SQL step's budget.
+    pub(crate) producer_budgets: HashMap<String, Duration>,
 }
 
 /// Run `work` on `conn`, interrupting `conn` if `deadline` elapses before `settling` is set.
@@ -246,7 +249,7 @@ pub(crate) fn keep_item(
     item: &Item,
     table_producers: &HashMap<String, String>,
     forbidden_tables: &HashSet<String>,
-    timeout: Option<KeepTimeout>,
+    timeouts: Option<&KeepTimeouts>,
 ) -> Result<bool> {
     if !db.exists() {
         return Ok(false);
@@ -357,16 +360,37 @@ pub(crate) fn keep_item(
 
     // Inspect and validate every table before modifying `_arcform_blocks`.
     let mut prepared: Vec<PreparedTable> = Vec::with_capacity(item_tables.len());
-    let deadline = timeout.map(|t| t.deadline);
+    let mut remaining_budgets: HashMap<String, Duration> = timeouts
+        .map(|t| t.producer_budgets.clone())
+        .unwrap_or_default();
+    let pipeline_deadline = timeouts.and_then(|t| t.pipeline_deadline);
+    let pipeline_start = timeouts.map_or_else(Instant::now, |t| t.pipeline_start);
     let settling = Arc::new(AtomicBool::new(false));
-    let timeout_error = |producer: &str, e: duckdb::Error, fallback_msg: String| -> Error {
-        if let Some(t) = timeout
-            && Instant::now() >= t.deadline
+    let deadline_for =
+        |producer: &str, budgets: &HashMap<String, Duration>| -> (Option<Instant>, bool) {
+            let step_dl = budgets
+                .get(producer)
+                .and_then(|b| Instant::now().checked_add(*b));
+            match (pipeline_deadline, step_dl) {
+                (Some(p), Some(s)) if p <= s => (Some(p), true),
+                (Some(p), None) => (Some(p), true),
+                (_, Some(s)) => (Some(s), false),
+                (None, None) => (None, false),
+            }
+        };
+    let timeout_error = |producer: &str,
+                         dl: Option<Instant>,
+                         is_pipeline: bool,
+                         e: duckdb::Error,
+                         fallback_msg: String|
+     -> Error {
+        if let Some(limit) = dl
+            && Instant::now() >= limit
         {
-            if t.is_pipeline {
+            if is_pipeline {
                 return Error::PipelineTimeout {
                     step: producer.to_string(),
-                    elapsed_sec: t.pipeline_start.elapsed().as_secs_f64(),
+                    elapsed_sec: pipeline_start.elapsed().as_secs_f64(),
                 };
             }
             return Error::StepTimeout {
@@ -420,12 +444,16 @@ pub(crate) fn keep_item(
                 quote_ident(key_col),
                 quote_ident(key_col)
             );
-            let bad: i64 = within_deadline(&conn, deadline, &settling, || {
+            let q_start = Instant::now();
+            let (q_dl, q_is_pipe) = deadline_for(producer, &remaining_budgets);
+            let bad: i64 = within_deadline(&conn, q_dl, &settling, || {
                 conn.query_row(&check_sql, [&item.key], |r| r.get(0))
             })
             .map_err(|e| {
                 timeout_error(
                     producer,
+                    q_dl,
+                    q_is_pipe,
                     e,
                     format!(
                         "block '{}': could not check key column '{key_col}' of '{tbl}'",
@@ -433,6 +461,9 @@ pub(crate) fn keep_item(
                     ),
                 )
             })?;
+            if let Some(budget) = remaining_budgets.get_mut(producer) {
+                *budget = budget.saturating_sub(q_start.elapsed());
+            }
             if bad > 0 {
                 return Err(Error::BlockFailed {
                     step: producer.to_string(),
@@ -657,12 +688,16 @@ pub(crate) fn keep_item(
                 quote_ident(&storage),
                 quote_ident(&tbl.table_name),
             );
-            within_deadline(&conn, deadline, &settling, || {
+            let q_start = Instant::now();
+            let (q_dl, q_is_pipe) = deadline_for(producer, &remaining_budgets);
+            within_deadline(&conn, q_dl, &settling, || {
                 conn.execute(&insert_sql, [&item.key])
             })
             .map_err(|e| {
                 timeout_error(
                     producer,
+                    q_dl,
+                    q_is_pipe,
                     e,
                     format!(
                         "block '{}': failed to insert item rows into staging table for item '{}'",
@@ -670,6 +705,9 @@ pub(crate) fn keep_item(
                     ),
                 )
             })?;
+            if let Some(budget) = remaining_budgets.get_mut(producer) {
+                *budget = budget.saturating_sub(q_start.elapsed());
+            }
 
             let col_order_json =
                 serde_json::to_string(&tbl.non_key_cols).unwrap_or_else(|_| "[]".to_string());
@@ -988,6 +1026,24 @@ pub(crate) fn publish_tables(
         let Some(by_item) = item_shapes.get(table_key) else {
             continue;
         };
+        // Collect active shapes in the order of the first `done` item that uses each shape.
+        let mut seen_shapes: HashSet<&str> = HashSet::new();
+        let mut active: Vec<(&str, &str, &str)> = Vec::new(); // (shape, storage, first_item_key)
+        for item_key in done {
+            if let Some((shape, _)) = by_item.get(item_key)
+                && let Some(storage) = shapes.get(shape)
+                && seen_shapes.insert(shape.as_str())
+            {
+                active.push((shape.as_str(), storage.as_str(), item_key.as_str()));
+                active_shape_keys.insert((table_key.clone(), shape.clone()));
+            }
+        }
+        if active.is_empty() {
+            continue;
+        }
+        // Only refuse reserved or forbidden table names when at least one current `done`
+        // item will actually publish into that table; stale entries belonging only to
+        // removed or `not_found` items are pruned in Phase 2 instead of blocking publish.
         if crate::block::is_reserved_internal_table(table_key) {
             return Err(Error::BlockFailed {
                 step: block.name.clone(),
@@ -1005,21 +1061,6 @@ pub(crate) fn publish_tables(
                     block.name
                 ),
             });
-        }
-        // Collect active shapes in the order of the first `done` item that uses each shape.
-        let mut seen_shapes: HashSet<&str> = HashSet::new();
-        let mut active: Vec<(&str, &str, &str)> = Vec::new(); // (shape, storage, first_item_key)
-        for item_key in done {
-            if let Some((shape, _)) = by_item.get(item_key)
-                && let Some(storage) = shapes.get(shape)
-                && seen_shapes.insert(shape.as_str())
-            {
-                active.push((shape.as_str(), storage.as_str(), item_key.as_str()));
-                active_shape_keys.insert((table_key.clone(), shape.clone()));
-            }
-        }
-        if active.is_empty() {
-            continue;
         }
 
         // Compare column types across active shapes, then project columns using the
@@ -2209,5 +2250,34 @@ steps:
         conn.execute_batch("DROP TABLE main.prices;").unwrap();
         drop(conn);
         assert!(!all_published_tables_exist(&db, "items", &done).unwrap());
+
+        // Stale staging metadata belonging only to a removed/not_found item under a now-forbidden
+        // table name must not block publishing active `done` items and must be pruned.
+        let conn = duckdb::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE _arcform_blocks.items__old_outside__s1 (ticker VARCHAR, v BIGINT);
+             INSERT INTO _arcform_blocks.items__old_outside__s1 VALUES ('DROPPED', 99);
+             INSERT INTO _arcform_blocks._arcform_block_tables
+             VALUES ('items', 'old_outside', 'old_outside', 's1', 'items__old_outside__s1');
+             INSERT INTO _arcform_blocks._arcform_block_items
+             VALUES ('items', 'old_outside', 'DROPPED', 's1', '[\"v\"]');",
+        )
+        .unwrap();
+        drop(conn);
+        let forbidden_old = HashSet::from(["old_outside".to_string()]);
+        publish_tables(&db, &block, &done, &HashMap::new(), &forbidden_old).unwrap();
+        let conn = duckdb::Connection::open(&db).unwrap();
+        let leftover: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM _arcform_blocks._arcform_block_items \
+                 WHERE table_key = 'old_outside'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            leftover, 0,
+            "stale non-done forbidden table should be pruned"
+        );
     }
 }

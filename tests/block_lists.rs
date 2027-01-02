@@ -15404,3 +15404,199 @@ steps:
         [["ACME", "ACME"], ["APEX", "APEX"]]
     );
 }
+
+#[test]
+fn generated_list_sql_validates_item_paths_on_second_item_too() {
+    let outer = tempfile::tempdir().unwrap();
+    std::fs::write(outer.path().join("secret.csv"), "v\n999\n").unwrap();
+    let proto = outer.path().join("proto");
+    std::fs::create_dir_all(proto.join("data")).unwrap();
+    std::fs::write(proto.join("data/ok.csv"), "v\n10\n").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(
+        outer.path().join("secret.csv"),
+        proto.join("data/escape.csv"),
+    )
+    .unwrap();
+    #[cfg(not(unix))]
+    return;
+
+    std::fs::write(
+        proto.join("arcform.yaml"),
+        r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each:
+      key: id
+      values:
+        - { id: one, src: ok.csv }
+        - { id: two, src: escape.csv }
+    steps:
+      - name: gen_sql
+        command: "printf \"CREATE OR REPLACE TABLE t AS SELECT * FROM read_csv('data/{{src}}', header=true);\" > load.sql"
+      - name: load_one
+        sql: load.sql
+"#,
+    )
+    .unwrap();
+
+    let (code, stdout, stderr) = run(&proto);
+    assert_ne!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        stderr.contains("leaves the Protocol's folder"),
+        "item 2's escaping symlink must be refused on digest-match fast path, got:\n{stderr}"
+    );
+}
+
+#[test]
+fn fast_sql_step_timeout_is_not_consumed_by_later_slow_step_before_keep_item() {
+    let dir = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each: { values: [ACME, APEX], key: ticker }
+    steps:
+      - name: fast_sql
+        sql: fast_sql.sql
+        timeout_sec: 0.4
+      - name: slow_wait
+        wait: { for: { sec: 0.6 } }
+      - name: after_wait
+        command: "true"
+"#,
+        ),
+        (
+            "fast_sql.sql",
+            "CREATE OR REPLACE TABLE prices AS SELECT 42 AS price;",
+        ),
+    ]);
+
+    run_ok(dir.path());
+    assert_eq!(
+        rows(dir.path(), "SELECT ticker, price FROM prices ORDER BY 1"),
+        [["ACME", "42"], ["APEX", "42"]]
+    );
+}
+
+#[test]
+fn temp_only_and_dropped_staging_list_sql_do_not_collide_and_skip_when_unchanged() {
+    // 1. TEMP table sharing a name with an outside table succeeds and skips on rerun.
+    let dir1 = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: make_outer
+    sql: make_outer.sql
+  - name: items
+    for_each: { values: [ACME, APEX], key: ticker }
+    steps:
+      - name: export_one
+        sql: export_one.sql
+"#,
+        ),
+        (
+            "make_outer.sql",
+            "CREATE OR REPLACE TABLE summary AS SELECT 1 AS v;",
+        ),
+        (
+            "export_one.sql",
+            "CREATE TEMP TABLE summary AS SELECT '{{ticker}}' AS k, 10 AS v;\n\
+             COPY summary TO 'build/{{ticker}}.csv' (HEADER, DELIMITER ',');",
+        ),
+    ]);
+    run_ok(dir1.path());
+    assert!(dir1.path().join("build/ACME.csv").exists());
+    assert!(dir1.path().join("build/APEX.csv").exists());
+    run_ok(dir1.path());
+    assert_eq!(
+        state_of(dir1.path(), "export_one"),
+        "skipped",
+        "TEMP-only list SQL must skip on unchanged rerun"
+    );
+
+    // 2. Persistent table created, exported, and dropped in the same item skips on rerun.
+    let dir2 = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each: { values: [ACME, APEX], key: ticker }
+    steps:
+      - name: make_stage
+        sql: make_stage.sql
+      - name: export_and_drop
+        sql: export_and_drop.sql
+"#,
+        ),
+        (
+            "make_stage.sql",
+            "CREATE OR REPLACE TABLE stage AS SELECT '{{ticker}}' AS k, 7 AS v;",
+        ),
+        (
+            "export_and_drop.sql",
+            "COPY stage TO 'build/{{ticker}}.csv' (HEADER, DELIMITER ',');\n\
+             DROP TABLE stage;",
+        ),
+    ]);
+    run_ok(dir2.path());
+    assert!(dir2.path().join("build/ACME.csv").exists());
+    run_ok(dir2.path());
+    assert_eq!(
+        state_of(dir2.path(), "make_stage"),
+        "skipped",
+        "create-copy-drop list SQL must skip on unchanged rerun"
+    );
+    assert_eq!(state_of(dir2.path(), "export_and_drop"), "skipped");
+}
+
+#[test]
+fn list_sql_reads_declared_external_duckdb_connection_outside_protocol_folder() {
+    let ext_dir = tempfile::tempdir().unwrap();
+    let ext_db = ext_dir.path().join("crm.duckdb");
+    let conn = duckdb::Connection::open(&ext_db).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE customers (ticker VARCHAR, tier VARCHAR);
+         INSERT INTO customers VALUES ('ACME', 'gold'), ('APEX', 'silver');",
+    )
+    .unwrap();
+    drop(conn);
+
+    let ext_path = ext_db.to_string_lossy().replace('\\', "/");
+    let manifest = format!(
+        r#"name: p
+db: build/p.duckdb
+connections:
+  crm:
+    type: duckdb
+    path: "{ext_path}"
+steps:
+  - name: items
+    for_each: {{ values: [ACME, APEX], key: ticker }}
+    steps:
+      - name: load_tier
+        sql: load_tier.sql
+"#
+    );
+    let dir = folder(&[
+        ("arcform.yaml", &manifest),
+        (
+            "load_tier.sql",
+            "CREATE OR REPLACE TABLE tiers AS \
+             SELECT tier FROM crm.customers WHERE ticker = '{{ticker}}';",
+        ),
+    ]);
+
+    run_ok(dir.path());
+    assert_eq!(
+        rows(dir.path(), "SELECT ticker, tier FROM tiers ORDER BY 1"),
+        [["ACME", "gold"], ["APEX", "silver"]]
+    );
+}

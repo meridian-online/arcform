@@ -1682,7 +1682,10 @@ fn duckdb_literal_is_path_position(tokens: &[crate::duckdb_tokens::Token], lit_i
         return false;
     };
     let prev_lc = prev_word.to_ascii_lowercase();
-    if matches!(prev_lc.as_str(), "to" | "join" | "attach" | "database") {
+    if matches!(
+        prev_lc.as_str(),
+        "to" | "join" | "attach" | "database" | "using" | "pivot" | "unpivot"
+    ) {
         return true;
     }
     if prev_lc == "exists"
@@ -1774,7 +1777,10 @@ fn duckdb_literal_is_path_position(tokens: &[crate::duckdb_tokens::Token], lit_i
                         {
                             return true;
                         }
-                        if matches!(fn_lc.as_str(), "from" | "join" | ",") {
+                        if matches!(
+                            fn_lc.as_str(),
+                            "from" | "join" | "using" | "pivot" | "unpivot" | ","
+                        ) {
                             return true;
                         }
                         return false;
@@ -1790,7 +1796,7 @@ fn duckdb_literal_is_path_position(tokens: &[crate::duckdb_tokens::Token], lit_i
             _ if pdepth == 0 && bdepth == 0 => {
                 let lc = sw.to_ascii_lowercase();
                 if saw_comma_at_top {
-                    if matches!(lc.as_str(), "from" | "join") {
+                    if matches!(lc.as_str(), "from" | "join" | "using") {
                         return true;
                     }
                     if matches!(
@@ -3735,6 +3741,80 @@ fn classify_stmt_lifetime(stmt: &str) -> (bool, Option<(String, String)>) {
         }
     }
     (false, None)
+}
+
+/// Return `(table_lower -> producer_step_name)` for persistent unqualified local tables
+/// created by a list block's `sql:` steps that survive to the end of the item. Excludes
+/// `TEMP`/`TEMPORARY` creations and retires tables dropped or renamed away by later
+/// statements in the block.
+pub(crate) fn surviving_item_sql_tables(
+    inner_steps: &[Step],
+    raw_sql_files: &HashMap<String, String>,
+    step_sqls: &std::collections::BTreeMap<String, crate::introspect::StepSql>,
+    graph: &crate::asset::AssetGraph,
+) -> HashMap<String, String> {
+    let mut surviving: HashMap<String, String> = HashMap::new();
+    for inner in inner_steps {
+        if inner.sql.is_none() {
+            continue;
+        }
+        let raw_sql = raw_sql_files.get(&inner.name).map(String::as_str);
+        if let Some(step_sql) = step_sqls.get(&inner.name) {
+            let mut step_temps: BTreeSet<String> = BTreeSet::new();
+            for (stmt_idx, stmt) in step_sql.statements.iter().enumerate() {
+                let stmt_slice = raw_sql.and_then(|src| {
+                    step_sql
+                        .byte_ranges
+                        .get(stmt_idx)
+                        .and_then(|r| *r)
+                        .and_then(|(s, e)| src.get(s..e))
+                });
+                let (is_temp_create, rename_pair) = stmt_slice
+                    .map(classify_stmt_lifetime)
+                    .unwrap_or((false, None));
+                for destroyed in &stmt.destroys {
+                    let norm = normalize_local_table_ident(destroyed);
+                    surviving.remove(&norm);
+                    step_temps.remove(&norm);
+                }
+                if let Some((old_norm, new_norm)) = rename_pair {
+                    if surviving.remove(&old_norm).is_some() {
+                        surviving.insert(new_norm, inner.name.clone());
+                    } else if step_temps.remove(&old_norm) {
+                        step_temps.insert(new_norm);
+                    }
+                }
+                for created in &stmt.creates {
+                    if stmt.kinds.get(created).copied().unwrap_or(AssetKind::Table)
+                        == AssetKind::Table
+                    {
+                        let norm = normalize_local_table_ident(created);
+                        if is_temp_create {
+                            step_temps.insert(norm);
+                        } else {
+                            surviving.insert(norm, inner.name.clone());
+                        }
+                    }
+                }
+            }
+        } else if let Some(sa) = graph.steps.get(&inner.name) {
+            for created in &sa.creates {
+                if sa
+                    .declared_kind
+                    .get(created)
+                    .copied()
+                    .unwrap_or(AssetKind::Table)
+                    == AssetKind::Table
+                {
+                    let norm = normalize_local_table_ident(created);
+                    if !sa.destroys.contains(&norm) {
+                        surviving.insert(norm, inner.name.clone());
+                    }
+                }
+            }
+        }
+    }
+    surviving
 }
 
 /// Refuse SQL, wait, and operator patterns inside a single `for_each` block that would
@@ -6543,5 +6623,41 @@ steps:
             "static glob must stay in graph reads: {:?}",
             filled.replaced_graph_reads
         );
+
+        // `USING`, `PIVOT`, and `UNPIVOT` file references are treated as path positions
+        // so `/` and `..` are percent-encoded via `path_safe` and added to `local_read_paths`.
+        let mut using_assets = crate::asset::StepAssets::default();
+        using_assets
+            .sql_read_templates
+            .insert("data/{{src}}.csv".to_string(), AssetKind::File);
+        using_assets.reads.insert("data/*.csv".to_string());
+        using_assets
+            .declared_kind
+            .insert("data/*.csv".to_string(), AssetKind::Pattern);
+        let traversal_item = Item {
+            key: "k1".to_string(),
+            values: IndexMap::from([("src".to_string(), serde_json::json!("../../other/secret"))]),
+        };
+        for sql in [
+            "MERGE INTO t USING 'data/{{src}}.csv' AS s ON t.id = s.id WHEN MATCHED THEN UPDATE SET v = s.v",
+            "DELETE FROM t USING 'data/{{src}}.csv' AS s WHERE t.id = s.id",
+            "PIVOT 'data/{{src}}.csv' ON k USING first(v)",
+        ] {
+            let f =
+                fill_sql_detailed("s", sql, &traversal_item, &using_assets, None, None).unwrap();
+            assert!(
+                f.sql.contains("data/%2E.%2F..%2Fother%2Fsecret.csv"),
+                "expected path_safe encoding for `{sql}`, got: {}",
+                f.sql
+            );
+            assert_eq!(
+                f.local_read_paths,
+                vec![(
+                    "data/%2E.%2F..%2Fother%2Fsecret.csv".to_string(),
+                    AssetKind::File
+                )],
+                "expected local_read_paths entry for `{sql}`"
+            );
+        }
     }
 }

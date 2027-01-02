@@ -21,6 +21,7 @@ pub(super) struct StepRun<'a> {
     pub(super) engine: &'a dyn Engine,
     pub(super) state: &'a dyn StateBackend,
     pub(super) asset_graph: &'a AssetGraph,
+    pub(super) step_sqls: &'a std::collections::BTreeMap<String, crate::introspect::StepSql>,
     pub(super) all_produced: &'a std::collections::HashSet<String>,
     pub(super) staleness: &'a Staleness,
     pub(super) descriptors: &'a [crate::connection::ConnectionDescriptor],
@@ -2167,6 +2168,8 @@ impl StepRun<'_> {
     /// Re-validate a list SQL or check file right before execution when its on-disk bytes
     /// differ from the digest validated in `AssetGraph::build` / block preflight (for
     /// example when an earlier step of the same item generated or rewrote the SQL file).
+    /// Always validates filled local read and write paths for the current item, including
+    /// on the digest-match fast path (for items 2+ after an earlier item cached generated SQL).
     #[allow(clippy::too_many_arguments)]
     fn validate_runtime_list_sql(
         manifest: &Manifest,
@@ -2182,6 +2185,9 @@ impl StepRun<'_> {
         sql_table_producers: &mut HashMap<String, String>,
         forbidden_tables: &std::collections::HashSet<String>,
     ) -> Result<(crate::asset::StepAssets, crate::block::FilledSql)> {
+        let block_name = manifest
+            .block_of(&step.name)
+            .map_or(step.name.as_str(), |b| b.name.as_str());
         let current_digest = crate::asset::sha256_bytes(raw_sql.as_bytes());
         let existing_sa = runtime_step_assets
             .get(&step.name)
@@ -2197,6 +2203,32 @@ impl StepRun<'_> {
                 Some(engine),
                 conn_type,
             )?;
+            for (path, kind) in &filled.local_read_paths {
+                super::block_run::verify_list_local_path(
+                    dir,
+                    &manifest.inputs,
+                    block_name,
+                    &item.key,
+                    &step.name,
+                    path,
+                    true,
+                    false,
+                    *kind == AssetKind::Pattern,
+                )?;
+            }
+            for (path, kind) in &filled.local_write_paths {
+                super::block_run::verify_list_local_path(
+                    dir,
+                    &manifest.inputs,
+                    block_name,
+                    &item.key,
+                    &step.name,
+                    path,
+                    false,
+                    false,
+                    *kind == AssetKind::Pattern,
+                )?;
+            }
             return Ok((sa.clone(), filled));
         }
 
@@ -2208,6 +2240,15 @@ impl StepRun<'_> {
             conn_type,
         )?;
         let conn_catalog = crate::connection::connection_catalog(manifest);
+        let declared_conn_files: std::collections::HashSet<String> = conn_catalog
+            .values()
+            .filter_map(|t| match t {
+                crate::connection::ConnectionAssetTarget::LocalFile(p) => {
+                    Some(crate::manifest::normalize_declared_path(p).to_lowercase())
+                }
+                crate::connection::ConnectionAssetTarget::Remote => None,
+            })
+            .collect();
         let (step_sql, fresh_sa) = crate::asset::refresh_list_sql_step_assets(
             manifest,
             step,
@@ -2245,22 +2286,8 @@ impl StepRun<'_> {
                     ),
                 });
             }
-            if kind == AssetKind::Table {
-                let norm = crate::block::normalize_local_table_ident(created);
-                if crate::block::is_reserved_internal_table(&norm)
-                    || forbidden_tables.contains(&norm)
-                {
-                    return Err(Error::BlockFailed {
-                        step: step.name.clone(),
-                        reason: format!(
-                            "step '{}' writes table '{norm}', which is reserved or collides with \
-                             another step or block",
-                            step.name
-                        ),
-                    });
-                }
-            }
         }
+        let mut updated_surviving: Option<HashMap<String, String>> = None;
         if let Some(block) = manifest.block_of(&step.name) {
             let mut effective_graph = asset_graph.clone();
             for (k, v) in runtime_step_assets.iter() {
@@ -2302,6 +2329,25 @@ impl StepRun<'_> {
                 &raw_overrides,
                 false,
             )?;
+            let surviving = crate::block::surviving_item_sql_tables(
+                block.steps.as_deref().unwrap_or_default(),
+                &raw_overrides,
+                &block_sqls,
+                &effective_graph,
+            );
+            for (norm, producer) in &surviving {
+                if crate::block::is_reserved_internal_table(norm) || forbidden_tables.contains(norm)
+                {
+                    return Err(Error::BlockFailed {
+                        step: producer.clone(),
+                        reason: format!(
+                            "step '{producer}' writes table '{norm}', which is reserved or \
+                             collides with another step or block"
+                        ),
+                    });
+                }
+            }
+            updated_surviving = Some(surviving);
         }
         let filled = crate::block::fill_sql_detailed(
             &step.name,
@@ -2311,9 +2357,6 @@ impl StepRun<'_> {
             Some(engine),
             conn_type,
         )?;
-        let block_name = manifest
-            .block_of(&step.name)
-            .map_or(step.name.as_str(), |b| b.name.as_str());
         for (path, kind) in &filled.local_read_paths {
             super::block_run::verify_list_local_path(
                 dir,
@@ -2341,7 +2384,10 @@ impl StepRun<'_> {
             )?;
         }
         for (tpl, kind) in &fresh_sa.sql_read_templates {
-            if crate::block::placeholders(tpl).is_empty() {
+            if crate::block::placeholders(tpl).is_empty()
+                && !declared_conn_files
+                    .contains(&crate::manifest::normalize_declared_path(tpl).to_lowercase())
+            {
                 super::block_run::verify_list_local_path(
                     dir,
                     &manifest.inputs,
@@ -2356,7 +2402,10 @@ impl StepRun<'_> {
             }
         }
         for (tpl, kind) in &fresh_sa.sql_write_templates {
-            if crate::block::placeholders(tpl).is_empty() {
+            if crate::block::placeholders(tpl).is_empty()
+                && !declared_conn_files
+                    .contains(&crate::manifest::normalize_declared_path(tpl).to_lowercase())
+            {
                 super::block_run::verify_list_local_path(
                     dir,
                     &manifest.inputs,
@@ -2370,19 +2419,8 @@ impl StepRun<'_> {
                 )?;
             }
         }
-        if step.sql.is_some() {
-            for created in &fresh_sa.creates {
-                if fresh_sa
-                    .declared_kind
-                    .get(created)
-                    .copied()
-                    .unwrap_or(AssetKind::Table)
-                    == AssetKind::Table
-                {
-                    let norm = crate::block::normalize_local_table_ident(created);
-                    sql_table_producers.insert(norm, step.name.clone());
-                }
-            }
+        if let Some(surviving) = updated_surviving {
+            *sql_table_producers = surviving;
         }
         runtime_step_assets.insert(step.name.clone(), fresh_sa.clone());
         Ok((fresh_sa, filled))
@@ -2573,6 +2611,7 @@ impl StepRun<'_> {
             runtime_step_assets,
             sql_table_producers,
             forbidden_tables,
+            producer_budgets,
         } = sql_mode;
         let preexisting_unowned_dirs = owned.preexisting_dirs;
         let same_list_table_producers = owned.table_producers;
@@ -3314,6 +3353,15 @@ impl StepRun<'_> {
                         progress.env_map.insert(env_key, captured);
                     }
                     let entry_check = check_section.as_ref().filter(|c| !c.success).cloned();
+                    if step.sql.is_some()
+                        && let Some(t) = step.timeout_sec
+                        && let Ok(limit) = Duration::try_from_secs_f64(t)
+                    {
+                        producer_budgets.insert(
+                            step.name.clone(),
+                            limit.saturating_sub(attempt_start.elapsed()),
+                        );
+                    }
                     let elapsed = step_start.elapsed().as_secs_f64();
                     return ItemStepRun {
                         entry: contract::ItemStep {
@@ -3890,6 +3938,7 @@ pub(super) struct ItemSqlMode<'a> {
     pub(super) runtime_step_assets: &'a mut HashMap<String, crate::asset::StepAssets>,
     pub(super) sql_table_producers: &'a mut HashMap<String, String>,
     pub(super) forbidden_tables: &'a std::collections::HashSet<String>,
+    pub(super) producer_budgets: &'a mut HashMap<String, Duration>,
 }
 
 pub(super) enum ItemFreshness {
@@ -5179,6 +5228,7 @@ mod tests {
         let overrides = RunOverrides::default();
         let db_path = dir.join("build/p.duckdb");
 
+        let empty_step_sqls = std::collections::BTreeMap::new();
         let mut step_run = StepRun {
             manifest,
             dir,
@@ -5188,6 +5238,7 @@ mod tests {
             engine: &engine,
             state,
             asset_graph: &graph,
+            step_sqls: &empty_step_sqls,
             all_produced: &all_produced,
             staleness: &staleness,
             descriptors: &descriptors,
@@ -5254,6 +5305,7 @@ mod tests {
         let mut runtime_step_assets = HashMap::new();
         let mut sql_table_producers = HashMap::new();
         let forbidden_tables = std::collections::HashSet::new();
+        let mut producer_budgets = HashMap::new();
         step_run.run_item_step(
             filled,
             item,
@@ -5272,6 +5324,7 @@ mod tests {
                 runtime_step_assets: &mut runtime_step_assets,
                 sql_table_producers: &mut sql_table_producers,
                 forbidden_tables: &forbidden_tables,
+                producer_budgets: &mut producer_budgets,
             },
             &mut progress,
         )

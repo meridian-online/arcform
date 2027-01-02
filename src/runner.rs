@@ -2750,6 +2750,7 @@ pub(crate) fn run_with_request(
                 engine,
                 state,
                 asset_graph: &asset_graph,
+                step_sqls: &step_sqls,
                 all_produced: &all_produced,
                 staleness: &staleness,
                 descriptors: &descriptors,
