@@ -1906,6 +1906,126 @@ pub enum LakeCmd {
         #[arg(long = "max-age", default_value_t = 60)]
         max_age: u64,
     },
+    /// Build, verify, or publish a lake's compact reference-dataset discovery index
+    /// (`ReferenceIndex` v1, gzipped JSON Bloom filters beside the catalogue).
+    #[command(name = "reference-index")]
+    ReferenceIndex {
+        #[command(subcommand)]
+        cmd: ReferenceIndexCmd,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum ReferenceIndexCmd {
+    /// Build and validate a local `reference-index.json.gz` from a DuckLake catalogue.
+    Build {
+        /// The catalogue: a file, or an http(s) URL (with or without `ducklake:`).
+        #[arg(long)]
+        catalog: String,
+
+        /// Where to write the gzipped ReferenceIndex v1 file.
+        #[arg(long)]
+        out: PathBuf,
+
+        /// Optional YAML or JSON policy file configuring exclusions, shared filters,
+        /// prefix rules, normalisations, name hints, and extra keys.
+        #[arg(long)]
+        config: Option<PathBuf>,
+
+        /// Append cache-busting query strings so catalogue and Parquet reads reach origin.
+        #[arg(long = "bypass-edge")]
+        bypass_edge: bool,
+
+        /// Override the `generated_at` ISO UTC timestamp (defaults to newest snapshot time).
+        #[arg(long = "generated-at")]
+        generated_at: Option<String>,
+
+        /// Suppress per-table indexing progress lines on stderr.
+        #[arg(long)]
+        quiet: bool,
+    },
+    /// Build, validate, and upload `reference-index.json.gz` to an S3-compatible store.
+    ///
+    /// Uploads with `Content-Type: application/gzip`, `Cache-Control: public, max-age=60`,
+    /// and signed `x-amz-meta-sha256`. Skips the write when the remote copy already carries
+    /// the same SHA-256 and a `max-age <= 60` cache header, unless `--force` is given.
+    Publish {
+        /// The catalogue: a file, or an http(s) URL (with or without `ducklake:`).
+        #[arg(long)]
+        catalog: String,
+
+        /// The bucket to upload into (required unless `--dry-run`).
+        #[arg(long, required_unless_present = "dry_run")]
+        bucket: Option<String>,
+
+        /// Object key in the bucket (defaults to `reference-index.json.gz` beside the catalogue).
+        #[arg(long)]
+        key: Option<String>,
+
+        /// Credentials by environment variable name: `<type>:<param>=<VAR>,...`
+        /// (`r2:account_id=VAR,key_id=VAR,secret=VAR` or
+        /// `s3:endpoint=VAR,key_id=VAR,secret=VAR[,region=VAR]`). Required unless `--dry-run`.
+        #[arg(
+            long = "credential-env",
+            value_name = "SPEC",
+            required_unless_present = "dry_run"
+        )]
+        credential_env: Option<String>,
+
+        /// Optional YAML or JSON policy file configuring exclusions, shared filters,
+        /// prefix rules, normalisations, name hints, and extra keys.
+        #[arg(long)]
+        config: Option<PathBuf>,
+
+        /// Read the catalogue and Parquet files through the edge cache instead of origin.
+        #[arg(long = "no-bypass-edge")]
+        no_bypass_edge: bool,
+
+        /// Also write the built `.json.gz` locally.
+        #[arg(long)]
+        out: Option<PathBuf>,
+
+        /// Build and validate without uploading or requiring credentials.
+        #[arg(long = "dry-run")]
+        dry_run: bool,
+
+        /// Upload even when the remote object's SHA-256 and cache policy already match.
+        #[arg(long)]
+        force: bool,
+
+        /// Override the `generated_at` ISO UTC timestamp (defaults to newest snapshot time).
+        #[arg(long = "generated-at")]
+        generated_at: Option<String>,
+
+        /// Suppress per-table indexing progress lines on stderr.
+        #[arg(long)]
+        quiet: bool,
+    },
+    /// Verify a served or local `reference-index.json.gz` against the catalogue.
+    ///
+    /// Exits 0 when the index matches, 1 on validation failure or disagreement, and
+    /// 2 when the index or catalogue cannot be read.
+    Verify {
+        /// The catalogue: a file, or an http(s) URL (with or without `ducklake:`).
+        #[arg(long)]
+        catalog: String,
+
+        /// Served `reference-index.json.gz` http(s) URL to verify.
+        #[arg(long, required_unless_present = "file", conflicts_with = "file")]
+        url: Option<String>,
+
+        /// Local `.json.gz` file to verify instead of `--url`.
+        #[arg(long, required_unless_present = "url", conflicts_with = "url")]
+        file: Option<PathBuf>,
+
+        /// Optional YAML or JSON policy file matching the one used to build the index.
+        #[arg(long)]
+        config: Option<PathBuf>,
+
+        /// Append cache-busting query strings so index, catalogue, and Parquet reads reach origin.
+        #[arg(long = "bypass-edge")]
+        bypass_edge: bool,
+    },
 }
 
 #[derive(Subcommand)]

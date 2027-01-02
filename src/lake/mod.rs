@@ -30,6 +30,9 @@ pub(crate) mod publish;
 pub(crate) mod rebase;
 
 #[cfg(feature = "http-fetch")]
+pub(crate) mod reference_index;
+
+#[cfg(feature = "http-fetch")]
 pub(crate) mod row_counts;
 
 // Read only by the command line, and walks Protocols with its tree reader.

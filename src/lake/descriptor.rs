@@ -36,7 +36,7 @@ use std::rc::Rc;
 
 use serde_json::{Map, Value};
 
-use super::store::{ObjectStore, PublicHttpStore, public_length};
+use super::store::{ObjectStore, PublicHttpStore, public_length_with_bypass};
 use crate::error::{Error, Result};
 use crate::operator::sql_string_literal;
 
@@ -86,6 +86,7 @@ pub struct Lake {
     stored: BTreeMap<String, Value>,
     writes: BTreeMap<String, Vec<Write>>,
     records: RefCell<HashMap<String, Option<Rc<Value>>>>,
+    bypass_edge: bool,
 }
 
 /// The tables a snapshot's commit info names, and the run log it names. Commit
@@ -144,7 +145,7 @@ fn commit_names(extra: &str) -> Named {
 
 /// Microseconds since the epoch as ISO UTC to the second, the form `ducklake_write`
 /// gives a publish's time: fractions are dropped, not rounded.
-fn iso_second(micros: i64) -> String {
+pub(crate) fn iso_second(micros: i64) -> String {
     let at = std::time::UNIX_EPOCH
         + std::time::Duration::from_micros(u64::try_from(micros).unwrap_or_default());
     humantime::format_rfc3339_seconds(at).to_string()
@@ -167,7 +168,20 @@ pub fn read_lake(catalog: &str) -> Result<Lake> {
         sql_string_literal(&format!("ducklake:{catalog}"))
     ))
     .map_err(db("attach the catalogue"))?;
+    let (lake, _) = read_lake_from_conn(&conn, catalog, false)?;
+    Ok(lake)
+}
 
+/// Read `meta.descriptors` and snapshot commit info from a DuckDB connection that
+/// already has the catalogue attached as `lake`, returning the [`Lake`] and the newest
+/// snapshot's ISO UTC timestamp (if any snapshots exist).
+pub(crate) fn read_lake_from_conn(
+    conn: &duckdb::Connection,
+    catalog: &str,
+    bypass_edge: bool,
+) -> Result<(Lake, Option<String>)> {
+    let db =
+        |context: &'static str| move |e: duckdb::Error| failed(format!("{context} {catalog}: {e}"));
     let mut stmt = conn
         .prepare("SELECT table_name, descriptor::VARCHAR FROM lake.meta.descriptors ORDER BY 1")
         .map_err(db("read meta.descriptors from"))?;
@@ -198,8 +212,10 @@ pub fn read_lake(catalog: &str) -> Result<Lake> {
         })
         .map_err(db("read the snapshots of"))?;
     let mut writes: BTreeMap<String, Vec<Write>> = BTreeMap::new();
+    let mut latest_micros: Option<i64> = None;
     for row in rows {
         let (snapshot, micros, extra) = row.map_err(db("read the snapshots of"))?;
+        latest_micros = Some(latest_micros.map_or(micros, |prev| prev.max(micros)));
         let named = commit_names(extra.as_deref().unwrap_or_default());
         for table in named.tables {
             writes.entry(table).or_default().push(Write {
@@ -210,11 +226,16 @@ pub fn read_lake(catalog: &str) -> Result<Lake> {
             });
         }
     }
-    Ok(Lake {
-        stored,
-        writes,
-        records: RefCell::default(),
-    })
+    let latest_time = latest_micros.map(iso_second);
+    Ok((
+        Lake {
+            stored,
+            writes,
+            records: RefCell::default(),
+            bypass_edge,
+        },
+        latest_time,
+    ))
 }
 
 /// The JSON document at `url`, read over http(s) with no credential, or `None` when
@@ -384,7 +405,7 @@ impl Lake {
     /// The outer error is a lake that cannot be read; the inner one says no publish
     /// accounts for the copy (none of the table, none uploading this address, or none
     /// of the served length), which is a finding about the copy.
-    fn publication(
+    pub(crate) fn publication(
         &self,
         table: &str,
         url: &str,
@@ -410,7 +431,7 @@ impl Lake {
             if let Some(n) = served {
                 return Ok(n);
             }
-            let n = public_length(url)
+            let n = public_length_with_bypass(url, self.bypass_edge)
                 .map_err(|e| failed(format!("{table}: read the length of {url}: {e}")))?
                 .ok_or_else(|| failed(format!("{table}: {url} was not found")))?;
             served = Some(n);

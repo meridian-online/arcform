@@ -284,7 +284,7 @@ const WORDS_EXPORTED: [(&str, &str); 8] = [
 
 /// Every module file in the crate. Frozen so a new one cannot be added without
 /// passing under the checks below.
-const MODULE_FILES: [&str; 249] = [
+const MODULE_FILES: [&str; 250] = [
     "asset.rs",
     "asset_kind.rs",
     // Who made a version, and the configuration file that names the explorer.
@@ -387,6 +387,7 @@ const MODULE_FILES: [&str; 249] = [
     "lake/mod.rs",
     "lake/publish.rs",
     "lake/rebase.rs",
+    "lake/reference_index.rs",
     "lake/row_counts.rs",
     "lake/store.rs",
     "lake/test_server.rs",
