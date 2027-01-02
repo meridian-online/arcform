@@ -738,12 +738,6 @@ pub(crate) struct FilledSql {
     pub(crate) has_uncacheable_read: bool,
 }
 
-/// Whether `decoded` (a SQL string literal containing `{{column}}`) matches a local file,
-/// folder, or pattern asset template introspected from the step's SQL. Matching against
-/// the un-wildcarded templates preserves placeholder names so unrelated SQL data literals
-/// (such as `'{{label}}'`) are never misclassified as file paths even when another literal
-/// uses a bare `'{{src_file}}'` or `'{{out_file}}'`. Returns `(read_kind, write_kind,
-/// matched_read_keys)` for matched local assets.
 /// Whether `path` is a genuine network/remote URL (any scheme other than `file://`),
 /// using the shared [`crate::record::path_place`] classifier so `file://` URLs stay
 /// classified as outside local paths rather than remote URLs.
@@ -766,6 +760,12 @@ fn unquote_duckdb_ident(word: &str) -> String {
     }
 }
 
+/// Whether `decoded` (a SQL string literal containing `{{column}}`) matches a local file,
+/// folder, or pattern asset template introspected from the step's SQL. Matching against
+/// the un-wildcarded templates preserves placeholder names so unrelated SQL data literals
+/// (such as `'{{label}}'`) are never misclassified as file paths even when another literal
+/// uses a bare `'{{src_file}}'` or `'{{out_file}}'`. Returns `(read_kind, write_kind,
+/// matched_read_keys)` for matched local assets.
 fn match_local_sql_asset(
     decoded: &str,
     assets: &crate::asset::StepAssets,
@@ -1907,6 +1907,80 @@ fn is_duckdb_file_path_function(fn_lc: &str) -> bool {
             ))
 }
 
+/// Whether a comma at `comma_idx` separates entries in a `FROM`/`JOIN`/`USING` table list
+/// (rather than `VALUES`, `SELECT`, `WITH`, a function call, or another non-table clause).
+fn comma_is_in_from_clause(tokens: &[crate::duckdb_tokens::Token], comma_idx: usize) -> bool {
+    let prev_non_comment = |mut idx: usize| -> Option<(usize, &str)> {
+        while idx > 0 {
+            idx -= 1;
+            if !tokens[idx].is_comment() {
+                return Some((idx, tokens[idx].word.as_str()));
+            }
+        }
+        None
+    };
+    let mut pdepth = 0usize;
+    let mut bdepth = 0usize;
+    let mut cdepth = 0usize;
+    let mut scan = comma_idx;
+    while let Some((si, sw)) = prev_non_comment(scan) {
+        scan = si;
+        match sw {
+            ")" => pdepth += 1,
+            "]" => bdepth += 1,
+            "}" => cdepth += 1,
+            "(" => {
+                if pdepth == 0 && bdepth == 0 && cdepth == 0 {
+                    return prev_non_comment(si).is_some_and(|(_, w)| {
+                        matches!(
+                            w.to_ascii_lowercase().as_str(),
+                            "from" | "join" | "using" | "pivot" | "unpivot"
+                        )
+                    });
+                }
+                pdepth = pdepth.saturating_sub(1);
+            }
+            "[" => {
+                if bdepth == 0 {
+                    return false;
+                }
+                bdepth -= 1;
+            }
+            "{" => {
+                if cdepth == 0 {
+                    return false;
+                }
+                cdepth -= 1;
+            }
+            ";" if pdepth == 0 && bdepth == 0 && cdepth == 0 => return false,
+            _ if pdepth == 0 && bdepth == 0 && cdepth == 0 => {
+                let lc = sw.to_ascii_lowercase();
+                if matches!(lc.as_str(), "from" | "join" | "using") {
+                    return true;
+                }
+                if matches!(
+                    lc.as_str(),
+                    "select"
+                        | "where"
+                        | "having"
+                        | "group"
+                        | "order"
+                        | "set"
+                        | "values"
+                        | "returning"
+                        | "with"
+                        | "into"
+                        | "on"
+                ) {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Whether `tokens[fn_idx]` sits in a DDL/DML/CTE/alias identifier declaration position
 /// (such as `CREATE TABLE read_prices (...)`, `INSERT INTO read_prices (...)`,
 /// `WITH read_rows(...) AS (...)`, or `CREATE MACRO read_metric(...)`) rather than a
@@ -1925,19 +1999,37 @@ fn is_ddl_or_cte_ident_position(
         }
         None
     };
-    let next_non_comment = |mut idx: usize| -> Option<&str> {
+    let next_non_comment = |mut idx: usize| -> Option<(usize, &str)> {
         idx += 1;
         while idx < tokens.len() {
             if !tokens[idx].is_comment() {
-                return Some(tokens[idx].word.as_str());
+                return Some((idx, tokens[idx].word.as_str()));
             }
             idx += 1;
         }
         None
     };
-    // `name(col1, col2) AS (...)` is a CTE column list.
-    if next_non_comment(close_paren_idx).is_some_and(|w| w.eq_ignore_ascii_case("as")) {
-        return true;
+    // `WITH [RECURSIVE] ..., name(col1, col2) AS [NOT] [MATERIALIZED] (...)` is a CTE column
+    // list. Never apply this in table-function position so `FROM read_csv(...) AS alias` stays
+    // enforced as a file reader.
+    if !is_table_function_position(tokens, fn_idx)
+        && let Some((as_i, as_w)) = next_non_comment(close_paren_idx)
+        && as_w.eq_ignore_ascii_case("as")
+    {
+        let is_cte_body = match next_non_comment(as_i) {
+            Some((_, "(")) => true,
+            Some((m_i, w)) if w.eq_ignore_ascii_case("materialized") => {
+                next_non_comment(m_i).is_some_and(|(_, w2)| w2 == "(")
+            }
+            Some((n_i, w)) if w.eq_ignore_ascii_case("not") => next_non_comment(n_i)
+                .filter(|(_, w2)| w2.eq_ignore_ascii_case("materialized"))
+                .and_then(|(m_i, _)| next_non_comment(m_i))
+                .is_some_and(|(_, w3)| w3 == "("),
+            _ => false,
+        };
+        if is_cte_body {
+            return true;
+        }
     }
     // Skip any leading `schema.` or `catalog.schema.` qualifier before `fn_idx`.
     let mut head = fn_idx;
@@ -2015,50 +2107,17 @@ fn is_table_function_position(tokens: &[crate::duckdb_tokens::Token], fn_idx: us
         return true;
     }
     if prev_w == "(" {
-        return prev_non_comment(prev_i).is_some_and(|(_, w)| {
-            matches!(
+        return match prev_non_comment(prev_i) {
+            Some((comma_i, ",")) => comma_is_in_from_clause(tokens, comma_i),
+            Some((_, w)) => matches!(
                 w.to_ascii_lowercase().as_str(),
-                "from" | "join" | "using" | "pivot" | "unpivot" | ","
-            )
-        });
+                "from" | "join" | "using" | "pivot" | "unpivot"
+            ),
+            None => false,
+        };
     }
     if prev_w == "," {
-        let mut pdepth = 0usize;
-        let mut scan = prev_i;
-        while let Some((si, sw)) = prev_non_comment(scan) {
-            scan = si;
-            match sw {
-                ")" => pdepth += 1,
-                "(" => {
-                    if pdepth == 0 {
-                        return false;
-                    }
-                    pdepth -= 1;
-                }
-                ";" if pdepth == 0 => return false,
-                _ if pdepth == 0 => {
-                    let lc = sw.to_ascii_lowercase();
-                    if matches!(lc.as_str(), "from" | "join" | "using") {
-                        return true;
-                    }
-                    if matches!(
-                        lc.as_str(),
-                        "select"
-                            | "where"
-                            | "having"
-                            | "group"
-                            | "order"
-                            | "set"
-                            | "values"
-                            | "returning"
-                            | "with"
-                    ) {
-                        return false;
-                    }
-                }
-                _ => {}
-            }
-        }
+        return comma_is_in_from_clause(tokens, prev_i);
     }
     false
 }
@@ -2556,11 +2615,21 @@ fn duckdb_literal_path_position(
             }
             "(" => {
                 if pdepth == 0 && bdepth == 0 && cdepth == 0 {
-                    if let Some((_, fn_word)) = prev_non_comment(si) {
+                    if let Some((prev_open_i, fn_word)) = prev_non_comment(si) {
+                        if fn_word == "(" {
+                            continue;
+                        }
+                        if fn_word == "," {
+                            return if comma_is_in_from_clause(tokens, prev_open_i) {
+                                DuckDbPathPos::TableOrCopy
+                            } else {
+                                DuckDbPathPos::None
+                            };
+                        }
                         let fn_lc = fn_word.to_ascii_lowercase();
                         if matches!(
                             fn_lc.as_str(),
-                            "from" | "join" | "using" | "pivot" | "unpivot" | ","
+                            "from" | "join" | "using" | "pivot" | "unpivot"
                         ) {
                             return DuckDbPathPos::TableOrCopy;
                         }
@@ -7729,15 +7798,99 @@ steps:
             ]),
         };
 
+        // Aliased table-function calls (`FROM read_csv(...) AS r`, `JOIN read_parquet(...) AS p`,
+        // `FROM sniff_csv(...) AS s`, `FROM glob(...) AS g`, and concatenated/dynamic variants)
+        // must remain enforced as file readers and must not be skipped as CTE column lists.
+        let aliased_placeholder = fill_sql_detailed(
+            "s",
+            "SELECT r.price FROM read_csv('data/{{src}}.csv') AS r",
+            &traversal_item,
+            &empty_assets,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(
+            aliased_placeholder
+                .sql
+                .contains("read_csv('data/%2E.%2F..%2Fother%2Fsecret.csv') AS r"),
+            "{}",
+            aliased_placeholder.sql
+        );
+        assert_eq!(
+            aliased_placeholder.local_read_paths,
+            vec![(
+                "data/%2E.%2F..%2Fother%2Fsecret.csv".to_string(),
+                AssetKind::File
+            )]
+        );
+        let aliased_slash = fill_sql_detailed(
+            "s",
+            "SELECT r.price FROM read_csv('data/{{col}}.csv') AS r(price)",
+            &raw_item,
+            &empty_assets,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(
+            aliased_slash
+                .sql
+                .contains("read_csv('data/Price%2FUnit.csv') AS r(price)"),
+            "{}",
+            aliased_slash.sql
+        );
+        assert_eq!(
+            aliased_slash.local_read_paths,
+            vec![("data/Price%2FUnit.csv".to_string(), AssetKind::File)]
+        );
+        for aliased_outside_sql in [
+            "SELECT * FROM read_csv('../' || 'outside.csv') AS r",
+            "SELECT * FROM sniff_csv('../outside.csv') AS s",
+            "SELECT * FROM glob('../outside/*.csv') AS g",
+            "SELECT * FROM a JOIN read_parquet('data/{{src}}.parquet') AS p ON a.id = p.id",
+        ] {
+            let f = fill_sql_detailed(
+                "s",
+                aliased_outside_sql,
+                &traversal_item,
+                &empty_assets,
+                None,
+                None,
+            )
+            .unwrap();
+            assert!(
+                !f.local_read_paths.is_empty(),
+                "aliased file reader `{aliased_outside_sql}` must record local_read_paths"
+            );
+        }
+        assert!(
+            fill_sql_detailed(
+                "s",
+                "SELECT * FROM read_csv(concat('../', 'outside.csv')) AS r",
+                &traversal_item,
+                &empty_assets,
+                None,
+                None,
+            )
+            .is_err(),
+            "aliased dynamic file reader must still fail closed"
+        );
+
         // DDL/DML/CTE/macro declarations and 2-argument scalar `glob(str, pat)` are NOT
         // misclassified as file-reader calls.
         for valid_sql in [
             "CREATE TABLE read_prices (id INT, price DOUBLE)",
             "INSERT INTO read_prices (id, price) VALUES (1, 10)",
             "WITH read_rows(id, val) AS (SELECT 1, 2) SELECT * FROM read_rows",
+            "WITH a AS (SELECT 1), read_rows(id, val) AS (SELECT 1, 2) SELECT * FROM read_rows",
+            "WITH a AS (SELECT 1), read_rows(id, val) AS NOT MATERIALIZED (SELECT 1, 2) SELECT * FROM read_rows",
             "CREATE MACRO read_metric(x) AS x * 2",
             "SELECT read_metric(price) FROM raw",
             "SELECT * FROM prices WHERE glob(name, 'A*')",
+            "INSERT INTO t VALUES ('a', 1), ('/b', 2), ('../c', 3), ('~/d', 4)",
+            "VALUES ('a', 1), ('/b', 2)",
+            "SELECT ('a'), ('/b')",
         ] {
             let f =
                 fill_sql_detailed("s", valid_sql, &raw_item, &empty_assets, None, None).unwrap();
@@ -7745,6 +7898,33 @@ steps:
                 f.local_read_paths.is_empty(),
                 "non-reader SQL `{valid_sql}` must not record local_read_paths: {:?}",
                 f.local_read_paths
+            );
+        }
+        let values_placeholder = fill_sql_detailed(
+            "s",
+            "INSERT INTO t VALUES ('a', 1), ('/{{col}}', 2)",
+            &raw_item,
+            &empty_assets,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(
+            values_placeholder.sql.contains("('/Price/Unit', 2)"),
+            "{}",
+            values_placeholder.sql
+        );
+        assert!(values_placeholder.local_read_paths.is_empty());
+        for from_table_lit in [
+            "SELECT * FROM '../outside.csv'",
+            "SELECT * FROM a, ('../outside.csv')",
+        ] {
+            let f = fill_sql_detailed("s", from_table_lit, &raw_item, &empty_assets, None, None)
+                .unwrap();
+            assert_eq!(
+                f.local_read_paths,
+                vec![("../outside.csv".to_string(), AssetKind::File)],
+                "FROM table literal `{from_table_lit}` must remain recorded"
             );
         }
         let scalar_glob = fill_sql_detailed(

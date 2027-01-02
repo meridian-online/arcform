@@ -15778,6 +15778,18 @@ fn list_sql_refuses_static_sniff_and_import_database_outside_folder_and_preserve
             "quoted_named_arg",
             "CREATE OR REPLACE TABLE s AS SELECT * FROM read_csv(\"files\" = '../outside.csv');",
         ),
+        (
+            "aliased_concat_outside",
+            "CREATE OR REPLACE TABLE s AS SELECT * FROM read_csv('../' || 'outside.csv') AS r;",
+        ),
+        (
+            "aliased_sniff_outside",
+            "CREATE OR REPLACE TABLE s AS SELECT * FROM sniff_csv('../outside.csv') AS s;",
+        ),
+        (
+            "aliased_glob_outside",
+            "CREATE OR REPLACE TABLE s AS SELECT * FROM glob('../outside/*.csv') AS g;",
+        ),
     ] {
         let proto = outer.path().join(label);
         std::fs::create_dir_all(&proto).unwrap();
@@ -15806,6 +15818,49 @@ steps:
             "case '{label}' expected root escape refusal, got:\n{stderr}"
         );
     }
+
+    // 1b. Ordinary `VALUES` rows with leading `/` or `..` data values and multi-CTE column lists
+    // run cleanly without false path refusals, and aliased `read_csv('data/{{ticker}}.csv') AS r`
+    // encodes slashes in item values to match the item's local file.
+    let values_dir = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each: { values: ["BRK/B"], key: ticker }
+    steps:
+      - name: load_values
+        sql: load_values.sql
+"#,
+        ),
+        ("data/BRK%2FB.csv", "price\n42\n"),
+        (
+            "load_values.sql",
+            "CREATE OR REPLACE TABLE labels (tag VARCHAR, n INT);\n\
+             INSERT INTO labels VALUES ('a', 1), ('/b', 2), ('/{{ticker}}', 3);\n\
+             CREATE OR REPLACE TABLE prices AS \
+             WITH a AS (SELECT 1 AS k), read_rows(k, p) AS (SELECT 1, r.price FROM read_csv('data/{{ticker}}.csv', header=true) AS r) \
+             SELECT p FROM read_rows;",
+        ),
+    ]);
+    run_ok(values_dir.path());
+    assert_eq!(
+        rows(
+            values_dir.path(),
+            "SELECT ticker, tag, n FROM labels ORDER BY n"
+        ),
+        [
+            ["BRK/B", "a", "1"],
+            ["BRK/B", "/b", "2"],
+            ["BRK/B", "/BRK/B", "3"],
+        ]
+    );
+    assert_eq!(
+        rows(values_dir.path(), "SELECT ticker, p FROM prices"),
+        [["BRK/B", "42"]]
+    );
 
     // 2. Non-path `read_csv` options (`nullstr = ['NA', '{{na}}']`, `dateformat => '{{fmt}}'`)
     // stay raw and skip cleanly on an unchanged rerun.
