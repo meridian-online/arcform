@@ -2394,8 +2394,8 @@ impl Write<'_> {
     /// destination's schema, then apply it in one statement: `CREATE TABLE ... AS`,
     /// `INSERT OVERWRITE`, or an insert-only `MERGE`. Databricks applies a statement to a
     /// Delta table whole or not at all, where DuckDB's extension loads rows in several.
-    /// Once created (or if its creation got no answer), the staging table is dropped
-    /// whether or not the write worked.
+    /// Once created (or if its creation failed without a confirmed refusal), the staging
+    /// table is dropped whether or not the write worked.
     fn write_databricks(
         &self,
         conn: &duckdb::Connection,
@@ -2507,9 +2507,7 @@ impl Write<'_> {
             ))
             .map_err(|e| {
                 let message = e.to_string();
-                if dbx_answer_was_lost(&message) {
-                    stage_state.set(DbxStage::Unknown);
-                }
+                stage_state.set(dbx_stage_after_create_error(&message));
                 message
             })?;
             stage_state.set(DbxStage::Made);
@@ -3144,6 +3142,33 @@ fn is_confirmed_dbx_rejection(message: &str) -> bool {
 fn dbx_answer_was_lost(message: &str) -> bool {
     let lower = message.to_lowercase();
     lower.contains("interrupted") || lower.contains("databricks transport error")
+}
+
+/// What became of the staging table when `CREATE TABLE` failed with `message`.
+///
+/// Confirmed Databricks SQL refusals ([`is_confirmed_dbx_rejection`]) and local DuckDB
+/// errors before a statement is submitted leave no table (`NotMade`). A retry collision
+/// (`already_exists]`) means the first attempt made our uniquely named staging table
+/// (`Made`), so `DROP TABLE IF EXISTS` can clean it up. Any other Databricks or
+/// interrupt failure leaves the outcome uncertain (`Unknown`).
+fn dbx_stage_after_create_error(message: &str) -> DbxStage {
+    if is_confirmed_dbx_rejection(message) {
+        return DbxStage::NotMade;
+    }
+    let lower = message.to_lowercase();
+    if lower.contains("databricks error bad_request:")
+        && lower.contains("(http 200)")
+        && lower.contains("already_exists]")
+    {
+        return DbxStage::Made;
+    }
+    if dbx_answer_was_lost(message)
+        || lower.contains("databricks statement")
+        || lower.contains("databricks error")
+    {
+        return DbxStage::Unknown;
+    }
+    DbxStage::NotMade
 }
 
 /// Whether `message` is an authoritative BigQuery SQL/job error confirming the statement
@@ -4358,6 +4383,49 @@ mod tests {
             assert!(
                 note.contains("Databricks did not say whether the staging table"),
                 "{note}"
+            );
+        }
+    }
+
+    #[test]
+    fn databricks_stage_creation_errors_classify_refusals_collisions_and_uncertainty() {
+        for not_made in [
+            "IO Error: Databricks error BAD_REQUEST: [SCHEMA_NOT_FOUND] no such schema (HTTP 200)",
+            "IO Error: Databricks error BAD_REQUEST: [INSUFFICIENT_PERMISSIONS] Insufficient \
+             privileges (HTTP 200)",
+            "Not implemented Error: Databricks has no type for TIME",
+            "Catalog Error: Schema with name missing does not exist!",
+            OUT_OF_TIME,
+        ] {
+            assert_eq!(
+                dbx_stage_after_create_error(not_made),
+                DbxStage::NotMade,
+                "{not_made}"
+            );
+        }
+
+        assert_eq!(
+            dbx_stage_after_create_error(
+                "IO Error: Databricks error BAD_REQUEST: [TABLE_OR_VIEW_ALREADY_EXISTS] Cannot \
+                 create table or view `shop`.`_arcform_stage_1` because it already exists. \
+                 (HTTP 200)"
+            ),
+            DbxStage::Made
+        );
+
+        for unknown in [
+            "INTERRUPT Error: Interrupted!",
+            "IO Error: Databricks transport error during submit: Timeout was reached",
+            "IO Error: Databricks transport error during poll: Timeout was reached",
+            "IO Error: Databricks statement timed out after 3000 ms and was canceled",
+            "IO Error: Databricks error TEMPORARILY_UNAVAILABLE: try again (HTTP 503)",
+            "IO Error: Databricks error HTTP: statement did not succeed: CANCELED (HTTP 200)",
+            "IO Error: Databricks error HTTP: Invalid access token. (HTTP 403)",
+        ] {
+            assert_eq!(
+                dbx_stage_after_create_error(unknown),
+                DbxStage::Unknown,
+                "{unknown}"
             );
         }
     }
