@@ -16880,4 +16880,43 @@ steps:
         ),
         [["ACME", "ACME"], ["APEX", "APEX"]]
     );
+
+    // 3. A pure view joining a mutated local table with a materialised session-dependent
+    //    view (`cfg`) must stay live so it sees rows inserted by a later step (`s2`).
+    let live_join_dir = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each: { values: [ACME, APEX], key: ticker }
+    steps:
+      - name: s1
+        sql: s1.sql
+      - name: s2
+        sql: s2.sql
+"#,
+        ),
+        (
+            "s1.sql",
+            "CREATE TABLE raw AS SELECT 1 AS x;\n\
+             CREATE VIEW cfg AS SELECT getenv('ARC_ITEM_TICKER') AS k;\n\
+             CREATE VIEW out AS SELECT raw.x, cfg.k FROM raw CROSS JOIN cfg;",
+        ),
+        ("s2.sql", "INSERT INTO raw VALUES (2);"),
+    ]);
+    run_ok(live_join_dir.path());
+    assert_eq!(
+        rows(
+            live_join_dir.path(),
+            "SELECT ticker, x, k FROM out ORDER BY ticker, x"
+        ),
+        [
+            ["ACME", "1", "ACME"],
+            ["ACME", "2", "ACME"],
+            ["APEX", "1", "APEX"],
+            ["APEX", "2", "APEX"],
+        ]
+    );
 }

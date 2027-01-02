@@ -1986,6 +1986,9 @@ pub(crate) fn item_created_views(
         }
     }
 
+    session
+        .views
+        .retain(|(schema, _)| schema != "_arcform_item");
     ItemViewAnalysis {
         views: views
             .into_iter()
@@ -2685,13 +2688,18 @@ fn apply_item_view_stmt(
             // `CREATE VIEW IF NOT EXISTS`, any pre-step relation is gone so the
             // replacement must be materialised.
             let effective_ine = if_not_exists && !dropped_preexisting.contains(&lower);
+            // Only unretained session-dependent `__arc_*` scratch views stay unmaterialised
+            // after this step and must taint same-step callers; views that this step
+            // materialises itself are re-pointed at backing tables so their callers stay live.
+            let taint_unretained_scratch =
+                is_scratch && !retain_session_scratch && needs_session_materialization;
             let item_view_key = ("_arcform_item".to_string(), lower.clone());
             if if_not_exists {
                 if !local_tables.contains(&lower)
                     && !existing_views.contains(&lower)
                     && !views.iter().any(|(k, _)| k == &lower)
                 {
-                    if should_classify && needs_session_materialization {
+                    if taint_unretained_scratch {
                         session.views.insert(item_view_key);
                     }
                     views.push((
@@ -2706,12 +2714,10 @@ fn apply_item_view_stmt(
             } else {
                 local_tables.remove(&lower);
                 existing_views.remove(&lower);
-                if should_classify {
-                    if needs_session_materialization {
-                        session.views.insert(item_view_key);
-                    } else {
-                        session.views.remove(&item_view_key);
-                    }
+                if taint_unretained_scratch {
+                    session.views.insert(item_view_key);
+                } else {
+                    session.views.remove(&item_view_key);
                 }
                 if let Some((_, slot)) = views.iter_mut().find(|(k, _)| k == &lower) {
                     *slot = ItemCreatedView {
@@ -2861,6 +2867,7 @@ fn apply_item_view_stmt(
                 if session
                     .views
                     .remove(&("_arcform_item".to_string(), old_lower.clone()))
+                    && new_lower.starts_with(crate::introspect::SCRATCH_PREFIX)
                 {
                     session
                         .views
@@ -4537,11 +4544,12 @@ mod tests {
         // classification, pure views remaining under `__arc_*` (in any case) are filtered
         // out even when `retain_session_scratch` is true (and even when `classify_session`
         // is false), session-dependent views remaining under `__arc_*` are retained only
-        // when `retain_session_scratch` is true, non-scratch views reading a session-
-        // dependent `__arc_*` view are tainted via `session.views`, and session-dependent
-        // `__arc_*` macros taint views that call them.
+        // when `retain_session_scratch` is true, non-scratch views reading an unretained
+        // session-dependent `__arc_*` view are tainted while callers of materialised views
+        // stay live, and session-dependent `__arc_*` macros taint views that call them.
         let scratch_sql = "CREATE VIEW __arc_tmp AS SELECT getenv('ARC_ITEM_K') AS k;\n\
              ALTER VIEW __arc_tmp RENAME TO out_v;\n\
+             CREATE VIEW caller_of_out AS SELECT k FROM out_v;\n\
              CREATE VIEW __arc_sess AS SELECT getenv('ARC_ITEM_K') AS k;\n\
              CREATE VIEW caller_of_sess AS SELECT k FROM __arc_sess;\n\
              CREATE VIEW __arc_pure AS SELECT 1 AS x;\n\
@@ -4574,8 +4582,9 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![
                 ("out_v", true),
+                ("caller_of_out", false),
                 ("__arc_sess", true),
-                ("caller_of_sess", true),
+                ("caller_of_sess", false),
                 ("caller_of_pure", false),
                 ("swapped_out", true),
                 ("macro_v", true),
@@ -4599,11 +4608,20 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![
                 ("out_v", true),
+                ("caller_of_out", false),
                 ("caller_of_sess", true),
                 ("caller_of_pure", false),
                 ("swapped_out", true),
                 ("macro_v", true),
             ]
+        );
+        assert!(
+            !scratch_no_retain
+                .session
+                .views
+                .iter()
+                .any(|(schema, _)| schema == "_arcform_item"),
+            "item-scoped scratch view taints must not leak into returned SessionCatalog"
         );
         // When `classify_session` is false and `retain_session_scratch` is true, pure
         // scratch views are still classified and excluded while session-dependent scratch
