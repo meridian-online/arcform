@@ -1,12 +1,13 @@
 # The lake check
 
-`arc lake check` reads a published lake as a reader holding its addresses reads it, and reports where the lake contradicts itself and where a repository disagrees with it. `arc lake row-counts` rewrites a README catalogue's row counts from the lake. Both need no credential.
+`arc lake check` reads a published lake as a reader holding its addresses reads it, and reports where the lake contradicts itself and where a repository disagrees with it. `arc lake row-counts` rewrites a README catalogue's row counts from the lake. `arc lake edge-check` confirms after a live publish that the edge cache hands over to origin's bytes and that origin sends a short `Cache-Control` `max-age` on stable addresses. None needs a credential.
 
 ```sh
 arc lake check --catalog ducklake:https://lake.example/catalog/open.ducklake \
   --protocols datasets --readme README.md \
   --json lake-check.json --alert lake-alert.md --report lake-report.md
 arc lake row-counts --catalog https://lake.example/catalog/open.ducklake --readme README.md --write
+arc lake edge-check --lake https://lake.example/ --reference-index fda/ndc
 ```
 
 ## What it reads
@@ -61,3 +62,11 @@ A finding is dated by its own lines where it has them: a README row by the last 
 Exit codes: 0 no drift, 1 drift, 2 the check could not run (a catalogue that cannot be read or stores nothing, no git history, a README with no `rows` table or a malformed row).
 
 `arc lake row-counts` counts each README row as agreeing, stale, unreadable or linking no served copy (a table not published yet), and says each count. A stale or unreadable figure exits 1 without `--write`; with it, a stale figure is rewritten in the form it was written, every other byte kept, and an unreadable one still exits 1. A row linking no served copy is reported and does not fail. A table whose copy cannot be read exits 2, so no count is written from a lake it could not read whole.
+
+## Edge cache handover
+
+`arc lake edge-check` checks after a publish that the edge cache serves origin's ETag at each stable address (readable Parquet copies, `catalog/open.ducklake`, and with `--reference-index`, `catalog/reference-index.json.gz`), and refuses any stable address whose origin sends no `Cache-Control` `max-age`, a `max-age` above `--max-age` (default 60 s), or an `s-maxage` above `--max-age`.
+
+For each address it sends two ranged GETs (`Range: bytes=0-1023`), following no redirect: one with a one-off `edge-check=<hex>` query parameter to reach origin, and one at the plain address. It polls in parallel until every edge ETag matches origin's or `--within` seconds pass (default 120 s, polled every `--interval` 10 s, `--timeout` 30 s per request). Content-addressed objects whose file stem ends with at least 16 lowercase hex digits (alone or after `-`) are never overwritten in place and are exempt from the `max-age` rule.
+
+Positional arguments accept `<namespace>/<name>` dataset addresses (resolved under `--lake` to `<namespace>/<name>.parquet` alongside the catalogue, with no DuckDB dependency) or `http(s)` URLs (checked on their own). With no positional arguments it downloads origin's copy of the catalogue (`--catalog`, or `<lake>/catalog/open.ducklake`, with a cache-busting query parameter and following no redirect), reads every table's readable-copy URL from its `meta.descriptors`, and checks them alongside the catalogue. Exits 0 when every address hands over and passes `Cache-Control`, 1 when an address stays behind or fails `Cache-Control`, and 2 on a request, redirect, catalogue or argument error.

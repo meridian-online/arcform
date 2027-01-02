@@ -69,6 +69,7 @@ src/
     publish.rs    #   Fetch, commit, pin, conditional catalogue write and retry; readable copies after
     rebase.rs     #   `arc lake rebase`: a lake moved onto a new persisted data path
     descriptor.rs #   `arc lake descriptor`: a table's full descriptor read back out of a lake
+    edge_check.rs #   `arc lake edge-check`: post-publish edge cache handover and Cache-Control check
   object.rs       # `arc object verify`, `trace` and `descriptor`: a published object read from its URL and checked (feature `http-fetch`)
   local_assets/   # Machine-level local downloaded assets (private, free of `clap`)
     mod.rs        #   Module exports for the pack catalogue, store, downloader, inspector, and run planner

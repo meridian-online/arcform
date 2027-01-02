@@ -1857,6 +1857,28 @@ fn dispatch_lake(cmd: LakeCmd, out: &mut impl Write) -> Result<()> {
             readme,
             write,
         } => crate::lake::check::row_counts_command(&catalog, &readme, write, out),
+        LakeCmd::EdgeCheck {
+            addresses,
+            lake,
+            catalog,
+            reference_index,
+            within,
+            interval,
+            timeout,
+            max_age,
+        } => crate::lake::edge_check::run(
+            &crate::lake::edge_check::Options {
+                addresses,
+                lake,
+                catalog,
+                reference_index,
+                within,
+                interval,
+                timeout,
+                max_age,
+            },
+            out,
+        ),
     }
 }
 

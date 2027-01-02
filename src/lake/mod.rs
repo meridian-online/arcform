@@ -21,6 +21,9 @@ pub(crate) mod commit;
 pub(crate) mod descriptor;
 
 #[cfg(feature = "http-fetch")]
+pub(crate) mod edge_check;
+
+#[cfg(feature = "http-fetch")]
 pub(crate) mod publish;
 
 #[cfg(feature = "http-fetch")]
