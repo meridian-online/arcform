@@ -5,7 +5,7 @@
 """check_findings.py — the committed prose about map-refit stability must agree with
 `results.json` and `transform_pricing.json`, or a future re-run of `measure.py` /
 `price_transform.py` can silently outdate every number in
-`operators/umap_project/README.md` and `CHANGELOG.md` while the JSON moves underneath
+`eval/map-refit-stability/README.md` and `CHANGELOG.md` while the JSON moves underneath
 them. Stdlib-only, no `uv` needed, so CI can run it every time (wired into the
 `operators` job in .github/workflows/ci.yml, which already runs without `uv`).
 
@@ -55,7 +55,7 @@ import placement_bounds  # noqa: E402
 REPO = HERE.parent.parent
 RESULTS = HERE / "results.json"
 PRICING = HERE / "transform_pricing.json"
-README = REPO / "operators" / "umap_project" / "README.md"
+README = HERE / "README.md"
 CHANGELOG = REPO / "CHANGELOG.md"
 
 
@@ -384,7 +384,7 @@ def main() -> int:
         print(
             "\nEither the prose drifted from a re-run, a harness itself regressed, or "
             "results.json/transform_pricing.json moved and the prose was not updated to "
-            "match. Re-read the JSON and fix operators/umap_project/README.md and/or "
+            "match. Re-read the JSON and fix eval/map-refit-stability/README.md and/or "
             "CHANGELOG.md — or, if a harness invariant broke, fix the harness.",
             file=sys.stderr,
         )
