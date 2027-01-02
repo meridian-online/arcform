@@ -13,6 +13,7 @@
 //! data by paths relative to that.
 
 use std::collections::BTreeSet;
+use std::ffi::OsString;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -23,7 +24,7 @@ use serde_yaml::Value;
 use crate::engine::{AnswerDir, StepOutput};
 use crate::error::{Error, Result};
 use crate::operator::datapackage_describe::parse_finetype_version;
-use crate::operator::process::{OutputMode, run_process, run_process_within};
+use crate::operator::process::{OutputMode, run_process, run_process_with_env, run_process_within};
 use crate::operator::{OpAssets, OpContext, Operator};
 
 /// Whether `op` runs a script the Protocol carries, which arc cannot see inside: such a
@@ -597,6 +598,29 @@ fn uvr_run_args(script: &Path, args: &[String]) -> Vec<String> {
     argv
 }
 
+/// Environment overrides that keep R and uvr from reading `.Rprofile` or `.Renviron`
+/// from the Protocol's folder or the user's home directory.
+///
+/// In script mode uvr 0.4.8+ suppresses both by default (`R_PROFILE_USER=/dev/null`,
+/// `R_ENVIRON_USER=""`, `--no-environ`), but:
+///
+/// * `R CMD INSTALL` inside uvr leaves `R_ENVIRON_USER` untouched, so a `.Renviron` in
+///   the Protocol's working directory would be read while building a source package;
+/// * uvr 0.4.9 added `UVR_USER_PROFILE` and `UVR_USER_ENVIRON` opt-ins that re-enable
+///   user and project startup files when set in the caller's environment.
+///
+/// Turning both opt-ins off and pointing `R_PROFILE_USER` and `R_ENVIRON_USER` at empty
+/// files in the private temporary directory closes both paths, and still keeps R
+/// isolated if a future uvr passes those variables through unchanged.
+fn uvr_run_env(env: &Path) -> [(&'static str, OsString); 4] {
+    [
+        ("R_PROFILE_USER", env.join("Rprofile").into_os_string()),
+        ("R_ENVIRON_USER", env.join("Renviron").into_os_string()),
+        ("UVR_USER_PROFILE", OsString::from("0")),
+        ("UVR_USER_ENVIRON", OsString::from("0")),
+    ]
+}
+
 impl Operator for Uvr {
     fn name(&self) -> &'static str {
         "uvr"
@@ -624,8 +648,11 @@ impl Operator for Uvr {
         )?;
         let env = scratch("uvr")?;
         write_scratch("uvr", &env, "script.R", script.as_bytes())?;
+        write_scratch("uvr", &env, "Rprofile", b"")?;
+        write_scratch("uvr", &env, "Renviron", b"")?;
         let argv = uvr_run_args(&env.path().join("script.R"), &cfg.args);
-        run_process("uvr", &argv, ctx, OutputMode::Inherit, "uvr")
+        let overrides = uvr_run_env(env.path());
+        run_process_with_env("uvr", &argv, ctx, &overrides, OutputMode::Inherit, "uvr")
     }
 }
 
@@ -888,6 +915,20 @@ mod tests {
         assert_eq!(
             uvr_run_args(Path::new("/env/script.R"), &["--x".into()]),
             ["run", "--unattended", "/env/script.R", "--", "--x"]
+        );
+    }
+
+    #[test]
+    fn uvr_reads_nothing_from_the_protocols_folder_but_the_script() {
+        let env = Path::new("/env");
+        assert_eq!(
+            uvr_run_env(env),
+            [
+                ("R_PROFILE_USER", env.join("Rprofile").into_os_string()),
+                ("R_ENVIRON_USER", env.join("Renviron").into_os_string()),
+                ("UVR_USER_PROFILE", OsString::from("0")),
+                ("UVR_USER_ENVIRON", OsString::from("0")),
+            ]
         );
     }
 
