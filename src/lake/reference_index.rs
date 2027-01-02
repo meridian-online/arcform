@@ -1689,9 +1689,9 @@ fn catalog_key_from_url(catalog: &str) -> Option<String> {
 /// signed `x-amz-meta-sha256`.
 ///
 /// Inside each attempt, checks source catalogue freshness (from `store` when the
-/// catalogue key resides in `store`, or by re-hashing the local file / re-fetching
-/// an external URL) and uses conditional `IfMatch` / `IfAbsent` puts re-reading
-/// `HEAD(key)` on each attempt. Writes `out` only from the final settled build.
+/// catalogue key resides in `store`, or by re-fetching an external HTTP(S) URL)
+/// and uses conditional `IfMatch` / `IfAbsent` puts re-reading `HEAD(key)` on
+/// each attempt. Writes `out` only from the final settled build.
 pub fn publish_index(
     build_opts: &BuildOptions,
     store: Option<&dyn ObjectStore>,
@@ -1731,61 +1731,35 @@ pub fn publish_index(
         return publish_index_from_store_catalog(build_opts, store, &ck, key, out, force);
     }
 
-    // External HTTP catalogue URL not in `store`: stage and hash the catalogue
-    // inside each attempt, rebuilding from scratch on PreconditionFailed so a
-    // stale index never overwrites a newer one.
-    struct Built {
-        cat_sha256: String,
-        gz_bytes: Vec<u8>,
-        sha256: String,
-        datasets: usize,
-        filters: usize,
-    }
-
-    let mut built: Option<Built> = None;
-
+    // External HTTP catalogue URL not in `store`: stage and rebuild on each
+    // attempt so a PreconditionFailed retry never overwrites a newer index
+    // with stale bytes.
     for attempt in 0..MAX_UPLOAD_ATTEMPTS {
         let (_staged, local_copy) = download_catalog_to_temp(&cleaned, build_opts.bypass_edge)?;
-        let bytes = fs::read(&local_copy).map_err(|e| {
-            fault(format!(
-                "read staged catalogue {}: {e}",
-                local_copy.display()
-            ))
-        })?;
-        let cat_sha256 = sha256_hex(&bytes);
-
-        if built.as_ref().is_none_or(|b| b.cat_sha256 != cat_sha256) {
-            let mut opts = build_opts.clone();
-            opts.local_catalog_copy = Some(local_copy);
-            let index = build_index(&opts)?;
-            let gz_bytes = encode_index_gz(&index, opts.policy.max_index_gz_bytes)?;
-            let sha256 = sha256_hex(&gz_bytes);
-            built = Some(Built {
-                cat_sha256,
-                gz_bytes,
-                sha256,
-                datasets: index.datasets.len(),
-                filters: index.filters.len(),
-            });
-        }
-        let b = built.as_ref().expect("built above");
+        let mut opts = build_opts.clone();
+        opts.local_catalog_copy = Some(local_copy);
+        let index = build_index(&opts)?;
+        let gz_bytes = encode_index_gz(&index, opts.policy.max_index_gz_bytes)?;
+        let sha256 = sha256_hex(&gz_bytes);
+        let datasets = index.datasets.len();
+        let filters = index.filters.len();
 
         let existing = store
             .head(key)
             .map_err(|e| fault(format!("HEAD `{key}` failed: {e}")))?;
         if !force
             && let Some(head) = &existing
-            && head.sha256.as_deref() == Some(b.sha256.as_str())
+            && head.sha256.as_deref() == Some(sha256.as_str())
             && cache_control_ok(head.cache_control.as_deref())
         {
-            write_out_file(out, &b.gz_bytes)?;
+            write_out_file(out, &gz_bytes)?;
             return Ok(PublishOutcome {
                 status: "unchanged",
                 key: key.to_string(),
-                datasets: b.datasets,
-                filters: b.filters,
-                bytes: b.gz_bytes.len() as u64,
-                sha256: b.sha256.clone(),
+                datasets,
+                filters,
+                bytes: gz_bytes.len() as u64,
+                sha256,
                 etag: Some(head.etag.0.clone()),
             });
         }
@@ -1796,29 +1770,24 @@ pub fn publish_index(
         };
         match store.put_typed(
             key,
-            &b.gz_bytes,
+            &gz_bytes,
             cond,
             Some(CACHE_CONTROL),
             Some(CONTENT_TYPE),
         ) {
             Ok(etag) => {
-                write_out_file(out, &b.gz_bytes)?;
+                write_out_file(out, &gz_bytes)?;
                 return Ok(PublishOutcome {
                     status: "uploaded",
                     key: key.to_string(),
-                    datasets: b.datasets,
-                    filters: b.filters,
-                    bytes: b.gz_bytes.len() as u64,
-                    sha256: b.sha256.clone(),
+                    datasets,
+                    filters,
+                    bytes: gz_bytes.len() as u64,
+                    sha256,
                     etag: Some(etag.0),
                 });
             }
-            Err(StoreError::PreconditionFailed) if attempt + 1 < MAX_UPLOAD_ATTEMPTS => {
-                // Another writer updated `key`; re-read the source catalogue on the next
-                // attempt so we never overwrite a newer snapshot's index with stale bytes.
-                built = None;
-                continue;
-            }
+            Err(StoreError::PreconditionFailed) if attempt + 1 < MAX_UPLOAD_ATTEMPTS => continue,
             Err(StoreError::Throttled) if attempt + 1 < MAX_UPLOAD_ATTEMPTS => {
                 std::thread::sleep(std::time::Duration::from_millis(
                     50 * u64::from(attempt + 1),
@@ -2140,6 +2109,35 @@ pub fn run_build(
     Ok(())
 }
 
+fn format_publish_outcome(outcome: &PublishOutcome, target: &str) -> String {
+    match outcome.status {
+        "dry_run" => format!(
+            "reference-index: dry-run: {} datasets, {} filters, {} gzip bytes, sha256:{}",
+            outcome.datasets, outcome.filters, outcome.bytes, outcome.sha256
+        ),
+        "unchanged" => format!(
+            "reference-index: unchanged at {target}: {} datasets, {} filters, {} gzip bytes, sha256:{} (etag {})",
+            outcome.datasets,
+            outcome.filters,
+            outcome.bytes,
+            outcome.sha256,
+            outcome.etag.as_deref().unwrap_or("(none)")
+        ),
+        "superseded" => format!(
+            "reference-index: superseded at {target}: catalogue advanced during upload ({} datasets, {} filters, {} gzip bytes, sha256:{})",
+            outcome.datasets, outcome.filters, outcome.bytes, outcome.sha256
+        ),
+        _ => format!(
+            "reference-index: uploaded {target}: {} datasets, {} filters, {} gzip bytes, sha256:{} (etag {}, cache-control: {CACHE_CONTROL})",
+            outcome.datasets,
+            outcome.filters,
+            outcome.bytes,
+            outcome.sha256,
+            outcome.etag.as_deref().unwrap_or("(none)")
+        ),
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "CLI publish command passes the flags parsed by clap"
@@ -2203,36 +2201,7 @@ pub fn run_publish(
         Some((b, _)) => format!("{b}/{}", outcome.key),
         None => outcome.key.clone(),
     };
-    match outcome.status {
-        "dry_run" => writeln!(
-            stdout,
-            "reference-index: dry-run: {} datasets, {} filters, {} gzip bytes, sha256:{}",
-            outcome.datasets, outcome.filters, outcome.bytes, outcome.sha256
-        )?,
-        "unchanged" => writeln!(
-            stdout,
-            "reference-index: unchanged at {target}: {} datasets, {} filters, {} gzip bytes, sha256:{} (etag {})",
-            outcome.datasets,
-            outcome.filters,
-            outcome.bytes,
-            outcome.sha256,
-            outcome.etag.as_deref().unwrap_or("(none)")
-        )?,
-        "superseded" => writeln!(
-            stdout,
-            "reference-index: superseded at {target}: catalogue advanced during upload ({} datasets, {} filters, {} gzip bytes, sha256:{})",
-            outcome.datasets, outcome.filters, outcome.bytes, outcome.sha256
-        )?,
-        _ => writeln!(
-            stdout,
-            "reference-index: uploaded {target}: {} datasets, {} filters, {} gzip bytes, sha256:{} (etag {}, cache-control: {CACHE_CONTROL})",
-            outcome.datasets,
-            outcome.filters,
-            outcome.bytes,
-            outcome.sha256,
-            outcome.etag.as_deref().unwrap_or("(none)")
-        )?,
-    }
+    writeln!(stdout, "{}", format_publish_outcome(&outcome, &target))?;
     Ok(())
 }
 
@@ -2896,17 +2865,37 @@ tables:
         .unwrap();
         assert_eq!(first.status, "uploaded");
 
+        let second_out = store_dir.path().join("unchanged.json.gz");
         let second = publish_index(
             &opts,
             Some(&store),
             "catalog/reference-index.json.gz",
-            None,
+            Some(&second_out),
             false,
             false,
         )
         .unwrap();
         assert_eq!(second.status, "unchanged");
+        assert_eq!(second.key, "catalog/reference-index.json.gz");
+        assert_eq!(second.datasets, first.datasets);
+        assert_eq!(second.filters, first.filters);
+        assert_eq!(second.bytes, first.bytes);
         assert_eq!(second.sha256, first.sha256);
+        assert_eq!(second.etag, first.etag);
+        assert_eq!(sha256_hex(&fs::read(&second_out).unwrap()), second.sha256);
+
+        // An unwritable `--out` path propagates an error on the unchanged branch too.
+        assert!(
+            publish_index(
+                &opts,
+                Some(&store),
+                "catalog/reference-index.json.gz",
+                Some(store_dir.path()),
+                false,
+                false,
+            )
+            .is_err()
+        );
 
         // If the stored object has a stale long Cache-Control (e.g. max-age=86400),
         // publish re-uploads even when SHA-256 matches.
@@ -3570,8 +3559,26 @@ tables:
         )
         .unwrap();
         assert_eq!(dry_res.status, "dry_run");
+        assert_eq!(dry_res.key, "catalog/reference-index.json.gz");
         assert_eq!(dry_res.datasets, 2);
-        assert_eq!(sha256_hex(&fs::read(&local_out).unwrap()), dry_res.sha256);
+        assert_eq!(dry_res.filters, 2);
+        let written_local = fs::read(&local_out).unwrap();
+        assert_eq!(dry_res.bytes, written_local.len() as u64);
+        assert_eq!(sha256_hex(&written_local), dry_res.sha256);
+        assert_eq!(dry_res.etag, None);
+
+        // Store-backed unchanged path also propagates `--out` write errors.
+        assert!(
+            publish_index(
+                &opts,
+                Some(&racing_cli),
+                "catalog/reference-index.json.gz",
+                Some(store_dir.path()),
+                false,
+                false,
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -3681,6 +3688,7 @@ tables:
         assert_eq!(catalog_key_from_url("catalog/open.ducklake"), None);
         assert_eq!(catalog_key_from_url("https://lake.example/"), None);
         assert_eq!(catalog_key_from_url("https://lake.example/catalog/"), None);
+        assert_eq!(catalog_key_from_url("https://[bad"), None);
         assert_eq!(
             catalog_key_from_url("https://lake.example/catalog//open.ducklake"),
             None
@@ -3691,5 +3699,314 @@ tables:
         let nested = dir.path().join("a/b/out.gz");
         write_out_file(Some(&nested), b"payload").unwrap();
         assert_eq!(fs::read(&nested).unwrap(), b"payload");
+        // Cannot create a directory when a regular file sits at the parent path.
+        assert!(write_out_file(Some(&nested.join("child.gz")), b"x").is_err());
+    }
+
+    #[test]
+    fn publish_error_paths_and_outcome_formatting_are_pinned() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // `require_http_catalog_url` propagates `clean_catalog_url` parse errors distinctly
+        // from non-HTTP path rejections, and returns the canonical URL on success.
+        let parse_err = require_http_catalog_url("https://[bad").unwrap_err();
+        assert!(
+            parse_err.to_string().contains("invalid catalogue URL"),
+            "got: {parse_err}"
+        );
+        let local_err = require_http_catalog_url("/tmp/open.ducklake").unwrap_err();
+        assert!(
+            local_err.to_string().contains("http(s) --catalog URL"),
+            "got: {local_err}"
+        );
+        assert_eq!(
+            require_http_catalog_url("ducklake:https://lake.example/catalog/open.ducklake?v=1")
+                .unwrap(),
+            "https://lake.example/catalog/open.ducklake"
+        );
+
+        // `run_publish` refuses a local catalogue before checking credentials when !dry_run.
+        let mut buf = Vec::new();
+        let cli_err = run_publish(
+            "/tmp/open.ducklake",
+            Some("b"),
+            Some("catalog/reference-index.json.gz"),
+            Some("s3:endpoint=NOPE_END,key_id=NOPE_KEY,secret=NOPE_SEC"),
+            None,
+            false,
+            None,
+            false,
+            false,
+            None,
+            true,
+            &mut buf,
+        )
+        .unwrap_err();
+        assert!(
+            cli_err.to_string().contains("http(s) --catalog URL"),
+            "got: {cli_err}"
+        );
+
+        // `format_publish_outcome` covers every status arm distinctly.
+        for (status, needle) in [
+            ("dry_run", "dry-run:"),
+            ("unchanged", "unchanged at b/k:"),
+            ("superseded", "superseded at b/k:"),
+            ("uploaded", "uploaded b/k:"),
+        ] {
+            let line = format_publish_outcome(
+                &PublishOutcome {
+                    status,
+                    key: "k".to_string(),
+                    datasets: 1,
+                    filters: 1,
+                    bytes: 42,
+                    sha256: "abc".to_string(),
+                    etag: Some("\"e\"".to_string()),
+                },
+                "b/k",
+            );
+            assert!(line.contains(needle), "status={status} line={line:?}");
+        }
+
+        let (lake, policy) = standard_lake();
+        let dir = TempDir::new().unwrap();
+        let store = DirStore::new(dir.path().join("store"));
+        let base_opts = BuildOptions {
+            catalog: lake.catalog_url(),
+            local_catalog_copy: None,
+            policy: policy.clone(),
+            bypass_edge: false,
+            generated_at: Some("2027-01-02T00:00:00Z".to_string()),
+            verbose: false,
+        };
+
+        // `publish_index` dry_run error propagation: missing catalogue, tight budget, bad --out.
+        let mut missing_opts = base_opts.clone();
+        missing_opts.catalog = dir.path().join("nope.ducklake").display().to_string();
+        assert!(
+            publish_index(
+                &missing_opts,
+                None,
+                "catalog/reference-index.json.gz",
+                None,
+                true,
+                false
+            )
+            .is_err()
+        );
+
+        let mut tiny_opts = base_opts.clone();
+        tiny_opts.policy.max_index_gz_bytes = 10;
+        assert!(
+            publish_index(
+                &tiny_opts,
+                None,
+                "catalog/reference-index.json.gz",
+                None,
+                true,
+                false
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("exceeds budget")
+        );
+        assert!(
+            publish_index(
+                &base_opts,
+                None,
+                "catalog/reference-index.json.gz",
+                Some(dir.path()),
+                true,
+                false
+            )
+            .is_err()
+        );
+
+        // Live `publish_index` error propagation: bad key, missing store, 404 catalog, budget,
+        // failing store `etag`/`head`, and bounded `PreconditionFailed` retries.
+        assert!(publish_index(&base_opts, Some(&store), "../bad", None, false, false).is_err());
+        assert!(
+            publish_index(
+                &base_opts,
+                None,
+                "catalog/reference-index.json.gz",
+                None,
+                false,
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            publish_index(
+                &tiny_opts,
+                Some(&store),
+                "catalog/reference-index.json.gz",
+                None,
+                false,
+                false
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("exceeds budget")
+        );
+        let mut missing_http = base_opts.clone();
+        missing_http.catalog = lake.server.url("missing.ducklake");
+        assert!(
+            publish_index(
+                &missing_http,
+                Some(&store),
+                "catalog/reference-index.json.gz",
+                None,
+                false,
+                false
+            )
+            .is_err()
+        );
+
+        struct ErrorStore {
+            fail_head: bool,
+            put_attempts: AtomicUsize,
+        }
+        impl ObjectStore for ErrorStore {
+            fn get(&self, _: &str) -> std::result::Result<Option<(Vec<u8>, ETag)>, StoreError> {
+                Ok(None)
+            }
+            fn head(
+                &self,
+                _: &str,
+            ) -> std::result::Result<Option<super::super::store::ObjectHead>, StoreError>
+            {
+                if self.fail_head {
+                    Err(StoreError::Other("injected head error".to_string()))
+                } else {
+                    Ok(None)
+                }
+            }
+            fn put(
+                &self,
+                _: &str,
+                _: &[u8],
+                _: PutCondition,
+                _: Option<&str>,
+            ) -> std::result::Result<ETag, StoreError> {
+                Err(StoreError::PreconditionFailed)
+            }
+            fn put_typed(
+                &self,
+                _: &str,
+                _: &[u8],
+                _: PutCondition,
+                _: Option<&str>,
+                _: Option<&str>,
+            ) -> std::result::Result<ETag, StoreError> {
+                self.put_attempts.fetch_add(1, Ordering::SeqCst);
+                Err(StoreError::PreconditionFailed)
+            }
+            fn put_file(
+                &self,
+                _: &str,
+                _: &Path,
+                _: PutCondition,
+                _: Option<&str>,
+            ) -> std::result::Result<ETag, StoreError> {
+                Err(StoreError::PreconditionFailed)
+            }
+        }
+
+        let bad_head = ErrorStore {
+            fail_head: true,
+            put_attempts: AtomicUsize::new(0),
+        };
+        assert!(
+            publish_index(
+                &base_opts,
+                Some(&bad_head),
+                "catalog/reference-index.json.gz",
+                None,
+                false,
+                false
+            )
+            .is_err()
+        );
+
+        let always_412 = ErrorStore {
+            fail_head: false,
+            put_attempts: AtomicUsize::new(0),
+        };
+        assert!(
+            publish_index(
+                &base_opts,
+                Some(&always_412),
+                "catalog/reference-index.json.gz",
+                None,
+                false,
+                false
+            )
+            .is_err()
+        );
+        assert_eq!(
+            always_412.put_attempts.load(Ordering::SeqCst),
+            MAX_UPLOAD_ATTEMPTS as usize
+        );
+
+        // `build_index` propagates `read_distinct_keys` errors in both exact and prefix branches.
+        let bad_lake = ScratchLake::new();
+        bad_lake.publish_table(
+            "demo.broken",
+            "demo/broken.parquet",
+            "SELECT * FROM (VALUES ('x')) t(missing_col)",
+            json!({
+                "name": "broken",
+                "title": "Broken",
+                "licenses": [{"name": "CC0-1.0"}],
+                "resources": [{
+                    "name": "broken",
+                    "format": "parquet",
+                    "schema": {
+                        "primaryKey": ["missing_col"],
+                        "fields": [
+                            {"name": "missing_col", "type": "string"}
+                        ]
+                    }
+                }]
+            }),
+            "run-broken",
+        );
+        // Corrupt the served Parquet file while preserving its byte length so
+        // `lake.publication` passes and `read_distinct_keys` fails on `read_parquet`.
+        let parquet_file = bad_lake.root.join("demo/broken.parquet");
+        let len = fs::metadata(&parquet_file).unwrap().len() as usize;
+        fs::write(&parquet_file, vec![b'X'; len]).unwrap();
+        assert!(
+            build_index(&BuildOptions {
+                catalog: bad_lake.catalog_url(),
+                local_catalog_copy: None,
+                policy: ReferenceIndexPolicy::default(),
+                bypass_edge: false,
+                generated_at: Some("2027-01-02T00:00:00Z".to_string()),
+                verbose: false,
+            })
+            .unwrap_err()
+            .to_string()
+            .contains("cannot read column")
+        );
+        let prefix_pol: ReferenceIndexPolicy = serde_yaml::from_str(
+            "tables:\n  demo.broken:\n    keys:\n      missing_col:\n        prefix_rule: gb_sector\n",
+        )
+        .unwrap();
+        assert!(
+            build_index(&BuildOptions {
+                catalog: bad_lake.catalog_url(),
+                local_catalog_copy: None,
+                policy: prefix_pol,
+                bypass_edge: false,
+                generated_at: Some("2027-01-02T00:00:00Z".to_string()),
+                verbose: false,
+            })
+            .unwrap_err()
+            .to_string()
+            .contains("cannot read column")
+        );
     }
 }
