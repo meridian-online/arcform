@@ -3602,6 +3602,13 @@ steps:
     .expect_err("full run must refuse database_write reading Snowflake before step 1 and OAuth");
     let run_msg = run_err.to_string();
     assert!(
+        matches!(
+            run_err,
+            Error::ConnectionUnavailable { ref connection, .. } if connection == "up"
+        ),
+        "expected ConnectionUnavailable for 'up', got: {run_err:?}"
+    );
+    assert!(
         run_msg.contains(crate::local_assets::catalogue::SNOWFLAKE_DRIVER_ENV),
         "error must name SNOWFLAKE_ADBC_DRIVER_PATH, got: {run_msg}"
     );
@@ -3655,6 +3662,13 @@ steps:
         panic!("database_write reading Snowflake without matching process driver must refuse");
     };
     let msg = err.to_string();
+    assert!(
+        matches!(
+            err,
+            Error::ConnectionUnavailable { ref connection, .. } if connection == "up"
+        ),
+        "expected ConnectionUnavailable for 'up', got: {err:?}"
+    );
     assert!(
         msg.contains(crate::local_assets::catalogue::SNOWFLAKE_DRIVER_ENV),
         "error must name SNOWFLAKE_ADBC_DRIVER_PATH, got: {msg}"
@@ -3855,6 +3869,13 @@ fn host_without_snowflake_driver_pack_refuses_before_step_1_and_oauth() {
     .expect_err("host without published driver pack must refuse before OAuth");
     let msg = err.to_string();
     assert!(
+        matches!(
+            err,
+            Error::ConnectionUnavailable { ref connection, .. } if connection == "warehouse"
+        ),
+        "expected ConnectionUnavailable for 'warehouse', got: {err:?}"
+    );
+    assert!(
         msg.contains("no pinned Snowflake ADBC driver pack is published for this platform"),
         "unexpected error: {msg}"
     );
@@ -3898,4 +3919,48 @@ fn host_without_snowflake_driver_pack_refuses_before_step_1_and_oauth() {
     )
     .expect("caller-supplied driver path works on a host without a published pack");
     assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // 3. Implicit `engine: snowflake` (`_engine`) also refuses before step 1 when no
+    //    driver pack or caller path is available.
+    let dir_implicit = tempfile::tempdir().unwrap();
+    setup_project(
+        dir_implicit.path(),
+        "name: sf_implicit_no_pack\n\
+         engine: snowflake\n\
+         dotenv: [.env]\n\
+         steps:\n\
+         \x20 - name: pull\n\
+         \x20   sql: pull.sql\n",
+        &[
+            ("pull.sql", RECENT_ORDERS),
+            (
+                ".env",
+                "SNOWFLAKE_ACCOUNT=acme-prod\nSNOWFLAKE_TOKEN=tok_implicit_12345\n",
+            ),
+        ],
+    );
+    let engine3 = MockEngine::new();
+    engine3
+        .statically_linked
+        .borrow_mut()
+        .insert("snowflake".into());
+    let implicit_err = run_with_request(
+        dir_implicit.path(),
+        &engine3,
+        &MockStateBackend::new(),
+        RunRequest {
+            assets_dir: Some(empty_assets.path().to_path_buf()),
+            simulate_no_snowflake_driver_pack: true,
+            ..Default::default()
+        },
+    )
+    .expect_err("implicit engine: snowflake without driver pack must refuse before step 1");
+    assert!(
+        matches!(
+            implicit_err,
+            Error::ConnectionUnavailable { ref connection, .. }
+                if connection == crate::connection::IMPLICIT_ENGINE_ALIAS
+        ),
+        "expected ConnectionUnavailable for _engine, got: {implicit_err:?}"
+    );
 }

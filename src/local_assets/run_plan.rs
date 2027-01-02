@@ -212,7 +212,7 @@ pub(crate) struct PreflightPack {
     pub download_bytes: u64,
     pub unpacked_bytes: u64,
     pub steps: Vec<String>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub used_by_hooks: bool,
     pub reasons: Vec<String>,
     /// The `arc assets pull` argument that installs this revision: `<id>@<rev>` for a
@@ -227,7 +227,7 @@ pub(crate) struct UnknownPin {
     pub rev: String,
     pub sha256: String,
     pub steps: Vec<String>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub used_by_hooks: bool,
 }
 
@@ -1132,5 +1132,65 @@ mod tests {
             entries[0].steps
         );
         assert!(entries[0].used_by_hooks);
+        let hook_json = serde_json::to_value(entries[0]).unwrap();
+        assert_eq!(hook_json["used_by_hooks"], true);
+
+        // Step-only Snowflake need lists the real step name and omits `used_by_hooks` from JSON.
+        let mut step_only_ensure = HashSet::new();
+        step_only_ensure.insert("pull".to_string());
+        let step_report = plan_missing.preflight(&step_only_ensure).unwrap();
+        let step_entries: Vec<&PreflightPack> = step_report
+            .satisfied
+            .iter()
+            .chain(&step_report.auto_download)
+            .chain(&step_report.confirm_required)
+            .collect();
+        assert_eq!(step_entries.len(), 1);
+        assert_eq!(step_entries[0].steps, vec!["pull".to_string()]);
+        assert!(!step_entries[0].used_by_hooks);
+        let step_json = serde_json::to_value(step_entries[0]).unwrap();
+        assert!(
+            step_json.get("used_by_hooks").is_none(),
+            "used_by_hooks must be omitted when false: {step_json}"
+        );
+
+        // UnknownPin also separates `HOOK_PACK_KEY` from real step names and omits
+        // `used_by_hooks` when false.
+        let mut unknown_hook_plan = plan_with(target(PackPolicy::Pinned, Some("ccc"), None));
+        unknown_hook_plan.set_store(AssetStore::at(dir.path().join("empty_assets")));
+        unknown_hook_plan.by_step.insert(
+            HOOK_PACK_KEY.to_string(),
+            vec![PackRequirement {
+                pack_id: "p".into(),
+                reason: "hook".into(),
+            }],
+        );
+        unknown_hook_plan
+            .targets
+            .get_mut("p")
+            .unwrap()
+            .steps
+            .push((HOOK_PACK_KEY.to_string(), "hook".to_string()));
+        let hook_only_set = HashSet::from([HOOK_PACK_KEY.to_string()]);
+        let unknown_hook_report = unknown_hook_plan.preflight(&hook_only_set).unwrap();
+        assert_eq!(unknown_hook_report.unknown_pins.len(), 1);
+        assert!(unknown_hook_report.unknown_pins[0].steps.is_empty());
+        assert!(unknown_hook_report.unknown_pins[0].used_by_hooks);
+        let unknown_hook_json = serde_json::to_value(&unknown_hook_report.unknown_pins[0]).unwrap();
+        assert_eq!(unknown_hook_json["used_by_hooks"], true);
+
+        let step_only_set = HashSet::from(["s".to_string()]);
+        let unknown_step_report = unknown_hook_plan.preflight(&step_only_set).unwrap();
+        assert_eq!(unknown_step_report.unknown_pins.len(), 1);
+        assert_eq!(
+            unknown_step_report.unknown_pins[0].steps,
+            vec!["s".to_string()]
+        );
+        assert!(!unknown_step_report.unknown_pins[0].used_by_hooks);
+        let unknown_step_json = serde_json::to_value(&unknown_step_report.unknown_pins[0]).unwrap();
+        assert!(
+            unknown_step_json.get("used_by_hooks").is_none(),
+            "UnknownPin.used_by_hooks must be omitted when false: {unknown_step_json}"
+        );
     }
 }

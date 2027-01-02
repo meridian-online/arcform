@@ -1232,6 +1232,51 @@ mod tests {
                 "expected Snowflake driver pack '{pack_id}' in used_pack_ids: {:?}",
                 ctx.used_pack_ids
             );
+
+            // Snowflake driver pack exposes `connections: ["snowflake"]` in both
+            // `summarise_catalogue_pack` and `inspect_pack`, while operator-only packs
+            // omit `connections` from JSON and still round-trip through serde.
+            let store = AssetStore::at(dir.path().join("empty_assets"));
+            let catalogue = PackCatalogue::builtin();
+            let sf_def = catalogue.get(pack_id).expect("snowflake driver pack");
+            let sf_summary = summarise_catalogue_pack(&store, sf_def, None, Some(&ctx));
+            assert_eq!(sf_summary.connections, vec!["snowflake".to_string()]);
+            let sf_summary_json = serde_json::to_value(&sf_summary).unwrap();
+            assert_eq!(
+                sf_summary_json["connections"],
+                serde_json::json!(["snowflake"])
+            );
+
+            let sf_inspect = inspect_pack(&store, &catalogue, pack_id).unwrap();
+            assert_eq!(sf_inspect.connections, vec!["snowflake".to_string()]);
+            let sf_inspect_json = serde_json::to_value(&sf_inspect).unwrap();
+            assert_eq!(
+                sf_inspect_json["connections"],
+                serde_json::json!(["snowflake"])
+            );
+
+            if let Some(op_def) = catalogue.get("clip-vit-b32") {
+                let op_summary = summarise_catalogue_pack(&store, op_def, None, None);
+                let mut op_json = serde_json::to_value(&op_summary).unwrap();
+                assert!(
+                    op_json.get("connections").is_none(),
+                    "empty connections must be omitted from OperatorPackSummary JSON: {op_json}"
+                );
+                let round_tripped: OperatorPackSummary =
+                    serde_json::from_value(op_json.clone()).unwrap();
+                assert!(round_tripped.connections.is_empty());
+
+                let op_inspect = inspect_pack(&store, &catalogue, &op_def.id).unwrap();
+                let op_inspect_json = serde_json::to_value(&op_inspect).unwrap();
+                assert!(
+                    op_inspect_json.get("connections").is_none(),
+                    "empty connections must be omitted from PackInspectReport JSON: {op_inspect_json}"
+                );
+                let round_tripped_inspect: PackInspectReport =
+                    serde_json::from_value(op_inspect_json).unwrap();
+                assert!(round_tripped_inspect.connections.is_empty());
+                op_json.as_object_mut().unwrap().remove("connections");
+            }
         }
     }
 }
