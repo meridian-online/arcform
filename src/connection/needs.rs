@@ -1969,11 +1969,11 @@ pub(crate) fn database_session_objects(
         .map_err(|e| map_err("configure read-only database access", e))?;
     let conn = crate::scratch_duckdb::open_with_flags(db_path, config)
         .map_err(|e| map_err("open database to inspect persistent macros and views", e))?;
-    let mut macros: Vec<(String, String, String)> = Vec::new();
+    let mut macros: Vec<(String, String)> = Vec::new();
     {
         let mut stmt = conn
             .prepare(
-                "SELECT schema_name, function_name, macro_definition FROM duckdb_functions() \
+                "SELECT function_name, macro_definition FROM duckdb_functions() \
                  WHERE NOT internal AND database_name != 'temp' AND macro_definition IS NOT NULL \
                    AND NOT starts_with(schema_name, '_arcform_')",
             )
@@ -1985,16 +1985,13 @@ pub(crate) fn database_session_objects(
             .next()
             .map_err(|e| map_err("read persistent macro row", e))?
         {
-            let schema: String = row
-                .get(0)
-                .map_err(|e| map_err("read persistent macro schema", e))?;
             let name: String = row
-                .get(1)
+                .get(0)
                 .map_err(|e| map_err("read persistent macro name", e))?;
             let body: String = row
-                .get(2)
+                .get(1)
                 .map_err(|e| map_err("read persistent macro definition", e))?;
-            macros.push((schema.to_lowercase(), name.to_lowercase(), body));
+            macros.push((name.to_lowercase(), body));
         }
     }
     let mut catalog_relations: std::collections::HashSet<(String, String)> =
@@ -2066,7 +2063,9 @@ pub(crate) fn database_session_objects(
     let mut session = SessionCatalog::default();
     loop {
         let mut changed = false;
-        for (schema, name, body) in &macros {
+        for (name, body) in &macros {
+            // DuckDB expands macros under the caller's search path (`_arcform_item,main`
+            // in list steps), not the schema where the macro was defined.
             if !session.macros.contains(name)
                 && macro_body_needs_session(
                     body,
@@ -2075,7 +2074,7 @@ pub(crate) fn database_session_objects(
                     conn_names,
                     defs,
                     Some(&catalog_relations),
-                    schema,
+                    "main",
                 )
             {
                 session.macros.insert(name.clone());
@@ -4119,6 +4118,7 @@ mod tests {
              CREATE TABLE staging.main_env_v AS SELECT 1 AS x;
              CREATE VIEW staging.pure_shadow AS SELECT x FROM main_env_v;
              CREATE VIEW main_env_v AS SELECT current_setting('threads') AS cur_threads;
+             CREATE MACRO staging.m_reads_main_env() AS TABLE SELECT * FROM main_env_v;
              CREATE VIEW main_chained_v AS SELECT * FROM main_env_v;
              CREATE VIEW main_csv_v AS SELECT * FROM read_csv('{csv_sql}', header=true);
              CREATE VIEW main_pure_v AS SELECT x FROM \"MyTable\";"
@@ -4134,6 +4134,7 @@ mod tests {
         assert!(found.macros.contains("bracket_file"));
         assert!(found.macros.contains("subq_comma_file"));
         assert!(found.macros.contains("dyn_macro"));
+        assert!(found.macros.contains("m_reads_main_env"));
         assert!(!found.macros.contains("pure_double"));
         assert!(!found.macros.contains("quoted_table"));
         assert!(!found.macros.contains("catalog_csv_table"));
@@ -4183,6 +4184,7 @@ mod tests {
              CREATE VIEW v_reads_qual_env AS SELECT * FROM main.main_chained_v;\n\
              CREATE VIEW v_reads_staging_csv AS SELECT * FROM staging.prices;\n\
              CREATE VIEW v_reads_staging_summary AS SELECT * FROM staging.summary;\n\
+             CREATE VIEW v_reads_staging_macro AS SELECT * FROM staging.m_reads_main_env();\n\
              CREATE VIEW v_reads_staging_pure AS SELECT * FROM staging.pure_shadow;\n\
              CREATE VIEW v_reads_main_prices AS SELECT * FROM prices;\n\
              CREATE VIEW v_col_same_name AS SELECT main_env_v FROM \"MyTable\";\n\
@@ -4205,6 +4207,7 @@ mod tests {
                 ("v_reads_qual_env", true),
                 ("v_reads_staging_csv", true),
                 ("v_reads_staging_summary", true),
+                ("v_reads_staging_macro", true),
                 ("v_reads_staging_pure", false),
                 ("v_reads_main_prices", false),
                 ("v_col_same_name", false),
