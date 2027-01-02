@@ -1623,20 +1623,24 @@ pub fn decode_index_gz(data: &[u8]) -> Result<ReferenceIndex> {
 
 // --------------------------------------------------------------------- Publishing
 
-/// Whether a `Cache-Control` header sets `max-age` to at most [`MAX_AGE_LIMIT`] seconds.
+/// Whether a `Cache-Control` header allows edge handover within [`MAX_AGE_LIMIT`] seconds
+/// (same rules as `arc lake edge-check`: explicit `max-age <= 60`, no `s-maxage` or
+/// repeated `max-age` above `60` or malformed, accepting quoted delta-seconds).
 pub(crate) fn cache_control_ok(value: Option<&str>) -> bool {
-    let Some(header) = value else {
-        return false;
-    };
-    for directive in header.split([',', ' ', '\t']) {
-        let lower = directive.trim().to_ascii_lowercase();
-        if let Some(secs) = lower.strip_prefix("max-age=")
-            && let Ok(n) = secs.parse::<u64>()
-        {
-            return n <= MAX_AGE_LIMIT;
-        }
+    super::edge_check::cache_control_allows_handover(value, MAX_AGE_LIMIT)
+}
+
+/// Refuse publishing a non-HTTP(S) catalogue URL into a remote bucket so a local or
+/// `$HOME` path can never leak into `ReferenceIndex.catalog_url`.
+fn require_http_catalog_url(catalog: &str) -> Result<String> {
+    let cleaned = clean_catalog_url(catalog)?;
+    if !is_http_url(&cleaned) {
+        return Err(fault(
+            "publishing a reference index requires an http(s) --catalog URL; \
+             local files are only supported for build, verify, and publish --dry-run",
+        ));
     }
-    false
+    Ok(cleaned)
 }
 
 const MAX_UPLOAD_ATTEMPTS: u32 = 5;
@@ -1713,11 +1717,12 @@ pub fn publish_index(
     }
 
     validate_object_key("key", key)?;
+    let cleaned = require_http_catalog_url(&build_opts.catalog)?;
     let store = store.ok_or_else(|| fault("object store credentials are required to publish"))?;
 
     // If `--catalog` is an HTTP URL whose key exists in `store`, guard writes
     // against that store key directly (same path as `ducklake_write@1`).
-    if let Some(ck) = catalog_key_from_url(&build_opts.catalog)
+    if let Some(ck) = catalog_key_from_url(&cleaned)
         && store
             .etag(&ck)
             .map_err(|e| fault(format!("read version of `{ck}`: {e}")))?
@@ -1726,10 +1731,9 @@ pub fn publish_index(
         return publish_index_from_store_catalog(build_opts, store, &ck, key, out, force);
     }
 
-    // External URL or local catalogue file not in `store`: stage and hash the
-    // catalogue inside each attempt, re-checking freshness before PUT and
-    // rebuilding from scratch on PreconditionFailed so a stale index never
-    // overwrites a newer one.
+    // External HTTP catalogue URL not in `store`: stage and hash the catalogue
+    // inside each attempt, rebuilding from scratch on PreconditionFailed so a
+    // stale index never overwrites a newer one.
     struct Built {
         cat_sha256: String,
         gz_bytes: Vec<u8>,
@@ -1738,25 +1742,17 @@ pub fn publish_index(
         filters: usize,
     }
 
-    let cleaned = build_opts
-        .catalog
-        .strip_prefix("ducklake:")
-        .unwrap_or(&build_opts.catalog);
     let mut built: Option<Built> = None;
-    let mut last_superseded = false;
 
     for attempt in 0..MAX_UPLOAD_ATTEMPTS {
-        let (_staged, local_copy, cat_sha256) = if is_http_url(cleaned) {
-            let (dir, local) = download_catalog_to_temp(cleaned, build_opts.bypass_edge)?;
-            let bytes = fs::read(&local)
-                .map_err(|e| fault(format!("read staged catalogue {}: {e}", local.display())))?;
-            (Some(dir), local, sha256_hex(&bytes))
-        } else {
-            let path = PathBuf::from(cleaned);
-            let bytes = fs::read(&path)
-                .map_err(|e| fault(format!("cannot read catalogue {}: {e}", path.display())))?;
-            (None, path, sha256_hex(&bytes))
-        };
+        let (_staged, local_copy) = download_catalog_to_temp(&cleaned, build_opts.bypass_edge)?;
+        let bytes = fs::read(&local_copy).map_err(|e| {
+            fault(format!(
+                "read staged catalogue {}: {e}",
+                local_copy.display()
+            ))
+        })?;
+        let cat_sha256 = sha256_hex(&bytes);
 
         if built.as_ref().is_none_or(|b| b.cat_sha256 != cat_sha256) {
             let mut opts = build_opts.clone();
@@ -1773,18 +1769,6 @@ pub fn publish_index(
             });
         }
         let b = built.as_ref().expect("built above");
-
-        // Re-check local catalogue freshness after Parquet reads.
-        if !is_http_url(cleaned) {
-            let fresh_bytes = fs::read(cleaned)
-                .map_err(|e| fault(format!("re-read catalogue {cleaned}: {e}")))?;
-            if sha256_hex(&fresh_bytes) != b.cat_sha256 {
-                last_superseded = true;
-                built = None;
-                continue;
-            }
-        }
-        last_superseded = false;
 
         let existing = store
             .head(key)
@@ -1845,18 +1829,6 @@ pub fn publish_index(
         }
     }
 
-    if last_superseded && let Some(b) = built {
-        write_out_file(out, &b.gz_bytes)?;
-        return Ok(PublishOutcome {
-            status: "superseded",
-            key: key.to_string(),
-            datasets: b.datasets,
-            filters: b.filters,
-            bytes: b.gz_bytes.len() as u64,
-            sha256: b.sha256,
-            etag: None,
-        });
-    }
     Err(fault(format!(
         "PUT `{key}` failed after {MAX_UPLOAD_ATTEMPTS} attempts"
     )))
@@ -1890,6 +1862,7 @@ fn publish_index_from_store_catalog(
     force: bool,
 ) -> Result<PublishOutcome> {
     validate_object_key("key", key)?;
+    require_http_catalog_url(&build_opts.catalog)?;
 
     struct Built {
         cat_etag: ETag,
@@ -2196,10 +2169,11 @@ pub fn run_publish(
         }
         None => default_key_for_catalog(catalog)?,
     };
-    // Validate credentials up front before spending time indexing Parquet files.
+    // Validate publishability and credentials up front before spending time indexing Parquet files.
     let store = if dry_run {
         None
     } else {
+        require_http_catalog_url(catalog)?;
         let bucket = bucket.ok_or_else(|| fault("--bucket is required unless --dry-run is set"))?;
         let spec = credential_env
             .ok_or_else(|| fault("--credential-env is required unless --dry-run is set"))?;
@@ -2890,7 +2864,12 @@ tables:
         assert!(cache_control_ok(Some("public, max-age=60")));
         assert!(cache_control_ok(Some("public, max-age=30")));
         assert!(cache_control_ok(Some("PUBLIC, MAX-AGE=60")));
+        assert!(cache_control_ok(Some("public, max-age=\"60\"")));
         assert!(!cache_control_ok(Some("public, max-age=300")));
+        assert!(!cache_control_ok(Some(
+            "public, max-age=60, s-maxage=86400"
+        )));
+        assert!(!cache_control_ok(Some("public, max-age=60, max-age=86400")));
         assert!(!cache_control_ok(Some("no-cache")));
         assert!(!cache_control_ok(None));
 
@@ -3537,7 +3516,8 @@ tables:
         let written_out = fs::read(&out_file).unwrap();
         assert_eq!(sha256_hex(&written_out), cli_outcome.sha256);
 
-        // Local catalogue file (not in store) publishes and writes --out cleanly.
+        // Live publishing refuses a local catalogue path so filesystem / $HOME paths
+        // never leak into a published ReferenceIndex.catalog_url; --dry-run still works.
         let local_store = DirStore::new(store_dir.path().join("local-cat-store"));
         let local_out = store_dir.path().join("nested/dir/local.json.gz");
         let local_opts = BuildOptions {
@@ -3548,7 +3528,7 @@ tables:
             generated_at: Some("2027-01-02T00:00:00Z".to_string()),
             verbose: false,
         };
-        let local_res = publish_index(
+        let err = publish_index(
             &local_opts,
             Some(&local_store),
             "catalog/reference-index.json.gz",
@@ -3556,10 +3536,42 @@ tables:
             false,
             false,
         )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("http(s) --catalog URL"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            local_store
+                .head("catalog/reference-index.json.gz")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            publish_index_for_catalog(
+                &local_opts,
+                &local_store,
+                "catalog/open.ducklake",
+                "catalog/reference-index.json.gz",
+                false,
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("http(s) --catalog URL")
+        );
+
+        let dry_res = publish_index(
+            &local_opts,
+            None,
+            "catalog/reference-index.json.gz",
+            Some(&local_out),
+            true,
+            false,
+        )
         .unwrap();
-        assert_eq!(local_res.status, "uploaded");
-        assert_eq!(local_res.datasets, 2);
-        assert_eq!(sha256_hex(&fs::read(&local_out).unwrap()), local_res.sha256);
+        assert_eq!(dry_res.status, "dry_run");
+        assert_eq!(dry_res.datasets, 2);
+        assert_eq!(sha256_hex(&fs::read(&local_out).unwrap()), dry_res.sha256);
     }
 
     #[test]

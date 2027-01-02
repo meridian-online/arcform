@@ -1950,7 +1950,8 @@ pub enum ReferenceIndexCmd {
     /// and signed `x-amz-meta-sha256`. Skips the write when the remote copy already carries
     /// the same SHA-256 and a `max-age <= 60` cache header, unless `--force` is given.
     Publish {
-        /// The catalogue: a file, or an http(s) URL (with or without `ducklake:`).
+        /// The catalogue: an http(s) URL (with or without `ducklake:`); local files are
+        /// accepted only with `--dry-run`.
         #[arg(long)]
         catalog: String,
 

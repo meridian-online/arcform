@@ -43,7 +43,7 @@ With no `--config`, every table in `meta.descriptors` that marks at least one ke
 
 ## Publishing and `ducklake_write@1`
 
-`publish` uploads to an S3-compatible store with `Content-Type: application/gzip`, `Cache-Control: public, max-age=60`, and signed `x-amz-meta-sha256`. Before uploading, it sends `HEAD` and skips the `PUT` when the remote object already carries the same SHA-256 and a `Cache-Control` `max-age <= 60` (unless `--force` is given). `--dry-run` builds and validates with no credentials.
+`publish` uploads to an S3-compatible store with `Content-Type: application/gzip`, `Cache-Control: public, max-age=60`, and signed `x-amz-meta-sha256`. Live publishing requires an `http(s)` `--catalog` URL so local filesystem paths are never written into `catalog_url`; local files remain accepted for `build`, `verify`, and `publish --dry-run`. Before uploading, `publish` sends `HEAD` and skips the `PUT` when the remote object already carries the same SHA-256 and a `Cache-Control` header allowing handover within 60 seconds (unless `--force` is given). `--dry-run` builds and validates with no credentials.
 
 In a Protocol manifest, adding `reference_index:` to a `ducklake_write@1` step updates the index on every live publish using the step's store and credentials (defaulting `key` to `reference-index.json.gz` beside `catalog`, and reading the just-committed catalogue directly from the store):
 
