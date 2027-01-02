@@ -1976,13 +1976,46 @@ pub(crate) fn database_session_macros(
             .map_err(|e| map_err("read persistent macro definition", e))?;
         macros.push((name.to_lowercase(), body));
     }
+    let mut catalog_relations: std::collections::HashSet<String> = std::collections::HashSet::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT table_name FROM duckdb_tables() \
+                 WHERE NOT internal AND NOT temporary \
+                   AND NOT starts_with(schema_name, '_arcform_') \
+                 UNION ALL \
+                 SELECT view_name FROM duckdb_views() \
+                 WHERE NOT internal AND NOT temporary \
+                   AND NOT starts_with(schema_name, '_arcform_')",
+            )
+            .map_err(|e| map_err("list persistent relations", e))?;
+        let mut rows = stmt
+            .query([])
+            .map_err(|e| map_err("query persistent relations", e))?;
+        while let Some(row) = rows
+            .next()
+            .map_err(|e| map_err("read persistent relation row", e))?
+        {
+            let name: String = row
+                .get(0)
+                .map_err(|e| map_err("read persistent relation name", e))?;
+            catalog_relations.insert(name.to_lowercase());
+        }
+    }
     let empty_temps = std::collections::HashSet::new();
     let mut session_macros = std::collections::HashSet::new();
     loop {
         let mut changed = false;
         for (name, body) in &macros {
             if !session_macros.contains(name)
-                && macro_body_needs_session(body, &empty_temps, &session_macros, conn_names, defs)
+                && macro_body_needs_session(
+                    body,
+                    &empty_temps,
+                    &session_macros,
+                    conn_names,
+                    defs,
+                    Some(&catalog_relations),
+                )
             {
                 session_macros.insert(name.clone());
                 changed = true;
@@ -1995,11 +2028,46 @@ pub(crate) fn database_session_macros(
     Ok(session_macros)
 }
 
+/// Whether a lowercased quoted identifier rendered by DuckDB's `macro_definition` after
+/// `FROM`/`JOIN` looks like a replacement-scan file path, glob, or URL rather than an
+/// ordinary quoted table name.
+fn looks_like_rendered_file_target(name: &str) -> bool {
+    if crate::asset_kind::is_remote(name) || name.contains(['/', '\\', '*', '?', '[']) {
+        return true;
+    }
+    let Some((_, ext)) = name.rsplit_once('.') else {
+        return false;
+    };
+    matches!(
+        ext,
+        "csv"
+            | "tsv"
+            | "parquet"
+            | "pq"
+            | "json"
+            | "jsonl"
+            | "ndjson"
+            | "xlsx"
+            | "xls"
+            | "txt"
+            | "gz"
+            | "zst"
+            | "avro"
+            | "ipc"
+            | "arrow"
+            | "feather"
+            | "geojson"
+            | "gpkg"
+            | "shp"
+    )
+}
+
 fn body_tokens_need_session(
     tokens: &[SqlTok],
     temp_objects: &std::collections::HashSet<String>,
     session_macros: &std::collections::HashSet<String>,
     check_file_readers: bool,
+    catalog_relations: Option<&std::collections::HashSet<String>>,
 ) -> bool {
     for (idx, tok) in tokens.iter().enumerate() {
         let SqlTok::Ident { text, quoted } = tok else {
@@ -2027,11 +2095,19 @@ fn body_tokens_need_session(
             {
                 return true;
             }
-            if !*quoted
-                && matches!(text.as_str(), "from" | "join")
-                && matches!(tokens.get(idx + 1), Some(SqlTok::Str(_)))
-            {
-                return true;
+            if !*quoted && matches!(text.as_str(), "from" | "join") {
+                match tokens.get(idx + 1) {
+                    Some(SqlTok::Str(_)) => return true,
+                    Some(SqlTok::Ident {
+                        text: target,
+                        quoted: true,
+                    }) if catalog_relations.is_some_and(|rels| !rels.contains(target.as_str()))
+                        && looks_like_rendered_file_target(target) =>
+                    {
+                        return true;
+                    }
+                    _ => {}
+                }
             }
         }
     }
@@ -2048,7 +2124,7 @@ fn view_stmt_needs_session(
     catalog: &crate::connection::ConnectionCatalog,
 ) -> bool {
     let tokens = tokenize_sql(body);
-    if body_tokens_need_session(&tokens, temp_objects, session_macros, false) {
+    if body_tokens_need_session(&tokens, temp_objects, session_macros, false, None) {
         return true;
     }
     let parsed = crate::introspect::read_sql_with_connections(stmt, "duckdb", None, catalog);
@@ -2068,9 +2144,16 @@ fn macro_body_needs_session(
     session_macros: &std::collections::HashSet<String>,
     conn_names: &BTreeSet<String>,
     defs: &Definitions,
+    catalog_relations: Option<&std::collections::HashSet<String>>,
 ) -> bool {
     let tokens = tokenize_sql(body);
-    if body_tokens_need_session(&tokens, temp_objects, session_macros, true) {
+    if body_tokens_need_session(
+        &tokens,
+        temp_objects,
+        session_macros,
+        true,
+        catalog_relations,
+    ) {
         return true;
     }
     !needed(body, None, conn_names, defs).is_empty()
@@ -2239,6 +2322,7 @@ fn apply_item_view_stmt(
                     session_macros,
                     conn_names,
                     defs,
+                    None,
                 );
             if needs_session {
                 session_macros.insert(lower);
@@ -3807,20 +3891,37 @@ mod tests {
         std::fs::write(&corrupt, b"not a duckdb database").unwrap();
         assert!(database_session_macros(&corrupt, "items", &no_conns, &no_defs).is_err());
 
-        // Real DB with pure, session-dependent, and chained macros in `main`.
+        // Real DB with pure, session-dependent, chained, bare-file, and quoted-table
+        // macros in `main`.
+        let csv_path = dir.path().join("prices.csv");
+        std::fs::write(&csv_path, "price\n10\n").unwrap();
+        let csv_sql = csv_path.to_string_lossy().replace('\'', "''");
         let db = dir.path().join("p.duckdb");
         let conn = duckdb::Connection::open(&db).unwrap();
-        conn.execute_batch(
-            "CREATE MACRO pure_double(x) AS x * 2;
+        conn.execute_batch(&format!(
+            "CREATE TABLE \"MyTable\" AS SELECT 1 AS x;
+             CREATE TABLE \"local.csv\" AS SELECT 2 AS x;
+             CREATE MACRO pure_double(x) AS x * 2;
              CREATE MACRO scaled(x) AS x * getvariable('factor');
-             CREATE MACRO wrapped_scaled(x) AS scaled(x) + 1;",
-        )
+             CREATE MACRO wrapped_scaled(x) AS scaled(x) + 1;
+             CREATE MACRO bare_file() AS TABLE SELECT * FROM '{csv_sql}';
+             CREATE MACRO quoted_table() AS TABLE SELECT * FROM \"MyTable\";
+             CREATE MACRO catalog_csv_table() AS TABLE SELECT * FROM \"local.csv\";"
+        ))
         .unwrap();
         drop(conn);
 
         let found = database_session_macros(&db, "items", &no_conns, &no_defs).unwrap();
         assert!(found.contains("scaled"));
         assert!(found.contains("wrapped_scaled"));
+        assert!(found.contains("bare_file"));
         assert!(!found.contains("pure_double"));
+        assert!(!found.contains("quoted_table"));
+        assert!(!found.contains("catalog_csv_table"));
+        // Also pin `looks_like_rendered_file_target` for relative filenames without `/`.
+        assert!(looks_like_rendered_file_target("a.csv"));
+        assert!(looks_like_rendered_file_target("s3://bucket/a"));
+        assert!(!looks_like_rendered_file_target("mytable"));
+        assert!(!looks_like_rendered_file_target("schema.not_an_ext"));
     }
 }
