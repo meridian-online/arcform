@@ -1405,15 +1405,7 @@ fn run_list_block(
         std::collections::BTreeMap::new();
     let mut effective_graph_override: Option<crate::asset::AssetGraph> = None;
     let conn_catalog = crate::connection::connection_catalog(run.manifest);
-    let declared_conn_files: std::collections::HashSet<String> = conn_catalog
-        .values()
-        .filter_map(|t| match t {
-            crate::connection::ConnectionAssetTarget::LocalFile(p) => {
-                Some(crate::manifest::normalize_declared_path(p).to_lowercase())
-            }
-            crate::connection::ConnectionAssetTarget::Remote => None,
-        })
-        .collect();
+    let declared_conn_files = declared_conn_file_paths(&conn_catalog);
     if any_sql_changed_from_graph {
         let mut effective_graph = run.asset_graph.clone();
         for inner in inner_steps {
@@ -1666,43 +1658,18 @@ fn run_list_block(
                         ));
                     }
                 };
-                for (path, kind) in filled_sql.local_read_paths {
-                    step_local_paths.push((path, true, false, kind == AssetKind::Pattern));
+                for (path, is_read, is_pattern) in
+                    list_sql_local_paths(sa, &filled_sql, &declared_conn_files)
+                {
+                    step_local_paths.push((path, is_read, false, is_pattern));
                 }
                 for (path, kind) in filled_sql.local_write_paths {
-                    step_local_paths.push((path.clone(), false, false, kind == AssetKind::Pattern));
                     if matches!(kind, AssetKind::File | AssetKind::Directory)
                         && !step_writes
                             .iter()
                             .any(|(existing, _, is_sc)| !is_sc && existing == &path)
                     {
                         step_writes.push((path, kind, false));
-                    }
-                }
-                for (tpl, kind) in &sa.sql_read_templates {
-                    if crate::block::placeholders(tpl).is_empty()
-                        && !declared_conn_files
-                            .contains(&crate::manifest::normalize_declared_path(tpl).to_lowercase())
-                    {
-                        step_local_paths.push((
-                            tpl.clone(),
-                            true,
-                            false,
-                            *kind == AssetKind::Pattern,
-                        ));
-                    }
-                }
-                for (tpl, kind) in &sa.sql_write_templates {
-                    if crate::block::placeholders(tpl).is_empty()
-                        && !declared_conn_files
-                            .contains(&crate::manifest::normalize_declared_path(tpl).to_lowercase())
-                    {
-                        step_local_paths.push((
-                            tpl.clone(),
-                            false,
-                            false,
-                            *kind == AssetKind::Pattern,
-                        ));
                     }
                 }
             }
@@ -6476,6 +6443,55 @@ fn list_tables_published_key(block_name: &str) -> String {
     format!(":list_tables_published:{block_name}")
 }
 
+/// Lowercased normalised paths of declared local-file connections in `conn_catalog`.
+pub(super) fn declared_conn_file_paths(
+    conn_catalog: &std::collections::BTreeMap<String, crate::connection::ConnectionAssetTarget>,
+) -> std::collections::HashSet<String> {
+    conn_catalog
+        .values()
+        .filter_map(|t| match t {
+            crate::connection::ConnectionAssetTarget::LocalFile(p) => {
+                Some(crate::manifest::normalize_declared_path(p).to_lowercase())
+            }
+            crate::connection::ConnectionAssetTarget::Remote => None,
+        })
+        .collect()
+}
+
+/// Local `(path, is_read, is_pattern)` entries from a list SQL step: both
+/// placeholder-substituted literals in `filled` and static templates in `sa`
+/// (excluding declared local-file connections).
+pub(super) fn list_sql_local_paths(
+    sa: &crate::asset::StepAssets,
+    filled: &crate::block::FilledSql,
+    declared_conn_files: &std::collections::HashSet<String>,
+) -> Vec<(String, bool, bool)> {
+    let mut out = Vec::new();
+    for (path, kind) in &filled.local_read_paths {
+        out.push((path.clone(), true, *kind == AssetKind::Pattern));
+    }
+    for (path, kind) in &filled.local_write_paths {
+        out.push((path.clone(), false, *kind == AssetKind::Pattern));
+    }
+    for (tpl, kind) in &sa.sql_read_templates {
+        if crate::block::placeholders(tpl).is_empty()
+            && !declared_conn_files
+                .contains(&crate::manifest::normalize_declared_path(tpl).to_lowercase())
+        {
+            out.push((tpl.clone(), true, *kind == AssetKind::Pattern));
+        }
+    }
+    for (tpl, kind) in &sa.sql_write_templates {
+        if crate::block::placeholders(tpl).is_empty()
+            && !declared_conn_files
+                .contains(&crate::manifest::normalize_declared_path(tpl).to_lowercase())
+        {
+            out.push((tpl.clone(), false, *kind == AssetKind::Pattern));
+        }
+    }
+    out
+}
+
 /// Verify that a local path used by a list item step does not escape `root` lexically or
 /// through a symlinked component (while preserving staged top-level `inputs:` reads).
 #[allow(clippy::too_many_arguments)]
@@ -8886,6 +8902,71 @@ steps:
                     Some("20".to_string()),
                     Some("30".to_string()),
                 ],
+            ]
+        );
+    }
+
+    #[test]
+    fn list_sql_local_paths_includes_static_templates_and_excludes_declared_connections() {
+        let mut catalog = std::collections::BTreeMap::new();
+        catalog.insert(
+            "ext_db".to_string(),
+            crate::connection::ConnectionAssetTarget::LocalFile(
+                "./External/Ref.duckdb".to_string(),
+            ),
+        );
+        catalog.insert(
+            "warehouse".to_string(),
+            crate::connection::ConnectionAssetTarget::Remote,
+        );
+        let declared = declared_conn_file_paths(&catalog);
+        assert!(declared.contains("external/ref.duckdb"));
+        assert_eq!(declared.len(), 1);
+
+        let mut sa = crate::asset::StepAssets::default();
+        sa.sql_read_templates
+            .insert("data/ref.csv".to_string(), AssetKind::File);
+        sa.sql_read_templates
+            .insert("data/*.csv".to_string(), AssetKind::Pattern);
+        sa.sql_read_templates
+            .insert("data/{{ticker}}.csv".to_string(), AssetKind::File);
+        sa.sql_read_templates
+            .insert("External/Ref.duckdb".to_string(), AssetKind::File);
+        sa.sql_write_templates
+            .insert("out/static.parquet".to_string(), AssetKind::File);
+        sa.sql_write_templates
+            .insert("out/glob_*.parquet".to_string(), AssetKind::Pattern);
+        sa.sql_write_templates
+            .insert("out/{{ticker}}.parquet".to_string(), AssetKind::File);
+        sa.sql_write_templates
+            .insert("./External/Ref.duckdb".to_string(), AssetKind::File);
+
+        let filled = crate::block::FilledSql {
+            sql: String::new(),
+            local_read_paths: vec![
+                ("data/ACME.csv".to_string(), AssetKind::File),
+                ("data/ACME/*.csv".to_string(), AssetKind::Pattern),
+            ],
+            local_write_paths: vec![
+                ("out/ACME.parquet".to_string(), AssetKind::File),
+                ("out/ACME_*.parquet".to_string(), AssetKind::Pattern),
+            ],
+            has_uncacheable_read: false,
+            replaced_graph_reads: Default::default(),
+        };
+
+        let paths = list_sql_local_paths(&sa, &filled, &declared);
+        assert_eq!(
+            paths,
+            vec![
+                ("data/ACME.csv".to_string(), true, false),
+                ("data/ACME/*.csv".to_string(), true, true),
+                ("out/ACME.parquet".to_string(), false, false),
+                ("out/ACME_*.parquet".to_string(), false, true),
+                ("data/*.csv".to_string(), true, true),
+                ("data/ref.csv".to_string(), true, false),
+                ("out/glob_*.parquet".to_string(), false, true),
+                ("out/static.parquet".to_string(), false, false),
             ]
         );
     }

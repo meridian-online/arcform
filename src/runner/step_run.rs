@@ -2188,6 +2188,8 @@ impl StepRun<'_> {
         let block_name = manifest
             .block_of(&step.name)
             .map_or(step.name.as_str(), |b| b.name.as_str());
+        let conn_catalog = crate::connection::connection_catalog(manifest);
+        let declared_conn_files = super::block_run::declared_conn_file_paths(&conn_catalog);
         let current_digest = crate::asset::sha256_bytes(raw_sql.as_bytes());
         let existing_sa = runtime_step_assets
             .get(&step.name)
@@ -2203,30 +2205,19 @@ impl StepRun<'_> {
                 Some(engine),
                 conn_type,
             )?;
-            for (path, kind) in &filled.local_read_paths {
+            for (path, is_read, is_pattern) in
+                super::block_run::list_sql_local_paths(sa, &filled, &declared_conn_files)
+            {
                 super::block_run::verify_list_local_path(
                     dir,
                     &manifest.inputs,
                     block_name,
                     &item.key,
                     &step.name,
-                    path,
-                    true,
+                    &path,
+                    is_read,
                     false,
-                    *kind == AssetKind::Pattern,
-                )?;
-            }
-            for (path, kind) in &filled.local_write_paths {
-                super::block_run::verify_list_local_path(
-                    dir,
-                    &manifest.inputs,
-                    block_name,
-                    &item.key,
-                    &step.name,
-                    path,
-                    false,
-                    false,
-                    *kind == AssetKind::Pattern,
+                    is_pattern,
                 )?;
             }
             return Ok((sa.clone(), filled));
@@ -2239,16 +2230,6 @@ impl StepRun<'_> {
             Some(engine),
             conn_type,
         )?;
-        let conn_catalog = crate::connection::connection_catalog(manifest);
-        let declared_conn_files: std::collections::HashSet<String> = conn_catalog
-            .values()
-            .filter_map(|t| match t {
-                crate::connection::ConnectionAssetTarget::LocalFile(p) => {
-                    Some(crate::manifest::normalize_declared_path(p).to_lowercase())
-                }
-                crate::connection::ConnectionAssetTarget::Remote => None,
-            })
-            .collect();
         let (step_sql, fresh_sa) = crate::asset::refresh_list_sql_step_assets(
             manifest,
             step,
@@ -2357,67 +2338,20 @@ impl StepRun<'_> {
             Some(engine),
             conn_type,
         )?;
-        for (path, kind) in &filled.local_read_paths {
+        for (path, is_read, is_pattern) in
+            super::block_run::list_sql_local_paths(&fresh_sa, &filled, &declared_conn_files)
+        {
             super::block_run::verify_list_local_path(
                 dir,
                 &manifest.inputs,
                 block_name,
                 &item.key,
                 &step.name,
-                path,
-                true,
+                &path,
+                is_read,
                 false,
-                *kind == AssetKind::Pattern,
+                is_pattern,
             )?;
-        }
-        for (path, kind) in &filled.local_write_paths {
-            super::block_run::verify_list_local_path(
-                dir,
-                &manifest.inputs,
-                block_name,
-                &item.key,
-                &step.name,
-                path,
-                false,
-                false,
-                *kind == AssetKind::Pattern,
-            )?;
-        }
-        for (tpl, kind) in &fresh_sa.sql_read_templates {
-            if crate::block::placeholders(tpl).is_empty()
-                && !declared_conn_files
-                    .contains(&crate::manifest::normalize_declared_path(tpl).to_lowercase())
-            {
-                super::block_run::verify_list_local_path(
-                    dir,
-                    &manifest.inputs,
-                    block_name,
-                    &item.key,
-                    &step.name,
-                    tpl,
-                    true,
-                    false,
-                    *kind == AssetKind::Pattern,
-                )?;
-            }
-        }
-        for (tpl, kind) in &fresh_sa.sql_write_templates {
-            if crate::block::placeholders(tpl).is_empty()
-                && !declared_conn_files
-                    .contains(&crate::manifest::normalize_declared_path(tpl).to_lowercase())
-            {
-                super::block_run::verify_list_local_path(
-                    dir,
-                    &manifest.inputs,
-                    block_name,
-                    &item.key,
-                    &step.name,
-                    tpl,
-                    false,
-                    false,
-                    *kind == AssetKind::Pattern,
-                )?;
-            }
         }
         if let Some(surviving) = updated_surviving {
             *sql_table_producers = surviving;

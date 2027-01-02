@@ -5356,7 +5356,27 @@ pub(crate) fn refuse_list_block_sql_rules(
             continue;
         }
         if let Some(step_sql) = step_sqls.get(&inner.name) {
-            for stmt in &step_sql.statements {
+            let raw_sql = raw_sql_overrides.get(&inner.name).cloned().or_else(|| {
+                inner
+                    .sql_file()
+                    .and_then(|f| std::fs::read_to_string(dir.join(f)).ok())
+            });
+            for (stmt_idx, stmt) in step_sql.statements.iter().enumerate() {
+                let is_temp = raw_sql
+                    .as_deref()
+                    .and_then(|src| {
+                        step_sql
+                            .byte_ranges
+                            .get(stmt_idx)
+                            .and_then(|r| *r)
+                            .and_then(|(s, e)| src.get(s..e))
+                    })
+                    .is_some_and(|slice| {
+                        classify_unwrapped_lifetime(&unwrap_stmt_prefixes(slice)).is_temp_create
+                    });
+                if is_temp {
+                    continue;
+                }
                 for created in &stmt.creates {
                     if stmt.kinds.get(created).copied().unwrap_or(AssetKind::Table)
                         == AssetKind::Table
@@ -5569,23 +5589,34 @@ pub(crate) fn refuse_list_block_sql_rules(
                     }
                 }
             }
-            for target in &stmt.destroys {
-                let norm = target.to_lowercase();
-                if is_reserved_internal_table(&norm) {
+            let mut drop_targets: BTreeSet<String> =
+                stmt.destroys.iter().map(|t| t.to_lowercase()).collect();
+            for name in &lifetime.dropped_tables {
+                if !name.starts_with(crate::introspect::SCRATCH_PREFIX) {
+                    drop_targets.insert(name.clone());
+                }
+            }
+            for norm in &drop_targets {
+                if is_reserved_internal_table(norm) {
                     return Err(make_err(
                         &inner.name,
                         format!(
-                            "step '{}' writes reserved internal table '{target}'",
+                            "step '{}' writes reserved internal table '{norm}'",
                             inner.name
                         ),
                     ));
                 }
-                if !is_live(&norm, &item_created_tables, &step_temp_tables) {
-                    if outside_tables.contains(&norm) {
+                let live = match lifetime.drop_scope {
+                    DropScope::PersistentOnly => item_created_tables.contains(norm),
+                    DropScope::TempOnly => step_temp_tables.contains(norm),
+                    DropScope::Any => is_live(norm, &item_created_tables, &step_temp_tables),
+                };
+                if !live {
+                    if outside_tables.contains(norm) {
                         return Err(make_err(
                             &inner.name,
                             format!(
-                                "step '{}' writes '{target}', which each item shares: write a \
+                                "step '{}' writes '{norm}', which each item shares: write a \
                                  table without a schema, and arc stacks them",
                                 inner.name
                             ),
@@ -5594,7 +5625,7 @@ pub(crate) fn refuse_list_block_sql_rules(
                     return Err(make_err(
                         &inner.name,
                         format!(
-                            "step '{}' drops '{target}', which no earlier statement of the item \
+                            "step '{}' drops '{norm}', which no earlier statement of the item \
                              made: use CREATE OR REPLACE TABLE",
                             inner.name
                         ),

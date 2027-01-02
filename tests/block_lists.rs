@@ -16336,3 +16336,212 @@ steps:
         [["ACME", "123"]]
     );
 }
+
+#[test]
+fn list_sql_scoped_drop_refuses_persistent_drop_of_temp_shadowed_outside_table() {
+    let bad_dir = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: setup
+    sql: setup.sql
+  - name: items
+    for_each: { values: [ACME], key: ticker }
+    steps:
+      - name: s1
+        sql: s1.sql
+"#,
+        ),
+        (
+            "setup.sql",
+            "CREATE OR REPLACE TABLE shared_out AS SELECT 1 AS v;",
+        ),
+        (
+            "s1.sql",
+            "CREATE TEMP TABLE shared_out AS SELECT 2 AS v;\n\
+             DROP PERSISTENT TABLE shared_out;\n\
+             CREATE OR REPLACE TABLE out_t AS SELECT 1 AS v;",
+        ),
+    ]);
+    let (code, stdout, stderr) = run(bad_dir.path());
+    assert_ne!(
+        code,
+        Some(0),
+        "DROP PERSISTENT TABLE on a TEMP-shadowed outside table must be refused:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("writes 'shared_out', which each item shares"),
+        "expected shared-table refusal, got:\n{stderr}"
+    );
+
+    // Run setup alone first, then try a runtime-generated SQL file doing the same escape so
+    // we also verify `main.shared_out` stays intact on disk.
+    let runtime_dir = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: setup
+    sql: setup.sql
+  - name: items
+    for_each: { values: [ACME], key: ticker }
+    steps:
+      - name: gen_sql
+        command: 'printf "CREATE TEMP TABLE shared_out AS SELECT 2 AS v;\nDROP PERSISTENT TABLE shared_out;\n" > s1.sql'
+      - name: s1
+        sql: s1.sql
+"#,
+        ),
+        (
+            "setup.sql",
+            "CREATE OR REPLACE TABLE shared_out AS SELECT 1 AS v;",
+        ),
+        ("s1.sql", "CREATE OR REPLACE TABLE out_t AS SELECT 1 AS v;"),
+    ]);
+    let (code, stdout, stderr) = run(runtime_dir.path());
+    assert_ne!(
+        code,
+        Some(0),
+        "runtime DROP PERSISTENT TABLE escape must be refused:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("writes 'shared_out', which each item shares"),
+        "expected shared-table refusal, got:\n{stderr}"
+    );
+    assert_eq!(
+        rows(runtime_dir.path(), "SELECT v FROM main.shared_out"),
+        [["1"]],
+        "main.shared_out must remain intact when DROP PERSISTENT TABLE is refused"
+    );
+
+    // Valid unqualified `DROP TABLE shared_out` drops only the shadowing TEMP table and
+    // leaves `main.shared_out` intact.
+    let ok_dir = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: setup
+    sql: setup.sql
+  - name: items
+    for_each: { values: [ACME], key: ticker }
+    steps:
+      - name: s1
+        sql: s1.sql
+"#,
+        ),
+        (
+            "setup.sql",
+            "CREATE OR REPLACE TABLE shared_out AS SELECT 1 AS v;",
+        ),
+        (
+            "s1.sql",
+            "CREATE TEMP TABLE shared_out AS SELECT 2 AS v;\n\
+             DROP TABLE shared_out;\n\
+             CREATE OR REPLACE TABLE out_t AS SELECT v FROM shared_out;",
+        ),
+    ]);
+    run_ok(ok_dir.path());
+    assert_eq!(
+        rows(ok_dir.path(), "SELECT v FROM main.shared_out"),
+        [["1"]]
+    );
+    assert_eq!(
+        rows(ok_dir.path(), "SELECT ticker, v FROM out_t"),
+        [["ACME", "1"]]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn list_sql_runtime_fast_path_rechecks_static_read_path_for_symlinks() {
+    let outside = tempfile::tempdir().unwrap();
+    let secret = outside.path().join("secret.csv");
+    std::fs::write(&secret, "val\n999\n").unwrap();
+
+    // `data/ref.csv` starts as a normal in-folder file so preflight passes, then an earlier
+    // step inside the item replaces it with a symlink pointing outside the Protocol folder
+    // before the unchanged SQL file runs on the digest-match fast path.
+    let cmd = format!(
+        "rm -f data/ref.csv && ln -s '{}' data/ref.csv",
+        secret.display()
+    );
+    let manifest = format!(
+        r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each: {{ values: [ACME], key: ticker }}
+    steps:
+      - name: plant_link
+        command: "{cmd}"
+      - name: load_ref
+        sql: load_ref.sql
+"#
+    );
+    let dir = folder(&[
+        ("arcform.yaml", &manifest),
+        ("data/ref.csv", "val\n1\n"),
+        (
+            "load_ref.sql",
+            "CREATE OR REPLACE TABLE out_t AS \
+             SELECT '{{ticker}}' AS k, val FROM read_csv('data/ref.csv', header=true);",
+        ),
+    ]);
+    let (code, stdout, stderr) = run(dir.path());
+    assert_ne!(
+        code,
+        Some(0),
+        "runtime symlink swap on static read_csv path must be refused:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("leaves the Protocol's folder"),
+        "expected path-escape refusal, got:\n{stderr}"
+    );
+
+    // Legitimate staged top-level `inputs:` reads (which stage an external file via symlink
+    // under the Protocol folder) remain allowed at both block preflight and runtime fast path.
+    let staged_dir = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+inputs:
+  ref_data:
+    path: inputs/ref.csv
+steps:
+  - name: items
+    for_each: { values: [ACME], key: ticker }
+    steps:
+      - name: load_staged
+        sql: load_staged.sql
+"#,
+        ),
+        (
+            "load_staged.sql",
+            "CREATE OR REPLACE TABLE staged_out AS \
+             SELECT '{{ticker}}' AS k, val FROM read_csv('inputs/ref.csv', header=true);",
+        ),
+    ]);
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_arc"))
+        .current_dir(staged_dir.path())
+        .env("ARCFORM_DB_DIR", std::env::temp_dir().join("arc-tests-db"))
+        .args(["run", "--input", &format!("ref_data={}", secret.display())])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "staged top-level input must remain allowed in list SQL:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        rows(staged_dir.path(), "SELECT ticker, k, val FROM staged_out"),
+        [["ACME", "ACME", "999"]]
+    );
+}

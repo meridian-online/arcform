@@ -1822,6 +1822,87 @@ steps:
             .to_string();
         assert!(err.contains("changes 't'"), "{err}");
 
+        // Scoped DROP liveness checks:
+        // - `CREATE TEMP TABLE shared_out; DROP PERSISTENT TABLE shared_out;` must be refused
+        //   because `DROP PERSISTENT` skips `temp` and would drop `main.shared_out`.
+        // - `CREATE TEMP TABLE local_only; DROP PERSISTENT TABLE local_only;` must be refused.
+        // - `CREATE TABLE a; DROP TEMP TABLE a;` must be refused (`a` is not a temp table).
+        // - `CREATE TEMP TABLE shared_out; DROP TABLE shared_out;` and
+        //   `CREATE TEMP TABLE shared_out; DROP TEMP TABLE shared_out;` are allowed.
+        // - `DROP TABLE IF EXISTS __arc_scratch;` is allowed (scratch tables are exempt).
+        let drop_pers_escape_dir = tempfile::tempdir().unwrap();
+        write(
+            drop_pers_escape_dir.path(),
+            outside_and_list_yaml,
+            &[
+                ("setup.sql", "CREATE TABLE shared_out AS SELECT 1 AS v;"),
+                (
+                    "s1.sql",
+                    "CREATE TEMP TABLE shared_out AS SELECT 2 AS v;\n\
+                     DROP PERSISTENT TABLE shared_out;",
+                ),
+                ("s2.sql", "CREATE TABLE out_t AS SELECT 1 AS v;"),
+            ],
+        );
+        let err = read_protocol(drop_pers_escape_dir.path(), &ReadOptions::default())
+            .expect_err("DROP PERSISTENT TABLE on a TEMP-shadowed outside table must be refused")
+            .to_string();
+        assert!(
+            err.contains("writes 'shared_out', which each item shares"),
+            "{err}"
+        );
+
+        let drop_pers_temp_only_dir = tempfile::tempdir().unwrap();
+        write(
+            drop_pers_temp_only_dir.path(),
+            yaml,
+            &[(
+                "s.sql",
+                "CREATE TEMP TABLE local_only AS SELECT 2 AS v;\nDROP PERSISTENT TABLE local_only;",
+            )],
+        );
+        let err = read_protocol(drop_pers_temp_only_dir.path(), &ReadOptions::default())
+            .expect_err("DROP PERSISTENT TABLE without a persistent item table must be refused")
+            .to_string();
+        assert!(err.contains("drops 'local_only'"), "{err}");
+
+        let drop_temp_persistent_only_dir = tempfile::tempdir().unwrap();
+        write(
+            drop_temp_persistent_only_dir.path(),
+            yaml,
+            &[(
+                "s.sql",
+                "CREATE TABLE a AS SELECT 1 AS v;\nDROP TEMP TABLE a;",
+            )],
+        );
+        let err = read_protocol(
+            drop_temp_persistent_only_dir.path(),
+            &ReadOptions::default(),
+        )
+        .expect_err("DROP TEMP TABLE without a temp table must be refused")
+        .to_string();
+        assert!(err.contains("drops 'a'"), "{err}");
+
+        let drop_temp_shadow_ok_dir = tempfile::tempdir().unwrap();
+        write(
+            drop_temp_shadow_ok_dir.path(),
+            outside_and_list_yaml,
+            &[
+                ("setup.sql", "CREATE TABLE shared_out AS SELECT 1 AS v;"),
+                (
+                    "s1.sql",
+                    "CREATE TEMP TABLE shared_out AS SELECT 2 AS v;\n\
+                     DROP TABLE shared_out;\n\
+                     CREATE TEMP TABLE shared_out AS SELECT 3 AS v;\n\
+                     DROP TEMP TABLE shared_out;\n\
+                     DROP TABLE IF EXISTS __arc_scratch;",
+                ),
+                ("s2.sql", "CREATE TABLE out_t AS SELECT v FROM shared_out;"),
+            ],
+        );
+        read_protocol(drop_temp_shadow_ok_dir.path(), &ReadOptions::default())
+            .expect("dropping a TEMP-shadowed table via unqualified or TEMP DROP is allowed");
+
         // DuckDB-less `read_protocol` callers still refuse unquoted placeholders via fallback.
         let no_duckdb_dir = tempfile::tempdir().unwrap();
         write(
