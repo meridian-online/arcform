@@ -1080,6 +1080,7 @@ mod tests {
                 with: Vec::new(),
                 options: Vec::new(),
                 explained: false,
+                prepared: false,
                 is_create: false,
                 or_replace: false,
                 session_only: true,

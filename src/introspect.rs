@@ -1442,8 +1442,10 @@ fn duckdb_step_named(reading: &duckdb_lineage::StepReading, naming: Naming) -> S
         let mut assets = duckdb_statement_named(statement, naming);
         let mut read_by = ReadBy::DuckDb;
         // A statement-level `PIVOT` returns rows, so it is a query here too. `EXPLAIN`
-        // (with or without `ANALYZE`) cannot be wrapped inside `CREATE TEMP TABLE … AS`.
+        // (with or without `ANALYZE`) and `PREPARE ... AS` cannot be wrapped inside
+        // `CREATE TEMP TABLE … AS`.
         let mut is_query = !statement.explained
+            && !statement.prepared
             && matches!(
                 statement.form,
                 duckdb_lineage::Form::Query | duckdb_lineage::Form::Pivot
@@ -2097,6 +2099,9 @@ fn duckdb_output_verb(statement: &duckdb_lineage::Statement, produced: &Relation
 
 fn duckdb_statement_form(statement: &duckdb_lineage::Statement) -> StatementForm {
     use duckdb_lineage::Form;
+    if statement.prepared {
+        return StatementForm::Other;
+    }
     match &statement.form {
         Form::Query | Form::Pivot => StatementForm::Query,
         Form::SetVariable => StatementForm::Session,

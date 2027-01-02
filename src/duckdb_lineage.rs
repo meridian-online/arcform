@@ -178,6 +178,8 @@ pub(crate) struct Statement {
     pub(crate) options: Vec<CopyOption>,
     /// Whether this statement was wrapped in `EXPLAIN [ANALYZE]`.
     pub(crate) explained: bool,
+    /// Whether this statement was wrapped in `PREPARE <name> [(types)] AS`.
+    pub(crate) prepared: bool,
     /// Whether this statement is a `CREATE` (other than `CREATE INDEX`).
     pub(crate) is_create: bool,
     /// Whether this `CREATE` statement carried `OR REPLACE`.
@@ -496,6 +498,7 @@ struct Frame {
     recursive: bool,
     options: Vec<CopyOption>,
     explained: bool,
+    prepared: bool,
     is_create: bool,
     or_replace: bool,
     session_only: bool,
@@ -601,6 +604,7 @@ impl Frame {
             recursive: false,
             options: Vec::new(),
             explained: false,
+            prepared: false,
             is_create: false,
             or_replace: false,
             session_only: false,
@@ -1351,7 +1355,8 @@ fn prepare(w: &mut Words) -> Option<Frame> {
     }
     w.word(0)?;
     let inner_at = w.at;
-    if let Some(inner) = frame_from(w) {
+    if let Some(mut inner) = frame_from(w) {
+        inner.prepared = true;
         return Some(inner);
     }
     w.at = inner_at;
@@ -1360,6 +1365,7 @@ fn prepare(w: &mut Words) -> Option<Frame> {
         .unwrap_or_else(|| w.rest().to_string());
     Some(Frame {
         queries: vec![query],
+        prepared: true,
         ..Frame::empty(Form::Query)
     })
 }
@@ -1813,6 +1819,7 @@ fn read_statement(
         with: Vec::new(),
         options: frame.options,
         explained: frame.explained,
+        prepared: frame.prepared,
         is_create: frame.is_create,
         or_replace: frame.or_replace,
         session_only: frame.session_only,

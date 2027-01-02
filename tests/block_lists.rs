@@ -15962,6 +15962,32 @@ steps:
         );
     }
 
+    // 1c. A check file holding `PREPARE p AS SELECT 1` is still refused as not a query
+    // (preserving check-shape refusal under DuckDB framing).
+    let prepared_check_dir = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: chk
+    check: chk.sql
+    risk: "test check"
+"#,
+        ),
+        ("chk.sql", "PREPARE p AS SELECT 1 AS v;"),
+    ]);
+    let (code, stdout, stderr) = run(prepared_check_dir.path());
+    assert_ne!(
+        code,
+        Some(0),
+        "PREPARE check must be refused:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("not a query"),
+        "expected non-query check refusal for PREPARE, got:\n{stderr}"
+    );
+
     // 1b. Ordinary `VALUES` rows, `SIMILAR TO` patterns, `SET VARIABLE ... TO`, `JOIN ... ON`
     // string predicates, and multi-CTE column lists run cleanly without false path refusals,
     // and aliased `read_csv('data/{{ticker}}.csv') AS r` encodes slashes in item values to

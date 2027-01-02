@@ -4713,18 +4713,7 @@ pub(crate) fn refuse_list_sql_isolation_escape(
                 continue;
             };
             let raw_words = sql_statement_words(stmt);
-            let mut slice = raw_words.as_slice();
-            // Strip leading `PREPARE <name> [...] AS` wrappers so prepared isolation escapes
-            // (`PREPARE p AS SET search_path = 'main'`, `PREPARE p AS CALL set_search_path(...)`)
-            // are refused identically to unwrapped statements.
-            while slice.first().map(String::as_str) == Some("prepare") {
-                if let Some(as_pos) = slice.iter().skip(2).position(|w| w == "as") {
-                    slice = &slice[as_pos + 3..];
-                } else {
-                    break;
-                }
-            }
-            let words = slice;
+            let words = strip_prepare_prefix_words(&raw_words);
             let Some(first) = words.first() else {
                 continue;
             };
@@ -4824,10 +4813,24 @@ fn sql_statement_words(stmt: &str) -> Vec<String> {
     words
 }
 
+/// Strip leading `PREPARE <name> [...] AS` wrapper words from `words` so isolation and
+/// DDL lifetime classifiers inspect the prepared inner statement.
+fn strip_prepare_prefix_words(mut words: &[String]) -> &[String] {
+    while words.first().map(String::as_str) == Some("prepare") {
+        if let Some(as_pos) = words.iter().skip(2).position(|w| w == "as") {
+            words = &words[as_pos + 3..];
+        } else {
+            break;
+        }
+    }
+    words
+}
+
 /// Classify a statement's DDL lifetime effect for `refuse_list_block_sql_rules`:
 /// whether it creates a `TEMP`/`TEMPORARY` relation, or renames `old -> new`.
 fn classify_stmt_lifetime(stmt: &str) -> (bool, Option<(String, String)>) {
-    let words = sql_statement_words(stmt);
+    let raw_words = sql_statement_words(stmt);
+    let words = strip_prepare_prefix_words(&raw_words);
     let Some(first) = words.first().map(String::as_str) else {
         return (false, None);
     };
@@ -7745,6 +7748,14 @@ steps:
         assert_eq!(
             classify_stmt_lifetime("ALTER VIEW IF EXISTS old_v RENAME TO new_v"),
             (false, Some(("old_v".to_string(), "new_v".to_string())))
+        );
+        assert_eq!(
+            classify_stmt_lifetime("PREPARE p AS CREATE OR REPLACE TEMP TABLE t AS SELECT 1"),
+            (true, None)
+        );
+        assert_eq!(
+            classify_stmt_lifetime("PREPARE p (INT) AS ALTER TABLE old_t RENAME TO new_t"),
+            (false, Some(("old_t".to_string(), "new_t".to_string())))
         );
 
         // Path-position matching: static glob is not suppressed when coexisting with item read,
