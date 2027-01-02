@@ -3088,3 +3088,69 @@ steps:
         "unforwarded secret must not reach parent --secret-updates: {saved}"
     );
 }
+
+#[cfg(feature = "http-fetch")]
+#[test]
+fn database_write_to_snowflake_is_refused_before_any_step_or_oauth_exchange() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("earlier_step_ran.txt");
+    setup_project(
+        dir.path(),
+        &format!(
+            r#"name: sf_write_refused
+dotenv: [.env]
+connections:
+  warehouse:
+    type: snowflake
+    host: acme-test
+    database: ANALYTICS
+    schema: PUBLIC
+    read_only: false
+    credentials:
+      refresh_token: SF_RT_WRITE_REFUSED
+steps:
+  - name: prepare
+    command: "printf ran > {}"
+    produces: [earlier_step_ran.txt]
+  - name: send
+    depends_on: [prepare]
+    op: database_write@1
+    with:
+      table: out_tbl
+      connection: warehouse
+      into: dst
+      mode: replace
+"#,
+            marker.display()
+        ),
+        &[(".env", "SF_RT_WRITE_REFUSED=rt_must_not_exchange\n")],
+    );
+
+    let (base, hits, _srv) = spawn_snowflake_oauth_server(vec![]);
+    let engine = MockEngine::new();
+    let state = MockStateBackend::new();
+    let err = run_with_request(
+        dir.path(),
+        &engine,
+        &state,
+        RunRequest {
+            snowflake_oauth_base: Some(base),
+            ..Default::default()
+        },
+    )
+    .expect_err("database_write to Snowflake must fail before any step or OAuth exchange");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("is a snowflake database, which database_write cannot write to"),
+        "expected unsupported-database refusal, got: {msg}"
+    );
+    assert_eq!(
+        hits.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "OAuth token endpoint must not be contacted for an unsupported database_write target"
+    );
+    assert!(
+        !marker.exists(),
+        "earlier step must not have run before manifest validation refused Snowflake write"
+    );
+}

@@ -592,6 +592,20 @@ fn validate_step_connection(manifest: &Manifest, step: &Step, label: &str) -> Re
                 declared_conn.r#type.canonical_name()
             )));
         }
+        if step
+            .op
+            .as_deref()
+            .is_some_and(|op| op == "database_write" || op.starts_with("database_write@"))
+            && declared_conn.r#type == ConnectionType::Snowflake
+        {
+            return Err(refuse(format!(
+                "{label}: connection '{}' is a {} database, which database_write cannot write \
+                 to: it writes to postgres, mysql, mssql, sqlite, duckdb, bigquery, databricks \
+                 and mongodb connections",
+                uses.name,
+                declared_conn.r#type.canonical_name()
+            )));
+        }
     }
     let Some(name) = step.connection.as_deref() else {
         return Ok(());

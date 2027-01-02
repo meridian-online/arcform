@@ -596,12 +596,18 @@ impl Session {
 
         // Prepare the pinned Snowflake ADBC driver once before opening ANY connection so
         // `std::env::set_var` runs while the process is strictly single-threaded (before
-        // any DuckDB instance or helper thread exists).
+        // any DuckDB instance or helper thread exists). Check Apple silicon first so
+        // Intel Macs get the standard `Refused` message rather than a missing-pack error.
         if session
             .connections
             .values()
             .any(|c| c.r#type == ConnectionType::Snowflake)
         {
+            if let Some(reason) =
+                crate::connection::apple_silicon_refusal(ConnectionType::Snowflake)
+            {
+                return Err(DatabaseError::new(DatabaseErrorCode::Refused, reason));
+            }
             let offline = crate::local_assets::run_plan::offline_from_env();
             super::snowflake::ensure_process_snowflake_driver_single_threaded(offline)?;
         }

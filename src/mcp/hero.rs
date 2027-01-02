@@ -1970,21 +1970,22 @@ fn database_browse(args: &Value) -> ToolResult {
         }
         obj
     };
+    let browse_err = |e: crate::database::DatabaseError| -> String {
+        let base = format!("database_browse ({}): {}", e.code.as_str(), e.message);
+        match &rotation_notice {
+            Some(notice) => format!("{base} ({notice})"),
+            None => base,
+        }
+    };
 
     match action {
         "tables" => {
-            let tables = opened
-                .attached
-                .tables()
-                .map_err(|e| format!("database_browse ({}): {}", e.code.as_str(), e.message))?;
+            let tables = opened.attached.tables().map_err(&browse_err)?;
             Ok(ToolOutput::json(attach_notice(json!({ "tables": tables }))))
         }
         "describe" => {
             let table = parse_table("table")?;
-            let described = opened
-                .attached
-                .describe(&table)
-                .map_err(|e| format!("database_browse ({}): {}", e.code.as_str(), e.message))?;
+            let described = opened.attached.describe(&table).map_err(&browse_err)?;
             let value = serde_json::to_value(&described).map_err(|e| e.to_string())?;
             Ok(ToolOutput::json(attach_notice(value)))
         }
@@ -2003,7 +2004,7 @@ fn database_browse(args: &Value) -> ToolResult {
             let sample = opened
                 .attached
                 .sample(&table, &also, tmp.path(), &limits)
-                .map_err(|e| format!("database_browse ({}): {}", e.code.as_str(), e.message))?;
+                .map_err(&browse_err)?;
             let mut tables = Vec::with_capacity(sample.files.len());
             for file in &sample.files {
                 let (columns, rows) =
@@ -2041,7 +2042,7 @@ fn database_browse(args: &Value) -> ToolResult {
                     &limits,
                 ),
             }
-            .map_err(|e| format!("database_browse ({}): {}", e.code.as_str(), e.message))?;
+            .map_err(&browse_err)?;
             let (columns, rows) = match sample.files.first() {
                 Some(file) => {
                     crate::inspect::read_parquet_json(&file.path).map_err(|e| e.to_string())?
@@ -2071,6 +2072,12 @@ fn database_browse_snowflake_child(
     limits: &crate::database::Limits,
 ) -> ToolResult {
     use crate::database::{QueryIn, Sample};
+
+    if let Some(reason) =
+        crate::connection::apple_silicon_refusal(crate::connection::ConnectionType::Snowflake)
+    {
+        return Err(format!("database_browse (refused): {reason}"));
+    }
 
     let offline = crate::local_assets::run_plan::offline_from_env();
     let driver_path = crate::local_assets::run_plan::ensure_snowflake_driver_path(offline)
@@ -2161,21 +2168,27 @@ fn database_browse_snowflake_child(
     };
 
     let stdout = String::from_utf8_lossy(&output.stdout);
+    let append_notice = |base: String| -> String {
+        match &rotation_notice {
+            Some(notice) => format!("{base} ({notice})"),
+            None => base,
+        }
+    };
     let parsed: Value = serde_json::from_str(stdout.trim()).map_err(|_| {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        format!(
+        append_notice(format!(
             "database_browse (failed): {}",
             stderr
                 .trim()
                 .if_empty_or("unexpected output from arc database")
-        )
+        ))
     })?;
     if !output.status.success() {
         let code = parsed["error"].as_str().unwrap_or("failed");
         let msg = parsed["message"]
             .as_str()
             .unwrap_or("Snowflake browse failed");
-        return Err(format!("database_browse ({code}): {msg}"));
+        return Err(append_notice(format!("database_browse ({code}): {msg}")));
     }
 
     match action {
