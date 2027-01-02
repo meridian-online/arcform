@@ -594,6 +594,14 @@ impl Session {
             rotated_secrets: HashMap::new(),
         };
 
+        // Validate every opening connection locally BEFORE preparing drivers, installing
+        // extensions, or exchanging any Snowflake OAuth refresh token, so invalid
+        // connection settings never contact Snowflake or rotate credentials.
+        for (name, conn) in &session.connections {
+            crate::connection::validate_standalone(name, conn)
+                .map_err(|e| DatabaseError::new(DatabaseErrorCode::Refused, e.to_string()))?;
+        }
+
         // Prepare the pinned Snowflake ADBC driver once before opening ANY connection so
         // `std::env::set_var` runs while the process is strictly single-threaded (before
         // any DuckDB instance or helper thread exists). Check Apple silicon first so
@@ -618,6 +626,30 @@ impl Session {
             }
             let offline = crate::local_assets::run_plan::offline_from_env();
             super::snowflake::ensure_process_snowflake_driver_single_threaded(offline)?;
+            // Also check/install DuckDB's `snowflake` extension locally before exchanging
+            // any Snowflake OAuth refresh token so offline or extension refusals never
+            // rotate a credential.
+            let config = duckdb::Config::default()
+                .with("autoinstall_known_extensions", "false")
+                .map_err(|e| super::failed(&e.to_string(), &session.secret_values))?;
+            let scratch = crate::scratch_duckdb::open_in_memory_with_flags(config)
+                .map_err(|e| super::failed(&e.to_string(), &session.secret_values))?;
+            let env_map = session.secrets.connection_env_map();
+            let pins = crate::engine::ExtensionPins::new();
+            for (name, conn) in &session.connections {
+                if conn.r#type == ConnectionType::Snowflake {
+                    super::check_and_install_extensions_for_open(
+                        &scratch,
+                        name,
+                        conn,
+                        &session.dir,
+                        &env_map,
+                        &pins,
+                        offline,
+                    )
+                    .map_err(|e| scrub_error(e, &session.secret_values))?;
+                }
+            }
         }
 
         let names: Vec<String> = session.connections.keys().cloned().collect();
@@ -1866,6 +1898,62 @@ mod tests {
                 .iter()
                 .any(|l| { l["replaced_secrets"]["SF_REFRESH_TOKEN"] == "rt_rotated_session_2" }),
             "expected replaced_secrets line, got: {lines:#?}"
+        );
+    }
+
+    #[test]
+    fn invalid_snowflake_connection_in_serve_refuses_before_contacting_oauth() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&hits);
+        let _srv = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                hits_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let body = r#"{"access_token":"at","refresh_token":"rt","expires_in":600}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = std::io::Write::write_all(&mut stream, resp.as_bytes());
+            }
+        });
+        let base = format!("http://{addr}");
+        let opening = json!({
+            "connections": {
+                "warehouse": {
+                    "type": "snowflake",
+                    "host": "acme-prod",
+                    "options": { "not_a_valid_option": "oops" },
+                    "credentials": { "refresh_token": "SF_REFRESH_TOKEN" }
+                }
+            },
+            "secrets": {
+                "SF_REFRESH_TOKEN": "rt_invalid_conn_must_not_exchange"
+            }
+        })
+        .to_string()
+            + "\n";
+
+        let mut out = Vec::new();
+        let _ = serve_io_with(
+            BufReader::new(std::io::Cursor::new(opening.into_bytes())),
+            &mut out,
+            None,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Some(&base),
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("refused"), "expected refused error: {text}");
+        assert!(
+            !text.contains("rt_invalid_conn_must_not_exchange"),
+            "secret must not leak: {text}"
+        );
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "OAuth server must not be contacted when connection validation fails"
         );
     }
 

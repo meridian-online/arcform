@@ -648,6 +648,96 @@ fn open_attached_with_probe(
     )
 }
 
+/// Validate local extension vetting/pins, install any missing extension, and re-verify
+/// pins on the freshly installed state (so a newly downloaded extension whose SHA-256
+/// differs from `pins` is refused before any remote credential exchange such as
+/// Snowflake OAuth).
+pub(super) fn check_and_install_extensions_for_open(
+    conn: &duckdb::Connection,
+    name: &str,
+    connection: &Connection,
+    dir: &Path,
+    env: &HashMap<String, String>,
+    pins: &crate::engine::ExtensionPins,
+    offline: bool,
+) -> Result<(), DatabaseError> {
+    let is_sf_oauth = connection.r#type == ConnectionType::Snowflake
+        && connection.credentials.contains_key("refresh_token")
+        && !["password", "private_key", "token"]
+            .iter()
+            .any(|slot| connection.credentials.contains_key(*slot));
+    let (preflight_conn, preflight_env) = if is_sf_oauth {
+        let mut c = connection.clone();
+        c.credentials.remove("refresh_token");
+        let synthetic_var = "__ARC_SNOWFLAKE_PREFLIGHT_TOKEN";
+        c.credentials
+            .insert("token".to_string(), synthetic_var.to_string());
+        let mut e = env.clone();
+        e.insert(
+            synthetic_var.to_string(),
+            "__arc_preflight_placeholder__".to_string(),
+        );
+        (std::borrow::Cow::Owned(c), std::borrow::Cow::Owned(e))
+    } else {
+        (
+            std::borrow::Cow::Borrowed(connection),
+            std::borrow::Cow::Borrowed(env),
+        )
+    };
+    check_and_install_extensions_with(
+        || {
+            crate::inspect::check_one_extensions_for_open(
+                conn,
+                name,
+                &preflight_conn,
+                dir,
+                &preflight_env,
+                pins,
+            )
+        },
+        || {
+            crate::inspect::install_for_one(
+                conn,
+                name,
+                &preflight_conn,
+                dir,
+                &preflight_env,
+                pins,
+                offline,
+            )
+        },
+    )
+}
+
+fn check_and_install_extensions_with(
+    mut check: impl FnMut() -> std::result::Result<(), String>,
+    install: impl FnOnce() -> std::result::Result<(), String>,
+) -> Result<(), DatabaseError> {
+    // 1. Check before install so an already-installed mismatch refuses without downloading.
+    check().map_err(|reason| {
+        DatabaseError::new(
+            classify(&reason),
+            format!("arc could not open the database: {reason}"),
+        )
+    })?;
+    // 2. Install any missing extension (honouring offline).
+    install().map_err(|reason| {
+        DatabaseError::new(
+            DatabaseErrorCode::Failed,
+            format!("arc could not open the database: {reason}"),
+        )
+    })?;
+    // 3. Re-check with fresh `ExtensionsOnHand::read` so a newly installed extension whose
+    //    hash disagrees with `pins` refuses before any OAuth refresh-token exchange.
+    check().map_err(|reason| {
+        DatabaseError::new(
+            classify(&reason),
+            format!("arc could not open the database: {reason}"),
+        )
+    })?;
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn open_attached_inner(
     name: &str,
@@ -783,61 +873,16 @@ fn open_attached_inner(
         .map_err(|e| failed(&e.to_string(), &[]))?;
     let conn = crate::scratch_duckdb::open_in_memory_with_flags(config)
         .map_err(|e| failed(&e.to_string(), &[]))?;
-    // Run local extension vetting/pin checks and `install_for_one` BEFORE any Snowflake
-    // OAuth token exchange, substituting a synthetic OAuth token placeholder so prelude
-    // validation sees the Snowflake extension requirement without contacting Snowflake.
-    let (preflight_conn, preflight_env) = if sf_oauth_exchange.is_some() {
-        let mut c = connection.clone();
-        c.credentials.remove("refresh_token");
-        let synthetic_var = "__ARC_SNOWFLAKE_PREFLIGHT_TOKEN";
-        c.credentials
-            .insert("token".to_string(), synthetic_var.to_string());
-        let mut e = env.clone();
-        e.insert(
-            synthetic_var.to_string(),
-            "__arc_preflight_placeholder__".to_string(),
-        );
-        (std::borrow::Cow::Owned(c), std::borrow::Cow::Owned(e))
-    } else {
-        (
-            std::borrow::Cow::Borrowed(&connection),
-            std::borrow::Cow::Borrowed(&env),
-        )
-    };
+    // Run local extension vetting/pin checks (before and after `install_for_one`) BEFORE
+    // any Snowflake OAuth token exchange, substituting a synthetic OAuth token placeholder
+    // so prelude validation sees the Snowflake extension requirement without contacting
+    // Snowflake.
     #[cfg(test)]
     let run_ext_checks = !opts.skip_extension_install;
     #[cfg(not(test))]
     let run_ext_checks = true;
     if run_ext_checks {
-        crate::inspect::check_one_extensions_for_open(
-            &conn,
-            name,
-            &preflight_conn,
-            dir,
-            &preflight_env,
-            &pins,
-        )
-        .map_err(|reason| {
-            DatabaseError::new(
-                classify(&reason),
-                format!("arc could not open the database: {reason}"),
-            )
-        })?;
-        crate::inspect::install_for_one(
-            &conn,
-            name,
-            &preflight_conn,
-            dir,
-            &preflight_env,
-            &pins,
-            offline,
-        )
-        .map_err(|reason| {
-            DatabaseError::new(
-                DatabaseErrorCode::Failed,
-                format!("arc could not open the database: {reason}"),
-            )
-        })?;
+        check_and_install_extensions_for_open(&conn, name, &connection, dir, &env, &pins, offline)?;
     }
     let remaining = remaining_attach_budget(seconds, tried)?;
 
@@ -3287,5 +3332,49 @@ mod tests {
             assert!(!formatted.contains("at_attach_fail_222"), "{formatted}");
             assert!(!formatted.contains("rt_attach_fail_333"), "{formatted}");
         }
+    }
+
+    #[test]
+    fn post_install_extension_pin_mismatch_refuses_before_oauth_can_run() {
+        let mut check_calls = 0usize;
+        let mut install_calls = 0usize;
+        let err = check_and_install_extensions_with(
+            || {
+                check_calls += 1;
+                if check_calls == 1 {
+                    // First pass: extension absent on disk, so pin check skips it.
+                    Ok(())
+                } else {
+                    // Second pass after install: newly installed extension mismatches pin.
+                    Err("snowflake does not match its pin".to_string())
+                }
+            },
+            || {
+                install_calls += 1;
+                Ok(())
+            },
+        )
+        .expect_err("post-install pin mismatch must refuse");
+        assert_eq!(check_calls, 2);
+        assert_eq!(install_calls, 1);
+        assert!(err.message.contains("snowflake does not match its pin"));
+
+        // Pre-install mismatch refuses immediately without calling install.
+        let mut pre_check_calls = 0usize;
+        let mut pre_install_calls = 0usize;
+        let pre_err = check_and_install_extensions_with(
+            || {
+                pre_check_calls += 1;
+                Err("already installed snowflake mismatches pin".to_string())
+            },
+            || {
+                pre_install_calls += 1;
+                Ok(())
+            },
+        )
+        .expect_err("pre-install pin mismatch must refuse before install");
+        assert_eq!(pre_check_calls, 1);
+        assert_eq!(pre_install_calls, 0);
+        assert!(pre_err.message.contains("mismatches pin"));
     }
 }
