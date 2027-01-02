@@ -3,7 +3,7 @@
 Reduces numeric columns that **already exist** to the two coordinates a map is drawn
 from. `op: umap_project@1` reads one Parquet, builds a feature matrix from the columns
 you name, reduces it to two dimensions with UMAP, and writes a Parquet carrying every
-input column plus `projection_x` and `projection_y` as `DOUBLE`.
+input column plus `projection_x` and `projection_y` as `DOUBLE` and `projection_fit_id` as `VARCHAR`.
 
 ```yaml
 - name: project
@@ -137,7 +137,8 @@ precisely when they have been told to trust nothing else.
 **`arc run` refuses a `neighbors:` above one below the input's row count.** When the step runs, after the steps before it, arc counts the rows of the Parquet `input:` names and refuses a set value above the bound before the script starts and before the output's or the fit's directory is created, naming the value, the bound, the row count and the input:
 
 ```
-error: invalid manifest: umap_project: `neighbors: 60` is above 47, one below the 48 rows of build/in.parquet — …
+error: invalid manifest
+  cause: umap_project: `neighbors: 60` is above 47, one below the 48 rows of build/in.parquet — …
 ```
 
 The refusal is not retried, no later step runs, and `arc run` exits 1, as it does for a value below 2. It is a refusal at run rather than at load because the manifest cannot know the row count: an earlier step may write the input. An input arc cannot read is not refused here; the script reads it next and fails naming it.
@@ -268,7 +269,7 @@ neighbourhood is somewhere else on the map. That is a property of two dimensions
 a defect of this operator — 256 dimensions of structure do not fit in two, and a
 projection that preserved every neighbourhood would not be a projection.
 
-The measurement inflates on a small input: on this repository's 48-row text fixture
+The measurement inflates on a small input: on the earlier 48-row text fixture (since replaced by a numeric housing fixture)
 the same k of 10 covers a fifth of the whole corpus and the overlap rises to 66.5%.
 The 4,000-point figure is the one to reason from.
 
@@ -382,19 +383,19 @@ Four costs, measured rather than assumed:
 1. **Model persistence.** `.transform()` needs the FITTED reducer object, not just
    its output coordinates — the k-NN graph and the optimised embedding it walks to
    place a new point have to survive between the process that ran `fit()` and a
-   later process that runs `.transform()`, and this operator today persists nothing
+   later process that runs `.transform()`, and before `--fit` was added, this operator persisted nothing
    between invocations. Pickled, the fitted reducer for the 3,000-row base is
    **3.6 MB**. It would need a place in a Protocol's asset graph — most naturally a
    `produces` asset the first fit writes and a `reads` asset a later append-only run
    reads back.
 
-2. **A compatibility rule that does not exist yet.** A persisted model is only valid
+2. **A compatibility rule (unbuilt when priced; now implemented for `--fit`).** A persisted model is only valid
    for the SAME base rows under the SAME knobs it was fit with — if a base row's
    values changed, or a row was removed, or `neighbors:`/`min_dist:`/`metric:`
    moved, the persisted model no longer describes the current input and
    `.transform()` would silently place new rows against a mapping that has quietly
-   gone stale. Nothing prices or designs that check here; it is named as a real,
-   unbuilt requirement, not assumed away.
+   gone stale. Nothing priced or designed that check here; it was named as a real
+   requirement to build (and is now implemented under "Placing appended rows into a persisted fit" below), not assumed away.
 
 3. **Whether the base rows actually stay put — measured, not assumed.**
    `reducer.embedding_` was captured right after `fit()` and compared, by max
@@ -433,10 +434,10 @@ Four costs, measured rather than assumed:
 named, not asserted. `compute_staleness` (`src/runner/staleness.rs`) marks a step stale
 whenever `is_hash_stale` finds its declared inputs have changed — appending a row to
 this step's input Parquet is exactly that — and where `preconditions:` exist,
-staleness is `hash_stale || !preconditions_fresh`: a precondition can only ADD
+staleness is `hash_check != HashCheck::Fresh || !preconditions_fresh`: a precondition can only ADD
 staleness, never suppress a hash-driven one. There is no branch anywhere in that
-function, and no flag on `arc run` (`--force` and `--param` are the only ones; there
-is no per-step selector), that lets a step whose input changed stay un-run pending a
+function, and no flag on `arc run` (none of its options is a per-step selector),
+that lets a step whose input changed stay un-run pending a
 separate, later user action. `runner::tests::step_kinds::test_glob_read_change_forces_the_reading_step_stale`
 pins exactly this: appending bytes to a step's read glob is one of three mutations
 the test proves forces that step stale, and it is asserted, not incidental.

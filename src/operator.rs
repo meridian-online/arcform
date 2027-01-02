@@ -949,6 +949,11 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
         "description": "Extra non-secret request headers (a default User-Agent is set unless overridden). Literal Authorization and Cookie headers are refused; use `headers_env` instead.",
         "additionalProperties": { "type": "string" }
     });
+    let str_headers_opendal = json!({
+        "type": "object",
+        "description": "Extra non-secret request headers (http/https only). Literal Authorization and Cookie headers are refused; use `headers_env` instead.",
+        "additionalProperties": { "type": "string" }
+    });
     let header_env_secrets_http_fetch = json!({
         "type": "object",
         "description": "Secret-backed request headers. Each value is an environment-variable name (`[A-Za-z_][A-Za-z0-9_]*`) or `{ env, prefix?, suffix? }`. Resolved values bypass the shared fetch cache and are stripped on HTTP redirects.",
@@ -1019,7 +1024,7 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
             json!({
                 "from": { "type": "string", "description": "Scheme-dispatched source: https://host/key, s3://bucket/key, r2://bucket/key, gcs://bucket/key, azblob://container/key, ftp://host/path, sftp://host/path, webhdfs://host/path (HDFS over HTTP) or swebhdfs://host/path (over HTTPS). A host may give a port. The path on a file server or HDFS is from its root folder, not the folder the user signs in to." },
                 "to": { "type": "string", "description": "Destination path, relative to the protocol directory. Written atomically." },
-                "headers": str_headers,
+                "headers": str_headers_opendal,
                 "headers_env": header_env_secrets_opendal,
                 "credential": store_credential_schema(true),
             }),
@@ -1595,7 +1600,7 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
                 "allow_publish": {
                     "type": "boolean",
                     "default": false,
-                    "description": "Allow publish steps inside the child Protocol when the parent runs with `--publish`. When false, the child runs with `--no-publish`. Setting true makes the step run every time."
+                    "description": "Allow publish steps inside the child Protocol unless the parent runs with `--no-publish` (forwarding `--publish` when the parent runs with it). When false, the child runs with `--no-publish`. Setting true makes the step run every time."
                 }
             }),
             &["protocol"],

@@ -1034,6 +1034,82 @@ impl Clock {
     }
 }
 
+/// How often the interrupt watcher checks `clock.cancelled` or re-sends `handle.interrupt()`
+/// after cancellation or timeout has triggered.
+///
+/// DuckDB clears a connection's interrupt flag at the start of each statement, so a single
+/// `interrupt()` that lands just before statement execution starts (or between statements
+/// in a batch) is silently dropped. Re-sending until the guarded closure returns guarantees
+/// the running statement observes it, and joining the watcher before returning guarantees
+/// no interrupt leaks onto the next request.
+const INTERRUPT_POLL: Duration = Duration::from_millis(10);
+
+/// Failure returned by [`run_with_duckdb_guard`].
+pub(super) enum GuardedErr {
+    Cancelled,
+    DuckDb {
+        error: duckdb::Error,
+        timed_out: bool,
+    },
+}
+
+/// Run `work` on `conn` on a deep stack while a watcher thread enforces `limit` and
+/// `clock`'s cancellation flag through `conn.interrupt_handle()`.
+///
+/// Once cancelled or past `limit`, the watcher re-sends `handle.interrupt()` every
+/// [`INTERRUPT_POLL`] until `work` finishes so an interrupt arriving right before DuckDB
+/// enters statement execution is never lost. The watcher is joined before returning so no
+/// late interrupt can land on a subsequent statement.
+pub(super) fn run_with_duckdb_guard<T>(
+    conn: &duckdb::Connection,
+    clock: &Clock,
+    limit: Duration,
+    work: impl FnOnce(&duckdb::Connection) -> duckdb::Result<T>,
+) -> Result<T, GuardedErr> {
+    let handle = conn.interrupt_handle();
+    let fired = Arc::new(AtomicBool::new(false));
+    let cancel = clock.cancelled.clone();
+    let (done, wait) = mpsc::channel::<()>();
+    let watcher = {
+        let fired = Arc::clone(&fired);
+        std::thread::spawn(move || {
+            let deadline = Instant::now() + limit;
+            loop {
+                let cancelled = cancel
+                    .as_ref()
+                    .is_some_and(|flag| flag.load(Ordering::SeqCst));
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let step = if cancelled {
+                    handle.interrupt();
+                    INTERRUPT_POLL
+                } else if remaining.is_zero() {
+                    fired.store(true, Ordering::SeqCst);
+                    handle.interrupt();
+                    INTERRUPT_POLL
+                } else {
+                    remaining.min(INTERRUPT_POLL)
+                };
+                if wait.recv_timeout(step) != Err(mpsc::RecvTimeoutError::Timeout) {
+                    break;
+                }
+            }
+        })
+    };
+    // DuckDB plans a nested query by recursion, on the stack it is called on.
+    let result = crate::sql_tree::on_deep_stack(|| work(conn));
+    // Dropping the sender wakes the watcher, which is joined so that no interrupt
+    // can land on the statement after this one.
+    drop(done);
+    let _ = watcher.join();
+    if clock.is_cancelled() {
+        return Err(GuardedErr::Cancelled);
+    }
+    result.map_err(|error| GuardedErr::DuckDb {
+        error,
+        timed_out: fired.load(Ordering::SeqCst),
+    })
+}
+
 /// A row of a result, each value as text.
 pub(super) type Row = Vec<Option<String>>;
 
@@ -1255,26 +1331,16 @@ impl Attached {
             return Err(time_limit());
         };
         let left = Self::patience(self.kind, left);
-        let handle = self.conn.interrupt_handle();
-        let fired = Arc::new(AtomicBool::new(false));
-        let (done, wait) = mpsc::channel::<()>();
-        let watcher = {
-            let fired = Arc::clone(&fired);
-            std::thread::spawn(move || {
-                if wait.recv_timeout(left) == Err(mpsc::RecvTimeoutError::Timeout) {
-                    fired.store(true, Ordering::SeqCst);
-                    handle.interrupt();
-                }
-            })
-        };
-        // DuckDB plans a nested query by recursion, on the stack it is called on.
         let started = Instant::now();
-        let result = crate::sql_tree::on_deep_stack(|| work(&self.conn));
-        // Dropping the sender wakes the watcher, which is joined so that no interrupt
-        // can land on the statement after this one.
-        drop(done);
-        let _ = watcher.join();
-        result.map_err(|e| {
+        let result = run_with_duckdb_guard(&self.conn, clock, left, work);
+        result.map_err(|err| {
+            let GuardedErr::DuckDb {
+                error: e,
+                timed_out,
+            } = err
+            else {
+                return cancelled_error();
+            };
             let message = e.to_string();
             // When `mssql_query_timeout` expires before the client watcher fires, DuckDB's
             // mssql extension closes the TDS socket and surfaces "Connection closed while
@@ -1287,12 +1353,7 @@ impl Attached {
                     .contains("connection closed while waiting")
                 && started.elapsed() + Duration::from_millis(250)
                     >= Duration::from_millis(self.statement_timeout_ms.get());
-            if clock.is_cancelled() {
-                cancelled_error()
-            } else if fired.load(Ordering::SeqCst)
-                || says_timed_out(&message)
-                || mssql_timeout_closed
-            {
+            if timed_out || says_timed_out(&message) || mssql_timeout_closed {
                 time_limit()
             } else {
                 self.failure(&message)
@@ -1868,20 +1929,8 @@ pub(super) fn query_duckdb_many(
     } else {
         left
     };
-    let handle = conn.interrupt_handle();
-    let fired = Arc::new(AtomicBool::new(false));
-    let (done, wait) = mpsc::channel::<()>();
-    let watcher = {
-        let fired = Arc::clone(&fired);
-        std::thread::spawn(move || {
-            if wait.recv_timeout(left) == Err(mpsc::RecvTimeoutError::Timeout) {
-                fired.store(true, Ordering::SeqCst);
-                handle.interrupt();
-            }
-        })
-    };
     let started = Instant::now();
-    let written = crate::sql_tree::on_deep_stack(|| -> duckdb::Result<i64> {
+    let written = run_with_duckdb_guard(&conn, &clock, left, |conn| {
         conn.execute_batch(&format!("COPY ({select}) TO {file} (FORMAT parquet)"))?;
         conn.query_row(
             &format!("SELECT count(*) FROM read_parquet({file})"),
@@ -1889,8 +1938,6 @@ pub(super) fn query_duckdb_many(
             |r| r.get::<_, i64>(0),
         )
     });
-    drop(done);
-    let _ = watcher.join();
 
     match written {
         Ok(rows) => Ok(Sample {
@@ -1905,11 +1952,15 @@ pub(super) fn query_duckdb_many(
             method: "duckdb".to_string(),
             stopped_by: None,
         }),
-        Err(e) => {
-            let _ = std::fs::remove_file(&path);
-            if let (Some(dir), Some(name)) = (path.parent(), path.file_name()) {
-                let _ = std::fs::remove_file(dir.join(format!("tmp_{}", name.to_string_lossy())));
-            }
+        Err(err) => {
+            sample::cleanup_failed_parquet(&path);
+            let GuardedErr::DuckDb {
+                error: e,
+                timed_out,
+            } = err
+            else {
+                return Err(cancelled_error());
+            };
             let message = e.to_string();
             let mssql_timeout_closed = has_mssql
                 && message
@@ -1917,12 +1968,7 @@ pub(super) fn query_duckdb_many(
                     .contains("connection closed while waiting")
                 && started.elapsed() + Duration::from_millis(250)
                     >= Duration::from_millis(mssql_timeout_ms);
-            if clock.is_cancelled() {
-                Err(cancelled_error())
-            } else if fired.load(Ordering::SeqCst)
-                || says_timed_out(&message)
-                || mssql_timeout_closed
-            {
+            if timed_out || says_timed_out(&message) || mssql_timeout_closed {
                 Ok(Sample {
                     files: Vec::new(),
                     method: "duckdb".to_string(),
@@ -2771,5 +2817,179 @@ mod tests {
             classify("IO Error: SQL compilation error: syntax error line 1 at position 7"),
             DatabaseErrorCode::Failed
         );
+    }
+
+    #[test]
+    fn run_with_duckdb_guard_reinterrupts_when_cancel_precedes_statement_start() {
+        let conn = crate::scratch_duckdb::open_in_memory().unwrap();
+        let flag = Arc::new(AtomicBool::new(true));
+        let clock = Clock::with_cancel(30, Some(Arc::clone(&flag)));
+
+        // Reproduce the exact race window: `cancel` set the flag and sent its single
+        // `interrupt()` right before DuckDB entered statement execution, which clears
+        // DuckDB's connection interrupt flag on statement start.
+        conn.interrupt_handle().interrupt();
+
+        let started = Instant::now();
+        let outcome = run_with_duckdb_guard(&conn, &clock, Duration::from_secs(30), |c| {
+            c.execute_batch("SELECT sum(i) FROM range(100000000000) t(i)")
+        });
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(outcome, Err(GuardedErr::Cancelled)),
+            "expected Cancelled outcome"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "re-interrupt took too long: {elapsed:?}"
+        );
+
+        // Once the watcher is joined, the next statement on the same connection succeeds.
+        let next: i64 = conn.query_row("SELECT 42", [], |r| r.get(0)).unwrap();
+        assert_eq!(next, 42);
+    }
+
+    #[test]
+    fn run_with_duckdb_guard_stops_when_cancel_arrives_mid_query() {
+        let conn = crate::scratch_duckdb::open_in_memory().unwrap();
+        let flag = Arc::new(AtomicBool::new(false));
+        let clock = Clock::with_cancel(30, Some(Arc::clone(&flag)));
+
+        // Flip only the cancellation flag (without calling `interrupt()` directly) so
+        // only the watcher polling `INTERRUPT_POLL` can stop the running query.
+        let trigger = Arc::clone(&flag);
+        let canceller = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            trigger.store(true, Ordering::SeqCst);
+        });
+
+        let started = Instant::now();
+        let outcome = run_with_duckdb_guard(&conn, &clock, Duration::from_secs(30), |c| {
+            c.execute_batch("SELECT sum(i) FROM range(100000000000) t(i)")
+        });
+        let elapsed = started.elapsed();
+        canceller.join().unwrap();
+        assert!(
+            matches!(outcome, Err(GuardedErr::Cancelled)),
+            "expected Cancelled outcome"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "mid-query cancel poll took too long: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn run_with_duckdb_guard_reports_cancelled_when_work_finishes_after_cancel() {
+        let conn = crate::scratch_duckdb::open_in_memory().unwrap();
+        let flag = Arc::new(AtomicBool::new(false));
+        let clock = Clock::with_cancel(30, Some(Arc::clone(&flag)));
+
+        let outcome = run_with_duckdb_guard(&conn, &clock, Duration::from_secs(30), |_| {
+            flag.store(true, Ordering::SeqCst);
+            Ok(7_i64)
+        });
+        assert!(
+            matches!(outcome, Err(GuardedErr::Cancelled)),
+            "expected Cancelled when flag flipped before work returned"
+        );
+    }
+
+    #[test]
+    fn run_with_duckdb_guard_reinterrupts_when_timeout_precedes_statement_start() {
+        let conn = crate::scratch_duckdb::open_in_memory().unwrap();
+        let clock = Clock::with_cancel(30, None);
+
+        let started = Instant::now();
+        let outcome = run_with_duckdb_guard(&conn, &clock, Duration::ZERO, |c| {
+            c.execute_batch("SELECT sum(i) FROM range(100000000000) t(i)")
+        });
+        let elapsed = started.elapsed();
+        match outcome {
+            Err(GuardedErr::DuckDb { timed_out, .. }) => {
+                assert!(timed_out, "expected timed_out == true");
+                assert!(
+                    elapsed < Duration::from_secs(2),
+                    "timeout re-interrupt took too long: {elapsed:?}"
+                );
+            }
+            _ => panic!("expected timed-out Err outcome"),
+        }
+
+        let next: i64 = conn.query_row("SELECT 42", [], |r| r.get(0)).unwrap();
+        assert_eq!(next, 42);
+    }
+
+    #[test]
+    fn guarded_and_query_duckdb_many_classify_server_timeout_errors_and_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("shop.duckdb");
+        crate::scratch_duckdb::open(&db)
+            .unwrap()
+            .execute_batch("CREATE TABLE t(id INT);")
+            .unwrap();
+        let conn_cfg: Connection =
+            serde_json::from_str(r#"{"type": "duckdb", "path": "shop.duckdb"}"#).unwrap();
+        let secrets = SecretResolver::new(None, std::collections::HashMap::new());
+        let attached = open_attached("shop", &conn_cfg, &secrets, dir.path(), 10, None).unwrap();
+        let clock = Clock::with_cancel(10, None);
+
+        let timeout_err = attached
+            .guarded(&clock, |c| {
+                c.execute_batch("SELECT error('canceling statement due to statement timeout')")
+            })
+            .unwrap_err();
+        assert_eq!(timeout_err.code, DatabaseErrorCode::TimeLimit);
+        assert_eq!(
+            timeout_err.message,
+            "the database did not answer within the time limit"
+        );
+
+        let plain_err = attached
+            .guarded(&clock, |c| c.execute_batch("SELECT error('boom')"))
+            .unwrap_err();
+        assert_eq!(plain_err.code, DatabaseErrorCode::Failed);
+
+        let conns = BTreeMap::from([("shop".to_string(), conn_cfg)]);
+        let limits = Limits {
+            rows: 10,
+            seconds: 10,
+            bytes: 1_000,
+        };
+        let out_timeout = dir.path().join("out_timeout");
+        let stopped = query_duckdb_many(
+            MultiDuckDbQuery {
+                connections: &conns,
+                secrets: &secrets,
+                dir: dir.path(),
+                protocol: None,
+                sql: "SELECT error('canceling statement due to statement timeout')",
+                into: &out_timeout,
+                limits: &limits,
+                cancel: None,
+                application_name: None,
+            },
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(stopped.stopped_by, Some(Limit::Time));
+
+        let out_fail = dir.path().join("out_fail");
+        let failed = query_duckdb_many(
+            MultiDuckDbQuery {
+                connections: &conns,
+                secrets: &secrets,
+                dir: dir.path(),
+                protocol: None,
+                sql: "SELECT error('boom')",
+                into: &out_fail,
+                limits: &limits,
+                cancel: None,
+                application_name: None,
+            },
+            |_| {},
+        )
+        .unwrap_err();
+        assert_eq!(failed.code, DatabaseErrorCode::Failed);
     }
 }

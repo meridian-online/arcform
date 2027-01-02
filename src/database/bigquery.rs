@@ -253,12 +253,6 @@ pub(super) fn bq_dry_run_on(
     clock: &Clock,
     secrets: &[String],
 ) -> Result<u64, DatabaseError> {
-    use std::sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-        mpsc,
-    };
-
     if clock.is_cancelled() {
         return Err(cancelled_error());
     }
@@ -272,28 +266,19 @@ pub(super) fn bq_dry_run_on(
         literal(alias),
         literal(sql)
     );
-    let handle = conn.interrupt_handle();
-    let fired = Arc::new(AtomicBool::new(false));
-    let (done, wait) = mpsc::channel::<()>();
-    let watcher = {
-        let fired = Arc::clone(&fired);
-        std::thread::spawn(move || {
-            if wait.recv_timeout(left) == Err(mpsc::RecvTimeoutError::Timeout) {
-                fired.store(true, Ordering::SeqCst);
-                handle.interrupt();
-            }
-        })
-    };
-    let raw = crate::sql_tree::on_deep_stack(|| {
+    let raw = super::run_with_duckdb_guard(conn, clock, left, |conn| {
         conn.query_row(&call, [], |row| row.get::<_, Option<String>>(0))
-    });
-    drop(done);
-    let _ = watcher.join();
-    let raw = raw.map_err(|e| {
+    })
+    .map_err(|err| {
+        let super::GuardedErr::DuckDb {
+            error: e,
+            timed_out,
+        } = err
+        else {
+            return cancelled_error();
+        };
         let msg = e.to_string();
-        if clock.is_cancelled() {
-            cancelled_error()
-        } else if fired.load(Ordering::SeqCst) || super::says_timed_out(&msg) {
+        if timed_out || super::says_timed_out(&msg) {
             time_limit()
         } else {
             super::failed(&msg, secrets)
@@ -339,12 +324,6 @@ fn bq_table_types_on(
     clock: &Clock,
     secrets: &[String],
 ) -> Result<Vec<(String, String)>, DatabaseError> {
-    use std::sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-        mpsc,
-    };
-
     if names.is_empty() {
         return Ok(Vec::new());
     }
@@ -371,30 +350,21 @@ fn bq_table_types_on(
         literal(alias),
         literal(&bq_sql)
     );
-    let handle = conn.interrupt_handle();
-    let fired = Arc::new(AtomicBool::new(false));
-    let (done, wait) = mpsc::channel::<()>();
-    let watcher = {
-        let fired = Arc::clone(&fired);
-        std::thread::spawn(move || {
-            if wait.recv_timeout(left) == Err(mpsc::RecvTimeoutError::Timeout) {
-                fired.store(true, Ordering::SeqCst);
-                handle.interrupt();
-            }
-        })
-    };
-    let fetched = crate::sql_tree::on_deep_stack(|| -> duckdb::Result<Vec<(String, String)>> {
+    let fetched = super::run_with_duckdb_guard(conn, clock, left, |conn| {
         let mut q = conn.prepare(&call)?;
         let rows = q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
         rows.collect()
     });
-    drop(done);
-    let _ = watcher.join();
-    fetched.map_err(|e| {
+    fetched.map_err(|err| {
+        let super::GuardedErr::DuckDb {
+            error: e,
+            timed_out,
+        } = err
+        else {
+            return cancelled_error();
+        };
         let msg = e.to_string();
-        if clock.is_cancelled() {
-            cancelled_error()
-        } else if fired.load(Ordering::SeqCst) || super::says_timed_out(&msg) {
+        if timed_out || super::says_timed_out(&msg) {
             time_limit()
         } else {
             super::failed(&msg, secrets)
@@ -574,12 +544,6 @@ fn check_protocol_objects_over_bigquery(
     bq_conns: &BTreeMap<String, &Connection>,
     clock: &Clock,
 ) -> Result<(), DatabaseError> {
-    use std::sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-        mpsc,
-    };
-
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum ObjKind {
         View,
@@ -612,19 +576,7 @@ fn check_protocol_objects_over_bigquery(
         )
     })?;
     let attach_sql = format!("ATTACH {} AS __arc_protocol (READ_ONLY)", literal(path_str));
-    let handle = local_conn.interrupt_handle();
-    let fired = Arc::new(AtomicBool::new(false));
-    let (done, wait) = mpsc::channel::<()>();
-    let watcher = {
-        let fired = Arc::clone(&fired);
-        std::thread::spawn(move || {
-            if wait.recv_timeout(left) == Err(mpsc::RecvTimeoutError::Timeout) {
-                fired.store(true, Ordering::SeqCst);
-                handle.interrupt();
-            }
-        })
-    };
-    let read_result = (|| -> duckdb::Result<Vec<(ObjKind, String, String, String)>> {
+    let read_result = super::run_with_duckdb_guard(&local_conn, clock, left, |local_conn| {
         local_conn.execute_batch(&attach_sql)?;
         let mut defs = Vec::new();
         for (kind, query) in [
@@ -657,13 +609,16 @@ fn check_protocol_objects_over_bigquery(
             }
         }
         Ok(defs)
-    })();
-    drop(done);
-    let _ = watcher.join();
-    let defs = read_result.map_err(|e| {
-        if clock.is_cancelled() {
-            cancelled_error()
-        } else if fired.load(Ordering::SeqCst) {
+    });
+    let defs = read_result.map_err(|err| {
+        let super::GuardedErr::DuckDb {
+            error: e,
+            timed_out,
+        } = err
+        else {
+            return cancelled_error();
+        };
+        if timed_out {
             time_limit()
         } else {
             DatabaseError::new(

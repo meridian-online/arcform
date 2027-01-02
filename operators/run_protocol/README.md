@@ -36,7 +36,7 @@ Nothing beyond arc: arc does this work in its own code.
 
 | Key | Type | Required | Default | Description |
 |---|---|---|---|---|
-| `allow_publish` | boolean | no | `false` | Allow publish steps inside the child Protocol when the parent runs with `--publish`. When false, the child runs with `--no-publish`. Setting true makes the step run every time. |
+| `allow_publish` | boolean | no | `false` | Allow publish steps inside the child Protocol unless the parent runs with `--no-publish` (forwarding `--publish` when the parent runs with it). When false, the child runs with `--no-publish`. Setting true makes the step run every time. |
 | `params` | mapping | no | none | Parameters passed to the child Protocol via `--param=key=value`. Each key must be declared in the child's `params:` block. |
 | `protocol` | string | yes | none | Child Protocol reference: a relative path (`./sub/` or `../other/`) or a registry identifier (`namespace/name` or `namespace/name@revision`). |
 | `secrets` | list of string | no | none | Secret names resolved from the parent's environment, forwarded secrets, or `dotenv:` files and delivered to the child over `--secrets-stdin` (never as child process environment variables). Values are available only to child steps, connections, or preludes that declare or request those secrets, and are scrubbed from the child's run records. Names starting with `ARC_` or reserved runtime variables are refused, and missing or empty values fail before spawning. |

@@ -35,6 +35,10 @@ Rationale for each change is recorded in the project's design notes and commit h
   - **A command in a list is passed over only when it has `depends_on:` or `preconditions:`.** One that doesn't say what it reads runs every time, as it does outside a list, and so does one that reads a remote address.
   - **An item passed over keeps its `attempts` and `asked_at` in `<block>_items`** and takes no `pause_sec` unless its source was asked.
 
+### Fixed
+
+- **`uvr@1` no longer loads `.Rprofile` or `.Renviron` from the Protocol's folder or the user's home directory,** even when `UVR_USER_PROFILE` or `UVR_USER_ENVIRON` is set in the environment or when uvr compiles a source package. Declare any credential an R script needs under the step's `secrets:`.
+
 ## [0.4.0] - 2027-01-01
 
 arc 0.4.0 turns a local DuckDB Protocol into a full end-to-end workbench for reading external data, connecting to databases, modelling, and publishing reports and outputs.

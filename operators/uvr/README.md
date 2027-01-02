@@ -8,7 +8,7 @@ Runs an R script the Protocol carries, pinned by its SHA-256, with an exact vers
 - The first run downloads R and installs the packages, which uvr keeps for later runs. An older version of a package may have to be compiled, which needs the machine's build tools.
 - The script sees only the packages in `deps` and those they need, not the ones installed on the machine. The packages a pinned package needs in turn are not pinned: list one in `deps` to pin it.
 - R runs a copy of the script from a temporary directory, so `source()` another file by its path from the Protocol's folder. The digest does not cover that file, so name it under `reads`.
-- Name a credential the script needs under the step's `secrets:`.
+- R does not load the Protocol's or the user's `.Rprofile` or `.Renviron`. Name a credential the script needs under the step's `secrets:`.
 
 <!-- arc:reference:start -->
 

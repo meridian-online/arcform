@@ -121,8 +121,8 @@ mod read {
     use polars_core::prelude::{AnyValue, DataFrame, DataType, Series, TimeUnit as FrameUnit};
     use polars_readstat_rs::stata::{Endian, NumericType, StataReader, VarType};
     use polars_readstat_rs::{
-        ReadStatFormat, ReadstatBatchIter, ScanOptions, metadata_json_por, read_por,
-        readstat_batch_iter, readstat_metadata_json, readstat_schema,
+        ReadStatFormat, ReadstatBatchIter, Sas7bdatReader, ScanOptions, metadata_json_por,
+        read_por, read_xpt_metadata, readstat_batch_iter, readstat_metadata_json, readstat_schema,
     };
 
     use super::super::table_load::{
@@ -173,18 +173,34 @@ mod read {
     }
 
     /// Refuse a SAS transport file of several datasets, of which the crate would read
-    /// the first and take the others' bytes for its rows.
-    fn check_one_dataset(path: &Path) -> Result<()> {
-        let unreadable = |e: std::io::Error| failed(NAME, format!("read {}: {e}", path.display()));
-        let mut file = BufReader::new(File::open(path).map_err(unreadable)?);
+    /// the first and take the others' bytes for its rows, or one cut off mid-record or
+    /// mid-row (where the crate otherwise stops quietly on `UnexpectedEof`).
+    fn check_transport(path: &Path) -> Result<()> {
+        let unreadable =
+            |e: &dyn std::fmt::Display| failed(NAME, format!("read {}: {e}", path.display()));
+        let file = File::open(path).map_err(|e| unreadable(&e))?;
+        let file_len = file.metadata().map_err(|e| unreadable(&e))?.len();
+        if !file_len.is_multiple_of(80) {
+            return Err(failed(
+                NAME,
+                format!(
+                    "read {}: file is cut off mid-record ({} of 80 bytes in the last record)",
+                    path.display(),
+                    file_len % 80
+                ),
+            ));
+        }
+        let mut file = BufReader::new(file);
         let mut record = [0u8; 80];
+        let mut last = [0u8; 80];
         let mut datasets = 0;
         loop {
             match file.read_exact(&mut record) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
-                Err(e) => return Err(unreadable(e)),
+                Err(e) => return Err(unreadable(&e)),
             }
+            last = record;
             if [
                 b"MEMBER  HEADER RECORD".as_slice(),
                 b"MEMBV8  HEADER RECORD",
@@ -205,7 +221,49 @@ mod read {
                 ),
             ));
         }
+        let meta = read_xpt_metadata(path).map_err(|e| unreadable(&e))?;
+        let rem = file_len
+            .saturating_sub(meta.data_offset)
+            .checked_rem(meta.row_length as u64)
+            .unwrap_or(0) as usize;
+        // Observations are packed contiguously and only the final 80-byte record is
+        // space-padded, so valid padding after the last complete row is under 80 bytes
+        // and holds only ASCII spaces.
+        if rem >= 80 || last[80 - rem..].iter().any(|&b| b != b' ') {
+            return Err(failed(
+                NAME,
+                format!(
+                    "read {}: file ends in a partial row ({rem} trailing bytes after the last \
+                     complete row)",
+                    path.display()
+                ),
+            ));
+        }
         Ok(())
+    }
+
+    /// Check that a `.sas7bdat` file is at least as long as its header says
+    /// (`header_length + page_count * page_length`), and return the row count its metadata
+    /// declares. The crate treats `UnexpectedEof` on a page read as a quiet end of data.
+    fn check_sas(path: &Path) -> Result<usize> {
+        let unreadable =
+            |e: &dyn std::fmt::Display| failed(NAME, format!("read {}: {e}", path.display()));
+        let reader = Sas7bdatReader::open(path).map_err(|e| unreadable(&e))?;
+        let header = reader.header();
+        let expected_bytes = u128::from(header.header_length as u64)
+            + u128::from(header.page_count as u64) * u128::from(header.page_length as u64);
+        let actual_bytes = std::fs::metadata(path).map_err(|e| unreadable(&e))?.len();
+        if u128::from(actual_bytes) < expected_bytes {
+            return Err(failed(
+                NAME,
+                format!(
+                    "read {}: file is cut off at {actual_bytes} bytes; its header says \
+                     {expected_bytes}",
+                    path.display()
+                ),
+            ));
+        }
+        Ok(reader.metadata().row_count)
     }
 
     /// What a Stata display format says its variable's number counts, from 1 January 1960.
@@ -734,9 +792,6 @@ mod read {
             ));
         }
         File::open(&path).map_err(|e| failed(NAME, format!("open {}: {e}", path.display())))?;
-        if format == FileFormat::SasTransport {
-            check_one_dataset(&path)?;
-        }
         no_panic(NAME, &path, || load(cfg, ctx, &path, format))
     }
 
@@ -748,6 +803,14 @@ mod read {
     ) -> Result<StepOutput> {
         let unreadable =
             |e: &dyn std::fmt::Display| failed(NAME, format!("read {}: {e}", path.display()));
+        let expected_rows = match format {
+            FileFormat::Sas => Some(check_sas(path)?),
+            FileFormat::SasTransport => {
+                check_transport(path)?;
+                None
+            }
+            _ => None,
+        };
         let loader = Loader::open(NAME, ctx.db_path)?;
         let mut columns;
         let conversions;
@@ -776,7 +839,7 @@ mod read {
                 rows: Some(rows),
                 waits_when_dropped: format != FileFormat::Sas,
             };
-            loader.table(&cfg.output, &columns, |push| {
+            let loaded = loader.table(&cfg.output, &columns, |push| {
                 for batch in batches {
                     let batch = batch.map_err(|e| unreadable(&e))?;
                     let stored = match &mut dates {
@@ -787,6 +850,18 @@ mod read {
                 }
                 Ok(())
             })?;
+            if let Some(expected_rows) = expected_rows
+                && loaded < expected_rows
+            {
+                return Err(failed(
+                    NAME,
+                    format!(
+                        "read {}: file ended after {loaded} of the {expected_rows} rows its header \
+                         says",
+                        path.display()
+                    ),
+                ));
+            }
         } else {
             let (_, frame) = read_por(path).map_err(|e| unreadable(&e))?;
             (columns, conversions) = layout(frame.schema().iter(), None);
@@ -982,11 +1057,66 @@ mod read {
             let one = std::fs::read("tests/fixtures/readers/survey.xpt").unwrap();
             let path = dir.path().join("two.xpt");
             std::fs::write(&path, &one).unwrap();
-            check_one_dataset(&path).unwrap();
+            check_transport(&path).unwrap();
             // The library header takes three records; what follows is a dataset.
             std::fs::write(&path, [&one[..], &one[240..]].concat()).unwrap();
-            let error = check_one_dataset(&path).unwrap_err().to_string();
+            let error = check_transport(&path).unwrap_err().to_string();
             assert!(error.contains("holds 2 datasets"), "{error}");
+        }
+
+        #[test]
+        fn a_cut_off_transport_file_is_refused() {
+            let dir = tempfile::tempdir().unwrap();
+            for fixture in ["survey.xpt", "elapsed.xpt"] {
+                let path = Path::new("tests/fixtures/readers").join(fixture);
+                check_transport(&path).unwrap();
+            }
+            let xpt = std::fs::read("tests/fixtures/readers/survey.xpt").unwrap();
+            let path = dir.path().join("cut.xpt");
+            // Cut mid-record (not a multiple of 80 bytes).
+            std::fs::write(&path, &xpt[..1550]).unwrap();
+            let error = check_transport(&path).unwrap_err().to_string();
+            assert!(error.contains("cut off mid-record"), "{error}");
+
+            // Cut on an 80-byte boundary mid-row (trailing bytes are not space padding).
+            std::fs::write(&path, &xpt[..1520]).unwrap();
+            let error = check_transport(&path).unwrap_err().to_string();
+            assert!(error.contains("partial row"), "{error}");
+
+            // A wide row (> 80 bytes) cut on an 80-byte boundary inside 80 or more bytes
+            // of leading ASCII spaces still leaves rem >= 80 and must be refused.
+            let mut wide = xpt[..1440].to_vec();
+            // Widen the second variable (NAME, namestr at 640 + 140) from 3 to 168 bytes
+            // so row_length becomes 200.
+            wide[640 + 140 + 4..640 + 140 + 6].copy_from_slice(&168u16.to_be_bytes());
+            let valid_wide = [&wide[..], &[b' '; 240]].concat();
+            std::fs::write(&path, &valid_wide).unwrap();
+            check_transport(&path).unwrap();
+            for data_bytes in [80, 320] {
+                let cut_wide = [&wide[..], &vec![b' '; data_bytes]].concat();
+                std::fs::write(&path, &cut_wide).unwrap();
+                let error = check_transport(&path).unwrap_err().to_string();
+                assert!(error.contains("partial row"), "{data_bytes}: {error}");
+            }
+        }
+
+        #[test]
+        fn a_cut_off_sas_file_is_refused() {
+            assert_eq!(
+                check_sas(Path::new("tests/fixtures/readers/airline.sas7bdat")).unwrap(),
+                32
+            );
+            let dir = tempfile::tempdir().unwrap();
+            let mut file = std::fs::read("tests/fixtures/readers/airline.sas7bdat").unwrap();
+            // Claim 2 pages in the header while keeping only page 0 on disk.
+            file[204..208].copy_from_slice(&2u32.to_le_bytes());
+            let path = dir.path().join("cut.sas7bdat");
+            std::fs::write(&path, &file).unwrap();
+            let error = check_sas(&path).unwrap_err().to_string();
+            assert!(
+                error.contains("cut off at 5120 bytes; its header says 9216"),
+                "{error}"
+            );
         }
     }
 }
