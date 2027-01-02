@@ -425,6 +425,121 @@ fn statistics_read_loads_a_sas_dataset() {
     );
 }
 
+/// Build a two-page `.sas7bdat` from `airline.sas7bdat` (1024-byte header, 4096-byte page,
+/// 32 rows of 44 bytes on page 0 at offset 184): page 0 holds metadata (and 32 rows when
+/// `mix_first_page` is true), and page 1 is a DATA page of 32 rows.
+fn two_page_airline(mix_first_page: bool) -> Vec<u8> {
+    const HEADER: usize = 1024;
+    const PAGE: usize = 4096;
+    const ROW_BYTES: usize = 32 * 44;
+    const MIX_ROWS_AT: usize = HEADER + 184;
+    const PAGE_COUNT_AT: usize = 204;
+    const ROW_SIZE_AT: usize = HEADER + 3616;
+
+    let mut file = std::fs::read(fixtures().join("airline.sas7bdat")).unwrap();
+    assert_eq!(file.len(), HEADER + PAGE);
+    let rows = file[MIX_ROWS_AT..MIX_ROWS_AT + ROW_BYTES].to_vec();
+
+    file[PAGE_COUNT_AT..PAGE_COUNT_AT + 4].copy_from_slice(&2u32.to_le_bytes());
+    if mix_first_page {
+        file[ROW_SIZE_AT + 24..ROW_SIZE_AT + 28].copy_from_slice(&64u32.to_le_bytes());
+    } else {
+        // Turn page 0 from MIX into pure META; page 1 holds all 32 rows.
+        file[HEADER + 16..HEADER + 18].copy_from_slice(&0x0000u16.to_le_bytes());
+        file[ROW_SIZE_AT + 60..ROW_SIZE_AT + 64].copy_from_slice(&0u32.to_le_bytes());
+    }
+
+    let mut data_page = vec![0u8; PAGE];
+    data_page[16..18].copy_from_slice(&0x0100u16.to_le_bytes()); // DATA page
+    data_page[18..20].copy_from_slice(&32u16.to_le_bytes()); // block_count
+    data_page[24..24 + ROW_BYTES].copy_from_slice(&rows);
+    file.extend_from_slice(&data_page);
+    file
+}
+
+#[test]
+fn statistics_read_fails_on_a_cut_off_sas_file_and_keeps_the_table() {
+    // 1. Pure metadata page followed by a DATA page: cut right after the metadata page
+    // and mid-DATA page.
+    let meta_and_data = two_page_airline(false);
+    let protocol = Protocol::operator(
+        "statistics_read",
+        &json!({"path": "raw/two_page.sas7bdat", "output": "sas.airline"}),
+    );
+    let target = protocol.dir().join("raw/two_page.sas7bdat");
+    std::fs::write(&target, &meta_and_data).unwrap();
+    protocol.run();
+    assert_eq!(
+        protocol.query("SELECT count(*), min(YEAR)::INT, max(YEAR)::INT FROM sas.airline"),
+        ["32,1948,1979"]
+    );
+    for cut in [5120, 5620] {
+        std::fs::write(&target, &meta_and_data[..cut]).unwrap();
+        let said = protocol.failing_run();
+        assert!(
+            said.contains("statistics_read") && said.contains("cut off at"),
+            "cut {cut}: {said}"
+        );
+        assert_eq!(
+            protocol.query("SELECT count(*), min(YEAR)::INT, max(YEAR)::INT FROM sas.airline"),
+            ["32,1948,1979"],
+            "cut {cut}"
+        );
+    }
+
+    // 2. MIX page + DATA page (64 rows): cut after page 0 so 32 rows remain readable.
+    let mix_and_data = two_page_airline(true);
+    std::fs::write(&target, &mix_and_data).unwrap();
+    protocol.run();
+    assert_eq!(protocol.query("SELECT count(*) FROM sas.airline"), ["64"]);
+    std::fs::write(&target, &mix_and_data[..5120]).unwrap();
+    let said = protocol.failing_run();
+    assert!(
+        said.contains("statistics_read") && said.contains("cut off at"),
+        "{said}"
+    );
+    assert_eq!(protocol.query("SELECT count(*) FROM sas.airline"), ["64"]);
+
+    // 3. File length matches header (1 page), but metadata claims 64 rows while page 0
+    // holds only 32.
+    let mut short_rows = std::fs::read(fixtures().join("airline.sas7bdat")).unwrap();
+    short_rows[1024 + 3616 + 24..1024 + 3616 + 28].copy_from_slice(&64u32.to_le_bytes());
+    std::fs::write(&target, &short_rows).unwrap();
+    let said = protocol.failing_run();
+    assert!(
+        said.contains("statistics_read") && said.contains("32 of the 64 rows"),
+        "{said}"
+    );
+    assert_eq!(protocol.query("SELECT count(*) FROM sas.airline"), ["64"]);
+
+    // 4. SAS transport (.xpt): cut mid-record (1550, 1475) and on an 80-byte boundary
+    // mid-row (1520).
+    let xpt = std::fs::read(fixtures().join("survey.xpt")).unwrap();
+    let xpt_protocol = Protocol::operator(
+        "statistics_read",
+        &json!({"path": "raw/survey.xpt", "output": "survey"}),
+    );
+    xpt_protocol.run();
+    assert_eq!(xpt_protocol.query("SELECT count(*) FROM survey"), ["3"]);
+    for (cut, why) in [
+        (1550, "cut off mid-record"),
+        (1475, "cut off mid-record"),
+        (1520, "partial row"),
+    ] {
+        std::fs::write(xpt_protocol.dir().join("raw/survey.xpt"), &xpt[..cut]).unwrap();
+        let said = xpt_protocol.failing_run();
+        assert!(
+            said.contains("statistics_read") && said.contains(why),
+            "xpt cut {cut}: {said}"
+        );
+        assert_eq!(
+            xpt_protocol.query("SELECT count(*) FROM survey"),
+            ["3"],
+            "xpt cut {cut}"
+        );
+    }
+}
+
 #[test]
 fn a_file_that_is_not_what_its_name_says_fails_and_keeps_the_table() {
     for (op, good, output) in [
