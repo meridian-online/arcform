@@ -457,6 +457,12 @@ pub(crate) fn refresh_list_sql_step_assets(
         }
     };
 
+    let is_network_remote = |p: &str| {
+        matches!(
+            crate::record::path_place(p),
+            crate::record::PathPlace::Remote(_)
+        )
+    };
     let sql_assets = step_sql.merged();
     if let Some((alias, _)) = resolved_step_connection(manifest, step) {
         step_assets.connection_reads = Some((alias.to_string(), tables_on(alias, &sql_assets)));
@@ -467,14 +473,19 @@ pub(crate) fn refresh_list_sql_step_assets(
             .get(asset)
             .copied()
             .unwrap_or(AssetKind::Table);
-        if matches!(
-            kind,
-            AssetKind::File | AssetKind::Directory | AssetKind::Pattern
-        ) && !crate::asset_kind::is_remote(asset)
-        {
-            step_assets
-                .sql_write_templates
-                .insert(crate::manifest::normalize_declared_path(asset), kind);
+        if !is_network_remote(asset) {
+            if matches!(
+                kind,
+                AssetKind::File | AssetKind::Directory | AssetKind::Pattern
+            ) {
+                step_assets
+                    .sql_write_templates
+                    .insert(crate::manifest::normalize_declared_path(asset), kind);
+            } else if kind == AssetKind::Remote {
+                step_assets
+                    .sql_write_templates
+                    .insert(asset.to_string(), AssetKind::File);
+            }
         }
         let (asset, kind) = over_items(asset, kind);
         step_assets.record_created(&asset, kind);
@@ -485,14 +496,19 @@ pub(crate) fn refresh_list_sql_step_assets(
             .get(asset)
             .copied()
             .unwrap_or(AssetKind::Table);
-        if matches!(
-            kind,
-            AssetKind::File | AssetKind::Directory | AssetKind::Pattern
-        ) && !crate::asset_kind::is_remote(asset)
-        {
-            step_assets
-                .sql_write_templates
-                .insert(crate::manifest::normalize_declared_path(asset), kind);
+        if !is_network_remote(asset) {
+            if matches!(
+                kind,
+                AssetKind::File | AssetKind::Directory | AssetKind::Pattern
+            ) {
+                step_assets
+                    .sql_write_templates
+                    .insert(crate::manifest::normalize_declared_path(asset), kind);
+            } else if kind == AssetKind::Remote {
+                step_assets
+                    .sql_write_templates
+                    .insert(asset.to_string(), AssetKind::File);
+            }
         }
         let (asset, kind) = over_items(asset, kind);
         step_assets.record_changed(&asset, kind);
@@ -508,15 +524,20 @@ pub(crate) fn refresh_list_sql_step_assets(
             .copied()
             .unwrap_or(AssetKind::Table);
         let resolved_kind = resolve_read_kind(asset, base_kind);
-        if matches!(
-            resolved_kind,
-            AssetKind::File | AssetKind::Directory | AssetKind::Pattern
-        ) && !crate::asset_kind::is_remote(asset)
-        {
-            step_assets.sql_read_templates.insert(
-                crate::manifest::normalize_declared_path(asset),
+        if !is_network_remote(asset) {
+            if matches!(
                 resolved_kind,
-            );
+                AssetKind::File | AssetKind::Directory | AssetKind::Pattern
+            ) {
+                step_assets.sql_read_templates.insert(
+                    crate::manifest::normalize_declared_path(asset),
+                    resolved_kind,
+                );
+            } else if resolved_kind == AssetKind::Remote {
+                step_assets
+                    .sql_read_templates
+                    .insert(asset.to_string(), AssetKind::File);
+            }
         }
         let (asset, kind) = over_items(asset, resolved_kind);
         StepAssets::record(
@@ -528,7 +549,7 @@ pub(crate) fn refresh_list_sql_step_assets(
         );
     }
     for (file, tables) in &sql_assets.through_reads {
-        if !crate::asset_kind::is_remote(file) {
+        if !is_network_remote(file) {
             step_assets
                 .sql_read_templates
                 .entry(crate::manifest::normalize_declared_path(file))
@@ -1040,22 +1061,32 @@ impl AssetGraph {
                             step_assets.connection_reads =
                                 Some((alias.to_string(), tables_on(alias, &sql_assets)));
                         }
+                        let is_network_remote = |p: &str| {
+                            matches!(
+                                crate::record::path_place(p),
+                                crate::record::PathPlace::Remote(_)
+                            )
+                        };
                         for asset in &sql_assets.creates {
                             let kind = sql_assets
                                 .kinds
                                 .get(asset)
                                 .copied()
                                 .unwrap_or(AssetKind::Table);
-                            if in_list
-                                && matches!(
+                            if in_list && !is_network_remote(asset) {
+                                if matches!(
                                     kind,
                                     AssetKind::File | AssetKind::Directory | AssetKind::Pattern
-                                )
-                                && !crate::asset_kind::is_remote(asset)
-                            {
-                                step_assets
-                                    .sql_write_templates
-                                    .insert(crate::manifest::normalize_declared_path(asset), kind);
+                                ) {
+                                    step_assets.sql_write_templates.insert(
+                                        crate::manifest::normalize_declared_path(asset),
+                                        kind,
+                                    );
+                                } else if kind == AssetKind::Remote {
+                                    step_assets
+                                        .sql_write_templates
+                                        .insert(asset.to_string(), AssetKind::File);
+                                }
                             }
                             let (asset, kind) = over_items(asset, kind);
                             step_assets.record_created(&asset, kind);
@@ -1066,16 +1097,20 @@ impl AssetGraph {
                                 .get(asset)
                                 .copied()
                                 .unwrap_or(AssetKind::Table);
-                            if in_list
-                                && matches!(
+                            if in_list && !is_network_remote(asset) {
+                                if matches!(
                                     kind,
                                     AssetKind::File | AssetKind::Directory | AssetKind::Pattern
-                                )
-                                && !crate::asset_kind::is_remote(asset)
-                            {
-                                step_assets
-                                    .sql_write_templates
-                                    .insert(crate::manifest::normalize_declared_path(asset), kind);
+                                ) {
+                                    step_assets.sql_write_templates.insert(
+                                        crate::manifest::normalize_declared_path(asset),
+                                        kind,
+                                    );
+                                } else if kind == AssetKind::Remote {
+                                    step_assets
+                                        .sql_write_templates
+                                        .insert(asset.to_string(), AssetKind::File);
+                                }
                             }
                             let (asset, kind) = over_items(asset, kind);
                             step_assets.record_changed(&asset, kind);
@@ -1095,17 +1130,20 @@ impl AssetGraph {
                                 .copied()
                                 .unwrap_or(AssetKind::Table);
                             let resolved_kind = resolve_read_kind(asset, base_kind);
-                            if in_list
-                                && matches!(
+                            if in_list && !is_network_remote(asset) {
+                                if matches!(
                                     resolved_kind,
                                     AssetKind::File | AssetKind::Directory | AssetKind::Pattern
-                                )
-                                && !crate::asset_kind::is_remote(asset)
-                            {
-                                step_assets.sql_read_templates.insert(
-                                    crate::manifest::normalize_declared_path(asset),
-                                    resolved_kind,
-                                );
+                                ) {
+                                    step_assets.sql_read_templates.insert(
+                                        crate::manifest::normalize_declared_path(asset),
+                                        resolved_kind,
+                                    );
+                                } else if resolved_kind == AssetKind::Remote {
+                                    step_assets
+                                        .sql_read_templates
+                                        .insert(asset.to_string(), AssetKind::File);
+                                }
                             }
                             let (asset, kind) = over_items(asset, resolved_kind);
                             StepAssets::record(
@@ -1117,7 +1155,7 @@ impl AssetGraph {
                             );
                         }
                         for (file, tables) in &sql_assets.through_reads {
-                            if in_list && !crate::asset_kind::is_remote(file) {
+                            if in_list && !is_network_remote(file) {
                                 step_assets
                                     .sql_read_templates
                                     .entry(crate::manifest::normalize_declared_path(file))

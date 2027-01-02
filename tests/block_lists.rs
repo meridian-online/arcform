@@ -15744,8 +15744,16 @@ fn list_sql_refuses_static_sniff_and_import_database_outside_folder_and_preserve
     std::fs::create_dir_all(outer.path().join("outside_db")).unwrap();
 
     // 1. Static `sniff_csv('../outside.csv')`, `IMPORT DATABASE '../outside_db'`,
-    // concatenated `'../outside/' || '{{ticker}}' || '.csv'`, and cast `'../outside.csv'::VARCHAR`
-    // are refused before DuckDB runs.
+    // concatenated `'../' || 'outside.csv'`, cast `'../outside.csv'::VARCHAR`, `file://` URLs,
+    // and quoted `"read_csv"` / `"files"` calls are all refused before DuckDB runs.
+    let outside_csv_url = format!(
+        "file://{}",
+        outer.path().join("outside.csv").to_string_lossy()
+    );
+    let file_url_sql =
+        format!("CREATE OR REPLACE TABLE s AS SELECT * FROM read_csv('{outside_csv_url}');");
+    let file_url_from_sql =
+        format!("CREATE OR REPLACE TABLE s AS SELECT * FROM '{outside_csv_url}';");
     for (label, sql) in [
         (
             "sniff_outside",
@@ -15759,6 +15767,16 @@ fn list_sql_refuses_static_sniff_and_import_database_outside_folder_and_preserve
         (
             "cast_outside",
             "CREATE OR REPLACE TABLE s AS SELECT * FROM read_csv('../outside.csv'::VARCHAR);",
+        ),
+        ("file_url_reader", file_url_sql.as_str()),
+        ("file_url_from", file_url_from_sql.as_str()),
+        (
+            "quoted_reader",
+            "CREATE OR REPLACE TABLE s AS SELECT * FROM \"read_csv\"('../outside.csv');",
+        ),
+        (
+            "quoted_named_arg",
+            "CREATE OR REPLACE TABLE s AS SELECT * FROM read_csv(\"files\" = '../outside.csv');",
         ),
     ] {
         let proto = outer.path().join(label);

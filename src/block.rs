@@ -744,11 +744,33 @@ pub(crate) struct FilledSql {
 /// (such as `'{{label}}'`) are never misclassified as file paths even when another literal
 /// uses a bare `'{{src_file}}'` or `'{{out_file}}'`. Returns `(read_kind, write_kind,
 /// matched_read_keys)` for matched local assets.
+/// Whether `path` is a genuine network/remote URL (any scheme other than `file://`),
+/// using the shared [`crate::record::path_place`] classifier so `file://` URLs stay
+/// classified as outside local paths rather than remote URLs.
+fn is_network_remote(path: &str) -> bool {
+    matches!(
+        crate::record::path_place(path),
+        crate::record::PathPlace::Remote(_)
+    )
+}
+
+/// Unquote a double-quoted (`"..."`) or backtick-quoted (`` `...` ``) DuckDB identifier
+/// token, unescaping doubled quote characters.
+fn unquote_duckdb_ident(word: &str) -> String {
+    if word.len() >= 2 && word.starts_with('"') && word.ends_with('"') {
+        word[1..word.len() - 1].replace("\"\"", "\"")
+    } else if word.len() >= 2 && word.starts_with('`') && word.ends_with('`') {
+        word[1..word.len() - 1].replace("``", "`")
+    } else {
+        word.to_string()
+    }
+}
+
 fn match_local_sql_asset(
     decoded: &str,
     assets: &crate::asset::StepAssets,
 ) -> (Option<AssetKind>, Option<AssetKind>, Vec<String>) {
-    if crate::asset_kind::is_remote(decoded) {
+    if is_network_remote(decoded) {
         return (None, None, Vec::new());
     }
     let norm_decoded = crate::manifest::normalize_declared_path(decoded);
@@ -1775,10 +1797,7 @@ fn local_attach_target<'a>(raw: &'a str, attach_type: Option<&str>) -> Option<&'
     }
     let mut cur = raw.trim();
     loop {
-        if cur.is_empty()
-            || cur.eq_ignore_ascii_case(":memory:")
-            || crate::asset_kind::is_remote(cur)
-        {
+        if cur.is_empty() || cur.eq_ignore_ascii_case(":memory:") || is_network_remote(cur) {
             return None;
         }
         let lower = cur.to_ascii_lowercase();
@@ -1822,11 +1841,54 @@ fn local_attach_target<'a>(raw: &'a str, attach_type: Option<&str>) -> Option<&'
     }
 }
 
-/// Whether `fn_lc` (lowercased) names a DuckDB local-file-reading function whose first
-/// positional argument (or named `file`/`files`/`path`/`paths` option) is a filesystem path
-/// or URL. Excludes remote database scanners (`postgres_scan`, `mysql_scan`, etc.).
+/// Whether `fn_lc` (lowercased, unquoted) names a built-in DuckDB file-reading function
+/// whose first positional argument (or named `file`/`files`/`path`/`paths` option) is a
+/// filesystem path or URL.
+fn is_known_duckdb_file_reader(fn_lc: &str) -> bool {
+    matches!(
+        fn_lc,
+        "read_csv"
+            | "read_csv_auto"
+            | "read_parquet"
+            | "read_json"
+            | "read_json_auto"
+            | "read_json_objects"
+            | "read_json_objects_auto"
+            | "read_ndjson"
+            | "read_ndjson_auto"
+            | "read_ndjson_objects"
+            | "read_text"
+            | "read_blob"
+            | "read_xlsx"
+            | "read_avro"
+            | "read_lines"
+            | "sniff_csv"
+            | "parquet_metadata"
+            | "parquet_schema"
+            | "parquet_file_metadata"
+            | "parquet_kv_metadata"
+            | "parquet_bloom_probe"
+            | "parquet_scan"
+            | "iceberg_scan"
+            | "iceberg_metadata"
+            | "iceberg_snapshots"
+            | "delta_scan"
+            | "sqlite_scan"
+            | "st_read"
+            | "st_read_meta"
+            | "csv_scan"
+            | "json_scan"
+            | "excel_scan"
+            | "arrow_scan"
+            | "glob"
+    )
+}
+
+/// Whether `fn_lc` (lowercased, unquoted) matches a broader DuckDB local-file-reading
+/// function naming family when appearing in table-function position.
 fn is_duckdb_file_path_function(fn_lc: &str) -> bool {
-    fn_lc.starts_with("read_")
+    is_known_duckdb_file_reader(fn_lc)
+        || fn_lc.starts_with("read_")
         || fn_lc.starts_with("sniff_")
         || fn_lc.starts_with("parquet_")
         || fn_lc.starts_with("iceberg_")
@@ -1843,7 +1905,162 @@ fn is_duckdb_file_path_function(fn_lc: &str) -> bool {
                     | "athena_scan"
                     | "motherduck_scan"
             ))
-        || fn_lc == "glob"
+}
+
+/// Whether `tokens[fn_idx]` sits in a DDL/DML/CTE/alias identifier declaration position
+/// (such as `CREATE TABLE read_prices (...)`, `INSERT INTO read_prices (...)`,
+/// `WITH read_rows(...) AS (...)`, or `CREATE MACRO read_metric(...)`) rather than a
+/// function call.
+fn is_ddl_or_cte_ident_position(
+    tokens: &[crate::duckdb_tokens::Token],
+    fn_idx: usize,
+    close_paren_idx: usize,
+) -> bool {
+    let prev_non_comment = |mut idx: usize| -> Option<(usize, &str)> {
+        while idx > 0 {
+            idx -= 1;
+            if !tokens[idx].is_comment() {
+                return Some((idx, tokens[idx].word.as_str()));
+            }
+        }
+        None
+    };
+    let next_non_comment = |mut idx: usize| -> Option<&str> {
+        idx += 1;
+        while idx < tokens.len() {
+            if !tokens[idx].is_comment() {
+                return Some(tokens[idx].word.as_str());
+            }
+            idx += 1;
+        }
+        None
+    };
+    // `name(col1, col2) AS (...)` is a CTE column list.
+    if next_non_comment(close_paren_idx).is_some_and(|w| w.eq_ignore_ascii_case("as")) {
+        return true;
+    }
+    // Skip any leading `schema.` or `catalog.schema.` qualifier before `fn_idx`.
+    let mut head = fn_idx;
+    while let Some((dot_i, dot_w)) = prev_non_comment(head) {
+        if dot_w == "."
+            && let Some((qual_i, _)) = prev_non_comment(dot_i)
+        {
+            head = qual_i;
+            continue;
+        }
+        break;
+    }
+    let Some((_, prev_word)) = prev_non_comment(head) else {
+        return false;
+    };
+    let prev_lc = prev_word.to_ascii_lowercase();
+    matches!(
+        prev_lc.as_str(),
+        "table"
+            | "view"
+            | "into"
+            | "with"
+            | "recursive"
+            | "macro"
+            | "function"
+            | "index"
+            | "on"
+            | "as"
+            | "exists"
+            | "replace"
+            | "temp"
+            | "temporary"
+            | "update"
+            | "alter"
+            | "drop"
+            | "truncate"
+            | "type"
+            | "sequence"
+            | "schema"
+    )
+}
+
+/// Whether `tokens[fn_idx]` sits in a DuckDB table-function call position (`FROM`, `JOIN`,
+/// `USING`, `PIVOT`, `UNPIVOT`, `CALL`, or a comma-separated table entry in a `FROM`/
+/// `JOIN`/`USING` clause).
+fn is_table_function_position(tokens: &[crate::duckdb_tokens::Token], fn_idx: usize) -> bool {
+    let prev_non_comment = |mut idx: usize| -> Option<(usize, &str)> {
+        while idx > 0 {
+            idx -= 1;
+            if !tokens[idx].is_comment() {
+                return Some((idx, tokens[idx].word.as_str()));
+            }
+        }
+        None
+    };
+    // Skip optional `schema.` qualifier.
+    let mut head = fn_idx;
+    while let Some((dot_i, dot_w)) = prev_non_comment(head) {
+        if dot_w == "."
+            && let Some((qual_i, _)) = prev_non_comment(dot_i)
+        {
+            head = qual_i;
+            continue;
+        }
+        break;
+    }
+    let Some((prev_i, prev_w)) = prev_non_comment(head) else {
+        return false;
+    };
+    let prev_lc = prev_w.to_ascii_lowercase();
+    if matches!(
+        prev_lc.as_str(),
+        "from" | "join" | "using" | "pivot" | "unpivot" | "call" | "lateral"
+    ) {
+        return true;
+    }
+    if prev_w == "(" {
+        return prev_non_comment(prev_i).is_some_and(|(_, w)| {
+            matches!(
+                w.to_ascii_lowercase().as_str(),
+                "from" | "join" | "using" | "pivot" | "unpivot" | ","
+            )
+        });
+    }
+    if prev_w == "," {
+        let mut pdepth = 0usize;
+        let mut scan = prev_i;
+        while let Some((si, sw)) = prev_non_comment(scan) {
+            scan = si;
+            match sw {
+                ")" => pdepth += 1,
+                "(" => {
+                    if pdepth == 0 {
+                        return false;
+                    }
+                    pdepth -= 1;
+                }
+                ";" if pdepth == 0 => return false,
+                _ if pdepth == 0 => {
+                    let lc = sw.to_ascii_lowercase();
+                    if matches!(lc.as_str(), "from" | "join" | "using") {
+                        return true;
+                    }
+                    if matches!(
+                        lc.as_str(),
+                        "select"
+                            | "where"
+                            | "having"
+                            | "group"
+                            | "order"
+                            | "set"
+                            | "values"
+                            | "returning"
+                            | "with"
+                    ) {
+                        return false;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    false
 }
 
 /// How a string literal inside a file-reading function's path argument should be handled
@@ -2081,7 +2298,7 @@ fn collect_file_call_path_literals(
             i = next_i;
             continue;
         }
-        let fn_lc = tokens[i].word.to_ascii_lowercase();
+        let fn_lc = unquote_duckdb_ident(&tokens[i].word).to_ascii_lowercase();
         if is_duckdb_file_path_function(&fn_lc) {
             let mut open = i + 1;
             while open < tokens.len() && tokens[open].is_comment() {
@@ -2090,8 +2307,21 @@ fn collect_file_call_path_literals(
             if open < tokens.len()
                 && tokens[open].word == "("
                 && let Some(close) = matching_close(tokens, open, tokens.len(), "(", ")")
+                && !is_ddl_or_cte_ident_position(tokens, i, close)
             {
                 let args = split_top_level_commas(tokens, open + 1, close);
+                let in_table_pos = is_table_function_position(tokens, i);
+                let is_file_call = if fn_lc == "glob" {
+                    // DuckDB's 2-argument `glob(string, pattern)` is a scalar string matcher;
+                    // only 1-argument `glob(path)` in table-function position reads files.
+                    args.len() == 1 && in_table_pos
+                } else {
+                    is_known_duckdb_file_reader(&fn_lc) || in_table_pos
+                };
+                if !is_file_call {
+                    i += 1;
+                    continue;
+                }
                 for (arg_idx, (arg_start, arg_end)) in args.into_iter().enumerate() {
                     let (a_start, a_end) = trim_expr_bounds(tokens, arg_start, arg_end);
                     if a_start >= a_end {
@@ -2105,7 +2335,8 @@ fn collect_file_call_path_literals(
                         sep += 1;
                     }
                     if sep < a_end && matches!(tokens[sep].word.as_str(), "=" | ":=" | "=>") {
-                        named = Some(tokens[a_start].word.to_ascii_lowercase());
+                        named =
+                            Some(unquote_duckdb_ident(&tokens[a_start].word).to_ascii_lowercase());
                         val_start = sep + 1;
                         if tokens[sep].word == "="
                             && val_start < a_end
@@ -2149,7 +2380,7 @@ fn collect_file_call_path_literals(
                             });
                         };
                         let raw_joined: String = parts.iter().map(|(_, s)| s.as_str()).collect();
-                        if crate::asset_kind::is_remote(&raw_joined) {
+                        if is_network_remote(&raw_joined) {
                             *has_uncacheable_read = true;
                             for (tok_idx, _) in parts {
                                 modes.insert(tok_idx, FileCallLitMode::RemoteRaw);
@@ -2510,10 +2741,16 @@ pub(crate) fn fill_sql_detailed(
                                         .push((local_target.to_string(), AssetKind::File));
                                 }
                             }
-                            DuckDbPathPos::ImportDatabase
-                                if !crate::asset_kind::is_remote(&decoded) =>
-                            {
+                            DuckDbPathPos::ImportDatabase if !is_network_remote(&decoded) => {
                                 local_read_paths.push((decoded.clone(), AssetKind::Directory));
+                            }
+                            DuckDbPathPos::TableOrCopy
+                                if !is_network_remote(&decoded)
+                                    && leaves_the_folder(&decoded)
+                                    && match_local_sql_asset(&decoded, assets).0.is_none()
+                                    && match_local_sql_asset(&decoded, assets).1.is_none() =>
+                            {
+                                local_read_paths.push((decoded.clone(), AssetKind::File));
                             }
                             DuckDbPathPos::FileCall
                                 if file_call_mode == Some(FileCallLitMode::StandaloneLocal)
@@ -2546,9 +2783,14 @@ pub(crate) fn fill_sql_detailed(
                             if attach_local {
                                 read_kind = Some(AssetKind::File);
                             } else if path_pos == DuckDbPathPos::ImportDatabase
-                                && !crate::asset_kind::is_remote(&decoded)
+                                && !is_network_remote(&decoded)
                             {
                                 read_kind = Some(AssetKind::Directory);
+                            } else if path_pos == DuckDbPathPos::TableOrCopy
+                                && !is_network_remote(&decoded)
+                                && leaves_the_folder(&decoded)
+                            {
+                                read_kind = Some(AssetKind::File);
                             } else if file_call_mode == Some(FileCallLitMode::StandaloneLocal) {
                                 let kind = if decoded.contains(['*', '?', '[']) {
                                     AssetKind::Pattern
@@ -7432,7 +7674,51 @@ steps:
                 "expected fail-closed refusal for dynamic path `{dynamic_sql}`"
             );
         }
-        // Remote/non-file `ATTACH` (`md:`, `ducklake:postgres:`, `TYPE postgres`) stay raw.
+
+        // `file://` URLs (static or concatenated) are outside local paths, NOT network remote.
+        for file_url_sql in [
+            "SELECT * FROM read_csv('file:///etc/passwd')",
+            "SELECT * FROM read_csv('file:///' || '{{src}}')",
+            "SELECT * FROM 'file:///etc/passwd'",
+            "ATTACH 'file:///tmp/outside.duckdb' AS ext",
+            "IMPORT DATABASE 'file:///tmp/outside_db'",
+        ] {
+            let f = fill_sql_detailed(
+                "s",
+                file_url_sql,
+                &traversal_item,
+                &empty_assets,
+                None,
+                None,
+            )
+            .unwrap();
+            assert!(
+                !f.local_read_paths.is_empty(),
+                "expected local_read_paths entry for file:// SQL `{file_url_sql}`"
+            );
+            assert!(
+                f.local_read_paths.iter().all(|(p, _)| leaves_the_folder(p)),
+                "file:// URL must fail leaves_the_folder for `{file_url_sql}`: {:?}",
+                f.local_read_paths
+            );
+        }
+
+        // Quoted function names (`"read_csv"`, `` `read_csv` ``, `"sniff_csv"`) and quoted
+        // named path parameters (`"files"`) are unquoted and enforced identically.
+        for quoted_sql in [
+            "SELECT * FROM \"read_csv\"('data/{{src}}.csv')",
+            "SELECT * FROM `read_csv`('../' || 'outside.csv')",
+            "SELECT * FROM \"sniff_csv\"('../outside.csv')",
+            "SELECT * FROM read_csv(\"files\" = '../outside.csv')",
+        ] {
+            let f = fill_sql_detailed("s", quoted_sql, &traversal_item, &empty_assets, None, None)
+                .unwrap();
+            assert!(
+                !f.local_read_paths.is_empty(),
+                "expected local_read_paths entry for quoted call `{quoted_sql}`"
+            );
+        }
+
         let raw_item = Item {
             key: "k1".to_string(),
             values: IndexMap::from([
@@ -7442,6 +7728,54 @@ steps:
                 ("col".to_string(), serde_json::json!("Price/Unit")),
             ]),
         };
+
+        // DDL/DML/CTE/macro declarations and 2-argument scalar `glob(str, pat)` are NOT
+        // misclassified as file-reader calls.
+        for valid_sql in [
+            "CREATE TABLE read_prices (id INT, price DOUBLE)",
+            "INSERT INTO read_prices (id, price) VALUES (1, 10)",
+            "WITH read_rows(id, val) AS (SELECT 1, 2) SELECT * FROM read_rows",
+            "CREATE MACRO read_metric(x) AS x * 2",
+            "SELECT read_metric(price) FROM raw",
+            "SELECT * FROM prices WHERE glob(name, 'A*')",
+        ] {
+            let f =
+                fill_sql_detailed("s", valid_sql, &raw_item, &empty_assets, None, None).unwrap();
+            assert!(
+                f.local_read_paths.is_empty(),
+                "non-reader SQL `{valid_sql}` must not record local_read_paths: {:?}",
+                f.local_read_paths
+            );
+        }
+        let scalar_glob = fill_sql_detailed(
+            "s",
+            "SELECT * FROM prices WHERE glob('{{col}}', 'A*')",
+            &raw_item,
+            &empty_assets,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(
+            scalar_glob.sql.contains("glob('Price/Unit', 'A*')"),
+            "{}",
+            scalar_glob.sql
+        );
+        assert!(scalar_glob.local_read_paths.is_empty());
+        let table_glob = fill_sql_detailed(
+            "s",
+            "SELECT * FROM glob('../outside/*.csv')",
+            &raw_item,
+            &empty_assets,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            table_glob.local_read_paths,
+            vec![("../outside/*.csv".to_string(), AssetKind::Pattern)]
+        );
+        // Remote/non-file `ATTACH` (`md:`, `ducklake:postgres:`, `TYPE postgres`) stay raw.
         for raw_attach in [
             "ATTACH 'md:{{src}}' AS remote_db",
             "ATTACH 'ducklake:postgres:host={{src}}' AS remote_lake",
