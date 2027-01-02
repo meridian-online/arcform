@@ -431,6 +431,11 @@ pub fn read_protocol(dir: &Path, options: &ReadOptions) -> Result<ProtocolReadin
         let refusals: Vec<String> = graph.unreadable.iter().map(|u| u.refusal()).collect();
         return Err(Error::SqlReader(refusals.join("\n")));
     }
+    crate::block::refuse_list_sql_placeholders_outside_quotes_with_duckdb(
+        &manifest,
+        dir,
+        options.duckdb.as_deref(),
+    )?;
     if !graph.passthrough_refusals.is_empty() {
         return Err(Error::SqlReader(graph.passthrough_refusals.join("\n")));
     }
@@ -446,6 +451,7 @@ pub fn read_protocol(dir: &Path, options: &ReadOptions) -> Result<ProtocolReadin
     crate::block::refuse_conditional_outer_asset_writes(&manifest, &graph)?;
     crate::block::refuse_publishing_sql(&manifest, &graph)?;
     crate::block::refuse_list_table_clashes(&manifest, &graph)?;
+    crate::block::refuse_list_sql_rules(&manifest, dir, &graph, &built.sql_steps)?;
     graph.validate_no_input_writes(&manifest, dir, options.duckdb.as_deref())?;
     graph.validate_no_case_collisions()?;
     let in_order = manifest.in_run_order();
@@ -1406,5 +1412,65 @@ steps:
                 .to_string();
             assert!(err.contains("outside"), "{err}");
         }
+    }
+
+    #[test]
+    fn read_protocol_refuses_list_sql_rules_and_unquoted_placeholders() {
+        let yaml = r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each: { values: [ACME], key: ticker }
+    steps:
+      - name: s
+        sql: s.sql
+"#;
+        for (label, sql, expected_substr) in [
+            (
+                "qualified_write",
+                "CREATE TABLE main.x AS SELECT 1 AS v;",
+                "main.x",
+            ),
+            (
+                "search_path_escape",
+                "SET search_path = 'main';\nCREATE TABLE x AS SELECT 1 AS v;",
+                "search_path",
+            ),
+            (
+                "unquoted_placeholder",
+                "CREATE TABLE x AS SELECT {{ticker}} AS k;",
+                "inside a quoted string",
+            ),
+            (
+                "unresolved_copy_target",
+                "COPY (SELECT 1) TO PROGRAM 'cat';",
+                "computed file path",
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            write(dir.path(), yaml, &[("s.sql", sql)]);
+            let err = read_protocol(dir.path(), &ReadOptions::default())
+                .expect_err(&format!("case '{label}' should be refused"))
+                .to_string();
+            assert!(
+                err.contains(expected_substr),
+                "case '{label}' expected '{expected_substr}', got: {err}"
+            );
+        }
+
+        // DuckDB-less `read_protocol` callers still refuse unquoted placeholders via fallback.
+        let no_duckdb_dir = tempfile::tempdir().unwrap();
+        write(
+            no_duckdb_dir.path(),
+            yaml,
+            &[("s.sql", "CREATE TABLE x AS SELECT {{ticker}} AS k;")],
+        );
+        let opts = ReadOptions {
+            duckdb: Some(std::path::PathBuf::from("/nonexistent/duckdb-binary")),
+        };
+        let err = read_protocol(no_duckdb_dir.path(), &opts)
+            .expect_err("unquoted placeholder must be refused even without DuckDB")
+            .to_string();
+        assert!(err.contains("inside a quoted string"), "{err}");
     }
 }

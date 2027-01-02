@@ -1332,21 +1332,10 @@ fn fill_passthrough_sql_literal(
     }
 }
 
-/// Refuse any `{{column}}` placeholder that appears in `sql` outside a quoted string
-/// literal or SQL comment. Uses `sqlparser` in `connection`'s dialect for non-DuckDB
-/// passthrough connections, and DuckDB's own tokens from [`crate::duckdb_tokens`] for
-/// local DuckDB SQL and DuckDB-executed connections.
-pub(crate) fn refuse_sql_placeholders_outside_quotes(
+fn check_duckdb_tokens_placeholders_outside_quotes(
     step_name: &str,
-    sql: &str,
-    engine: Option<&dyn crate::engine::Engine>,
-    connection: Option<crate::connection::ConnectionType>,
+    file_tokens: &crate::duckdb_tokens::FileTokens,
 ) -> Result<()> {
-    if let Some(conn_type) = passthrough_tokenizer_connection(connection) {
-        let _ = scan_passthrough_sql_literals(step_name, sql, conn_type, true)?;
-        return Ok(());
-    }
-    let file_tokens = tokenize_sql_for_fill(step_name, sql, engine)?;
     for batch in &file_tokens.batches {
         let tokens = &batch.tokens;
         let mut i = 0;
@@ -1390,6 +1379,24 @@ pub(crate) fn refuse_sql_placeholders_outside_quotes(
         check_run(run_start, run_end)?;
     }
     Ok(())
+}
+
+/// Refuse any `{{column}}` placeholder that appears in `sql` outside a quoted string
+/// literal or SQL comment. Uses `sqlparser` in `connection`'s dialect for non-DuckDB
+/// passthrough connections, and DuckDB's own tokens from [`crate::duckdb_tokens`] for
+/// local DuckDB SQL and DuckDB-executed connections.
+pub(crate) fn refuse_sql_placeholders_outside_quotes(
+    step_name: &str,
+    sql: &str,
+    engine: Option<&dyn crate::engine::Engine>,
+    connection: Option<crate::connection::ConnectionType>,
+) -> Result<()> {
+    if let Some(conn_type) = passthrough_tokenizer_connection(connection) {
+        let _ = scan_passthrough_sql_literals(step_name, sql, conn_type, true)?;
+        return Ok(());
+    }
+    let file_tokens = tokenize_sql_for_fill(step_name, sql, engine)?;
+    check_duckdb_tokens_placeholders_outside_quotes(step_name, &file_tokens)
 }
 
 /// Fill `{{column}}` placeholders inside quoted string literals of `sql` for `item`,
@@ -1696,9 +1703,13 @@ enum DuckDbPathPos {
     /// Ordinary SQL data expression (for example `SELECT '{{src_file}}' AS source_name`,
     /// or a non-path option/argument inside a file-reader call).
     None,
-    /// Table, copy, or export file position (`FROM`, `JOIN`, `USING`, `PIVOT`, `UNPIVOT`,
-    /// `COPY ... TO/FROM`, `EXPORT DATABASE`).
-    TableOrCopy,
+    /// Table or file read position (`FROM`, `JOIN`, `USING`, `PIVOT`, `UNPIVOT`,
+    /// comma/parenthesised `FROM` entries, or `COPY ... FROM`).
+    TableRead,
+    /// `COPY ... TO '<file>'` (including under `EXPLAIN [ANALYZE]` or `PREPARE ... AS`).
+    CopyWrite,
+    /// `EXPORT DATABASE [db TO] '<dir>'` (including under `EXPLAIN [ANALYZE]` or `PREPARE`).
+    ExportWrite,
     /// `IMPORT DATABASE '<dir>'`.
     ImportDatabase,
     /// `ATTACH [OR REPLACE] [DATABASE] [IF NOT EXISTS] '<path>'`.
@@ -1958,6 +1969,29 @@ fn comma_is_in_from_clause(tokens: &[crate::duckdb_tokens::Token], comma_idx: us
                 if matches!(lc.as_str(), "from" | "join" | "using") {
                     return true;
                 }
+                if matches!(lc.as_str(), "pivot" | "unpivot") {
+                    // SQL-standard table-suffix `<table_expr> PIVOT (...)` / `UNPIVOT (...)`
+                    // continues the enclosing `FROM` list; statement-form `PIVOT <src> ON ...`
+                    // starts a statement or subquery and terminates the scan.
+                    let next_is_paren = {
+                        let mut ni = si + 1;
+                        while ni < tokens.len() && tokens[ni].is_comment() {
+                            ni += 1;
+                        }
+                        ni < tokens.len() && tokens[ni].word == "("
+                    };
+                    let prev_starts_stmt = match prev_non_comment(si) {
+                        None => true,
+                        Some((_, pw)) => matches!(
+                            pw.to_ascii_lowercase().as_str(),
+                            "(" | ";" | "as" | "union" | "intersect" | "except"
+                        ),
+                    };
+                    if next_is_paren && !prev_starts_stmt {
+                        continue;
+                    }
+                    return false;
+                }
                 if matches!(
                     lc.as_str(),
                     "select"
@@ -1970,8 +2004,6 @@ fn comma_is_in_from_clause(tokens: &[crate::duckdb_tokens::Token], comma_idx: us
                         | "returning"
                         | "with"
                         | "into"
-                        | "pivot"
-                        | "unpivot"
                 ) {
                     return false;
                 }
@@ -2535,24 +2567,27 @@ fn duckdb_literal_path_position(
 
     let prev_lc = prev_word.to_ascii_lowercase();
     if prev_lc == "database" {
-        if prev_non_comment(prev_idx).is_some_and(|(_, w)| w.eq_ignore_ascii_case("import")) {
-            return DuckDbPathPos::ImportDatabase;
-        }
-        return DuckDbPathPos::TableOrCopy;
+        return match prev_non_comment(prev_idx).map(|(_, w)| w.to_ascii_lowercase()) {
+            Some(ref w) if w == "import" => DuckDbPathPos::ImportDatabase,
+            Some(ref w) if w == "export" => DuckDbPathPos::ExportWrite,
+            _ => DuckDbPathPos::None,
+        };
     }
     if matches!(prev_lc.as_str(), "join" | "using" | "pivot" | "unpivot") {
-        return DuckDbPathPos::TableOrCopy;
+        return DuckDbPathPos::TableRead;
     }
-    // Only `COPY ... TO '<path>'` and `EXPORT DATABASE <db> TO '<path>'` take a file or
-    // directory path after `TO`; `SIMILAR TO '<pattern>'` and `SET ... TO '<value>'` are
-    // ordinary data literals.
+    // Only `COPY ... TO '<path>'` and `EXPORT DATABASE <db> TO '<path>'` (including under
+    // `EXPLAIN [ANALYZE]` or `PREPARE ... AS`) take a file or directory path after `TO`;
+    // `SIMILAR TO '<pattern>'` and `SET ... TO '<value>'` are ordinary data literals.
     if prev_lc == "to" {
         if prev_non_comment(prev_idx).is_some_and(|(_, w)| w.eq_ignore_ascii_case("similar")) {
             return DuckDbPathPos::None;
         }
+        // Verify `TO` is at top-level parenthesis depth inside its statement and find the
+        // statement's starting token index.
         let mut pdepth = 0usize;
         let mut scan = prev_idx;
-        let mut first_stmt_word: Option<&str> = None;
+        let mut stmt_start = 0usize;
         while let Some((si, sw)) = prev_non_comment(scan) {
             scan = si;
             match sw {
@@ -2563,20 +2598,66 @@ fn duckdb_literal_path_position(
                     }
                     pdepth -= 1;
                 }
-                ";" if pdepth == 0 => break,
-                _ if pdepth == 0 => {
-                    first_stmt_word = Some(sw);
+                ";" if pdepth == 0 => {
+                    stmt_start = si + 1;
+                    break;
                 }
                 _ => {}
             }
         }
-        return if first_stmt_word
-            .is_some_and(|w| w.eq_ignore_ascii_case("copy") || w.eq_ignore_ascii_case("export"))
-        {
-            DuckDbPathPos::TableOrCopy
-        } else {
-            DuckDbPathPos::None
+        let next_non_comment = |mut idx: usize| -> Option<(usize, &str)> {
+            while idx < prev_idx {
+                if !tokens[idx].is_comment() {
+                    return Some((idx, tokens[idx].word.as_str()));
+                }
+                idx += 1;
+            }
+            None
         };
+        // Strip leading `EXPLAIN [ (options) ] [ANALYZE|ANALYSE]` and
+        // `PREPARE <name> [ (types) ] AS` wrappers to inspect the underlying statement.
+        let mut cur = stmt_start;
+        while let Some((wi, w)) = next_non_comment(cur) {
+            if w.eq_ignore_ascii_case("explain") {
+                cur = wi + 1;
+                if let Some((pi, "(")) = next_non_comment(cur)
+                    && let Some(close) = matching_close(tokens, pi, prev_idx, "(", ")")
+                {
+                    cur = close + 1;
+                }
+                if let Some((ai, aw)) = next_non_comment(cur)
+                    && (aw.eq_ignore_ascii_case("analyze") || aw.eq_ignore_ascii_case("analyse"))
+                {
+                    cur = ai + 1;
+                }
+                continue;
+            }
+            if w.eq_ignore_ascii_case("prepare") {
+                cur = wi + 1;
+                if let Some((ni, _)) = next_non_comment(cur) {
+                    cur = ni + 1;
+                }
+                if let Some((pi, "(")) = next_non_comment(cur)
+                    && let Some(close) = matching_close(tokens, pi, prev_idx, "(", ")")
+                {
+                    cur = close + 1;
+                }
+                if let Some((ai, aw)) = next_non_comment(cur)
+                    && aw.eq_ignore_ascii_case("as")
+                {
+                    cur = ai + 1;
+                }
+                continue;
+            }
+            if w.eq_ignore_ascii_case("copy") {
+                return DuckDbPathPos::CopyWrite;
+            }
+            if w.eq_ignore_ascii_case("export") {
+                return DuckDbPathPos::ExportWrite;
+            }
+            return DuckDbPathPos::None;
+        }
+        return DuckDbPathPos::None;
     }
     // `FROM '...'` is a table/file path unless it is `IS [NOT] DISTINCT FROM` or inside
     // `EXTRACT`/`TRIM`/`SUBSTRING`/`OVERLAY`.
@@ -2620,97 +2701,40 @@ fn duckdb_literal_path_position(
                 break;
             }
         }
-        return DuckDbPathPos::TableOrCopy;
+        return DuckDbPathPos::TableRead;
     }
 
-    // Walk backward across balanced `(...)`, `[...]`, and `{...}` to inspect parenthesised
-    // or comma-separated `FROM`/`JOIN`/`USING`/`PIVOT`/`UNPIVOT` table lists.
-    let mut pdepth = 0usize;
-    let mut bdepth = 0usize;
-    let mut cdepth = 0usize;
-    let mut arg_has_top_comma = false;
-    let mut scan = lit_idx;
-    while let Some((si, sw)) = prev_non_comment(scan) {
-        scan = si;
-        match sw {
-            ")" => pdepth += 1,
-            "]" => bdepth += 1,
-            "}" => cdepth += 1,
-            "[" => {
-                if bdepth == 0 {
-                    arg_has_top_comma = false;
+    // Comma-separated (`FROM a, 'data.csv'`) or parenthesised (`FROM ('data.csv')`,
+    // `FROM a, ('data.csv')`, `FROM ('data.csv' JOIN b ON true)`) table/file literals.
+    // Inspect only tokens immediately preceding `lit_idx` so ordinary literals inside
+    // `JOIN ... ON ...` or `PIVOT ... ON ...` expressions stay `DuckDbPathPos::None`.
+    if prev_word == "," {
+        return if comma_is_in_from_clause(tokens, prev_idx) {
+            DuckDbPathPos::TableRead
+        } else {
+            DuckDbPathPos::None
+        };
+    }
+    if prev_word == "(" {
+        let mut outer_open = prev_idx;
+        while let Some((pi, pw)) = prev_non_comment(outer_open) {
+            if pw == "(" {
+                outer_open = pi;
+                continue;
+            }
+            if pw == "," {
+                return if comma_is_in_from_clause(tokens, pi) {
+                    DuckDbPathPos::TableRead
                 } else {
-                    bdepth -= 1;
-                }
+                    DuckDbPathPos::None
+                };
             }
-            "{" => {
-                cdepth = cdepth.saturating_sub(1);
-            }
-            "(" => {
-                if pdepth == 0 && bdepth == 0 && cdepth == 0 {
-                    if let Some((prev_open_i, fn_word)) = prev_non_comment(si) {
-                        if fn_word == "(" {
-                            continue;
-                        }
-                        if fn_word == "," {
-                            return if comma_is_in_from_clause(tokens, prev_open_i) {
-                                DuckDbPathPos::TableOrCopy
-                            } else {
-                                DuckDbPathPos::None
-                            };
-                        }
-                        let fn_lc = fn_word.to_ascii_lowercase();
-                        if matches!(
-                            fn_lc.as_str(),
-                            "from" | "join" | "using" | "pivot" | "unpivot"
-                        ) {
-                            return DuckDbPathPos::TableOrCopy;
-                        }
-                        return DuckDbPathPos::None;
-                    }
-                    return DuckDbPathPos::None;
-                }
-                pdepth = pdepth.saturating_sub(1);
-            }
-            "," if pdepth == 0 && bdepth == 0 && cdepth == 0 => {
-                arg_has_top_comma = true;
-            }
-            ";" if pdepth == 0 => return DuckDbPathPos::None,
-            _ if pdepth == 0 && bdepth == 0 && cdepth == 0 => {
-                let lc = sw.to_ascii_lowercase();
-                if arg_has_top_comma {
-                    if matches!(lc.as_str(), "from" | "join" | "using") {
-                        return DuckDbPathPos::TableOrCopy;
-                    }
-                    if matches!(
-                        lc.as_str(),
-                        "select"
-                            | "where"
-                            | "having"
-                            | "group"
-                            | "order"
-                            | "set"
-                            | "values"
-                            | "returning"
-                    ) {
-                        return DuckDbPathPos::None;
-                    }
-                } else if matches!(
-                    lc.as_str(),
-                    "select"
-                        | "where"
-                        | "having"
-                        | "group"
-                        | "order"
-                        | "set"
-                        | "values"
-                        | "returning"
-                        | "as"
-                ) {
-                    return DuckDbPathPos::None;
-                }
-            }
-            _ => {}
+            let lc = pw.to_ascii_lowercase();
+            return if matches!(lc.as_str(), "from" | "join" | "using" | "pivot" | "unpivot") {
+                DuckDbPathPos::TableRead
+            } else {
+                DuckDbPathPos::None
+            };
         }
     }
     DuckDbPathPos::None
@@ -2846,13 +2870,29 @@ pub(crate) fn fill_sql_detailed(
                             DuckDbPathPos::ImportDatabase if !is_network_remote(&decoded) => {
                                 local_read_paths.push((decoded.clone(), AssetKind::Directory));
                             }
-                            DuckDbPathPos::TableOrCopy
+                            DuckDbPathPos::TableRead
                                 if !is_network_remote(&decoded)
-                                    && leaves_the_folder(&decoded)
                                     && match_local_sql_asset(&decoded, assets).0.is_none()
                                     && match_local_sql_asset(&decoded, assets).1.is_none() =>
                             {
-                                local_read_paths.push((decoded.clone(), AssetKind::File));
+                                let kind = if decoded.contains(['*', '?', '[']) {
+                                    AssetKind::Pattern
+                                } else {
+                                    AssetKind::File
+                                };
+                                local_read_paths.push((decoded.clone(), kind));
+                            }
+                            DuckDbPathPos::CopyWrite
+                                if !is_network_remote(&decoded)
+                                    && match_local_sql_asset(&decoded, assets).1.is_none() =>
+                            {
+                                local_write_paths.push((decoded.clone(), AssetKind::File));
+                            }
+                            DuckDbPathPos::ExportWrite
+                                if !is_network_remote(&decoded)
+                                    && match_local_sql_asset(&decoded, assets).1.is_none() =>
+                            {
+                                local_write_paths.push((decoded.clone(), AssetKind::Directory));
                             }
                             DuckDbPathPos::FileCall
                                 if file_call_mode == Some(FileCallLitMode::StandaloneLocal)
@@ -2868,7 +2908,7 @@ pub(crate) fn fill_sql_detailed(
                             _ => {}
                         }
                     } else {
-                        let (mut read_kind, write_kind, matched_reads) = match path_pos {
+                        let (mut read_kind, mut write_kind, matched_reads) = match path_pos {
                             DuckDbPathPos::None => (None, None, Vec::new()),
                             DuckDbPathPos::FileCall
                                 if file_call_mode != Some(FileCallLitMode::StandaloneLocal) =>
@@ -2888,11 +2928,23 @@ pub(crate) fn fill_sql_detailed(
                                 && !is_network_remote(&decoded)
                             {
                                 read_kind = Some(AssetKind::Directory);
-                            } else if path_pos == DuckDbPathPos::TableOrCopy
+                            } else if path_pos == DuckDbPathPos::TableRead
                                 && !is_network_remote(&decoded)
-                                && leaves_the_folder(&decoded)
                             {
-                                read_kind = Some(AssetKind::File);
+                                let kind = if decoded.contains(['*', '?', '[']) {
+                                    AssetKind::Pattern
+                                } else {
+                                    AssetKind::File
+                                };
+                                read_kind = Some(kind);
+                            } else if path_pos == DuckDbPathPos::CopyWrite
+                                && !is_network_remote(&decoded)
+                            {
+                                write_kind = Some(AssetKind::File);
+                            } else if path_pos == DuckDbPathPos::ExportWrite
+                                && !is_network_remote(&decoded)
+                            {
+                                write_kind = Some(AssetKind::Directory);
                             } else if file_call_mode == Some(FileCallLitMode::StandaloneLocal) {
                                 let kind = if decoded.contains(['*', '?', '[']) {
                                     AssetKind::Pattern
@@ -4533,6 +4585,60 @@ pub(crate) fn refuse_list_sql_placeholders_outside_quotes(
     Ok(())
 }
 
+/// Like [`refuse_list_sql_placeholders_outside_quotes`], for read-only callers such as
+/// [`crate::protocol_reading::read_protocol`]: uses `duckdb` when available for DuckDB
+/// SQL, and falls back to `sqlparser` when no DuckDB 2 executable answers or when the
+/// manifest targets a non-DuckDB engine.
+pub(crate) fn refuse_list_sql_placeholders_outside_quotes_with_duckdb(
+    manifest: &Manifest,
+    dir: &Path,
+    duckdb: Option<&Path>,
+) -> Result<()> {
+    let is_duckdb_engine = manifest.engine.eq_ignore_ascii_case("duckdb");
+    for block in manifest.blocks() {
+        if block.for_each.is_none() {
+            continue;
+        }
+        for inner in block.steps.as_deref().unwrap_or_default() {
+            let Some(sql_file) = inner.sql_file() else {
+                continue;
+            };
+            let Ok(sql_text) = std::fs::read_to_string(dir.join(sql_file)) else {
+                continue;
+            };
+            if placeholders(&sql_text).is_empty() {
+                continue;
+            }
+            let conn_type =
+                crate::connection::resolved_step_connection(manifest, inner).map(|(_, kind)| kind);
+            if let Some(c) = passthrough_tokenizer_connection(conn_type) {
+                let _ = scan_passthrough_sql_literals(&inner.name, &sql_text, c, true)?;
+                continue;
+            }
+            if is_duckdb_engine {
+                let prog = match duckdb {
+                    Some(path) => crate::engine::DuckDbProgram::Given(path.to_path_buf()),
+                    None => crate::engine::duckdb_program()
+                        .unwrap_or(crate::engine::DuckDbProgram::SearchPath),
+                };
+                if let Ok(file_tokens) =
+                    crate::duckdb_tokens::shared_tokens(&prog, sql_text.as_bytes())
+                {
+                    check_duckdb_tokens_placeholders_outside_quotes(&inner.name, &file_tokens)?;
+                    continue;
+                }
+            }
+            let _ = scan_passthrough_sql_literals(
+                &inner.name,
+                &sql_text,
+                crate::connection::ConnectionType::Postgres,
+                true,
+            )?;
+        }
+    }
+    Ok(())
+}
+
 /// Internal state tables managed by arc in `main` that list SQL steps may never write
 /// or replace.
 pub(crate) const RESERVED_INTERNAL_TABLES: &[&str] = &["_arcform_state", "_arcform_runs"];
@@ -4965,12 +5071,38 @@ pub(crate) fn refuse_list_block_sql_rules(
         {
             refuse_list_sql_isolation_escape(&inner.name, sql_text, for_validation)?;
         }
+        if graph
+            .steps
+            .get(&inner.name)
+            .is_some_and(|sa| sa.has_unresolved_file_write)
+        {
+            return Err(make_err(
+                &inner.name,
+                format!(
+                    "step '{}' writes to a computed file path in COPY or EXPORT DATABASE: use a \
+                     literal string path inside a list so arc can check it stays in the \
+                     Protocol's folder",
+                    inner.name
+                ),
+            ));
+        }
         let Some(step_sql) = step_sqls.get(&inner.name) else {
             continue;
         };
         // Temporary tables/views expire when each SQL step's DuckDB process exits.
         let mut step_temp_tables: BTreeSet<String> = BTreeSet::new();
         for (stmt_idx, stmt) in step_sql.statements.iter().enumerate() {
+            if stmt.has_unresolved_file_write {
+                return Err(make_err(
+                    &inner.name,
+                    format!(
+                        "step '{}' writes to a computed file path in COPY or EXPORT DATABASE: use \
+                         a literal string path inside a list so arc can check it stays in the \
+                         Protocol's folder",
+                        inner.name
+                    ),
+                ));
+            }
             if let Some(target) = stmt.qualified_writes.iter().next() {
                 return Err(make_err(
                     &inner.name,
@@ -7928,13 +8060,18 @@ steps:
             "SELECT * FROM raw WHERE path SIMILAR TO '/api/v1/.*'",
             "SET VARIABLE prefix TO '/api/v1'",
             "SELECT * FROM (PIVOT raw ON a, ('/b'))",
+            "SELECT * FROM (PIVOT raw ON a, '/b')",
+            "SELECT * FROM (PIVOT (SELECT * FROM raw) ON a, ('/b'))",
+            "SELECT * FROM a, b JOIN c ON b.path = '/api/v1'",
+            "SELECT * FROM (a JOIN b ON a.path = '/api/v1')",
         ] {
             let f =
                 fill_sql_detailed("s", valid_sql, &raw_item, &empty_assets, None, None).unwrap();
             assert!(
-                f.local_read_paths.is_empty(),
-                "non-reader SQL `{valid_sql}` must not record local_read_paths: {:?}",
-                f.local_read_paths
+                f.local_read_paths.is_empty() && f.local_write_paths.is_empty(),
+                "non-reader SQL `{valid_sql}` must not record local paths: reads={:?} writes={:?}",
+                f.local_read_paths,
+                f.local_write_paths
             );
         }
         let similar_placeholder = fill_sql_detailed(
@@ -7969,22 +8106,114 @@ steps:
             set_var_placeholder.sql
         );
         assert!(set_var_placeholder.local_read_paths.is_empty());
-        // `COPY ... TO` and `EXPORT DATABASE db TO` remain enforced as `TableOrCopy`.
-        for copy_export_sql in [
-            "COPY (SELECT 1) TO '../outside.csv'",
-            "COPY t (a, b) TO '../outside.csv'",
-            "EXPORT DATABASE db TO '../outside.csv'",
+        // `COPY ... TO` and `EXPORT DATABASE [db TO]` (including under `EXPLAIN [ANALYZE]`
+        // and `PREPARE ... AS`) record into `local_write_paths` and percent-encode placeholders.
+        for (copy_export_sql, expected_kind) in [
+            ("COPY (SELECT 1) TO '../outside.csv'", AssetKind::File),
+            ("COPY t (a, b) TO '../outside.csv'", AssetKind::File),
+            (
+                "EXPORT DATABASE db TO '../outside.csv'",
+                AssetKind::Directory,
+            ),
+            ("EXPORT DATABASE '../outside.csv'", AssetKind::Directory),
         ] {
             let f = fill_sql_detailed("s", copy_export_sql, &raw_item, &empty_assets, None, None)
                 .unwrap();
             assert_eq!(
-                f.local_read_paths,
-                vec![("../outside.csv".to_string(), AssetKind::File)],
-                "`{copy_export_sql}` must remain classified as TableOrCopy"
+                f.local_write_paths,
+                vec![("../outside.csv".to_string(), expected_kind)],
+                "`{copy_export_sql}` must record local_write_paths"
+            );
+            assert!(f.local_read_paths.is_empty());
+        }
+        for wrapped_copy_sql in [
+            "EXPLAIN ANALYZE COPY t TO 'out/{{src}}.csv'",
+            "EXPLAIN (FORMAT JSON, ANALYZE) COPY t TO 'out/{{src}}.csv'",
+            "PREPARE p AS COPY t TO 'out/{{src}}.csv'",
+            "PREPARE p (INT) AS COPY (SELECT $1) TO 'out/{{src}}.csv'",
+        ] {
+            let f = fill_sql_detailed(
+                "s",
+                wrapped_copy_sql,
+                &traversal_item,
+                &empty_assets,
+                None,
+                None,
+            )
+            .unwrap();
+            assert!(
+                f.sql.contains("'out/%2E.%2F..%2Fother%2Fsecret.csv'"),
+                "expected path_safe encoding for `{wrapped_copy_sql}`, got: {}",
+                f.sql
+            );
+            assert_eq!(
+                f.local_write_paths,
+                vec![(
+                    "out/%2E.%2F..%2Fother%2Fsecret.csv".to_string(),
+                    AssetKind::File
+                )]
+            );
+            assert!(f.local_read_paths.is_empty());
+        }
+        // Unmodeled in-folder `UNPIVOT`/`PIVOT` local paths still encode placeholders and
+        // record `local_read_paths` (so symlink checks run even when `leaves_the_folder` is false).
+        let unpivot_placeholder = fill_sql_detailed(
+            "s",
+            "UNPIVOT 'data/{{src}}.csv' INCLUDE NULLS ON a, b",
+            &traversal_item,
+            &empty_assets,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(
+            unpivot_placeholder
+                .sql
+                .contains("UNPIVOT 'data/%2E.%2F..%2Fother%2Fsecret.csv'"),
+            "{}",
+            unpivot_placeholder.sql
+        );
+        assert_eq!(
+            unpivot_placeholder.local_read_paths,
+            vec![(
+                "data/%2E.%2F..%2Fother%2Fsecret.csv".to_string(),
+                AssetKind::File
+            )]
+        );
+        let unpivot_static = fill_sql_detailed(
+            "s",
+            "UNPIVOT 'data/escape.csv' INCLUDE NULLS ON a, b",
+            &raw_item,
+            &empty_assets,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            unpivot_static.local_read_paths,
+            vec![("data/escape.csv".to_string(), AssetKind::File)]
+        );
+        // SQL-standard table-suffix `PIVOT (...)` / `UNPIVOT (...)` continues the `FROM` list.
+        for suffix_pivot_sql in [
+            "SELECT * FROM raw PIVOT (sum(v) FOR k IN ('a')) AS p, glob('../outside/*.csv')",
+            "SELECT * FROM raw UNPIVOT (v FOR k IN (a, b)) AS u, glob('../outside/*.csv')",
+            "SELECT * FROM raw PIVOT (sum(v) FOR k IN ('a')) AS p, ('../outside.csv')",
+        ] {
+            let f = fill_sql_detailed(
+                "s",
+                suffix_pivot_sql,
+                &traversal_item,
+                &empty_assets,
+                None,
+                None,
+            )
+            .unwrap();
+            assert!(
+                !f.local_read_paths.is_empty(),
+                "table-suffix PIVOT/UNPIVOT comma entry `{suffix_pivot_sql}` must record local_read_paths"
             );
         }
-        // Comma-separated table entries after `JOIN ... ON ...` remain enforced for `glob`,
-        // extension readers, and parenthesised file literals.
+        // Comma-separated table entries after `JOIN ... ON ...` and parenthesised joins remain enforced.
         let join_on_glob = fill_sql_detailed(
             "s",
             "SELECT * FROM a JOIN b ON a.id = b.id, glob('data/{{src}}/*.csv') AS g",
@@ -8011,6 +8240,7 @@ steps:
         for join_on_outside in [
             "SELECT * FROM a JOIN b ON a.id = b.id, glob('../' || 'outside/*.csv')",
             "SELECT * FROM a JOIN b ON a.id = b.id, ('../outside.csv')",
+            "SELECT * FROM ('../outside.csv' JOIN b ON true)",
             "SELECT * FROM a JOIN b ON a.id = b.id, read_yaml('../outside.yaml')",
         ] {
             let f = fill_sql_detailed(

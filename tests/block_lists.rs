@@ -15798,6 +15798,10 @@ fn list_sql_refuses_static_sniff_and_import_database_outside_folder_and_preserve
             "join_on_comma_paren_outside",
             "CREATE OR REPLACE TABLE s AS SELECT * FROM (SELECT 1 AS id) a JOIN (SELECT 1 AS id) b ON a.id = b.id, ('../outside.csv');",
         ),
+        (
+            "pivot_suffix_comma_glob_outside",
+            "CREATE OR REPLACE TABLE s AS SELECT * FROM (SELECT 'a' AS k, 1 AS v) raw PIVOT (sum(v) FOR k IN ('a')) AS p, glob('../outside*.csv');",
+        ),
     ] {
         let proto = outer.path().join(label);
         std::fs::create_dir_all(&proto).unwrap();
@@ -15827,10 +15831,95 @@ steps:
         );
     }
 
-    // 1b. Ordinary `VALUES` rows, `SIMILAR TO` patterns, `SET VARIABLE ... TO`, and multi-CTE
-    // column lists run cleanly without false path refusals, and aliased
-    // `read_csv('data/{{ticker}}.csv') AS r` encodes slashes in item values to match the item's
-    // local file.
+    // 1a. Computed/parenthesised `COPY ... TO (<expr>)` and `EXPORT DATABASE (<expr>)` are
+    // refused inside lists so writes cannot bypass literal path containment.
+    for (label, sql) in [
+        (
+            "copy_paren_outside",
+            "COPY (SELECT 1) TO ('../outside.csv');",
+        ),
+        (
+            "copy_concat_outside",
+            "COPY (SELECT 1) TO ('../' || 'outside.csv');",
+        ),
+        (
+            "copy_getvariable_outside",
+            "SET VARIABLE p = '../outside.csv';\nCOPY (SELECT 1) TO (getvariable('p'));",
+        ),
+    ] {
+        let proto = outer.path().join(label);
+        std::fs::create_dir_all(&proto).unwrap();
+        std::fs::write(
+            proto.join("arcform.yaml"),
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each: { values: [ACME], key: ticker }
+    steps:
+      - name: s
+        sql: s.sql
+"#,
+        )
+        .unwrap();
+        std::fs::write(proto.join("s.sql"), sql).unwrap();
+        let (code, stdout, stderr) = run(&proto);
+        assert_ne!(
+            code,
+            Some(0),
+            "case '{label}' should be refused:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        assert!(
+            stderr.contains("computed file path"),
+            "case '{label}' expected computed file path refusal, got:\n{stderr}"
+        );
+    }
+
+    // 1a-symlink. Unmodeled in-folder `UNPIVOT 'data/escape.csv' INCLUDE NULLS ON a, b`
+    // pointing through a symlink outside the Protocol folder is refused before DuckDB runs.
+    #[cfg(unix)]
+    {
+        let proto = outer.path().join("unpivot_symlink");
+        std::fs::create_dir_all(proto.join("data")).unwrap();
+        std::os::unix::fs::symlink(
+            outer.path().join("outside.csv"),
+            proto.join("data/escape.csv"),
+        )
+        .unwrap();
+        std::fs::write(
+            proto.join("arcform.yaml"),
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each: { values: [ACME], key: ticker }
+    steps:
+      - name: s
+        sql: s.sql
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            proto.join("s.sql"),
+            "CREATE OR REPLACE TABLE s AS UNPIVOT 'data/escape.csv' INCLUDE NULLS ON a, b;",
+        )
+        .unwrap();
+        let (code, stdout, stderr) = run(&proto);
+        assert_ne!(
+            code,
+            Some(0),
+            "unpivot symlink should be refused:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        assert!(
+            stderr.contains("leaves the Protocol's folder"),
+            "expected root escape refusal for unpivot symlink, got:\n{stderr}"
+        );
+    }
+
+    // 1b. Ordinary `VALUES` rows, `SIMILAR TO` patterns, `SET VARIABLE ... TO`, `JOIN ... ON`
+    // string predicates, and multi-CTE column lists run cleanly without false path refusals,
+    // and aliased `read_csv('data/{{ticker}}.csv') AS r` encodes slashes in item values to
+    // match the item's local file.
     let values_dir = folder(&[
         (
             "arcform.yaml",
@@ -15852,7 +15941,7 @@ steps:
              INSERT INTO labels VALUES ('a', 1), ('/b', 2), ('/{{ticker}}', 3);\n\
              CREATE OR REPLACE TABLE prices AS \
              WITH a AS (SELECT 1 AS k), read_rows(k, p) AS (SELECT 1, r.price FROM read_csv('data/{{ticker}}.csv', header=true) AS r) \
-             SELECT p FROM read_rows WHERE '/api/v1' SIMILAR TO '/api/.*';",
+             SELECT r.p FROM a, read_rows AS r JOIN labels AS l ON l.tag = '/b' WHERE '/api/v1' SIMILAR TO '/api/.*';",
         ),
     ]);
     run_ok(values_dir.path());
