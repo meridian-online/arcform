@@ -3671,14 +3671,14 @@ fn snowflake_made_json(
     sf_account: Option<&str>,
     made: Option<&crate::state::MadeTable>,
 ) -> Option<serde_json::Value> {
-    here?;
-    let acct = sf_account?;
-    let made = made?;
-    let prefix = format!("snowflake://{acct}/");
-    let made_db = made.address.strip_prefix(&prefix)?;
-    if made_db.is_empty() {
+    let (Some(_), Some(acct), Some(made)) = (here, sf_account, made) else {
         return None;
-    }
+    };
+    let prefix = format!("snowflake://{acct}/");
+    let made_db = made
+        .address
+        .strip_prefix(&prefix)
+        .filter(|db| !db.is_empty())?;
     let parsed = made.table.parse::<TableRef>().ok();
     Some(serde_json::json!({
         "database": made_db,
@@ -4731,6 +4731,7 @@ mod tests {
         assert_eq!(handed["database"], "ANALYTICS");
         assert_eq!(handed["schema"], "PUBLIC");
         assert_eq!(handed["table"], "orders");
+        assert_eq!(handed["columns"], serde_json::json!([["id", "BIGINT"]]));
         assert!(snowflake_made_json(None, Some("org-acct"), Some(&prior)).is_none());
         assert!(
             snowflake_made_json(
