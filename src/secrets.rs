@@ -1681,10 +1681,20 @@ const MAX_STREAM_LINE_BYTES: usize = 64 * 1024;
 /// `build/.arcform/runs/<run_id>.json`, CLI error diagnostics, and `public_record`.
 #[derive(Clone, Default)]
 pub(crate) struct SecretScrubber {
+    inner: std::sync::Arc<SecretScrubberInner>,
+}
+
+#[derive(Default)]
+struct SecretScrubberInner {
     /// Original sensitive values of length `>= MIN_SECRET_LEN`, sorted longest-first and
-    /// deduplicated. Kept separate from derived encodings so [`Self::merged_with`] never
-    /// double-encodes `%` sequences.
+    /// deduplicated. Kept separate from derived encodings so [`SecretScrubber::merged_with`]
+    /// never double-encodes `%` sequences.
     raw_values: Vec<String>,
+    /// Non-blank sensitive values shorter than [`MIN_SECRET_LEN`], sorted longest-first and
+    /// deduplicated. Excluded from free-text [`SecretScrubber::scrub`] and `public_record`,
+    /// but kept separate so [`SecretScrubber::merged_with`] preserves them and
+    /// [`SecretScrubber::scrub_all`] redacts them before hashing captured values into run state.
+    short_raw_values: Vec<String>,
     /// Sensitive values plus their [`crate::block::path_safe`] percent-encoded forms
     /// (sorted longest-first and deduplicated), used for fail-closed verification such as
     /// `public_record`.
@@ -1693,12 +1703,19 @@ pub(crate) struct SecretScrubber {
     /// multiline secrets and their `path_safe` forms, sorted longest-first and
     /// deduplicated.
     forms: Vec<String>,
+    /// Short patterns (`short_raw_values`, their `path_safe` forms, and trimmed non-empty
+    /// forms or lines shorter than [`MIN_SECRET_LEN`]), sorted longest-first and
+    /// deduplicated, used only by [`SecretScrubber::scrub_all`].
+    short_forms: Vec<String>,
 }
 
 impl std::fmt::Debug for SecretScrubber {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SecretScrubber")
-            .field("count", &self.raw_values.len())
+            .field(
+                "count",
+                &(self.inner.raw_values.len() + self.inner.short_raw_values.len()),
+            )
             .finish()
     }
 }
@@ -1714,16 +1731,28 @@ fn push_path_safe_variants(out: &mut Vec<String>, s: &str) {
 
 impl SecretScrubber {
     /// Build a scrubber from sensitive values. Values shorter than [`MIN_SECRET_LEN`] or
-    /// blank are excluded from substring scrubbing; remaining values and their
+    /// blank are excluded from free-text substring scrubbing and `public_record`; non-blank
+    /// short values are retained separately for [`Self::scrub_all`] so captured-value hashes
+    /// never store a plain hash of a short secret. Remaining values and their
     /// [`crate::block::path_safe`] forms are sorted longest-first and deduplicated so
     /// overlapping secrets are replaced whole.
     pub(crate) fn new(sensitive_values: Vec<String>) -> Self {
-        let mut raw_values: Vec<String> = sensitive_values
-            .into_iter()
-            .filter(|v| !v.trim().is_empty() && v.len() >= MIN_SECRET_LEN)
-            .collect();
+        let mut raw_values: Vec<String> = Vec::new();
+        let mut short_raw_values: Vec<String> = Vec::new();
+        for value in sensitive_values {
+            if value.trim().is_empty() {
+                continue;
+            }
+            if value.len() >= MIN_SECRET_LEN {
+                raw_values.push(value);
+            } else {
+                short_raw_values.push(value);
+            }
+        }
         raw_values.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
         raw_values.dedup();
+        short_raw_values.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        short_raw_values.dedup();
 
         let mut values = raw_values.clone();
         for value in &raw_values {
@@ -1733,31 +1762,66 @@ impl SecretScrubber {
         values.dedup();
 
         let mut forms = values.clone();
+        let mut short_forms = short_raw_values.clone();
+        for value in &short_raw_values {
+            push_path_safe_variants(&mut short_forms, value);
+            let trimmed = value.trim();
+            if trimmed != value {
+                short_forms.push(trimmed.to_string());
+                push_path_safe_variants(&mut short_forms, trimmed);
+            }
+            if value.contains('\n') {
+                for line in value.lines() {
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() {
+                        short_forms.push(trimmed.to_string());
+                        push_path_safe_variants(&mut short_forms, trimmed);
+                    }
+                }
+            }
+        }
         for value in &raw_values {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() && trimmed.len() < MIN_SECRET_LEN {
+                short_forms.push(trimmed.to_string());
+                push_path_safe_variants(&mut short_forms, trimmed);
+            }
             if value.contains('\n') {
                 for line in value.lines() {
                     let trimmed = line.trim();
                     if trimmed.len() >= MIN_SECRET_LEN {
                         forms.push(trimmed.to_string());
                         push_path_safe_variants(&mut forms, trimmed);
+                    } else if !trimmed.is_empty() {
+                        short_forms.push(trimmed.to_string());
+                        push_path_safe_variants(&mut short_forms, trimmed);
                     }
                 }
             }
         }
         forms.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
         forms.dedup();
+        short_forms.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        short_forms.dedup();
 
         Self {
-            raw_values,
-            values,
-            forms,
+            inner: std::sync::Arc::new(SecretScrubberInner {
+                raw_values,
+                short_raw_values,
+                values,
+                forms,
+                short_forms,
+            }),
         }
     }
 
     /// Whether `path` contains any sensitive secret form, either verbatim or after
     /// [`crate::block::path_safe`] percent-encoding.
     pub(crate) fn path_contains_secret(&self, path: &str) -> bool {
-        self.forms.iter().any(|form| path.contains(form.as_str()))
+        self.inner
+            .forms
+            .iter()
+            .any(|form| path.contains(form.as_str()))
     }
 
     /// Build the central scrubber for one run by collecting:
@@ -1855,38 +1919,97 @@ impl SecretScrubber {
 
     /// Build a new scrubber combining this scrubber's values with additional sensitive values.
     pub(crate) fn merged_with(&self, extra: &[String]) -> Self {
-        let mut combined = self.raw_values.clone();
+        let mut combined = self.inner.raw_values.clone();
+        combined.extend(self.inner.short_raw_values.iter().cloned());
         combined.extend(extra.iter().cloned());
         Self::new(combined)
     }
 
     /// Whether this scrubber holds zero sensitive patterns.
     pub(crate) fn is_empty(&self) -> bool {
-        self.forms.is_empty()
+        self.inner.forms.is_empty()
     }
 
     /// Sensitive values (`>= MIN_SECRET_LEN`, sorted longest-first), suitable for
     /// `public_record` fail-closed verification.
     pub(crate) fn values(&self) -> &[String] {
-        &self.values
+        &self.inner.values
     }
 
     /// Byte length of the longest pattern held by this scrubber (0 when empty).
     pub(crate) fn max_pattern_len(&self) -> usize {
-        self.forms.first().map_or(0, String::len)
+        self.inner.forms.first().map_or(0, String::len)
     }
 
     /// Replace every sensitive value in `text` (longest-first) with [`REDACTED`].
     pub(crate) fn scrub(&self, text: &str) -> String {
-        if self.forms.is_empty() || text.is_empty() {
+        if self.inner.forms.is_empty() || text.is_empty() {
             return text.to_string();
         }
         let mut out = text.to_string();
-        for form in &self.forms {
+        for form in &self.inner.forms {
             if out.contains(form.as_str()) {
                 out = out.replace(form.as_str(), REDACTED);
             }
         }
+        out
+    }
+
+    /// Replace every sensitive value in `text` (including values shorter than
+    /// [`MIN_SECRET_LEN`]) with [`REDACTED`], without re-scanning previously inserted
+    /// redaction markers.
+    ///
+    /// Used before hashing captured command output into `_arcform_state`, where storing an
+    /// unsalted SHA-256 of a short secret (such as a PIN) would allow offline guessing.
+    /// Free-text log and error scrubbing continues to use [`Self::scrub`] with the
+    /// [`MIN_SECRET_LEN`] floor.
+    pub(crate) fn scrub_all(&self, text: &str) -> String {
+        if (self.inner.forms.is_empty() && self.inner.short_forms.is_empty()) || text.is_empty() {
+            return text.to_string();
+        }
+        let mut spans: Vec<(usize, usize)> = Vec::new();
+        for pat in self.inner.forms.iter().chain(self.inner.short_forms.iter()) {
+            let mut search_from = 0;
+            let mut current: Option<(usize, usize)> = None;
+            while let Some(rel) = text[search_from..].find(pat.as_str()) {
+                let start = search_from + rel;
+                let end = start + pat.len();
+                match current {
+                    Some((_, ref mut cur_end)) if start <= *cur_end => {
+                        *cur_end = (*cur_end).max(end);
+                    }
+                    Some(span) => {
+                        spans.push(span);
+                        current = Some((start, end));
+                    }
+                    None => current = Some((start, end)),
+                }
+                let step = text[start..].chars().next().map_or(1, char::len_utf8);
+                search_from = start + step;
+            }
+            if let Some(span) = current {
+                spans.push(span);
+            }
+        }
+        if spans.is_empty() {
+            return text.to_string();
+        }
+        spans.sort_unstable_by_key(|&(start, end)| (start, end));
+        let mut out = String::with_capacity(text.len());
+        let mut cursor = 0;
+        let mut idx = 0;
+        while idx < spans.len() {
+            let (start, mut end) = spans[idx];
+            idx += 1;
+            while idx < spans.len() && spans[idx].0 <= end {
+                end = end.max(spans[idx].1);
+                idx += 1;
+            }
+            out.push_str(&text[cursor..start]);
+            out.push_str(REDACTED);
+            cursor = end;
+        }
+        out.push_str(&text[cursor..]);
         out
     }
 
@@ -2008,7 +2131,7 @@ impl SecretScrubber {
     /// Scrub free-text fields in a [`crate::contract::CheckSection`] (`risk`, `error`, and
     /// every sample cell).
     pub(crate) fn scrub_check_section(&self, check: &mut crate::contract::CheckSection) {
-        if self.forms.is_empty() {
+        if self.inner.forms.is_empty() {
             return;
         }
         check.risk = self.scrub(&check.risk);
@@ -2027,7 +2150,7 @@ impl SecretScrubber {
 
     /// Scrub sensitive values from an [`Error`] before returning or printing it.
     pub(crate) fn scrub_error(&self, error: Error) -> Error {
-        if self.forms.is_empty() {
+        if self.inner.forms.is_empty() {
             return error;
         }
         let scrub_io = |source: std::io::Error| {
@@ -4096,6 +4219,70 @@ secrets:
         );
         let debug = format!("{scrubber:?}");
         assert!(!debug.contains("abc12345"), "Debug leaked secret: {debug}");
+        assert!(
+            !debug.contains("short"),
+            "Debug leaked short secret: {debug}"
+        );
+    }
+
+    #[test]
+    fn secret_scrubber_scrub_all_redacts_short_secrets_without_weakening_free_text_floor() {
+        let scrubber = SecretScrubber::new(vec![
+            "pin4299".to_string(),
+            "abc12345".to_string(),
+            "xab".to_string(),
+            "RED".to_string(),
+            "*".to_string(),
+            "aba".to_string(),
+            "1234".to_string(),
+            "5678".to_string(),
+            "s3cr3t!\n".to_string(),
+            "café".to_string(),
+            "a/b".to_string(),
+        ]);
+
+        // Free-text scrubbing and public_record values keep the MIN_SECRET_LEN floor.
+        assert_eq!(scrubber.scrub("pin=pin4299"), "pin=pin4299");
+        assert!(scrubber.values().iter().all(|v| v.len() >= MIN_SECRET_LEN));
+
+        // Short secrets (including 7-byte, trailing-newline, UTF-8, and path_safe forms)
+        // are replaced by scrub_all.
+        assert_eq!(scrubber.scrub_all("pin4299"), REDACTED);
+        assert_eq!(
+            scrubber.scrub_all("prefix-pin4299-suffix"),
+            format!("prefix-{REDACTED}-suffix")
+        );
+        assert_eq!(scrubber.scrub_all("s3cr3t!"), REDACTED);
+        assert_eq!(scrubber.scrub_all("café"), REDACTED);
+        assert_eq!(scrubber.scrub_all("a%2Fb"), REDACTED);
+
+        // Secrets that are substrings of REDACTED ("RED", "*") never mangle a replacement.
+        assert_eq!(scrubber.scrub_all("abc12345"), REDACTED);
+        assert_eq!(scrubber.scrub_all("RED"), REDACTED);
+        assert_eq!(scrubber.scrub_all("*"), REDACTED);
+
+        // Overlapping short + long, self-overlapping, and adjacent secrets collapse cleanly.
+        assert_eq!(scrubber.scrub_all("xabc12345"), REDACTED);
+        assert_eq!(scrubber.scrub_all("ababa"), REDACTED);
+        assert_eq!(scrubber.scrub_all("12345678"), REDACTED);
+
+        // A scrubber holding only a short secret still reports empty for free-text streaming,
+        // preserves the short secret across merged_with, and never leaks it in Debug.
+        let only_short = SecretScrubber::new(vec!["pin4299".to_string(), "a/b".to_string()]);
+        assert!(only_short.is_empty());
+        assert_eq!(only_short.scrub("pin4299"), "pin4299");
+        assert_eq!(only_short.scrub_all("pin4299"), REDACTED);
+        let merged =
+            only_short.merged_with(&["extra-long-secret-99".to_string(), "9999".to_string()]);
+        assert_eq!(merged.scrub_all("pin4299"), REDACTED);
+        assert_eq!(merged.scrub_all("9999"), REDACTED);
+        assert_eq!(merged.scrub_all("a%2Fb"), REDACTED);
+        assert!(!merged.scrub_all("a%252Fb").contains(REDACTED));
+        let debug = format!("{only_short:?}");
+        assert!(
+            !debug.contains("pin4299"),
+            "Debug leaked short secret: {debug}"
+        );
     }
 
     #[test]

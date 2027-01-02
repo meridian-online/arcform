@@ -406,7 +406,8 @@ fn state_from_before_captures_were_recorded_waits_for_the_next_capture() {
     assert_eq!(executed(dir.path()), ["get_tag"]);
 }
 
-/// Neither the value nor a hash of a declared secret inside it is kept in the state.
+/// Neither the value nor a hash of a declared secret inside it is kept in the state,
+/// whatever the secret's length (including values shorter than `MIN_SECRET_LEN`).
 #[test]
 fn a_secret_in_a_captured_value_is_not_hashed_into_the_state() {
     let secret = "s3cret-token-value";
@@ -419,6 +420,64 @@ fn a_secret_in_a_captured_value_is_not_hashed_into_the_state() {
         captured_hash("one", &scrubber),
         captured_hash("two", &scrubber)
     );
+
+    let short_secret = "pin4299";
+    assert_eq!(short_secret.len(), 7);
+    let short_scrubber = crate::secrets::SecretScrubber::new(vec![short_secret.to_string()]);
+    assert_ne!(
+        captured_hash(short_secret, &short_scrubber),
+        state::content_hash(short_secret.as_bytes()),
+        "a 7-byte secret must not leave its plain SHA-256 in param_hash"
+    );
+    assert_eq!(
+        captured_hash(short_secret, &short_scrubber),
+        captured_hash(crate::secrets::REDACTED, &short_scrubber)
+    );
+    assert_ne!(
+        captured_hash(&format!("token={short_secret}"), &short_scrubber),
+        state::content_hash(format!("token={short_secret}").as_bytes())
+    );
+    assert_ne!(
+        captured_hash("one", &short_scrubber),
+        captured_hash("two", &short_scrubber)
+    );
+}
+
+/// End-to-end: a command declaring a 7-byte secret in `secrets:` and capturing it with
+/// `output:` never writes the secret's plain SHA-256 into `_arcform_state.param_hash` on
+/// either the capturing step or the downstream reader.
+#[test]
+fn a_short_declared_secret_printed_by_a_command_never_hashes_plain_into_state() {
+    let short_secret = "pin4299";
+    assert_eq!(short_secret.len(), 7);
+    let dir = tempfile::tempdir().unwrap();
+    setup_project(
+        dir.path(),
+        "name: short_secret_capture\nengine: duckdb\ndotenv: [.env]\nsteps:\n\
+         \x20 - name: get_tag\n    command: \"echo pin\"\n    secrets: [SHORT_PIN]\n    output: tag\n\
+         \x20 - name: label\n    sql: label.sql\n",
+        &[
+            (".env", &format!("SHORT_PIN={short_secret}\n")),
+            ("label.sql", LABEL),
+        ],
+    );
+    let state = MockStateBackend::new();
+    run_printing(dir.path(), &state, short_secret);
+    assert_eq!(executed(dir.path()), ["get_tag", "label"]);
+
+    let plain_hash = state::content_hash(short_secret.as_bytes());
+    let redacted_hash = state::content_hash(crate::secrets::REDACTED.as_bytes());
+
+    let capturer_params: serde_json::Value =
+        serde_json::from_str(&state.get_step_state("get_tag").unwrap().unwrap().param_hash)
+            .unwrap();
+    assert_ne!(capturer_params["output:captured"], plain_hash);
+    assert_eq!(capturer_params["output:captured"], redacted_hash);
+
+    let reader_params: serde_json::Value =
+        serde_json::from_str(&state.get_step_state("label").unwrap().unwrap().param_hash).unwrap();
+    assert_ne!(reader_params["output:read:TAG"], plain_hash);
+    assert_eq!(reader_params["output:read:TAG"], redacted_hash);
 }
 
 /// A run that rebuilt a table and failed before the step that reads it leaves that step to
