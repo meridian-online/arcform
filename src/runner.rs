@@ -825,8 +825,19 @@ impl ConnectionSession {
         &self,
         sql: &str,
         catalog: &crate::connection::ConnectionCatalog,
-    ) -> Vec<crate::connection::ItemCreatedView> {
-        crate::connection::item_created_views(sql, &self.names, &self.definitions, catalog)
+        prior_session_macros: &std::collections::HashSet<String>,
+        has_step_extensions: bool,
+        classify_session: bool,
+    ) -> crate::connection::ItemViewAnalysis {
+        crate::connection::item_created_views(
+            sql,
+            &self.names,
+            &self.definitions,
+            catalog,
+            prior_session_macros,
+            has_step_extensions,
+            classify_session,
+        )
     }
 
     /// Which declared connections `step` reaches indirectly through stored Protocol views or

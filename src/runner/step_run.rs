@@ -2319,13 +2319,14 @@ impl StepRun<'_> {
         item: &crate::block::Item,
         not_found: &[crate::block::NotFound],
         owned: &ItemOwned<'_>,
-        sql_mode: ItemSqlMode,
+        sql_mode: ItemSqlMode<'_>,
         progress: &mut Progress,
     ) -> ItemStepRun {
         let ItemSqlMode {
             force_run_sql,
             preflight_freshness,
             has_later_table_mutator,
+            session_macros,
         } = sql_mode;
         let preexisting_unowned_dirs = owned.preexisting_dirs;
         let same_list_table_producers = owned.table_producers;
@@ -2615,6 +2616,7 @@ impl StepRun<'_> {
                 .unwrap_or(&default_sa);
             let mut check_section: Option<contract::CheckSection> = None;
             let mut executed_filled_sql: Option<crate::block::FilledSql> = None;
+            let mut next_session_macros: Option<std::collections::HashSet<String>> = None;
             let result: Result<(StepOutput, bool)> = if step.is_check()
                 && let Some(source) = ProtocolSql::step(step, self.dir)
             {
@@ -2799,18 +2801,25 @@ impl StepRun<'_> {
                     // Materialise persistent views created by this list SQL step in the
                     // same DuckDB process when no later SQL step can mutate local tables,
                     // when the step loads step-level extensions, or for any individual
-                    // view whose own definition relies on session-local state (declared
-                    // connections, file/remote reads, in-file ATTACH/temp objects/vars,
-                    // opaque SQL, or step-wide session DDL). Pure local-table views with
-                    // a later mutating SQL step stay live in `_arcform_item` so later
-                    // `INSERT`/`UPDATE`/`DELETE` statements are reflected when the view
-                    // is read or stacked.
+                    // view whose own definition (or any persistent macro it calls) relies
+                    // on session-local state. When no later step can mutate local tables,
+                    // skip per-view SQL re-parsing and materialise every created view.
                     let catalog = crate::connection::connection_catalog(self.manifest);
-                    let created_views = self.session.item_created_views(&filled_sql_text, &catalog);
-                    let force_all_views = !has_later_table_mutator || !step.extensions.is_empty();
-                    let candidate_views: Vec<_> = created_views
+                    let classify_session = has_later_table_mutator;
+                    let analysis = self.session.item_created_views(
+                        &filled_sql_text,
+                        &catalog,
+                        session_macros,
+                        !step.extensions.is_empty(),
+                        classify_session,
+                    );
+                    if classify_session {
+                        next_session_macros = Some(analysis.session_macros);
+                    }
+                    let candidate_views: Vec<_> = analysis
+                        .views
                         .into_iter()
-                        .filter(|v| force_all_views || v.needs_session_materialization)
+                        .filter(|v| !classify_session || v.needs_session_materialization)
                         .collect();
                     let prepared = if candidate_views.is_empty() {
                         prepared
@@ -2895,6 +2904,9 @@ impl StepRun<'_> {
                 Ok((mut output, contacted)) => {
                     if let Some(ref filled) = executed_filled_sql {
                         self.session.record_sql(&filled.sql);
+                    }
+                    if let Some(macros) = next_session_macros {
+                        *session_macros = macros;
                     }
                     let effective_filled =
                         executed_filled_sql.as_ref().or(hashes.filled_sql.as_ref());
@@ -3588,11 +3600,11 @@ struct ItemStepHashes {
 }
 
 /// Whether an item's step may be passed over.
-#[derive(Default)]
-pub(super) struct ItemSqlMode {
+pub(super) struct ItemSqlMode<'a> {
     pub(super) force_run_sql: bool,
     pub(super) preflight_freshness: Option<ItemFreshness>,
     pub(super) has_later_table_mutator: bool,
+    pub(super) session_macros: &'a mut std::collections::HashSet<String>,
 }
 
 pub(super) enum ItemFreshness {
@@ -4934,6 +4946,7 @@ mod tests {
             } else {
                 std::collections::HashSet::new()
             };
+        let mut session_macros = std::collections::HashSet::new();
         step_run.run_item_step(
             filled,
             item,
@@ -4944,7 +4957,12 @@ mod tests {
                 table_producers: &HashMap::new(),
                 earlier_steps: &[],
             },
-            ItemSqlMode::default(),
+            ItemSqlMode {
+                force_run_sql: false,
+                preflight_freshness: None,
+                has_later_table_mutator: false,
+                session_macros: &mut session_macros,
+            },
             &mut progress,
         )
     }

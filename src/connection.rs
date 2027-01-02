@@ -23,7 +23,7 @@ mod passthrough;
 mod prelude;
 
 pub(crate) use needs::{
-    Definitions, ItemCreatedView, Needs, all_connection_names, item_created_views,
+    Definitions, ItemViewAnalysis, Needs, all_connection_names, item_created_views,
     mongodb_connections_named, needed, prelude_for, step_needs, step_reaches_via_definitions,
 };
 pub(crate) use passthrough::{

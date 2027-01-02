@@ -2791,6 +2791,8 @@ fn run_list_block(
         let mut item_sql_due = false;
         let mut item_sql_started = false;
         let mut item_sql_step_indices: Vec<usize> = Vec::new();
+        let mut item_session_macros: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
 
         for (step_idx, filled) in filled_steps.iter().enumerate() {
             let owned = super::step_run::ItemOwned {
@@ -2918,6 +2920,7 @@ fn run_list_block(
                             force_run_sql: item_sql_due,
                             preflight_freshness,
                             has_later_table_mutator,
+                            session_macros: &mut item_session_macros,
                         },
                         progress,
                     )

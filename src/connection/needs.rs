@@ -1866,20 +1866,43 @@ pub(crate) struct ItemCreatedView {
     pub(crate) needs_session_materialization: bool,
 }
 
+/// Result of inspecting a list SQL step for views to materialise and persistent macros
+/// whose bodies depend on session-local state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ItemViewAnalysis {
+    pub(crate) views: Vec<ItemCreatedView>,
+    pub(crate) session_macros: std::collections::HashSet<String>,
+}
+
 /// Extract the persistent non-scratch views left in `_arcform_item` at the end of a list
-/// SQL step, preserving each view's written identifier casing and statement order, and
-/// recording per view whether its definition requires in-process materialisation.
+/// SQL step, preserving each view's written identifier casing and statement order.
+///
+/// When `classify_session` is `true`, also classifies per view whether its definition
+/// requires in-process materialisation (including transitively through persistent macros
+/// or functions created in this step or earlier steps of the same item) and returns the
+/// updated set of session-dependent persistent macro names. When `classify_session` is
+/// `false` (for example when no later step can mutate local tables), skips per-view SQL
+/// re-parsing and leaves `needs_session_materialization` as `true`.
 pub(crate) fn item_created_views(
     sql: &str,
     conn_names: &BTreeSet<String>,
     defs: &Definitions,
     catalog: &crate::connection::ConnectionCatalog,
-) -> Vec<ItemCreatedView> {
+    prior_session_macros: &std::collections::HashSet<String>,
+    has_step_extensions: bool,
+    classify_session: bool,
+) -> ItemViewAnalysis {
     let (batches, commands) = cli_batches_and_commands(sql.as_bytes());
     let mut views: Vec<(String, ItemCreatedView)> = Vec::new();
     let mut local_tables: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut temp_objects: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut step_wide_session = !commands.is_empty();
+    let mut session_macros = prior_session_macros.clone();
+    let mut local_defs = if classify_session {
+        defs.clone()
+    } else {
+        Definitions::default()
+    };
+    let mut step_wide_session = !commands.is_empty() || has_step_extensions;
 
     for batch in &batches {
         let normalized = strip_unicode_spaces(&batch.text);
@@ -1893,41 +1916,76 @@ pub(crate) fn item_created_views(
                 &mut views,
                 &mut local_tables,
                 &mut temp_objects,
+                &mut session_macros,
                 &mut step_wide_session,
                 conn_names,
-                defs,
+                &mut local_defs,
                 catalog,
+                classify_session,
             );
         }
     }
 
-    views.into_iter().map(|(_, v)| v).collect()
+    ItemViewAnalysis {
+        views: views.into_iter().map(|(_, v)| v).collect(),
+        session_macros,
+    }
+}
+
+fn body_tokens_need_session(
+    tokens: &[SqlTok],
+    temp_objects: &std::collections::HashSet<String>,
+    session_macros: &std::collections::HashSet<String>,
+    check_file_readers: bool,
+) -> bool {
+    for (idx, tok) in tokens.iter().enumerate() {
+        let SqlTok::Ident { text, quoted } = tok else {
+            continue;
+        };
+        if temp_objects.contains(text.as_str()) || session_macros.contains(text.as_str()) {
+            return true;
+        }
+        if text.as_str() == "temp" && matches!(tokens.get(idx + 1), Some(SqlTok::Punct(b'.'))) {
+            return true;
+        }
+        let followed_by_paren = matches!(tokens.get(idx + 1), Some(SqlTok::Punct(b'(')));
+        if followed_by_paren
+            && matches!(text.as_str(), "getenv" | "getvariable" | "current_setting")
+        {
+            return true;
+        }
+        if check_file_readers {
+            if followed_by_paren
+                && (text.starts_with("read_")
+                    || text.ends_with("_scan")
+                    || text.ends_with("_query")
+                    || matches!(text.as_str(), "glob" | "st_read" | "ducklake_snapshots"))
+            {
+                return true;
+            }
+            if !*quoted
+                && matches!(text.as_str(), "from" | "join")
+                && matches!(tokens.get(idx + 1), Some(SqlTok::Str(_)))
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn view_stmt_needs_session(
     stmt: &str,
     body: &str,
     temp_objects: &std::collections::HashSet<String>,
+    session_macros: &std::collections::HashSet<String>,
     conn_names: &BTreeSet<String>,
     defs: &Definitions,
     catalog: &crate::connection::ConnectionCatalog,
 ) -> bool {
     let tokens = tokenize_sql(body);
-    for (idx, tok) in tokens.iter().enumerate() {
-        let SqlTok::Ident { text, .. } = tok else {
-            continue;
-        };
-        if temp_objects.contains(text.as_str()) {
-            return true;
-        }
-        if text.as_str() == "temp" && matches!(tokens.get(idx + 1), Some(SqlTok::Punct(b'.'))) {
-            return true;
-        }
-        if matches!(text.as_str(), "getenv" | "getvariable" | "current_setting")
-            && matches!(tokens.get(idx + 1), Some(SqlTok::Punct(b'(')))
-        {
-            return true;
-        }
+    if body_tokens_need_session(&tokens, temp_objects, session_macros, false) {
+        return true;
     }
     let parsed = crate::introspect::read_sql_with_connections(stmt, "duckdb", None, catalog);
     if !needed(stmt, Some(&parsed), conn_names, defs).is_empty() {
@@ -1940,52 +1998,73 @@ fn view_stmt_needs_session(
     })
 }
 
+fn macro_body_needs_session(
+    body: &str,
+    temp_objects: &std::collections::HashSet<String>,
+    session_macros: &std::collections::HashSet<String>,
+    conn_names: &BTreeSet<String>,
+    defs: &Definitions,
+) -> bool {
+    let tokens = tokenize_sql(body);
+    if body_tokens_need_session(&tokens, temp_objects, session_macros, true) {
+        return true;
+    }
+    !needed(body, None, conn_names, defs).is_empty()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_item_view_stmt(
     stmt: &str,
     views: &mut Vec<(String, ItemCreatedView)>,
     local_tables: &mut std::collections::HashSet<String>,
     temp_objects: &mut std::collections::HashSet<String>,
+    session_macros: &mut std::collections::HashSet<String>,
     step_wide_session: &mut bool,
     conn_names: &BTreeSet<String>,
-    defs: &Definitions,
+    defs: &mut Definitions,
     catalog: &crate::connection::ConnectionCatalog,
+    classify_session: bool,
 ) {
     let mut cur = Lexer::new(stmt);
     let Some(first) = cur.next_word() else {
         return;
     };
-    if first.is_kw("install") || first.is_kw("load") || first.is_kw("use") || first.is_kw("pragma")
-    {
-        *step_wide_session = true;
-        return;
-    }
-    if first.is_kw("attach") {
-        let tokens = tokenize_sql(stmt);
-        let mut found_alias = false;
-        for (idx, tok) in tokens.iter().enumerate() {
-            if matches!(tok, SqlTok::Ident { text, quoted: false } if text == "as")
-                && let Some(SqlTok::Ident { text: alias, .. }) = tokens.get(idx + 1)
-            {
-                temp_objects.insert(alias.clone());
-                found_alias = true;
+    if classify_session {
+        if first.is_kw("install")
+            || first.is_kw("load")
+            || first.is_kw("use")
+            || first.is_kw("pragma")
+        {
+            *step_wide_session = true;
+            return;
+        }
+        if first.is_kw("attach") {
+            let tokens = tokenize_sql(stmt);
+            let mut found_alias = false;
+            for (idx, tok) in tokens.iter().enumerate() {
+                if matches!(tok, SqlTok::Ident { text, quoted: false } if text == "as")
+                    && let Some(SqlTok::Ident { text: alias, .. }) = tokens.get(idx + 1)
+                {
+                    temp_objects.insert(alias.clone());
+                    found_alias = true;
+                }
             }
+            if !found_alias {
+                *step_wide_session = true;
+            }
+            return;
         }
-        if !found_alias {
-            *step_wide_session = true;
+        if first.is_kw("set") {
+            let next = cur.next_word();
+            let is_set_variable = next.as_ref().is_some_and(|w| {
+                w.is_kw("variable")
+                    || (w.is_kw("local") && cur.next_word().is_some_and(|w2| w2.is_kw("variable")))
+            });
+            if !is_set_variable {
+                *step_wide_session = true;
+            }
+            return;
         }
-        return;
-    }
-    if first.is_kw("set") {
-        let next = cur.next_word();
-        let is_set_variable = next.as_ref().is_some_and(|w| {
-            w.is_kw("variable")
-                || (w.is_kw("local") && cur.next_word().is_some_and(|w2| w2.is_kw("variable")))
-        });
-        if !is_set_variable {
-            *step_wide_session = true;
-        }
-        return;
     }
     if first.is_kw("create") {
         let Some(mut word) = cur.next_word() else {
@@ -2021,6 +2100,9 @@ fn apply_item_view_stmt(
             return;
         }
         if is_temp {
+            if !classify_session {
+                return;
+            }
             if !word.is_kw("view")
                 && !word.is_kw("table")
                 && !word.is_kw("macro")
@@ -2059,8 +2141,17 @@ fn apply_item_view_stmt(
         }
         let is_view = word.is_kw("view");
         let is_table = word.is_kw("table");
-        if !is_view && !is_table {
+        let is_macro = word.is_kw("macro") || word.is_kw("function");
+        if !is_view && !is_table && !is_macro {
             return;
+        }
+        if is_macro {
+            if !classify_session {
+                return;
+            }
+            if cur.peek_word().is_some_and(|w| w.is_kw("table")) {
+                cur.next_word();
+            }
         }
         let mut if_not_exists = false;
         if cur.peek_word().is_some_and(|w| w.is_kw("if")) {
@@ -2076,16 +2167,38 @@ fn apply_item_view_stmt(
             return;
         };
         let lower = name.to_lowercase();
-        if is_view {
-            let needs_session_materialization = *step_wide_session
-                || view_stmt_needs_session(
-                    stmt,
+        if is_macro {
+            let needs_session = *step_wide_session
+                || macro_body_needs_session(
                     cur.rest(),
                     temp_objects,
+                    session_macros,
                     conn_names,
                     defs,
-                    catalog,
                 );
+            if needs_session {
+                session_macros.insert(lower);
+            } else if !if_not_exists {
+                session_macros.remove(&lower);
+            }
+            defs.record_sql(stmt, conn_names);
+            return;
+        }
+        if is_view {
+            let needs_session_materialization = if !classify_session {
+                true
+            } else {
+                *step_wide_session
+                    || view_stmt_needs_session(
+                        stmt,
+                        cur.rest(),
+                        temp_objects,
+                        session_macros,
+                        conn_names,
+                        defs,
+                        catalog,
+                    )
+            };
             if if_not_exists {
                 if !local_tables.contains(&lower) && !views.iter().any(|(k, _)| k == &lower) {
                     views.push((
@@ -2131,8 +2244,12 @@ fn apply_item_view_stmt(
         }
         let is_view = word.is_kw("view");
         let is_table = word.is_kw("table");
-        if !is_view && !is_table {
+        let is_macro = word.is_kw("macro") || word.is_kw("function");
+        if !is_view && !is_table && !is_macro {
             return;
+        }
+        if is_macro && cur.peek_word().is_some_and(|w| w.is_kw("table")) {
+            cur.next_word();
         }
         if cur.peek_word().is_some_and(|w| w.is_kw("if")) {
             cur.next_word();
@@ -2146,8 +2263,11 @@ fn apply_item_view_stmt(
         let lower = name.to_lowercase();
         if is_view {
             views.retain(|(k, _)| k != &lower);
-        } else {
+        } else if is_table {
             local_tables.remove(&lower);
+        } else if classify_session {
+            session_macros.remove(&lower);
+            defs.record_sql(stmt, conn_names);
         }
     } else if first.is_kw("alter") {
         let Some(word) = cur.next_word() else {
@@ -3325,7 +3445,10 @@ mod tests {
         let no_conns = BTreeSet::new();
         let no_defs = Definitions::default();
         let no_cat = crate::connection::ConnectionCatalog::default();
-        let parse = |sql: &str| item_created_views(sql, &no_conns, &no_defs, &no_cat);
+        let no_macros = std::collections::HashSet::new();
+        let parse = |sql: &str| {
+            item_created_views(sql, &no_conns, &no_defs, &no_cat, &no_macros, false, true).views
+        };
 
         let sql = "\
             CREATE TEMP VIEW tmp_v AS SELECT 1;
@@ -3421,6 +3544,7 @@ mod tests {
         let conns = set(&["ext"]);
         let defs = Definitions::default();
         let cat = crate::connection::ConnectionCatalog::default();
+        let no_macros = std::collections::HashSet::new();
 
         // A step that loads `raw` from a CSV and creates both a CSV view and a pure local
         // view over `raw` marks only the CSV view as needing session materialisation.
@@ -3433,7 +3557,11 @@ mod tests {
             &conns,
             &defs,
             &cat,
-        );
+            &no_macros,
+            false,
+            true,
+        )
+        .views;
         assert_eq!(
             mixed,
             vec![
@@ -3460,9 +3588,32 @@ mod tests {
             ]
         );
 
+        // When `classify_session` is false, views are still extracted in order with
+        // `needs_session_materialization: true` without invoking SQL re-parsing.
+        let fast = item_created_views(
+            "CREATE TEMP TABLE tmp_t AS SELECT 1;\n\
+             CREATE MACRO pure_m(x) AS x + 1;\n\
+             CREATE VIEW fast_v AS SELECT sum(x) FROM raw;",
+            &conns,
+            &defs,
+            &cat,
+            &no_macros,
+            false,
+            false,
+        );
+        assert_eq!(
+            fast.views,
+            vec![ItemCreatedView {
+                name: "fast_v".to_string(),
+                if_not_exists: false,
+                needs_session_materialization: true,
+            }]
+        );
+
         // Per-view triggers: declared connection, in-file ATTACH schema, temp table/macro,
+        // persistent macros (session-dependent vs pure, transitive, replaced, and dropped),
         // `SET VARIABLE` + `getvariable`, `getenv`, `current_setting`, and dynamic `query()`.
-        let per_view = item_created_views(
+        let per_view_analysis = item_created_views(
             "ATTACH 'ext.duckdb' AS inline_ext;\n\
              SET VARIABLE factor = 10;\n\
              SET LOCAL VARIABLE local_f = 2;\n\
@@ -3471,32 +3622,76 @@ mod tests {
              CREATE TEMP TABLE temp.q_tmp AS SELECT 1 AS x;\n\
              CREATE TEMP TABLE IF NOT EXISTS tmp_t AS SELECT 1 AS x;\n\
              CREATE TEMPORARY MACRO TABLE tmp_m(a) AS TABLE SELECT a;\n\
+             CREATE MACRO pure_double(x) AS x * 2;\n\
+             CREATE MACRO scaled(x) AS x * getvariable('factor');\n\
+             CREATE MACRO wrapped_scaled(x) AS scaled(x) + 1;\n\
+             CREATE MACRO TABLE ext_prices() AS TABLE SELECT * FROM ext.t;\n\
+             CREATE MACRO TABLE file_macro() AS TABLE SELECT * FROM read_csv('a.csv');\n\
+             CREATE MACRO TABLE bare_file_macro() AS TABLE SELECT * FROM 'a.csv';\n\
+             CREATE MACRO replaced_m(x) AS x * getvariable('factor');\n\
+             CREATE OR REPLACE MACRO replaced_m(x) AS x + 1;\n\
+             CREATE MACRO dropped_m(x) AS getenv('X');\n\
+             DROP MACRO TABLE IF EXISTS dropped_m;\n\
              CREATE VIEW v_conn AS SELECT * FROM ext.t;\n\
              CREATE VIEW v_attach AS SELECT * FROM inline_ext.t;\n\
              CREATE VIEW v_temp_qual AS SELECT * FROM temp.other;\n\
              CREATE VIEW v_temp_q AS SELECT * FROM q_tmp;\n\
              CREATE VIEW v_temp_t AS SELECT * FROM tmp_t;\n\
              CREATE VIEW v_temp_m AS SELECT * FROM tmp_m(1);\n\
+             CREATE VIEW v_macro_var AS SELECT scaled(x) FROM raw;\n\
+             CREATE VIEW v_macro_chain AS SELECT wrapped_scaled(x) FROM raw;\n\
+             CREATE VIEW v_macro_ext AS SELECT * FROM ext_prices();\n\
+             CREATE VIEW v_macro_file AS SELECT * FROM file_macro();\n\
+             CREATE VIEW v_macro_bare_file AS SELECT * FROM bare_file_macro();\n\
              CREATE VIEW v_var AS SELECT getvariable('factor') AS f;\n\
              CREATE VIEW v_env AS SELECT getenv('ARC_ITEM_K') AS k;\n\
              CREATE VIEW v_cfg AS SELECT current_setting('threads') AS t;\n\
              CREATE VIEW v_dyn AS SELECT * FROM query('SELECT 1');\n\
+             CREATE VIEW v_pure_macro AS SELECT pure_double(x) FROM raw;\n\
+             CREATE VIEW v_replaced_macro AS SELECT replaced_m(x) FROM raw;\n\
+             CREATE VIEW v_dropped_macro AS SELECT dropped_m(x) FROM raw;\n\
              CREATE VIEW v_plain AS SELECT sum(x) FROM raw;",
             &conns,
             &defs,
             &cat,
+            &no_macros,
+            false,
+            true,
         );
-        for v in &per_view {
-            let expected = v.name != "v_plain";
+        let plain_names = [
+            "v_plain",
+            "v_pure_macro",
+            "v_replaced_macro",
+            "v_dropped_macro",
+        ];
+        for v in &per_view_analysis.views {
+            let expected = !plain_names.contains(&v.name.as_str());
             assert_eq!(
                 v.needs_session_materialization, expected,
                 "unexpected classification for {}",
                 v.name
             );
         }
+        // Session macros survive in `session_macros` for a later step of the same item.
+        assert!(per_view_analysis.session_macros.contains("scaled"));
+        assert!(per_view_analysis.session_macros.contains("ext_prices"));
+        assert!(!per_view_analysis.session_macros.contains("pure_double"));
+        assert!(!per_view_analysis.session_macros.contains("replaced_m"));
+        assert!(!per_view_analysis.session_macros.contains("dropped_m"));
+        let next_step = item_created_views(
+            "CREATE VIEW from_prior_macro AS SELECT scaled(x) FROM raw;",
+            &conns,
+            &defs,
+            &cat,
+            &per_view_analysis.session_macros,
+            false,
+            true,
+        );
+        assert!(next_step.views[0].needs_session_materialization);
 
         // Step-wide session DDL (`LOAD`, `INSTALL`, `USE`, `PRAGMA`, non-variable `SET`,
-        // `CREATE SECRET`, dot commands) forces materialisation on subsequent views.
+        // `CREATE SECRET`, bare `ATTACH`, dot commands, or `has_step_extensions`) forces
+        // materialisation on subsequent views.
         for prefix in [
             ".mode csv\n",
             "INSTALL json;\n",
@@ -3508,12 +3703,24 @@ mod tests {
             "ATTACH 'ext.duckdb';\n",
         ] {
             let sql = format!("{prefix}CREATE VIEW v AS SELECT * FROM raw;");
-            let views = item_created_views(&sql, &conns, &defs, &cat);
+            let views =
+                item_created_views(&sql, &conns, &defs, &cat, &no_macros, false, true).views;
             assert_eq!(views.len(), 1, "{prefix}");
             assert!(
                 views[0].needs_session_materialization,
                 "expected step-wide session flag for {prefix}"
             );
         }
+        let ext_step = item_created_views(
+            "CREATE MACRO ext_m(x) AS x; CREATE VIEW v AS SELECT ext_m(x) FROM raw;",
+            &conns,
+            &defs,
+            &cat,
+            &no_macros,
+            true,
+            true,
+        );
+        assert!(ext_step.views[0].needs_session_materialization);
+        assert!(ext_step.session_macros.contains("ext_m"));
     }
 }
