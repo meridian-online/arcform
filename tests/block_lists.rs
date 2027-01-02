@@ -14276,10 +14276,14 @@ steps:
         sql: append_raw.sql
 "#,
         ),
+        ("data/ACME.csv", "price\n10\n"),
+        ("data/APEX.csv", "price\n20\n"),
         (
             "make_raw_and_view.sql",
             "CREATE OR REPLACE TABLE raw AS \
-               SELECT CASE WHEN '{{ticker}}' = 'ACME' THEN 10 ELSE 20 END AS price; \
+               SELECT price FROM read_csv('data/{{ticker}}.csv', header=true); \
+             CREATE OR REPLACE VIEW csv_snapshot AS \
+               SELECT price FROM read_csv('data/{{ticker}}.csv', header=true); \
              CREATE OR REPLACE VIEW summary AS SELECT sum(price) AS total FROM raw;",
         ),
         (
@@ -14300,5 +14304,54 @@ steps:
     assert_eq!(
         rows(dir.path(), "SELECT ticker, total FROM summary ORDER BY 1"),
         [["ACME", "15"], ["APEX", "25"]]
+    );
+    assert_eq!(
+        rows(
+            dir.path(),
+            "SELECT ticker, price FROM csv_snapshot ORDER BY 1"
+        ),
+        [["ACME", "10"], ["APEX", "20"]]
+    );
+}
+
+#[test]
+fn an_items_retried_if_not_exists_view_still_materialises_on_retry() {
+    let dir = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: companies
+    for_each: { values: [ACME], key: ticker }
+    steps:
+      - name: flaky_view
+        sql: flaky_view.sql
+        retry:
+          max_attempts: 2
+          backoff: fixed
+          delay_sec: 0
+"#,
+        ),
+        (
+            "flaky_view.sql",
+            "CREATE OR REPLACE TEMP TABLE _flag AS \
+               SELECT count(*) AS n FROM glob('build/attempt_{{ticker}}.csv'); \
+             COPY (SELECT 1 AS x) TO 'build/attempt_{{ticker}}.csv' (HEADER, FORMAT CSV); \
+             CREATE VIEW IF NOT EXISTS retried_v AS \
+               SELECT CASE WHEN (SELECT n FROM _flag) = 0 \
+                 THEN error('boom') \
+                 ELSE getenv('ARC_ITEM_TICKER') \
+               END AS env_ticker;",
+        ),
+    ]);
+
+    run_ok(dir.path());
+    assert_eq!(
+        rows(
+            dir.path(),
+            "SELECT ticker, env_ticker FROM retried_v ORDER BY 1"
+        ),
+        [["ACME", "ACME"]]
     );
 }

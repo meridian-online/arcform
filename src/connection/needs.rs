@@ -1860,14 +1860,26 @@ impl<'a> Lexer<'a> {
 pub(crate) struct ItemCreatedView {
     pub(crate) name: String,
     pub(crate) if_not_exists: bool,
+    /// Whether this view's own definition (or step-wide session DDL such as `LOAD`,
+    /// `INSTALL`, `USE`, `PRAGMA`, non-variable `SET`, `CREATE SECRET`, or a dot command)
+    /// depends on session-local state that would not exist on a bare DuckDB connection.
+    pub(crate) needs_session_materialization: bool,
 }
 
 /// Extract the persistent non-scratch views left in `_arcform_item` at the end of a list
-/// SQL step, preserving each view's written identifier casing and statement order.
-pub(crate) fn item_created_views(sql: &str) -> Vec<ItemCreatedView> {
-    let (batches, _) = cli_batches_and_commands(sql.as_bytes());
+/// SQL step, preserving each view's written identifier casing and statement order, and
+/// recording per view whether its definition requires in-process materialisation.
+pub(crate) fn item_created_views(
+    sql: &str,
+    conn_names: &BTreeSet<String>,
+    defs: &Definitions,
+    catalog: &crate::connection::ConnectionCatalog,
+) -> Vec<ItemCreatedView> {
+    let (batches, commands) = cli_batches_and_commands(sql.as_bytes());
     let mut views: Vec<(String, ItemCreatedView)> = Vec::new();
     let mut local_tables: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut temp_objects: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut step_wide_session = !commands.is_empty();
 
     for batch in &batches {
         let normalized = strip_unicode_spaces(&batch.text);
@@ -1876,68 +1888,105 @@ pub(crate) fn item_created_views(sql: &str) -> Vec<ItemCreatedView> {
             let Some(stmt) = batch_sql.get(start..end) else {
                 continue;
             };
-            apply_item_view_stmt(stmt, &mut views, &mut local_tables);
+            apply_item_view_stmt(
+                stmt,
+                &mut views,
+                &mut local_tables,
+                &mut temp_objects,
+                &mut step_wide_session,
+                conn_names,
+                defs,
+                catalog,
+            );
         }
     }
 
     views.into_iter().map(|(_, v)| v).collect()
 }
 
-/// Whether `sql` creates or reads DuckDB session state (dot commands, statement-leading
-/// `ATTACH`/`INSTALL`/`LOAD`/`SET`/`USE`/`PRAGMA`, unquoted `TEMP`/`TEMPORARY`/`SECRET`
-/// keywords, or `getenv`/`getvariable`/`current_setting` function calls) that would not
-/// exist when a bare DuckDB connection later evaluates a view.
-pub(crate) fn sql_uses_session_state(sql: &str) -> bool {
-    let (batches, commands) = cli_batches_and_commands(sql.as_bytes());
-    if !commands.is_empty() {
-        return true;
-    }
-    for batch in &batches {
-        let normalized = strip_unicode_spaces(&batch.text);
-        let batch_sql = String::from_utf8_lossy(&normalized);
-        for (start, end) in statement_byte_ranges(&batch_sql) {
-            let Some(stmt) = batch_sql.get(start..end) else {
-                continue;
-            };
-            let tokens = tokenize_sql(stmt);
-            if let Some(SqlTok::Ident {
-                text,
-                quoted: false,
-            }) = tokens.first()
-                && matches!(
-                    text.as_str(),
-                    "attach" | "install" | "load" | "set" | "use" | "pragma"
-                )
-            {
-                return true;
-            }
-            for (idx, tok) in tokens.iter().enumerate() {
-                let SqlTok::Ident { text, quoted } = tok else {
-                    continue;
-                };
-                if !*quoted && matches!(text.as_str(), "temp" | "temporary" | "secret") {
-                    return true;
-                }
-                if matches!(text.as_str(), "getenv" | "getvariable" | "current_setting")
-                    && matches!(tokens.get(idx + 1), Some(SqlTok::Punct(b'(')))
-                {
-                    return true;
-                }
-            }
+fn view_stmt_needs_session(
+    stmt: &str,
+    body: &str,
+    temp_objects: &std::collections::HashSet<String>,
+    conn_names: &BTreeSet<String>,
+    defs: &Definitions,
+    catalog: &crate::connection::ConnectionCatalog,
+) -> bool {
+    let tokens = tokenize_sql(body);
+    for (idx, tok) in tokens.iter().enumerate() {
+        let SqlTok::Ident { text, .. } = tok else {
+            continue;
+        };
+        if temp_objects.contains(text.as_str()) {
+            return true;
+        }
+        if text.as_str() == "temp" && matches!(tokens.get(idx + 1), Some(SqlTok::Punct(b'.'))) {
+            return true;
+        }
+        if matches!(text.as_str(), "getenv" | "getvariable" | "current_setting")
+            && matches!(tokens.get(idx + 1), Some(SqlTok::Punct(b'(')))
+        {
+            return true;
         }
     }
-    false
+    let parsed = crate::introspect::read_sql_with_connections(stmt, "duckdb", None, catalog);
+    if !needed(stmt, Some(&parsed), conn_names, defs).is_empty() {
+        return true;
+    }
+    parsed.statements.iter().any(|sa| {
+        sa.inputs
+            .iter()
+            .any(|inp| sa.kinds.get(inp).copied().unwrap_or(AssetKind::Table) != AssetKind::Table)
+    })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_item_view_stmt(
     stmt: &str,
     views: &mut Vec<(String, ItemCreatedView)>,
     local_tables: &mut std::collections::HashSet<String>,
+    temp_objects: &mut std::collections::HashSet<String>,
+    step_wide_session: &mut bool,
+    conn_names: &BTreeSet<String>,
+    defs: &Definitions,
+    catalog: &crate::connection::ConnectionCatalog,
 ) {
     let mut cur = Lexer::new(stmt);
     let Some(first) = cur.next_word() else {
         return;
     };
+    if first.is_kw("install") || first.is_kw("load") || first.is_kw("use") || first.is_kw("pragma")
+    {
+        *step_wide_session = true;
+        return;
+    }
+    if first.is_kw("attach") {
+        let tokens = tokenize_sql(stmt);
+        let mut found_alias = false;
+        for (idx, tok) in tokens.iter().enumerate() {
+            if matches!(tok, SqlTok::Ident { text, quoted: false } if text == "as")
+                && let Some(SqlTok::Ident { text: alias, .. }) = tokens.get(idx + 1)
+            {
+                temp_objects.insert(alias.clone());
+                found_alias = true;
+            }
+        }
+        if !found_alias {
+            *step_wide_session = true;
+        }
+        return;
+    }
+    if first.is_kw("set") {
+        let next = cur.next_word();
+        let is_set_variable = next.as_ref().is_some_and(|w| {
+            w.is_kw("variable")
+                || (w.is_kw("local") && cur.next_word().is_some_and(|w2| w2.is_kw("variable")))
+        });
+        if !is_set_variable {
+            *step_wide_session = true;
+        }
+        return;
+    }
     if first.is_kw("create") {
         let Some(mut word) = cur.next_word() else {
             return;
@@ -1954,14 +2003,59 @@ fn apply_item_view_stmt(
             };
             word = next;
         }
+        let mut is_temp = false;
         if word.is_kw("temp") || word.is_kw("temporary") {
-            return;
-        }
-        if word.is_kw("persistent") {
+            is_temp = true;
             let Some(next) = cur.next_word() else {
                 return;
             };
             word = next;
+        } else if word.is_kw("persistent") {
+            let Some(next) = cur.next_word() else {
+                return;
+            };
+            word = next;
+        }
+        if word.is_kw("secret") {
+            *step_wide_session = true;
+            return;
+        }
+        if is_temp {
+            if !word.is_kw("view")
+                && !word.is_kw("table")
+                && !word.is_kw("macro")
+                && !word.is_kw("function")
+            {
+                return;
+            }
+            if (word.is_kw("macro") || word.is_kw("function"))
+                && cur.peek_word().is_some_and(|w| w.is_kw("table"))
+            {
+                cur.next_word();
+            }
+            if cur.peek_word().is_some_and(|w| w.is_kw("if")) {
+                cur.next_word();
+                if !cur.next_word().is_some_and(|w| w.is_kw("not"))
+                    || !cur.next_word().is_some_and(|w| w.is_kw("exists"))
+                {
+                    return;
+                }
+            }
+            if let Some(mut name) = cur.next_word().map(|w| w.text) {
+                loop {
+                    cur.skip_trivia();
+                    if cur.src.as_bytes().get(cur.pos) == Some(&b'.') {
+                        cur.pos += 1;
+                        if let Some(part) = cur.next_word() {
+                            name = part.text;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                temp_objects.insert(name.to_lowercase());
+            }
+            return;
         }
         let is_view = word.is_kw("view");
         let is_table = word.is_kw("table");
@@ -1983,6 +2077,15 @@ fn apply_item_view_stmt(
         };
         let lower = name.to_lowercase();
         if is_view {
+            let needs_session_materialization = *step_wide_session
+                || view_stmt_needs_session(
+                    stmt,
+                    cur.rest(),
+                    temp_objects,
+                    conn_names,
+                    defs,
+                    catalog,
+                );
             if if_not_exists {
                 if !local_tables.contains(&lower) && !views.iter().any(|(k, _)| k == &lower) {
                     views.push((
@@ -1990,6 +2093,7 @@ fn apply_item_view_stmt(
                         ItemCreatedView {
                             name,
                             if_not_exists: true,
+                            needs_session_materialization,
                         },
                     ));
                 }
@@ -1999,6 +2103,7 @@ fn apply_item_view_stmt(
                     *slot = ItemCreatedView {
                         name,
                         if_not_exists: false,
+                        needs_session_materialization,
                     };
                 } else {
                     views.push((
@@ -2006,6 +2111,7 @@ fn apply_item_view_stmt(
                         ItemCreatedView {
                             name,
                             if_not_exists: false,
+                            needs_session_materialization,
                         },
                     ));
                 }
@@ -3216,6 +3322,11 @@ mod tests {
 
     #[test]
     fn item_created_views_tracks_creates_drops_renames_and_shadowing() {
+        let no_conns = BTreeSet::new();
+        let no_defs = Definitions::default();
+        let no_cat = crate::connection::ConnectionCatalog::default();
+        let parse = |sql: &str| item_created_views(sql, &no_conns, &no_defs, &no_cat);
+
         let sql = "\
             CREATE TEMP VIEW tmp_v AS SELECT 1;
             CREATE TEMPORARY VIEW tmp_v2 AS SELECT 1;
@@ -3238,44 +3349,50 @@ mod tests {
             CREATE VIEW IF NOT EXISTS base_t AS SELECT 3 AS x;
         ";
         assert_eq!(
-            item_created_views(sql),
+            parse(sql),
             vec![
                 ItemCreatedView {
                     name: "Keep_Case".to_string(),
                     if_not_exists: false,
+                    needs_session_materialization: false,
                 },
                 ItemCreatedView {
                     name: "My\"View".to_string(),
                     if_not_exists: false,
+                    needs_session_materialization: false,
                 },
                 ItemCreatedView {
                     name: "Renamed_V".to_string(),
                     if_not_exists: false,
+                    needs_session_materialization: false,
                 },
                 ItemCreatedView {
                     name: "fresh_ine".to_string(),
                     if_not_exists: true,
+                    needs_session_materialization: false,
                 },
                 ItemCreatedView {
                     name: "base_t".to_string(),
                     if_not_exists: true,
+                    needs_session_materialization: false,
                 },
             ]
         );
         // Replacing an `IF NOT EXISTS` view unconditionally clears `if_not_exists`.
         assert_eq!(
-            item_created_views(
+            parse(
                 "CREATE VIEW IF NOT EXISTS v AS SELECT 1;\nCREATE OR REPLACE VIEW V AS SELECT 2;"
             ),
             vec![ItemCreatedView {
                 name: "V".to_string(),
                 if_not_exists: false,
+                needs_session_materialization: false,
             }]
         );
         // Malformed / non-view statements are ignored without creating spurious entries,
         // and `CREATE TABLE IF NOT EXISTS` over an existing view does not shadow it.
         assert_eq!(
-            item_created_views(
+            parse(
                 "CREATE OR OTHER VIEW bad1 AS SELECT 1;\n\
                  CREATE MACRO m(x) AS x;\n\
                  CREATE VIEW IF bad2 AS SELECT 1;\n\
@@ -3294,35 +3411,109 @@ mod tests {
             vec![ItemCreatedView {
                 name: "keep_me".to_string(),
                 if_not_exists: true,
+                needs_session_materialization: false,
             }]
         );
     }
 
     #[test]
-    fn sql_uses_session_state_detects_session_commands_and_ignores_plain_table_views() {
-        for sql in [
-            ".mode csv\nCREATE VIEW v AS SELECT 1;",
-            "ATTACH 'ext.duckdb' AS ext; CREATE VIEW v AS SELECT * FROM ext.t;",
-            "INSTALL json; CREATE VIEW v AS SELECT 1;",
-            "LOAD json; CREATE VIEW v AS SELECT 1;",
-            "SET VARIABLE k = 1; CREATE VIEW v AS SELECT getvariable('k');",
-            "USE main; CREATE VIEW v AS SELECT 1;",
-            "PRAGMA threads=1; CREATE VIEW v AS SELECT 1;",
-            "CREATE TEMP MACRO f(x) AS x + 1; CREATE VIEW v AS SELECT f(1);",
-            "CREATE TEMPORARY TABLE t AS SELECT 1; CREATE VIEW v AS SELECT * FROM t;",
-            "CREATE SECRET s (TYPE S3); CREATE VIEW v AS SELECT 1;",
-            "CREATE VIEW v AS SELECT getenv('ARC_ITEM_K') AS k;",
-            "CREATE VIEW v AS SELECT getvariable('k') AS k;",
-            "CREATE VIEW v AS SELECT current_setting('threads') AS t;",
-        ] {
-            assert!(sql_uses_session_state(sql), "expected true for: {sql}");
+    fn item_created_views_classifies_session_dependency_per_view() {
+        let conns = set(&["ext"]);
+        let defs = Definitions::default();
+        let cat = crate::connection::ConnectionCatalog::default();
+
+        // A step that loads `raw` from a CSV and creates both a CSV view and a pure local
+        // view over `raw` marks only the CSV view as needing session materialisation.
+        let mixed = item_created_views(
+            "CREATE OR REPLACE TABLE raw AS SELECT * FROM read_csv('data/a.csv');\n\
+             CREATE OR REPLACE VIEW csv_v AS SELECT * FROM read_csv('data/a.csv');\n\
+             CREATE OR REPLACE VIEW local_v AS SELECT sum(x) FROM raw;\n\
+             CREATE OR REPLACE VIEW main_v AS SELECT * FROM main.other;\n\
+             CREATE OR REPLACE VIEW item_v AS SELECT * FROM _arcform_item.raw;",
+            &conns,
+            &defs,
+            &cat,
+        );
+        assert_eq!(
+            mixed,
+            vec![
+                ItemCreatedView {
+                    name: "csv_v".to_string(),
+                    if_not_exists: false,
+                    needs_session_materialization: true,
+                },
+                ItemCreatedView {
+                    name: "local_v".to_string(),
+                    if_not_exists: false,
+                    needs_session_materialization: false,
+                },
+                ItemCreatedView {
+                    name: "main_v".to_string(),
+                    if_not_exists: false,
+                    needs_session_materialization: false,
+                },
+                ItemCreatedView {
+                    name: "item_v".to_string(),
+                    if_not_exists: false,
+                    needs_session_materialization: false,
+                },
+            ]
+        );
+
+        // Per-view triggers: declared connection, in-file ATTACH schema, temp table/macro,
+        // `SET VARIABLE` + `getvariable`, `getenv`, `current_setting`, and dynamic `query()`.
+        let per_view = item_created_views(
+            "ATTACH 'ext.duckdb' AS inline_ext;\n\
+             SET VARIABLE factor = 10;\n\
+             SET LOCAL VARIABLE local_f = 2;\n\
+             CREATE TEMP SEQUENCE seq_ignored;\n\
+             CREATE TEMP TABLE IF bad_tmp AS SELECT 1;\n\
+             CREATE TEMP TABLE temp.q_tmp AS SELECT 1 AS x;\n\
+             CREATE TEMP TABLE IF NOT EXISTS tmp_t AS SELECT 1 AS x;\n\
+             CREATE TEMPORARY MACRO TABLE tmp_m(a) AS TABLE SELECT a;\n\
+             CREATE VIEW v_conn AS SELECT * FROM ext.t;\n\
+             CREATE VIEW v_attach AS SELECT * FROM inline_ext.t;\n\
+             CREATE VIEW v_temp_qual AS SELECT * FROM temp.other;\n\
+             CREATE VIEW v_temp_q AS SELECT * FROM q_tmp;\n\
+             CREATE VIEW v_temp_t AS SELECT * FROM tmp_t;\n\
+             CREATE VIEW v_temp_m AS SELECT * FROM tmp_m(1);\n\
+             CREATE VIEW v_var AS SELECT getvariable('factor') AS f;\n\
+             CREATE VIEW v_env AS SELECT getenv('ARC_ITEM_K') AS k;\n\
+             CREATE VIEW v_cfg AS SELECT current_setting('threads') AS t;\n\
+             CREATE VIEW v_dyn AS SELECT * FROM query('SELECT 1');\n\
+             CREATE VIEW v_plain AS SELECT sum(x) FROM raw;",
+            &conns,
+            &defs,
+            &cat,
+        );
+        for v in &per_view {
+            let expected = v.name != "v_plain";
+            assert_eq!(
+                v.needs_session_materialization, expected,
+                "unexpected classification for {}",
+                v.name
+            );
         }
-        for sql in [
-            "CREATE OR REPLACE TABLE raw AS SELECT 1 AS x; CREATE OR REPLACE VIEW summary AS SELECT sum(x) AS total FROM raw;",
-            "UPDATE raw SET x = 2; CREATE VIEW v AS SELECT * FROM raw;",
-            "CREATE VIEW v AS SELECT \"temp\", getenv FROM raw;",
+
+        // Step-wide session DDL (`LOAD`, `INSTALL`, `USE`, `PRAGMA`, non-variable `SET`,
+        // `CREATE SECRET`, dot commands) forces materialisation on subsequent views.
+        for prefix in [
+            ".mode csv\n",
+            "INSTALL json;\n",
+            "LOAD json;\n",
+            "USE main;\n",
+            "PRAGMA threads=1;\n",
+            "SET TimeZone = 'UTC';\n",
+            "CREATE SECRET s (TYPE S3);\n",
+            "ATTACH 'ext.duckdb';\n",
         ] {
-            assert!(!sql_uses_session_state(sql), "expected false for: {sql}");
+            let sql = format!("{prefix}CREATE VIEW v AS SELECT * FROM raw;");
+            let views = item_created_views(&sql, &conns, &defs, &cat);
+            assert_eq!(views.len(), 1, "{prefix}");
+            assert!(
+                views[0].needs_session_materialization,
+                "expected step-wide session flag for {prefix}"
+            );
         }
     }
 }

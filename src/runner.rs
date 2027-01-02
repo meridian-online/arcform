@@ -821,6 +821,14 @@ impl ConnectionSession {
         self.definitions = defs;
     }
 
+    pub(super) fn item_created_views(
+        &self,
+        sql: &str,
+        catalog: &crate::connection::ConnectionCatalog,
+    ) -> Vec<crate::connection::ItemCreatedView> {
+        crate::connection::item_created_views(sql, &self.names, &self.definitions, catalog)
+    }
+
     /// Which declared connections `step` reaches indirectly through stored Protocol views or
     /// macros (or `Needs::All` when definitions are unknown, `step`'s SQL cannot be read, or
     /// any referenced view or macro is dynamic).

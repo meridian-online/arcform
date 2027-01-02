@@ -2549,6 +2549,10 @@ impl StepRun<'_> {
         let start_sec = step_start.duration_since(self.pipeline_start).as_secs_f64();
         let mut last_error: Option<Error> = None;
         let mut attempts_made = 0;
+        // Relations already in `_arcform_item` before attempt 1, snapshotted lazily once
+        // so a retried `CREATE VIEW IF NOT EXISTS` still materialises a view left behind
+        // by its own failed first attempt while never clobbering an earlier step's object.
+        let mut pre_step_relations: Option<std::collections::HashSet<String>> = None;
 
         for attempt in 1..=max_attempts {
             attempts_made = attempt;
@@ -2741,7 +2745,6 @@ impl StepRun<'_> {
                         timeout: step_timeout,
                         extra: step_session.extra(),
                     };
-                    let read_paths = filled.local_read_paths.clone();
                     let write_paths = filled.local_write_paths.clone();
                     let filled_sql_text = filled.sql.clone();
                     executed_filled_sql = Some(filled);
@@ -2794,36 +2797,39 @@ impl StepRun<'_> {
                         ..sql_run
                     };
                     // Materialise persistent views created by this list SQL step in the
-                    // same DuckDB process when no later SQL step can mutate local tables
-                    // or when the step depends on session-local state (connections,
-                    // extensions, file/remote reads, opaque SQL, or in-file `ATTACH`/
-                    // `LOAD`/`SET`/temp/`getenv`). Pure local-table views with a later
-                    // mutating SQL step stay live in `_arcform_item` so later `INSERT`/
-                    // `UPDATE`/`DELETE` statements are reflected when the view is read
-                    // or stacked.
-                    let created_views = crate::connection::item_created_views(&filled_sql_text);
-                    let materialize_now = !created_views.is_empty()
-                        && should_materialize_item_views(
-                            has_later_table_mutator,
-                            executed_needs.as_ref().is_some_and(|n| !n.is_empty()),
-                            !step.extensions.is_empty() || !self.manifest.extensions.is_empty(),
-                            step_assets,
-                            !read_paths.is_empty(),
-                            &filled_sql_text,
-                        );
-                    let prepared = if !materialize_now {
+                    // same DuckDB process when no later SQL step can mutate local tables,
+                    // when the step loads step-level extensions, or for any individual
+                    // view whose own definition relies on session-local state (declared
+                    // connections, file/remote reads, in-file ATTACH/temp objects/vars,
+                    // opaque SQL, or step-wide session DDL). Pure local-table views with
+                    // a later mutating SQL step stay live in `_arcform_item` so later
+                    // `INSERT`/`UPDATE`/`DELETE` statements are reflected when the view
+                    // is read or stacked.
+                    let catalog = crate::connection::connection_catalog(self.manifest);
+                    let created_views = self.session.item_created_views(&filled_sql_text, &catalog);
+                    let force_all_views = !has_later_table_mutator || !step.extensions.is_empty();
+                    let candidate_views: Vec<_> = created_views
+                        .into_iter()
+                        .filter(|v| force_all_views || v.needs_session_materialization)
+                        .collect();
+                    let prepared = if candidate_views.is_empty() {
                         prepared
                     } else {
-                        let existing_relations = if created_views.iter().any(|v| v.if_not_exists) {
-                            crate::block_tables::item_relation_names(self.db_path, &step.name)?
-                        } else {
-                            std::collections::HashSet::new()
-                        };
-                        let views_to_materialize: Vec<&str> = created_views
+                        if candidate_views.iter().any(|v| v.if_not_exists)
+                            && pre_step_relations.is_none()
+                        {
+                            pre_step_relations = Some(crate::block_tables::item_relation_names(
+                                self.db_path,
+                                &step.name,
+                            )?);
+                        }
+                        let views_to_materialize: Vec<&str> = candidate_views
                             .iter()
                             .filter(|v| {
                                 !v.if_not_exists
-                                    || !existing_relations.contains(&v.name.to_lowercase())
+                                    || !pre_step_relations
+                                        .as_ref()
+                                        .is_some_and(|rels| rels.contains(&v.name.to_lowercase()))
                             })
                             .map(|v| v.name.as_str())
                             .collect();
@@ -3880,33 +3886,6 @@ fn prior_owned_files_in_dir(
         }
     }
     owned
-}
-
-/// Whether persistent views created by a list SQL step should be materialised in-process
-/// before the step exits (rather than left as live views in `_arcform_item` until
-/// `keep_item`).
-fn should_materialize_item_views(
-    has_later_table_mutator: bool,
-    needs_connections: bool,
-    has_extensions: bool,
-    step_assets: &crate::asset::StepAssets,
-    has_local_file_reads: bool,
-    sql: &str,
-) -> bool {
-    !has_later_table_mutator
-        || needs_connections
-        || has_extensions
-        || step_assets.has_opaque_sql
-        || has_local_file_reads
-        || step_assets.reads.iter().any(|r| {
-            step_assets
-                .declared_kind
-                .get(r)
-                .copied()
-                .unwrap_or(AssetKind::Table)
-                != AssetKind::Table
-        })
-        || crate::connection::sql_uses_session_state(sql)
 }
 
 /// Append two-pass DuckDB SQL to materialise every view in `views` into a per-step
@@ -5328,86 +5307,5 @@ steps:
             "untyped same-list command declaring produces: [t_{{k}}] alongside a typed producer \
              must mark the read uncacheable so edits to the command cannot be skipped"
         );
-    }
-
-    #[test]
-    fn should_materialize_item_views_checks_each_trigger_independently() {
-        let plain_sql = "CREATE VIEW summary AS SELECT sum(x) FROM raw;";
-        let mut table_only = crate::asset::StepAssets::default();
-        table_only.reads.insert("raw".to_string());
-        table_only
-            .declared_kind
-            .insert("raw".to_string(), AssetKind::Table);
-
-        // Plain local-table view with a later table mutator stays live.
-        assert!(!should_materialize_item_views(
-            true,
-            false,
-            false,
-            &table_only,
-            false,
-            plain_sql,
-        ));
-        // Each condition on its own forces in-process materialisation.
-        assert!(should_materialize_item_views(
-            false,
-            false,
-            false,
-            &table_only,
-            false,
-            plain_sql,
-        ));
-        assert!(should_materialize_item_views(
-            true,
-            true,
-            false,
-            &table_only,
-            false,
-            plain_sql,
-        ));
-        assert!(should_materialize_item_views(
-            true,
-            false,
-            true,
-            &table_only,
-            false,
-            plain_sql,
-        ));
-        let mut opaque = table_only.clone();
-        opaque.has_opaque_sql = true;
-        assert!(should_materialize_item_views(
-            true, false, false, &opaque, false, plain_sql,
-        ));
-        assert!(should_materialize_item_views(
-            true,
-            false,
-            false,
-            &table_only,
-            true,
-            plain_sql,
-        ));
-        let mut remote_read = table_only.clone();
-        remote_read
-            .reads
-            .insert("https://example.com/a.csv".to_string());
-        remote_read
-            .declared_kind
-            .insert("https://example.com/a.csv".to_string(), AssetKind::Remote);
-        assert!(should_materialize_item_views(
-            true,
-            false,
-            false,
-            &remote_read,
-            false,
-            plain_sql,
-        ));
-        assert!(should_materialize_item_views(
-            true,
-            false,
-            false,
-            &table_only,
-            false,
-            "CREATE VIEW summary AS SELECT getenv('ARC_ITEM_K') AS k FROM raw;",
-        ));
     }
 }
