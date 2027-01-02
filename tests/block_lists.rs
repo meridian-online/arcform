@@ -15887,6 +15887,11 @@ steps:
             "PREPARE p AS SET search_path = 'main';\nEXECUTE p;",
             "search_path",
         ),
+        (
+            "prepare_create_then_delete_uncreated",
+            "PREPARE p AS CREATE OR REPLACE TABLE prices AS SELECT 1 AS v;\nDELETE FROM prices;",
+            "changes 'prices'",
+        ),
     ] {
         let proto = outer.path().join(label);
         std::fs::create_dir_all(&proto).unwrap();
@@ -15913,6 +15918,49 @@ steps:
         assert!(
             stderr.contains(expected_substr),
             "case '{label}' expected '{expected_substr}', got:\n{stderr}"
+        );
+    }
+
+    // 1a-prepare-shared. A `PREPARE`d `CREATE TEMP TABLE` or `ALTER TABLE ... RENAME TO`
+    // does not execute until `EXECUTE`, so it must not mark a shared outside table live
+    // and permit a subsequent `DROP TABLE` against `main.shared_out`.
+    for (label, sql) in [
+        (
+            "prepare_temp_then_drop_outside",
+            "PREPARE p AS CREATE TEMP TABLE shared_out AS SELECT 2 AS v;\nDROP TABLE shared_out;",
+        ),
+        (
+            "prepare_rename_temp_then_drop_outside",
+            "CREATE TEMP TABLE a AS SELECT 1 AS v;\nPREPARE p AS ALTER TABLE a RENAME TO shared_out;\nDROP TABLE shared_out;",
+        ),
+    ] {
+        let dir = folder(&[
+            (
+                "arcform.yaml",
+                r#"name: p
+db: build/p.duckdb
+steps:
+  - name: setup
+    sql: setup.sql
+  - name: items
+    for_each: { values: [ACME], key: ticker }
+    steps:
+      - name: s
+        sql: s.sql
+"#,
+            ),
+            ("setup.sql", "CREATE TABLE shared_out AS SELECT 1 AS v;"),
+            ("s.sql", sql),
+        ]);
+        let (code, stdout, stderr) = run(dir.path());
+        assert_ne!(
+            code,
+            Some(0),
+            "case '{label}' should be refused:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        assert!(
+            stderr.contains("writes 'shared_out', which each item shares"),
+            "case '{label}' expected shared table refusal, got:\n{stderr}"
         );
     }
 

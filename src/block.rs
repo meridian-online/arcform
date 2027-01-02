@@ -4813,6 +4813,11 @@ fn sql_statement_words(stmt: &str) -> Vec<String> {
     words
 }
 
+/// Whether `stmt` begins with a `PREPARE` statement wrapper.
+fn is_prepared_stmt(stmt: &str) -> bool {
+    sql_statement_words(stmt).first().map(String::as_str) == Some("prepare")
+}
+
 /// Strip leading `PREPARE <name> [...] AS` wrapper words from `words` so isolation and
 /// DDL lifetime classifiers inspect the prepared inner statement.
 fn strip_prepare_prefix_words(mut words: &[String]) -> &[String] {
@@ -5191,6 +5196,7 @@ pub(crate) fn refuse_list_block_sql_rules(
             let (is_temp_create, rename_pair) = stmt_slice
                 .map(classify_stmt_lifetime)
                 .unwrap_or((false, None));
+            let is_prepared = stmt_slice.is_some_and(is_prepared_stmt);
             let is_live =
                 |norm: &str, persistent: &BTreeSet<String>, temps: &BTreeSet<String>| -> bool {
                     persistent.contains(norm) || temps.contains(norm)
@@ -5307,10 +5313,12 @@ pub(crate) fn refuse_list_block_sql_rules(
                         ),
                     ));
                 }
-                if was_persistent {
-                    item_created_tables.insert(new_norm.clone());
-                } else if was_temp {
-                    step_temp_tables.insert(new_norm.clone());
+                if !is_prepared {
+                    if was_persistent {
+                        item_created_tables.insert(new_norm.clone());
+                    } else if was_temp {
+                        step_temp_tables.insert(new_norm.clone());
+                    }
                 }
                 renamed_target = Some(new_norm);
             }
@@ -5340,10 +5348,12 @@ pub(crate) fn refuse_list_block_sql_rules(
                             ),
                         ));
                     }
-                    if is_temp_create {
-                        step_temp_tables.insert(norm);
-                    } else {
-                        item_created_tables.insert(norm);
+                    if !is_prepared {
+                        if is_temp_create {
+                            step_temp_tables.insert(norm);
+                        } else {
+                            item_created_tables.insert(norm);
+                        }
                     }
                 }
             }
