@@ -13716,3 +13716,122 @@ steps:
         "timed-out check must carry error text:\n{check_step}"
     );
 }
+
+#[test]
+fn list_sql_creating_outside_or_other_list_table_is_refused_before_run() {
+    // Case 1: outer step creates `summary`, list SQL step tries `CREATE OR REPLACE TABLE summary`.
+    let outer_clash = r#"name: p
+db: build/p.duckdb
+steps:
+  - name: seed
+    sql: seed.sql
+  - name: items
+    for_each: { values: [ACME, APEX], key: ticker }
+    steps:
+      - name: overwrite_summary
+        sql: overwrite_summary.sql
+"#;
+    let dir1 = folder(&[
+        ("arcform.yaml", outer_clash),
+        (
+            "seed.sql",
+            "CREATE OR REPLACE TABLE summary AS SELECT 'outer' AS who",
+        ),
+        (
+            "overwrite_summary.sql",
+            "CREATE OR REPLACE TABLE summary AS SELECT '{{ticker}}' AS who",
+        ),
+    ]);
+    let (code, stdout, stderr) = run(dir1.path());
+    assert_ne!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        stderr.contains("summary"),
+        "expected refusal naming 'summary':\n{stderr}"
+    );
+    assert!(
+        !dir1.path().join("build/.arcform/runs").exists(),
+        "static refusal must not start a run"
+    );
+
+    // Case 2: two unconditional `for_each` blocks both create SQL table `shared_t`.
+    let two_lists = r#"name: p
+db: build/p.duckdb
+steps:
+  - name: first
+    for_each: { values: [ACME], key: ticker }
+    steps:
+      - name: make_first
+        sql: make_t.sql
+  - name: second
+    for_each: { values: [APEX], key: ticker }
+    steps:
+      - name: make_second
+        sql: make_t.sql
+"#;
+    let dir2 = folder(&[
+        ("arcform.yaml", two_lists),
+        (
+            "make_t.sql",
+            "CREATE OR REPLACE TABLE shared_t AS SELECT '{{ticker}}' AS k",
+        ),
+    ]);
+    let (code, stdout, stderr) = run(dir2.path());
+    assert_ne!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        stderr.contains("shared_t"),
+        "expected refusal naming 'shared_t':\n{stderr}"
+    );
+    assert!(
+        !dir2.path().join("build/.arcform/runs").exists(),
+        "static refusal must not start a run"
+    );
+
+    // Case 3: two conditional `for_each` blocks creating `cond_t` are allowed when their
+    // conditions are opposite, and refused at runtime when both evaluate to true.
+    let cond_lists = |cond2: &str| {
+        format!(
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: first
+    only_if: "SELECT true"
+    for_each: {{ values: [ACME], key: ticker }}
+    steps:
+      - name: make_first
+        sql: make_c.sql
+  - name: second
+    only_if: "SELECT {cond2}"
+    for_each: {{ values: [APEX], key: ticker }}
+    steps:
+      - name: make_second
+        sql: make_c.sql
+"#
+        )
+    };
+    let dir3 = folder(&[
+        ("arcform.yaml", &cond_lists("false")),
+        (
+            "make_c.sql",
+            "CREATE OR REPLACE TABLE cond_t AS SELECT '{{ticker}}' AS k",
+        ),
+    ]);
+    run_ok(dir3.path());
+    assert_eq!(
+        rows(dir3.path(), "SELECT ticker, k FROM cond_t"),
+        [["ACME", "ACME"]]
+    );
+
+    let dir4 = folder(&[
+        ("arcform.yaml", &cond_lists("true")),
+        (
+            "make_c.sql",
+            "CREATE OR REPLACE TABLE cond_t AS SELECT '{{ticker}}' AS k",
+        ),
+    ]);
+    let (code, stdout, stderr) = run(dir4.path());
+    assert_ne!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        stderr.contains("cond_t"),
+        "expected runtime refusal naming 'cond_t':\n{stderr}"
+    );
+}

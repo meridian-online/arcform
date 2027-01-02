@@ -2548,17 +2548,27 @@ pub(crate) fn refuse_list_sql_rules(
 
         // Tables made by any step outside this block, plus this block's own `for_each.table`.
         let mut outside_tables: BTreeSet<String> = BTreeSet::new();
+        let mut outside_create_tables: BTreeSet<String> = BTreeSet::new();
         if let Some(src) = list.table.as_deref() {
-            outside_tables.insert(normalize_local_table_ident(src));
+            let norm = normalize_local_table_ident(src);
+            outside_tables.insert(norm.clone());
+            outside_create_tables.insert(norm);
         }
         for (step_name, sa) in &graph.steps {
-            if manifest.block_of(step_name).map(|b| b.name.as_str()) == Some(block.name.as_str()) {
+            let owner_block = manifest.block_of(step_name);
+            if owner_block.map(|b| b.name.as_str()) == Some(block.name.as_str()) {
                 continue;
             }
+            let other_conditional =
+                block.only_if.is_some() && owner_block.is_some_and(|b| b.only_if.is_some());
             for p in &sa.produces {
                 if sa.declared_kind.get(p).copied().unwrap_or(AssetKind::Table) == AssetKind::Table
                 {
-                    outside_tables.insert(normalize_local_table_ident(p));
+                    let norm = normalize_local_table_ident(p);
+                    outside_tables.insert(norm.clone());
+                    if !other_conditional {
+                        outside_create_tables.insert(norm);
+                    }
                 }
             }
         }
@@ -2620,7 +2630,6 @@ pub(crate) fn refuse_list_sql_rules(
         }
 
         // Statement-by-statement check across the block's SQL and check steps in run order.
-        let list_source_table = list.table.as_deref().map(normalize_local_table_ident);
         let mut item_created_tables: BTreeSet<String> = BTreeSet::new();
         for inner in inner_steps {
             if inner.sql_file().is_none() {
@@ -2712,7 +2721,7 @@ pub(crate) fn refuse_list_sql_rules(
                         == AssetKind::Table
                     {
                         let norm = normalize_local_table_ident(created);
-                        if list_source_table.as_deref() == Some(norm.as_str()) {
+                        if outside_create_tables.contains(&norm) {
                             return Err(Error::ManifestValidation(format!(
                                 "step '{}' writes '{created}', which each item shares: write a \
                                  table without a schema, and arc stacks them",

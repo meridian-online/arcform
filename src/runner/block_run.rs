@@ -1408,6 +1408,66 @@ fn run_list_block(
             }
         }
     }
+    for (norm_lower, producer_step) in &sql_table_producers {
+        if list_source_table.as_deref() == Some(norm_lower.as_str()) {
+            let err = Error::BlockFailed {
+                step: block.name.clone(),
+                reason: format!(
+                    "block '{}': step '{producer_step}' writes table '{norm_lower}', which \
+                     clashes with the list's own source table",
+                    block.name
+                ),
+            };
+            return Err(fail_early(
+                run,
+                progress,
+                err,
+                Some(list_info),
+                condition_info,
+            ));
+        }
+        if let Some((other_step, _)) = outside_table_producers
+            .iter()
+            .find(|(_, t)| *t == *norm_lower)
+        {
+            let err = Error::BlockFailed {
+                step: block.name.clone(),
+                reason: format!(
+                    "block '{}': step '{producer_step}' writes table '{norm_lower}', which \
+                     collides with step '{other_step}'",
+                    block.name
+                ),
+            };
+            return Err(fail_early(
+                run,
+                progress,
+                err,
+                Some(list_info),
+                condition_info,
+            ));
+        }
+        if let Some((earlier_block, _)) = progress
+            .list_active_tables
+            .iter()
+            .find(|(_, t)| *t == *norm_lower)
+        {
+            let err = Error::BlockFailed {
+                step: block.name.clone(),
+                reason: format!(
+                    "block '{}': step '{producer_step}' writes table '{norm_lower}', which \
+                     collides with block '{earlier_block}'",
+                    block.name
+                ),
+            };
+            return Err(fail_early(
+                run,
+                progress,
+                err,
+                Some(list_info),
+                condition_info,
+            ));
+        }
+    }
 
     let mut filled_writes: Vec<Vec<(String, AssetKind)>> = Vec::with_capacity(total);
     let mut filled_step_tables: Vec<Vec<Vec<String>>> = Vec::with_capacity(total);
@@ -2047,7 +2107,7 @@ fn run_list_block(
                 }
             }
         }
-        for tbl in written_tables.keys() {
+        for tbl in written_tables.keys().chain(sql_table_producers.keys()) {
             if !yb
                 .assets
                 .iter()
@@ -4434,7 +4494,7 @@ fn run_list_block(
         progress
             .list_active_unowned_dirs
             .extend(active_run_unowned_dirs);
-        for tbl in written_tables.keys() {
+        for tbl in written_tables.keys().chain(sql_table_producers.keys()) {
             progress
                 .list_active_tables
                 .push((block.name.clone(), tbl.clone()));
