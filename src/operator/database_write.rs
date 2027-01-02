@@ -3064,23 +3064,26 @@ fn left_staging_note(table: &str) -> String {
     format!("The staging table {table} could not be dropped, and can be by hand")
 }
 
-/// Whether a Databricks write made its staging table, never did, or was cut off before
-/// Databricks answered.
+/// Whether a Databricks write made its staging table, never did, or failed without a
+/// confirmed refusal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DbxStage {
     /// `CREATE TABLE` did not succeed and Databricks or DuckDB answered with a refusal.
     NotMade,
-    /// `CREATE TABLE` succeeded, so the staging table exists and must be dropped.
+    /// `CREATE TABLE` succeeded, or a retry found our staging table already existed, so
+    /// the staging table is there and must be dropped.
     Made,
-    /// `CREATE TABLE` got no answer (interrupt or transport error), so Databricks may
+    /// `CREATE TABLE` failed without a confirmed refusal (interrupt, transport error,
+    /// timeout, cancellation, or a non-`BAD_REQUEST` service error), so Databricks may
     /// have made the table or still make it after a drop.
     Unknown,
 }
 
 /// Clean up a Databricks staging table after the write attempt finishes.
 ///
-/// Drops the table only when it was made or its creation got no answer, returning
-/// `(left_staging, note)` for any staging table the caller must report to the author.
+/// Drops the table only when it was made or its creation failed without a confirmed
+/// refusal, returning `(left_staging, note)` for any staging table the caller must report
+/// to the author.
 fn clean_up_dbx_stage(
     state: DbxStage,
     display_name: impl FnOnce() -> String,
@@ -3152,15 +3155,13 @@ fn dbx_answer_was_lost(message: &str) -> bool {
 /// (`Made`), so `DROP TABLE IF EXISTS` can clean it up. Any other Databricks or
 /// interrupt failure leaves the outcome uncertain (`Unknown`).
 fn dbx_stage_after_create_error(message: &str) -> DbxStage {
-    if is_confirmed_dbx_rejection(message) {
-        return DbxStage::NotMade;
-    }
     let lower = message.to_lowercase();
-    if lower.contains("databricks error bad_request:")
-        && lower.contains("(http 200)")
-        && lower.contains("already_exists]")
-    {
-        return DbxStage::Made;
+    if lower.contains("databricks error bad_request:") && lower.contains("(http 200)") {
+        return if lower.contains("already_exists]") {
+            DbxStage::Made
+        } else {
+            DbxStage::NotMade
+        };
     }
     if dbx_answer_was_lost(message)
         || lower.contains("databricks statement")
@@ -4418,6 +4419,7 @@ mod tests {
             "IO Error: Databricks transport error during submit: Timeout was reached",
             "IO Error: Databricks transport error during poll: Timeout was reached",
             "IO Error: Databricks statement timed out after 3000 ms and was canceled",
+            "IO Error: Databricks error BAD_REQUEST: transient (HTTP 503)",
             "IO Error: Databricks error TEMPORARILY_UNAVAILABLE: try again (HTTP 503)",
             "IO Error: Databricks error HTTP: statement did not succeed: CANCELED (HTTP 200)",
             "IO Error: Databricks error HTTP: Invalid access token. (HTTP 403)",
