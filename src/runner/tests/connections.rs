@@ -3517,3 +3517,228 @@ steps:
         Some(fake_driver.to_string_lossy().as_ref())
     );
 }
+
+#[cfg(feature = "http-fetch")]
+#[test]
+fn database_write_reading_snowflake_source_refuses_missing_process_driver_before_oauth() {
+    use std::sync::atomic::Ordering;
+
+    if crate::connection::apple_silicon_refusal(crate::connection::ConnectionType::Snowflake)
+        .is_some()
+    {
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let sqlite_path = dir.path().join("dst.sqlite");
+    std::fs::write(&sqlite_path, b"").unwrap();
+    setup_project(
+        dir.path(),
+        r#"name: sf_source_db_write
+dotenv: [.env]
+connections:
+  warehouse:
+    type: snowflake
+    host: acme-test
+    database: ANALYTICS
+    credentials:
+      refresh_token: SF_SRC_WRITE_RT
+  dst:
+    type: sqlite
+    path: dst.sqlite
+    read_only: false
+steps:
+  - name: mk_view
+    sql: mk_view.sql
+  - name: export
+    depends_on: [mk_view]
+    op: database_write@1
+    with:
+      table: v_orders
+      connection: dst
+      into: out_orders
+      mode: replace
+"#,
+        &[
+            (
+                "mk_view.sql",
+                "CREATE VIEW v_orders AS SELECT * FROM warehouse.public.orders;",
+            ),
+            (".env", "SF_SRC_WRITE_RT=rt_db_write_must_not_rotate\n"),
+        ],
+    );
+
+    let (base, hits, _srv) = spawn_snowflake_oauth_server(vec![(
+        200,
+        r#"{"access_token":"at_unused","refresh_token":"rt_unused","expires_in":600}"#,
+    )]);
+
+    let manifest = Manifest::load(dir.path()).unwrap();
+    let dotenv = load_dotenv_files(dir.path(), &manifest.dotenv);
+    let resolver = crate::secrets::SecretResolver::new(None, dotenv);
+    let db_path = dir.path().join("db.duckdb");
+    let mut session =
+        ConnectionSession::new_with_updates(&manifest, dir.path(), &db_path, &resolver, None, None);
+    session.set_snowflake_oauth_base(Some(base));
+    // Record the view definition `v_orders -> warehouse` as `mk_view` would during a run.
+    session.record_sql("CREATE VIEW v_orders AS SELECT * FROM warehouse.public.orders;");
+    // Supply a distinct path that does NOT match process env `SNOWFLAKE_ADBC_DRIVER_PATH`.
+    let fake_driver = dir.path().join("unmatched_libadbc_driver_snowflake.dylib");
+    std::fs::write(&fake_driver, b"fake").unwrap();
+    session.set_snowflake_driver_path(Some(fake_driver));
+
+    let engine = MockEngine::new();
+    engine
+        .statically_linked
+        .borrow_mut()
+        .insert("snowflake".into());
+    engine
+        .statically_linked
+        .borrow_mut()
+        .insert("sqlite".into());
+    let mut extensions = ExtensionRecheck::default();
+    let uses = crate::operator::ConnectionUse {
+        name: "dst",
+        writes: true,
+        reads: Some("v_orders"),
+    };
+    let Err(err) = session.for_operator(&manifest, &uses, &db_path, &engine, &mut extensions)
+    else {
+        panic!("database_write reading Snowflake without matching process driver must refuse");
+    };
+    let msg = err.to_string();
+    assert!(
+        msg.contains(crate::local_assets::catalogue::SNOWFLAKE_DRIVER_ENV),
+        "error must name SNOWFLAKE_ADBC_DRIVER_PATH, got: {msg}"
+    );
+    assert!(
+        !msg.contains("credential"),
+        "error must not call driver path a credential: {msg}"
+    );
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "Snowflake OAuth server must not be contacted when process driver env is unset/mismatched"
+    );
+}
+
+#[test]
+fn read_only_snowflake_refuses_direct_snowflake_query_writes_in_run_and_allows_read_only_false() {
+    let dir = tempfile::tempdir().unwrap();
+    let bad_sql =
+        "CREATE TABLE x AS SELECT * FROM snowflake_query('DROP TABLE orders', '__arc_conn_wh');";
+    setup_project(
+        dir.path(),
+        r#"name: sf_ro_guard
+dotenv: [.env]
+connections:
+  wh:
+    type: snowflake
+    host: acme-test
+    database: ANALYTICS
+    credentials:
+      token: SF_RO_TOK
+steps:
+  - name: bad
+    sql: bad.sql
+"#,
+        &[("bad.sql", bad_sql), (".env", "SF_RO_TOK=tok_12345\n")],
+    );
+    let manifest = Manifest::load(dir.path()).unwrap();
+    let step = &manifest.top_level_steps()[0];
+    let catalog = crate::connection::connection_catalog(&manifest);
+
+    // 1. Asset graph SQL reading refuses direct snowflake_query write on read-only connection.
+    let asset_err = crate::asset::read_step_sql(&manifest, step, bad_sql, None, &catalog)
+        .expect_err("read_step_sql must refuse direct snowflake_query DDL on read-only connection");
+    assert!(
+        asset_err
+            .to_string()
+            .contains("connection 'wh' is read-only"),
+        "unexpected error: {asset_err}"
+    );
+
+    // 2. Runtime `for_step_sql` also refuses (covering SQL hooks, checks, measures, inline SQL,
+    //    and generated SQL files).
+    let dotenv = load_dotenv_files(dir.path(), &manifest.dotenv);
+    let resolver = crate::secrets::SecretResolver::new(None, dotenv);
+    let mut session = ConnectionSession::new_with_updates(
+        &manifest,
+        dir.path(),
+        &dir.path().join("db.duckdb"),
+        &resolver,
+        None,
+        None,
+    );
+    let engine = MockEngine::new();
+    engine
+        .statically_linked
+        .borrow_mut()
+        .insert("snowflake".into());
+    let mut extensions = ExtensionRecheck::default();
+    let Err(run_err) = session.for_step_sql(
+        &manifest,
+        step,
+        &dir.path().join("bad.sql"),
+        &engine,
+        &mut extensions,
+    ) else {
+        panic!("for_step_sql must refuse direct snowflake_query DDL on read-only connection");
+    };
+    assert!(
+        run_err.to_string().contains("connection 'wh' is read-only"),
+        "unexpected error: {run_err}"
+    );
+
+    // 3. With `read_only: false`, the same direct `snowflake_query` write is allowed.
+    let dir_rw = tempfile::tempdir().unwrap();
+    let rw_sql =
+        "CREATE TABLE x AS SELECT * FROM snowflake_query('DELETE FROM orders', '__arc_conn_wh');";
+    setup_project(
+        dir_rw.path(),
+        r#"name: sf_rw_allowed
+dotenv: [.env]
+connections:
+  wh:
+    type: snowflake
+    host: acme-test
+    database: ANALYTICS
+    read_only: false
+    credentials:
+      token: SF_RO_TOK
+steps:
+  - name: ok
+    sql: ok.sql
+"#,
+        &[("ok.sql", rw_sql), (".env", "SF_RO_TOK=tok_12345\n")],
+    );
+    let rw_manifest = Manifest::load(dir_rw.path()).unwrap();
+    let rw_step = &rw_manifest.top_level_steps()[0];
+    let rw_catalog = crate::connection::connection_catalog(&rw_manifest);
+    crate::asset::read_step_sql(&rw_manifest, rw_step, rw_sql, None, &rw_catalog)
+        .expect("read_only: false Snowflake connection allows direct snowflake_query writes");
+
+    let rw_dotenv = load_dotenv_files(dir_rw.path(), &rw_manifest.dotenv);
+    let rw_resolver = crate::secrets::SecretResolver::new(None, rw_dotenv);
+    let mut rw_session = ConnectionSession::new_with_updates(
+        &rw_manifest,
+        dir_rw.path(),
+        &dir_rw.path().join("db.duckdb"),
+        &rw_resolver,
+        None,
+        None,
+    );
+    let fake_driver = dir_rw.path().join("libadbc_driver_snowflake.dylib");
+    std::fs::write(&fake_driver, b"fake").unwrap();
+    rw_session.set_snowflake_driver_path(Some(fake_driver));
+    let mut rw_extensions = ExtensionRecheck::default();
+    rw_session
+        .for_step_sql(
+            &rw_manifest,
+            rw_step,
+            &dir_rw.path().join("ok.sql"),
+            &engine,
+            &mut rw_extensions,
+        )
+        .expect("for_step_sql allows direct snowflake_query write when read_only: false");
+}

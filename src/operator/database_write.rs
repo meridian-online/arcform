@@ -1218,7 +1218,11 @@ impl Write<'_> {
         // The step's table may be a view over other connections, which are attached
         // read-only before it is read. The destination is attached later, to write.
         let sources = &self.handed.sources;
-        if !sources.temp_files.is_empty() || !sources.env_vars.is_empty() {
+        let has_unmatched_env = sources.env_vars.iter().any(|(k, v)| {
+            !(k == crate::local_assets::catalogue::SNOWFLAKE_DRIVER_ENV
+                && std::env::var_os(k).as_deref() == Some(std::ffi::OsStr::new(v)))
+        });
+        if !sources.temp_files.is_empty() || has_unmatched_env {
             return Err(format!(
                 "`{}` reads a connection that hands DuckDB a credential through its \
                  environment, which {NAME} cannot do",

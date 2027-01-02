@@ -1607,6 +1607,39 @@ impl ConnectionSession {
             engine,
             extensions,
         )?;
+        // `database_write@1` opens DuckDB in-process and cannot pass per-process env vars
+        // to it. If a source view reads Snowflake, verify before exchanging any Snowflake
+        // OAuth refresh token that `SNOWFLAKE_ADBC_DRIVER_PATH` in the current process
+        // environment already matches the resolved driver path; otherwise refuse cleanly
+        // naming the driver variable rather than calling it a credential or rotating a
+        // refresh token.
+        let write_source_sf_driver_ready = if uses.writes
+            && let Some(sf_source) = sources
+                .descriptors
+                .iter()
+                .find(|d| d.r#type == crate::connection::ConnectionType::Snowflake)
+        {
+            let env_name = crate::local_assets::catalogue::SNOWFLAKE_DRIVER_ENV;
+            let expected = self.snowflake_driver_path.as_deref();
+            let current = std::env::var_os(env_name);
+            let matches = expected.is_some_and(|exp| current.as_deref() == Some(exp.as_os_str()));
+            if !matches {
+                let hint = expected
+                    .map(|p| format!(" (for example `{env_name}={}`)", p.display()))
+                    .unwrap_or_default();
+                return Err(Error::ConnectionUnavailable {
+                    connection: sf_source.name.clone(),
+                    reason: format!(
+                        "database_write reads Snowflake source '{}' in-process, which requires \
+                         {env_name} to be set in the environment{hint}",
+                        sf_source.name
+                    ),
+                });
+            }
+            true
+        } else {
+            false
+        };
 
         let resolved_own = if own_needs_oauth {
             let resolved = self.resolve_snowflake_oauth(manifest, &own)?;
@@ -1656,7 +1689,9 @@ impl ConnectionSession {
         };
 
         self.inject_snowflake_driver_env(&mut prelude)?;
-        self.inject_snowflake_driver_env(&mut sources)?;
+        if !write_source_sf_driver_ready {
+            self.inject_snowflake_driver_env(&mut sources)?;
+        }
         let mut scrub = connection_scrub_list(
             resolved_own.as_ref().map_or(manifest, |(m, _)| m),
             resolved_own.as_ref().map_or(&self.lookup, |(_, l)| l),
@@ -1747,6 +1782,13 @@ impl ConnectionSession {
         if let Some(reason) =
             crate::connection::databricks_write_refusal(&manifest.connections, sql_text)
         {
+            return Err(Error::SqlReader(reason));
+        }
+        if let Some(reason) = crate::connection::snowflake_write_refusal(
+            &manifest.connections,
+            &manifest.engine,
+            sql_text,
+        ) {
             return Err(Error::SqlReader(reason));
         }
         if needs.is_empty() {

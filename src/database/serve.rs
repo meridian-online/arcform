@@ -598,8 +598,12 @@ impl Session {
         // extensions, or exchanging any Snowflake OAuth refresh token, so invalid
         // connection settings never contact Snowflake or rotate credentials.
         for (name, conn) in &session.connections {
-            crate::connection::validate_standalone(name, conn)
-                .map_err(|e| DatabaseError::new(DatabaseErrorCode::Refused, e.to_string()))?;
+            crate::connection::validate_standalone(name, conn).map_err(|e| {
+                scrub_error(
+                    DatabaseError::new(DatabaseErrorCode::Refused, e.to_string()),
+                    &session.secret_values,
+                )
+            })?;
         }
 
         // Prepare the pinned Snowflake ADBC driver once before opening ANY connection so
@@ -1955,6 +1959,48 @@ mod tests {
             0,
             "OAuth server must not be contacted when connection validation fails"
         );
+    }
+
+    #[test]
+    fn validation_error_in_serve_scrubs_secret_misplaced_in_option_value() {
+        let opening = json!({
+            "connections": {
+                "app_mongo": {
+                    "type": "mongodb",
+                    "host": "mongo.internal",
+                    "database": "app",
+                    "options": { "tls": "super_secret_misplaced_pw_999" },
+                    "credentials": { "password": "MONGO_PW" }
+                }
+            },
+            "secrets": {
+                "MONGO_PW": "super_secret_misplaced_pw_999"
+            }
+        })
+        .to_string()
+            + "\n";
+
+        let mut out = Vec::new();
+        let res = serve_io_with(
+            BufReader::new(std::io::Cursor::new(opening.into_bytes())),
+            &mut out,
+            None,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            None,
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("refused"), "expected refused reply: {text}");
+        assert!(
+            !text.contains("super_secret_misplaced_pw_999"),
+            "misplaced secret leaked in serve stdout: {text}"
+        );
+        if let Err(err) = res {
+            assert!(
+                !err.to_string().contains("super_secret_misplaced_pw_999"),
+                "misplaced secret leaked in serve Err: {err}"
+            );
+        }
     }
 
     #[test]
