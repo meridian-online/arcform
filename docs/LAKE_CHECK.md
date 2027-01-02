@@ -72,7 +72,7 @@ A finding is dated by its own lines where it has them: a README row by the last 
 |---|---|---|
 | `0` | No drift found. | All linked rows agree (or stale figures were rewritten with `--write`), and every linked copy was readable. Rows linking no served copy do not fail. |
 | `1` | One or more drift findings. | One or more stale figures (without `--write`), or an unreadable figure (even with `--write`). |
-| `2` | The check could not run (unreadable or empty catalogue, no git history, or a README with no `rows` table or a malformed row). | A table's readable copy could not be read, so no count is written from an incomplete lake. |
+| `2` | The check could not run (unreadable or empty catalogue, no git history, or a README that cannot be read, has no `rows` table or has a malformed row). | The command could not run (unreadable or empty catalogue, a README that cannot be read, has no `rows` table or has a malformed row, or a table's readable copy could not be read, so no count is written from an incomplete lake). |
 
 `arc lake row-counts` counts each README row as agreeing, stale, unreadable or linking no served copy (a table not published yet), and prints each count. With `--write`, each stale figure is rewritten in the form it was written with every other byte kept.
 
