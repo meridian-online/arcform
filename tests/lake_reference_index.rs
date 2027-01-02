@@ -729,7 +729,7 @@ tables:
     );
     assert_eq!(c, Some(0), "stdout:\n{so}\nstderr:\n{se}");
 
-    // 7. Second `publish` is unchanged (HEAD only, no PUT).
+    // 7. Second `publish` is unchanged (no PUT).
     server.clear_s3_requests();
     let (c, so, se) = run_arc(
         tmp.path(),
@@ -757,7 +757,7 @@ tables:
         "{so}"
     );
     assert!(
-        server.s3_requests().iter().all(|r| r.method == "HEAD"),
+        !server.s3_requests().iter().any(|r| r.method == "PUT"),
         "{:?}",
         server.s3_requests()
     );
