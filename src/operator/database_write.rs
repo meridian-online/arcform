@@ -1149,9 +1149,17 @@ impl Write<'_> {
             }
             None => None,
         };
-        // Give Snowflake's server-side statement timeout headroom inside the process
-        // deadline so Snowflake cancels statements cleanly before arc kills `uv`.
+        // Anchor Snowflake's deadline to the exact wall-clock instant arc enforces so
+        // `uv` startup, Python import, and login time are all deducted before each
+        // statement's `STATEMENT_TIMEOUT_IN_SECONDS` is set.
         let timeout_seconds = remaining.map(|d| d.as_secs().saturating_sub(2).max(1));
+        let deadline_epoch = remaining.and_then(|d| {
+            SystemTime::now()
+                .checked_add(d)?
+                .duration_since(UNIX_EPOCH)
+                .ok()
+                .map(|t| t.as_secs_f64())
+        });
 
         let made_json = self.handed.made.as_ref().and_then(|made| {
             (here.as_deref() == Some(made.address.as_str())).then(|| {
@@ -1181,6 +1189,7 @@ impl Write<'_> {
             "offered_rows": offered_rows,
             "parquet_path": parquet_path.to_string_lossy(),
             "timeout_seconds": timeout_seconds,
+            "deadline_epoch": deadline_epoch,
         });
 
         let req_bytes = serde_json::to_vec(&request_payload)

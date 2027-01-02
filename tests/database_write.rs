@@ -926,6 +926,82 @@ fn snowflake_subprocess_timeout_open_pipe_and_missing_auth_behave_safely() {
         1,
         "exit-0 open-pipe must never be retried: {calls2_text:?}"
     );
+
+    // 4. Fake `uv` emits a pre-DDL `timeout` trailer inside the step's wall-clock limit:
+    //    arc must map it to `Error::StepTimeout` so `retry: { on: [timeout] }` retries it.
+    let td3 = tempfile::tempdir().unwrap();
+    let bin3 = td3.path().join("fake_bin");
+    std::fs::create_dir_all(&bin3).unwrap();
+    let calls3 = td3.path().join("uv_calls");
+    let fake_uv3 = bin3.join("uv");
+    std::fs::write(
+        &fake_uv3,
+        format!(
+            "#!/bin/sh\n\
+             echo x >> '{}'\n\
+             echo 'the step time limit ran out' >&2\n\
+             echo 'arc-snowflake-error: {{\"kind\":\"timeout\",\"message\":\"the step time limit ran out\",\"added_columns\":[]}}' >&2\n\
+             exit 1\n",
+            calls3.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_uv3, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        td3.path().join("arcform.yaml"),
+        "name: sf_retry_timeout_test\n\
+         connections:\n\
+         \x20 wh:\n\
+         \x20   type: snowflake\n\
+         \x20   host: acme-test\n\
+         \x20   database: ANALYTICS\n\
+         \x20   schema: PUBLIC\n\
+         \x20   read_only: false\n\
+         \x20   credentials:\n\
+         \x20     token: SF_TEST_TOK\n\
+         steps:\n\
+         \x20 - name: summary\n\
+         \x20   sql: summary.sql\n\
+         \x20 - name: send\n\
+         \x20   op: database_write@1\n\
+         \x20   timeout_sec: 30\n\
+         \x20   retry:\n\
+         \x20     max_attempts: 2\n\
+         \x20     backoff_sec: 0\n\
+         \x20     on: [timeout]\n\
+         \x20   with:\n\
+         \x20     table: summary\n\
+         \x20     connection: wh\n\
+         \x20     into: PUBLIC.out_tbl\n\
+         \x20     mode: replace\n",
+    )
+    .unwrap();
+    std::fs::write(
+        td3.path().join("summary.sql"),
+        "CREATE OR REPLACE TABLE summary AS SELECT 1 AS id;\n",
+    )
+    .unwrap();
+    let trapped_path3 = format!("{}:{orig_path}", bin3.display());
+    let out3 = std::process::Command::new(env!("CARGO_BIN_EXE_arc"))
+        .current_dir(td3.path())
+        .args(["run"])
+        .env("PATH", &trapped_path3)
+        .env("SF_TEST_TOK", "tok-test-value")
+        .output()
+        .expect("run arc");
+    let said3 = common::strip_ansi(&String::from_utf8_lossy(&out3.stdout))
+        + &common::strip_ansi(&String::from_utf8_lossy(&out3.stderr));
+    assert!(!out3.status.success(), "{said3}");
+    assert!(
+        said3.contains("timed out"),
+        "expected StepTimeout message for kind=timeout trailer:\n{said3}"
+    );
+    let calls3_text = std::fs::read_to_string(&calls3).unwrap_or_default();
+    assert_eq!(
+        calls3_text.lines().count(),
+        2,
+        "kind=timeout trailer must be retried by retry.on: [timeout]: {calls3_text:?}"
+    );
 }
 
 #[test]

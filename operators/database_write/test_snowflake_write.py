@@ -892,6 +892,53 @@ class SnowflakeWriteTests(unittest.TestCase):
         self.assertEqual(ctx2.exception.added_columns, [["extra", "BIGINT"]])
         self.assertIn("extra", ctx2.exception.message)
 
+    def test_absolute_deadline_epoch_deducts_startup_and_in_statement_timeout_rolls_back_as_timeout(
+        self,
+    ) -> None:
+        # 1. `deadline_epoch` anchored in Rust (e.g. t0 + 60s) deducts 20s spent in uv/login
+        #    before execute_write starts -> 60 - 20 - 2 headroom = 38s.
+        cur = FakeCursor(
+            tables=[("PUBLIC", "region_summary")],
+            columns=_existing_columns(),
+            existing_rows=2,
+        )
+        sw.execute_write(
+            cur,
+            _base_request(mode="replace", existing=True, deadline_epoch=1060.0),
+            clock=lambda: 1020.0,
+        )
+        timeout_stmts = [
+            s for s in cur.statements if "STATEMENT_TIMEOUT_IN_SECONDS" in s.upper()
+        ]
+        self.assertEqual(len(timeout_stmts), 1)
+        self.assertIn("= 38", timeout_stmts[0])
+
+        # 2. Snowflake statement timeout error inside INSERT (before COMMIT, no ALTER)
+        #    rolls back and emits kind="timeout" so retry.on: [timeout] fires.
+        class StatementTimeoutError(Exception):
+            errno = 604
+            sqlstate = "57014"
+
+        cur_to = FakeCursor(
+            tables=[("PUBLIC", "region_summary")],
+            columns=_existing_columns(),
+            existing_rows=2,
+            fail_on={
+                "INSERT INTO": StatementTimeoutError(
+                    "000604 (57014): Statement reached its statement or warehouse timeout of 38 second(s) and was canceled."
+                )
+            },
+        )
+        with self.assertRaises(sw.WriteError) as ctx:
+            sw.execute_write(
+                cur_to,
+                _base_request(mode="replace", existing=True, deadline_epoch=1060.0),
+                clock=lambda: 1020.0,
+            )
+        self.assertEqual(ctx.exception.kind, "timeout")
+        self.assertIn("ROLLBACK", [s.strip().upper() for s in cur_to.statements])
+        self.assertNotIn("COMMIT", [s.strip().upper() for s in cur_to.statements])
+
 
 if __name__ == "__main__":
     unittest.main()

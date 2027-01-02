@@ -220,6 +220,16 @@ def _is_confirmed_snowflake_rejection(exc: Exception) -> bool:
     return not any(word in lower for word in ambiguous)
 
 
+def _is_statement_timeout(exc: Exception) -> bool:
+    """Return True when `exc` is Snowflake's server-side statement timeout cancellation
+    (distinct from an explicit user cancel)."""
+    lower = str(exc).lower()
+    if "statement reached its statement or warehouse timeout" in lower:
+        return True
+    errno = getattr(exc, "errno", None)
+    return isinstance(errno, int) and errno == 604 and "timeout" in lower
+
+
 def _emit_milestone(payload: dict[str, Any]) -> None:
     """Write one flushed JSON progress line to stdout before/after mutating DDL or COMMIT."""
     sys.stdout.write(json.dumps(payload, separators=(",", ":"), ensure_ascii=False) + "\n")
@@ -438,7 +448,7 @@ def execute_write(
     cursor: Any,
     req: dict[str, Any],
     *,
-    clock: Callable[[], float] = time.monotonic,
+    clock: Callable[[], float] = time.time,
 ) -> dict[str, Any]:
     """Inspect destination, load Parquet into a temporary table, and apply in one transaction."""
     conn_name = str(req["connection_name"])
@@ -453,12 +463,14 @@ def execute_write(
     source: list[tuple[str, str]] = [(str(c), str(t)) for c, t in req["columns"]]
     offered_rows = int(req.get("offered_rows", 0))
     parquet_path = str(req["parquet_path"])
+    raw_deadline_epoch = req.get("deadline_epoch")
     raw_timeout = req.get("timeout_seconds")
-    deadline = (
-        clock() + float(raw_timeout)
-        if raw_timeout is not None and float(raw_timeout) > 0
-        else None
-    )
+    if raw_deadline_epoch is not None:
+        deadline: float | None = float(raw_deadline_epoch)
+    elif raw_timeout is not None and float(raw_timeout) > 0:
+        deadline = clock() + float(raw_timeout)
+    else:
+        deadline = None
 
     def refresh_statement_timeout(
         altered: list[list[str]] | None = None,
@@ -603,50 +615,57 @@ def execute_write(
         f"{sf_ident(col)} {sf_ty}"
         for (col, _), sf_ty in zip(source, temp_col_types)
     )
-    cursor.execute(f"CREATE TEMPORARY TABLE {temp_full} ({col_defs})")
+    try:
+        cursor.execute(f"CREATE TEMPORARY TABLE {temp_full} ({col_defs})")
 
-    if offered_rows > 0:
-        cursor.execute(f"CREATE TEMPORARY STAGE {stage_full} FILE_FORMAT = (TYPE = PARQUET)")
-        cursor.execute(
-            f"PUT {sf_file_uri(parquet_path)} @{stage_full} AUTO_COMPRESS=FALSE OVERWRITE=TRUE"
-        )
-        cursor.execute(
-            f"COPY INTO {temp_full} FROM @{stage_full} "
-            "FILE_FORMAT = (TYPE = PARQUET) "
-            "MATCH_BY_COLUMN_NAME = CASE_SENSITIVE "
-            "ON_ERROR = ABORT_STATEMENT"
-        )
-
-    # Map each key to its source column spelling and destination column spelling.
-    source_exact_by_lower = {c.lower(): c for c, _ in source}
-    dest_exact_by_lower = {
-        src_col.lower(): dst_col
-        for (src_col, _), dst_col in zip(source, dest_cols_for_source)
-    }
-    src_keys = [source_exact_by_lower.get(k.lower(), k) for k in keys]
-    dst_keys = [dest_exact_by_lower.get(k.lower(), k) for k in keys]
-
-    # 2. For `add_new` on an existing table, verify keys as Snowflake holds them in the
-    #    temp table (catches coercion collisions such as 1.2 and 1.4 in a NUMBER(38,0) key).
-    if mode == "add_new" and not create and offered_rows > 0:
-        null_pred = " OR ".join(f"{sf_ident(k)} IS NULL" for k in src_keys)
-        cursor.execute(f"SELECT COUNT(*) FROM {temp_full} WHERE {null_pred}")
-        null_count = _affected_count(cursor, 0)
-        if null_count > 0:
-            raise WriteError(
-                "failed",
-                f"{null_count} rows of {step_name} have no {_list_names(keys)}",
+        if offered_rows > 0:
+            cursor.execute(f"CREATE TEMPORARY STAGE {stage_full} FILE_FORMAT = (TYPE = PARQUET)")
+            cursor.execute(
+                f"PUT {sf_file_uri(parquet_path)} @{stage_full} AUTO_COMPRESS=FALSE OVERWRITE=TRUE"
             )
-        group_cols = ", ".join(sf_ident(k) for k in src_keys)
-        cursor.execute(
-            f"SELECT COUNT(*) FROM (SELECT 1 FROM {temp_full} GROUP BY {group_cols} HAVING COUNT(*) > 1)"
-        )
-        dup_count = _affected_count(cursor, 0)
-        if dup_count > 0:
-            raise WriteError(
-                "failed",
-                f"{dup_count} values of {_list_names(keys)} appear more than once in {step_name}",
+            cursor.execute(
+                f"COPY INTO {temp_full} FROM @{stage_full} "
+                "FILE_FORMAT = (TYPE = PARQUET) "
+                "MATCH_BY_COLUMN_NAME = CASE_SENSITIVE "
+                "ON_ERROR = ABORT_STATEMENT"
             )
+
+        # Map each key to its source column spelling and destination column spelling.
+        source_exact_by_lower = {c.lower(): c for c, _ in source}
+        dest_exact_by_lower = {
+            src_col.lower(): dst_col
+            for (src_col, _), dst_col in zip(source, dest_cols_for_source)
+        }
+        src_keys = [source_exact_by_lower.get(k.lower(), k) for k in keys]
+        dst_keys = [dest_exact_by_lower.get(k.lower(), k) for k in keys]
+
+        # 2. For `add_new` on an existing table, verify keys as Snowflake holds them in the
+        #    temp table (catches coercion collisions such as 1.2 and 1.4 in a NUMBER(38,0) key).
+        if mode == "add_new" and not create and offered_rows > 0:
+            null_pred = " OR ".join(f"{sf_ident(k)} IS NULL" for k in src_keys)
+            cursor.execute(f"SELECT COUNT(*) FROM {temp_full} WHERE {null_pred}")
+            null_count = _affected_count(cursor, 0)
+            if null_count > 0:
+                raise WriteError(
+                    "failed",
+                    f"{null_count} rows of {step_name} have no {_list_names(keys)}",
+                )
+            group_cols = ", ".join(sf_ident(k) for k in src_keys)
+            cursor.execute(
+                f"SELECT COUNT(*) FROM (SELECT 1 FROM {temp_full} GROUP BY {group_cols} HAVING COUNT(*) > 1)"
+            )
+            dup_count = _affected_count(cursor, 0)
+            if dup_count > 0:
+                raise WriteError(
+                    "failed",
+                    f"{dup_count} values of {_list_names(keys)} appear more than once in {step_name}",
+                )
+    except WriteError:
+        raise
+    except Exception as exc:
+        if deadline is not None and _is_statement_timeout(exc):
+            raise WriteError("timeout", "the step's time limit ran out") from exc
+        raise
 
     # 3. Add new columns to a table this step made, BEFORE BEGIN (Snowflake DDL commits
     #    implicitly). Track columns already added so a later failure or timeout reports
@@ -782,6 +801,8 @@ def execute_write(
                     f"Added column(s) {added_names} stayed on {into}",
                     altered_columns,
                 ) from exc
+            if deadline is not None and _is_statement_timeout(exc):
+                raise WriteError("timeout", "the step's time limit ran out") from exc
             raise WriteError(
                 "failed",
                 f"the write to {into} failed and was undone, so it holds what it held before: {exc}",
