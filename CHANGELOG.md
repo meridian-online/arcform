@@ -11,6 +11,7 @@ Rationale for each change is recorded in the project's design notes and commit h
 
 ### Added
 
+- **An app that links arc can check a step's shell command lines in memory without running anything.** `arcform::spec` exports `check_step_commands` and `CommandFault`, applying the same brush parse and allowed-programs rules `arc run` runs before step 1 to a `Step`'s `command:`, `command:` preconditions, and `tool:` precondition `version:` lines (recursing into block steps) and returning each fault with its place and reason.
 - **Databricks (`databricks`) connections join `connections:`, `arc database`, passthrough queries and `database_write@1`, and DuckDB's `databricks` extension joins the vetted list for DuckDB v2.0.1.**
   - **`connections:` (`type: databricks`)** takes the workspace's `host`, the catalogue as `database`, `options.warehouse_id`, and either a `token` or a service principal's `client_id` and `client_secret`. An `http://` host is refused, since the credential would be sent unencrypted. On macOS it needs Apple silicon.
   - **A read-only connection stays read-only.** DuckDB's `databricks_query` runs a write even on a connection attached read-only, so arc sends every query there as a `SELECT` and refuses a step that calls the function itself with anything else.
