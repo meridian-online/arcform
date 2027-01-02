@@ -1830,9 +1830,12 @@ impl SecretScrubber {
     ///   `ducklake_write`/`ducklake_publish`, `connections:`, and `notify:`)
     /// - derived sensitive strings from top-level `manifest.secrets` (such as Base64-encoded
     ///   HTTP Basic credentials and synthesised Azure connection strings)
-    /// - connection prelude and ambient connection secrets (such as `PGPASSWORD`)
-    /// - any `dotenv:` entry whose key matches `contract::is_secret_key` (excluding variables
-    ///   explicitly declared as `sensitive: false`).
+    /// - connection prelude secrets (at any non-blank length for declared credentials) and
+    ///   undeclared ambient connection secrets (such as `PGPASSWORD`, enforcing the
+    ///   [`MIN_SECRET_LEN`] heuristic floor)
+    /// - any `dotenv:` entry whose key matches `contract::is_secret_key` and whose value is
+    ///   at least [`MIN_SECRET_LEN`] bytes (excluding variables explicitly declared as
+    ///   `sensitive: false`).
     ///
     /// Propagates errors from secret discovery so publishing and execution fail closed rather
     /// than continuing with a partial scrub list.
@@ -1894,6 +1897,7 @@ impl SecretScrubber {
         let superseded_ambient = superseded_ambient_connection_vars(manifest);
         for (name, val) in dotenv {
             if is_secret_key(name)
+                && val.len() >= MIN_SECRET_LEN
                 && !non_sensitive_declared.contains(name.as_str())
                 && !superseded_ambient.contains(name.as_str())
             {

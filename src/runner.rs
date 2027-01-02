@@ -3366,7 +3366,9 @@ fn send_notify(
 /// Every secret value a run's connections can put in front of DuckDB: each credential
 /// the session prelude reads, and the value of each variable a connection's extension
 /// reads a secret from by itself (`PGPASSWORD` for Postgres), resolved through `lookup`.
-/// Empty values are left out.
+/// Undeclared ambient values shorter than [`crate::engine::MIN_HEURISTIC_SECRET_LEN`] are
+/// excluded (matching [`connection_scrub_list`]) so a short ambient flag never collapses
+/// captured-value hashes; explicitly declared credentials stay at any non-blank length.
 pub(crate) fn connection_secrets_with_lookup(
     manifest: &Manifest,
     lookup: &HashMap<String, String>,
@@ -3376,7 +3378,7 @@ pub(crate) fn connection_secrets_with_lookup(
         return Vec::new();
     }
     // The folder only places relative paths, which are not secrets.
-    let mut out = connection_prelude(
+    match connection_prelude(
         manifest,
         Path::new(""),
         lookup,
@@ -3387,15 +3389,19 @@ pub(crate) fn connection_secrets_with_lookup(
             statically_linked: Default::default(),
             installed_extensions: None,
         },
-    )
-    .map(|prelude| prelude.secret_values)
-    .unwrap_or_default();
-    out.extend(ambient_connection_secrets_with_lookup(manifest, |var| {
-        lookup.get(var).cloned()
-    }));
-    out.sort();
-    out.dedup();
-    out
+    ) {
+        Ok(prelude) => connection_scrub_list(manifest, lookup, &prelude),
+        Err(_) => {
+            let mut out: Vec<String> =
+                ambient_connection_secrets_with_lookup(manifest, |var| lookup.get(var).cloned())
+                    .into_iter()
+                    .filter(|v| v.len() >= crate::engine::MIN_HEURISTIC_SECRET_LEN)
+                    .collect();
+            out.sort();
+            out.dedup();
+            out
+        }
+    }
 }
 
 /// The values of the environment variables a connection's extension reads by itself

@@ -480,6 +480,74 @@ fn a_short_declared_secret_printed_by_a_command_never_hashes_plain_into_state() 
     assert_eq!(reader_params["output:read:TAG"], redacted_hash);
 }
 
+/// An undeclared short `.env` entry whose name happens to look secret (such as `AUTH_DEBUG=0`),
+/// or a short undeclared ambient connection password, stays behind the `MIN_SECRET_LEN`
+/// heuristic floor so distinct captured values (`"10"` vs `"100"`) still re-run downstream steps,
+/// while an explicitly declared short credential still hashes as redacted.
+#[test]
+fn short_undeclared_heuristic_values_do_not_collapse_distinct_captures() {
+    let dir = tempfile::tempdir().unwrap();
+    setup_project(
+        dir.path(),
+        "name: short_heuristic_env\nengine: duckdb\ndotenv: [.env]\nsteps:\n\
+         \x20 - name: get_tag\n    command: \"echo count\"\n    output: tag\n\
+         \x20 - name: label\n    sql: label.sql\n",
+        &[(".env", "AUTH_DEBUG=0\nUSE_AUTH=1\n"), ("label.sql", LABEL)],
+    );
+    let state = MockStateBackend::new();
+    run_printing(dir.path(), &state, "10");
+    assert_eq!(executed(dir.path()), ["get_tag", "label"]);
+
+    run_printing(dir.path(), &state, "100");
+    assert_eq!(
+        executed(dir.path()),
+        ["get_tag", "label"],
+        "undeclared AUTH_DEBUG=0 must not collapse captured values \"10\" and \"100\""
+    );
+
+    // Same boundary for undeclared ambient PGPASSWORD vs an explicitly declared short password.
+    let ambient_manifest = crate::manifest::Manifest::from_yaml_str(
+        "name: ambient_pg\nengine: postgres\nsteps:\n  - name: s\n    command: echo ok\n",
+    )
+    .unwrap();
+    let ambient_env =
+        std::collections::BTreeMap::from([("PGPASSWORD".to_string(), "0".to_string())]);
+    let ambient_resolver =
+        crate::secrets::SecretResolver::with_process_env(ambient_env, None, HashMap::new());
+    let ambient_scrubber = crate::secrets::SecretScrubber::from_run(
+        &ambient_manifest,
+        &HashMap::new(),
+        &ambient_resolver,
+    )
+    .unwrap();
+    assert_ne!(
+        captured_hash("10", &ambient_scrubber),
+        captured_hash("100", &ambient_scrubber),
+        "short undeclared ambient PGPASSWORD must not collapse distinct captures"
+    );
+
+    let declared_manifest = crate::manifest::Manifest::from_yaml_str(
+        "name: declared_pg\nconnections:\n  app_db:\n    type: postgres\n    host: h\n    \
+         credentials:\n      password: APP_PIN\nsteps:\n  - name: s\n    command: echo ok\n",
+    )
+    .unwrap();
+    let declared_env =
+        std::collections::BTreeMap::from([("APP_PIN".to_string(), "pin4299".to_string())]);
+    let declared_resolver =
+        crate::secrets::SecretResolver::with_process_env(declared_env, None, HashMap::new());
+    let declared_scrubber = crate::secrets::SecretScrubber::from_run(
+        &declared_manifest,
+        &HashMap::new(),
+        &declared_resolver,
+    )
+    .unwrap();
+    assert_ne!(
+        captured_hash("pin4299", &declared_scrubber),
+        state::content_hash(b"pin4299"),
+        "short explicitly declared connection credential must still be redacted before hashing"
+    );
+}
+
 /// A run that rebuilt a table and failed before the step that reads it leaves that step to
 /// run next time, though the table is then up to date. The command whose value the step
 /// names runs with it, though its precondition holds.
