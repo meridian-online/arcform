@@ -246,9 +246,7 @@ mod read {
         }
 
         fn flush(&mut self) {
-            if let Some(word) = self.current.take()
-                && !word.text.is_empty()
-            {
+            if let Some(word) = self.current.take() {
                 self.words.push(word);
             }
         }
@@ -339,9 +337,6 @@ mod read {
 
         fn finish(mut self, page: i32) -> (Vec<PositionedWord>, Vec<PrintedLine>) {
             self.flush();
-            if self.words.is_empty() {
-                return (Vec::new(), Vec::new());
-            }
             self.words.sort_by(|a, b| {
                 a.top
                     .total_cmp(&b.top)
@@ -844,16 +839,14 @@ mod read {
         let loader = Loader::open(NAME, ctx.db_path)?;
         {
             let mut pages_stage = loader.stage(&cfg.output, &page_columns)?;
-            let mut words_stage = cfg
-                .words
-                .as_deref()
-                .map(|table| loader.stage(table, &word_columns))
-                .transpose()?;
-            let mut lines_stage = cfg
-                .lines
-                .as_deref()
-                .map(|table| loader.stage(table, &line_columns))
-                .transpose()?;
+            let mut words_stage = match cfg.words.as_deref() {
+                Some(table) => Some(loader.stage(table, &word_columns)?),
+                None => None,
+            };
+            let mut lines_stage = match cfg.lines.as_deref() {
+                Some(table) => Some(loader.stage(table, &line_columns)?),
+                None => None,
+            };
 
             // Page by page: reading them together stops, with no error, at the first
             // page that fails; streaming each page's rows keeps memory bounded to one page.
@@ -1288,6 +1281,82 @@ ET
             let texts: Vec<&str> = words.iter().map(|w| w.text.as_str()).collect();
             assert_eq!(texts, ["AB", "Z0", "foo", "bar"]);
         }
+
+        #[test]
+        fn layout_collector_pins_word_join_boundaries_and_stream_order() {
+            let run_pair = |second_trm: Transform, first_adv: f64| -> Vec<String> {
+                let mut collector = LayoutCollector::new(0, 1.0, 2.0);
+                let mb = MediaBox {
+                    llx: 0.0,
+                    lly: 0.0,
+                    urx: 200.0,
+                    ury: 200.0,
+                };
+                collector.begin_page(1, &mb, None).unwrap();
+                let first_trm = Transform::row_major(1.0, 0.0, 0.0, 1.0, 50.0, 100.0);
+                collector
+                    .output_character(&first_trm, first_adv, 0.0, 10.0, "A")
+                    .unwrap();
+                collector
+                    .output_character(&second_trm, 0.5, 0.0, 10.0, "B")
+                    .unwrap();
+                collector.end_page().unwrap();
+                collector.finish(1).0.into_iter().map(|w| w.text).collect()
+            };
+
+            // Exact dot_dir == 0.95 must NOT join (`dot_dir > 0.95`).
+            let sin = (1.0_f64 - 0.95_f64 * 0.95_f64).sqrt();
+            assert_eq!(
+                run_pair(
+                    Transform::row_major(0.95, sin, -sin, 0.95, 55.0, 100.0),
+                    0.5
+                ),
+                ["A", "B"]
+            );
+            // Exact perp_diff == perp_tol (2.0pt) MUST join (`perp_diff <= perp_tol`).
+            assert_eq!(
+                run_pair(Transform::row_major(1.0, 0.0, 0.0, 1.0, 55.0, 98.0), 0.5),
+                ["AB"]
+            );
+            // Exact along_gap == max_gap (1.5pt for 10pt font) MUST join (`along_gap <= max_gap`).
+            assert_eq!(
+                run_pair(Transform::row_major(1.0, 0.0, 0.0, 1.0, 56.5, 100.0), 0.5),
+                ["AB"]
+            );
+            // Exact along_gap == min_gap (-5.0pt for 10pt font) MUST join (`along_gap >= min_gap`).
+            assert_eq!(
+                run_pair(Transform::row_major(1.0, 0.0, 0.0, 1.0, 55.0, 100.0), 1.0),
+                ["AB"]
+            );
+            // Exact along_from_last == -0.5pt MUST join (`along_from_last >= -0.5`).
+            assert_eq!(
+                run_pair(Transform::row_major(1.0, 0.0, 0.0, 1.0, 49.5, 100.0), 0.0),
+                ["AB"]
+            );
+
+            // Two separate words at identical (x0, top) preserve their stream order.
+            let mut collector = LayoutCollector::new(0, 1.0, 2.0);
+            let mb = MediaBox {
+                llx: 0.0,
+                lly: 0.0,
+                urx: 200.0,
+                ury: 200.0,
+            };
+            collector.begin_page(1, &mb, None).unwrap();
+            let same = Transform::row_major(1.0, 0.0, 0.0, 1.0, 50.0, 100.0);
+            collector
+                .output_character(&same, 0.5, 0.0, 10.0, "SECOND")
+                .unwrap();
+            collector
+                .output_character(&same, 0.5, 0.0, 10.0, " ")
+                .unwrap();
+            collector
+                .output_character(&same, 0.5, 0.0, 10.0, "FIRST")
+                .unwrap();
+            collector.end_page().unwrap();
+            let texts: Vec<String> = collector.finish(1).0.into_iter().map(|w| w.text).collect();
+            assert_eq!(texts, ["SECOND", "FIRST"]);
+        }
     }
 }
 
@@ -1329,6 +1398,10 @@ mod config_tests {
                 "expected refusal for:\n{bad}"
             );
         }
+        assert!(
+            PdfReadConfig::parse(&yaml("path: a.pdf\noutput: pages\nline_tolerance: 0.0")).is_ok(),
+            "line_tolerance: 0.0 must be accepted"
+        );
     }
 
     #[test]

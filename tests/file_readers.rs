@@ -807,6 +807,19 @@ ET
         protocol.query("SELECT line, text FROM lines ORDER BY line"),
         ["1,OLD NEW UNIT", "2,1001 KG", "3,2002 NO"]
     );
+
+    // Asking for `words` alone (without `lines`) still extracts the words table.
+    let words_only = Protocol::operator(
+        "pdf_read",
+        &json!({
+            "path": "raw/table.pdf",
+            "output": "pages",
+            "words": "words"
+        }),
+    );
+    std::fs::write(words_only.dir().join("raw/table.pdf"), &pdf).unwrap();
+    words_only.run();
+    assert_eq!(words_only.query("SELECT count(*) FROM words"), ["7"]);
 }
 
 #[test]
