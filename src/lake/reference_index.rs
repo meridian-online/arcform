@@ -3823,9 +3823,44 @@ tables:
             .is_err()
         );
 
+        // `run_publish` propagates stdout write errors.
+        struct FailingWriter;
+        impl std::io::Write for FailingWriter {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "broken pipe",
+                ))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        assert!(
+            run_publish(
+                &lake.catalog_url(),
+                None,
+                None,
+                None,
+                None,
+                false,
+                None,
+                true,
+                false,
+                Some("2027-01-02T00:00:00Z".to_string()),
+                true,
+                &mut FailingWriter,
+            )
+            .is_err()
+        );
+
         // Live `publish_index` error propagation: bad key, missing store, 404 catalog, budget,
         // failing store `etag`/`head`, and bounded `PreconditionFailed` retries.
         assert!(publish_index(&base_opts, Some(&store), "../bad", None, false, false).is_err());
+        assert!(
+            publish_index_for_catalog(&base_opts, &store, "catalog/open.ducklake", "../bad", false)
+                .is_err()
+        );
         assert!(
             publish_index(
                 &base_opts,
@@ -3934,16 +3969,18 @@ tables:
             fail_head: false,
             put_attempts: AtomicUsize::new(0),
         };
+        let err_412 = publish_index(
+            &base_opts,
+            Some(&always_412),
+            "catalog/reference-index.json.gz",
+            None,
+            false,
+            false,
+        )
+        .unwrap_err();
         assert!(
-            publish_index(
-                &base_opts,
-                Some(&always_412),
-                "catalog/reference-index.json.gz",
-                None,
-                false,
-                false
-            )
-            .is_err()
+            err_412.to_string().contains("precondition failed"),
+            "got: {err_412}"
         );
         assert_eq!(
             always_412.put_attempts.load(Ordering::SeqCst),
