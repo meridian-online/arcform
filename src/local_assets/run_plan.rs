@@ -717,12 +717,12 @@ impl PackPlan {
     }
 }
 
-/// Return the installed host Snowflake ADBC driver library path without downloading
-/// anything, or `None` if no pack is published for this host or it is not yet installed.
-pub(crate) fn installed_snowflake_driver_path() -> Option<PathBuf> {
+/// Return the installed host Snowflake ADBC driver library path in `store` without
+/// downloading anything, or `None` if no pack is published for this host or it is not yet
+/// installed.
+pub(crate) fn installed_snowflake_driver_path_in(store: &AssetStore) -> Option<PathBuf> {
     let (pack_id, lib_name) = snowflake_driver_pack_for_host()?;
     let catalogue = PackCatalogue::from_env().ok()?;
-    let store = AssetStore::from_env().ok()?;
     let def = catalogue.get(pack_id)?;
     let installed = store.resolve_installed(pack_id, None, def.policy).ok()??;
     store.fast_check(&installed).ok()?;
@@ -730,10 +730,19 @@ pub(crate) fn installed_snowflake_driver_path() -> Option<PathBuf> {
     lib.is_file().then_some(lib)
 }
 
-/// Ensure the host's pinned Snowflake ADBC driver pack is installed and return the path
-/// to its shared library (`libadbc_driver_snowflake.{dylib,so}`), for standalone callers
-/// such as `arc database` that run outside `arc run`.
-pub(crate) fn ensure_snowflake_driver_path(offline: bool) -> Result<PathBuf> {
+/// Return the installed host Snowflake ADBC driver library path without downloading
+/// anything, or `None` if no pack is published for this host or it is not yet installed.
+pub(crate) fn installed_snowflake_driver_path() -> Option<PathBuf> {
+    let store = AssetStore::from_env().ok()?;
+    installed_snowflake_driver_path_in(&store)
+}
+
+/// Ensure the host's pinned Snowflake ADBC driver pack is installed in `store` and return
+/// the path to its shared library (`libadbc_driver_snowflake.{dylib,so}`).
+pub(crate) fn ensure_snowflake_driver_path_in(
+    store: &AssetStore,
+    offline: bool,
+) -> Result<PathBuf> {
     let Some((pack_id, lib_name)) = snowflake_driver_pack_for_host() else {
         return Err(Error::ConnectionUnavailable {
             connection: "snowflake".to_string(),
@@ -742,7 +751,6 @@ pub(crate) fn ensure_snowflake_driver_path(offline: bool) -> Result<PathBuf> {
         });
     };
     let catalogue = PackCatalogue::from_env()?;
-    let store = AssetStore::from_env()?;
     let def = catalogue
         .get(pack_id)
         .ok_or_else(|| Error::LocalAssetUnknownPack {
@@ -766,7 +774,7 @@ pub(crate) fn ensure_snowflake_driver_path(offline: bool) -> Result<PathBuf> {
         });
     }
     let installed = pull_pack(
-        &store,
+        store,
         def,
         revision,
         InstalledVia::Rolling,
@@ -774,6 +782,14 @@ pub(crate) fn ensure_snowflake_driver_path(offline: bool) -> Result<PathBuf> {
         &mut stderr_progress(),
     )?;
     Ok(installed.data_dir().join(lib_name))
+}
+
+/// Ensure the host's pinned Snowflake ADBC driver pack is installed and return the path
+/// to its shared library (`libadbc_driver_snowflake.{dylib,so}`), for standalone callers
+/// such as `arc database` that run outside `arc run`.
+pub(crate) fn ensure_snowflake_driver_path(offline: bool) -> Result<PathBuf> {
+    let store = AssetStore::from_env()?;
+    ensure_snowflake_driver_path_in(&store, offline)
 }
 
 /// A pack that failed its check on load, named as the `arc assets pull --force`

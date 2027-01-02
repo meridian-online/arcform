@@ -761,6 +761,9 @@ struct ConnectionSession {
     /// Asset download policy for the run, honoured if a Snowflake need is first discovered
     /// mid-run (e.g. from generated SQL).
     asset_options: crate::local_assets::run_plan::AssetRunOptions,
+    /// Test-only override for the local asset store root during mid-run driver lookup.
+    #[cfg(test)]
+    assets_dir: Option<PathBuf>,
 }
 
 /// Warning printed to stderr when Snowflake rotates a refresh token during a run without
@@ -820,11 +823,18 @@ impl ConnectionSession {
             synced_scrubber_len: 0,
             snowflake_driver_path: None,
             asset_options: crate::local_assets::run_plan::AssetRunOptions::default(),
+            #[cfg(test)]
+            assets_dir: None,
         }
     }
 
     fn set_asset_options(&mut self, options: crate::local_assets::run_plan::AssetRunOptions) {
         self.asset_options = options;
+    }
+
+    #[cfg(test)]
+    fn set_assets_dir(&mut self, dir: Option<PathBuf>) {
+        self.assets_dir = dir;
     }
 
     fn set_snowflake_driver_path(&mut self, path: Option<PathBuf>) {
@@ -875,6 +885,60 @@ impl ConnectionSession {
         Ok(())
     }
 
+    fn ensure_snowflake_driver_resolved(
+        &mut self,
+        prelude: &crate::connection::ConnectionPrelude,
+    ) -> Result<()> {
+        let attaches_snowflake = prelude
+            .descriptors
+            .iter()
+            .any(|d| d.r#type == crate::connection::ConnectionType::Snowflake);
+        if !attaches_snowflake || self.snowflake_driver_path.is_some() {
+            return Ok(());
+        }
+        // A Snowflake need discovered mid-run (for example from a SQL file generated
+        // by an earlier step) resolves the pinned driver pack here while honouring
+        // the run's offline and `--no-download-assets` policy, before any OAuth
+        // refresh token is exchanged.
+        let no_download = self.asset_options.offline
+            || self.asset_options.no_download
+            || crate::local_assets::run_plan::offline_from_env();
+        let resolved = if let Some(existing) =
+            crate::local_assets::run_plan::process_snowflake_driver_path()
+        {
+            existing
+        } else {
+            #[cfg(test)]
+            let store_opt = self
+                .assets_dir
+                .as_ref()
+                .map(|dir| crate::local_assets::store::AssetStore::at(dir.clone()));
+            #[cfg(not(test))]
+            let store_opt: Option<crate::local_assets::store::AssetStore> = None;
+
+            if let Some(ref store) = store_opt {
+                if let Some(installed) =
+                    crate::local_assets::run_plan::installed_snowflake_driver_path_in(store)
+                {
+                    installed
+                } else {
+                    crate::local_assets::run_plan::ensure_snowflake_driver_path_in(
+                        store,
+                        no_download,
+                    )?
+                }
+            } else if let Some(installed) =
+                crate::local_assets::run_plan::installed_snowflake_driver_path()
+            {
+                installed
+            } else {
+                crate::local_assets::run_plan::ensure_snowflake_driver_path(no_download)?
+            }
+        };
+        self.snowflake_driver_path = Some(resolved);
+        Ok(())
+    }
+
     fn inject_snowflake_driver_env(
         &mut self,
         prelude: &mut crate::connection::ConnectionPrelude,
@@ -886,26 +950,7 @@ impl ConnectionSession {
         if !attaches_snowflake {
             return Ok(());
         }
-        if self.snowflake_driver_path.is_none() {
-            // A Snowflake need discovered mid-run (for example from a SQL file generated
-            // by an earlier step) resolves the pinned driver pack here while honouring
-            // the run's offline and `--no-download-assets` policy.
-            let no_download = self.asset_options.offline
-                || self.asset_options.no_download
-                || crate::local_assets::run_plan::offline_from_env();
-            let resolved = if let Some(existing) =
-                crate::local_assets::run_plan::process_snowflake_driver_path()
-            {
-                existing
-            } else if let Some(installed) =
-                crate::local_assets::run_plan::installed_snowflake_driver_path()
-            {
-                installed
-            } else {
-                crate::local_assets::run_plan::ensure_snowflake_driver_path(no_download)?
-            };
-            self.snowflake_driver_path = Some(resolved);
-        }
+        self.ensure_snowflake_driver_resolved(prelude)?;
         if let Some(ref driver) = self.snowflake_driver_path {
             prelude.env_vars.insert(
                 crate::local_assets::catalogue::SNOWFLAKE_DRIVER_ENV.to_string(),
@@ -1471,6 +1516,47 @@ impl ConnectionSession {
         )
     }
 
+    /// Validate local prelude, extensions, and Snowflake driver readiness for `needs`
+    /// without contacting Snowflake's OAuth token endpoint. Returns the locally built
+    /// prelude and whether `resolve_snowflake_oauth` is needed to replace placeholder
+    /// Snowflake OAuth tokens with live access tokens.
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_local_prelude(
+        &mut self,
+        manifest: &Manifest,
+        needs: &crate::connection::Needs,
+        force_read_only: bool,
+        statically_linked: &std::collections::BTreeSet<String>,
+        engine: &dyn Engine,
+        extensions: &mut ExtensionRecheck,
+    ) -> Result<(crate::connection::ConnectionPrelude, bool)> {
+        use crate::connection::{PreludeMode, PreludeOptions, prelude_for};
+        let placeholder = self.local_snowflake_oauth_placeholder(manifest, needs)?;
+        let prelude = {
+            let (eff_manifest, eff_lookup) = match &placeholder {
+                Some((m, l)) => (m, l),
+                None => (manifest, &self.lookup),
+            };
+            prelude_for(
+                eff_manifest,
+                needs,
+                &self.dir,
+                eff_lookup,
+                &PreludeOptions {
+                    mode: PreludeMode::Strict,
+                    force_read_only,
+                    include_install: true,
+                    statically_linked: statically_linked.clone(),
+                    installed_extensions: None,
+                },
+            )?
+        };
+        let eff_manifest = placeholder.as_ref().map_or(manifest, |(m, _)| m);
+        self.check_extensions(eff_manifest, &prelude, engine, extensions)?;
+        self.ensure_snowflake_driver_resolved(&prelude)?;
+        Ok((prelude, placeholder.is_some()))
+    }
+
     /// What attaches the one connection an operator step named, and what to scrub from
     /// what DuckDB says of it: the step's own prelude, vetted as a SQL step's is.
     fn for_operator(
@@ -1496,7 +1582,6 @@ impl ConnectionSession {
         let mut own = crate::connection::Needs::none();
         own.insert(uses.name);
         // The other connections the step's table is made from: read, never written.
-        // The other connections the step's table is made from: read, never written.
         let mut others = crate::connection::Needs::none();
         for name in manifest.connections.keys() {
             if needs.includes(name) && !name.eq_ignore_ascii_case(uses.name) {
@@ -1504,30 +1589,72 @@ impl ConnectionSession {
             }
         }
         let statically_linked = extensions.statically_linked(engine).clone();
-        let mut build = |needs: &crate::connection::Needs, force_read_only: bool| {
-            let resolved = self.resolve_snowflake_oauth(manifest, needs)?;
+        // Finish all local prelude, extension, and driver checks for both `own` and
+        // `others` before exchanging any Snowflake OAuth refresh token.
+        let (mut prelude, own_needs_oauth) = self.prepare_local_prelude(
+            manifest,
+            &own,
+            false,
+            &statically_linked,
+            engine,
+            extensions,
+        )?;
+        let (mut sources, others_needs_oauth) = self.prepare_local_prelude(
+            manifest,
+            &others,
+            true,
+            &statically_linked,
+            engine,
+            extensions,
+        )?;
+
+        let resolved_own = if own_needs_oauth {
+            let resolved = self.resolve_snowflake_oauth(manifest, &own)?;
             let (eff_manifest, eff_lookup) = match &resolved {
                 Some((m, l)) => (m, l),
                 None => (manifest, &self.lookup),
             };
-            let prelude = prelude_for(
+            prelude = prelude_for(
                 eff_manifest,
-                needs,
+                &own,
                 &self.dir,
                 eff_lookup,
                 &PreludeOptions {
                     mode: PreludeMode::Strict,
-                    force_read_only,
+                    force_read_only: false,
                     include_install: true,
                     statically_linked: statically_linked.clone(),
                     installed_extensions: None,
                 },
             )?;
-            self.check_extensions(eff_manifest, &prelude, engine, extensions)?;
-            Ok::<_, Error>((prelude, resolved))
+            resolved
+        } else {
+            None
         };
-        let (mut prelude, resolved_own) = build(&own, false)?;
-        let (mut sources, resolved_others) = build(&others, true)?;
+        let resolved_others = if others_needs_oauth {
+            let resolved = self.resolve_snowflake_oauth(manifest, &others)?;
+            let (eff_manifest, eff_lookup) = match &resolved {
+                Some((m, l)) => (m, l),
+                None => (manifest, &self.lookup),
+            };
+            sources = prelude_for(
+                eff_manifest,
+                &others,
+                &self.dir,
+                eff_lookup,
+                &PreludeOptions {
+                    mode: PreludeMode::Strict,
+                    force_read_only: true,
+                    include_install: true,
+                    statically_linked,
+                    installed_extensions: None,
+                },
+            )?;
+            resolved
+        } else {
+            None
+        };
+
         self.inject_snowflake_driver_env(&mut prelude)?;
         self.inject_snowflake_driver_env(&mut sources)?;
         let mut scrub = connection_scrub_list(
@@ -1629,13 +1756,21 @@ impl ConnectionSession {
             });
         }
         let statically_linked = extensions.statically_linked(engine).clone();
-        let resolved = self.resolve_snowflake_oauth(manifest, &needs)?;
-        let mut prelude = {
+        let (mut prelude, needs_oauth) = self.prepare_local_prelude(
+            manifest,
+            &needs,
+            false,
+            &statically_linked,
+            engine,
+            extensions,
+        )?;
+        let resolved = if needs_oauth {
+            let resolved = self.resolve_snowflake_oauth(manifest, &needs)?;
             let (eff_manifest, eff_lookup) = match &resolved {
                 Some((m, l)) => (m, l),
                 None => (manifest, &self.lookup),
             };
-            prelude_for(
+            prelude = prelude_for(
                 eff_manifest,
                 &needs,
                 &self.dir,
@@ -1647,12 +1782,11 @@ impl ConnectionSession {
                     statically_linked,
                     installed_extensions: None,
                 },
-            )?
+            )?;
+            resolved
+        } else {
+            None
         };
-        {
-            let eff_manifest = resolved.as_ref().map_or(manifest, |(m, _)| m);
-            self.check_extensions(eff_manifest, &prelude, engine, extensions)?;
-        }
         self.inject_snowflake_driver_env(&mut prelude)?;
         let statements: Vec<&str> = prelude
             .install_statements
@@ -2861,7 +2995,10 @@ pub(crate) fn run_with_request(
     );
     session.set_asset_options(assets);
     #[cfg(test)]
-    session.set_snowflake_oauth_base(snowflake_oauth_base);
+    {
+        session.set_snowflake_oauth_base(snowflake_oauth_base);
+        session.set_assets_dir(assets_dir);
+    }
     let mut planned_connections = session.plan_needs(&manifest, dir, &step_sqls)?;
     pack_plan.add_connection_packs(
         &manifest,

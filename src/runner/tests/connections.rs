@@ -3393,3 +3393,127 @@ fn command_step_receives_rotated_snowflake_refresh_token_when_declared_in_secret
         ]
     );
 }
+
+#[cfg(feature = "http-fetch")]
+#[test]
+fn mid_run_discovered_snowflake_oauth_defers_exchange_until_local_checks_pass() {
+    use std::sync::atomic::Ordering;
+
+    if crate::local_assets::catalogue::snowflake_driver_pack_for_host().is_none()
+        || crate::local_assets::run_plan::process_snowflake_driver_path().is_some()
+    {
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    setup_project(
+        dir.path(),
+        r#"name: sf_midrun_oauth_defer
+dotenv: [.env]
+connections:
+  warehouse:
+    type: snowflake
+    host: acme-test
+    database: ANALYTICS
+    credentials:
+      refresh_token: SF_MIDRUN_RT
+steps:
+  - name: write_sql
+    command: "echo generate"
+    produces: [models/pull.sql]
+  - name: pull
+    depends_on: [write_sql]
+    sql: models/pull.sql
+"#,
+        &[(".env", "SF_MIDRUN_RT=rt_midrun_must_not_rotate\n")],
+    );
+
+    // Mock server ready to answer 200 OK if contacted — proving refusal happens before
+    // any HTTP exchange rather than failing due to a closed socket.
+    let (base, hits, _srv) = spawn_snowflake_oauth_server(vec![(
+        200,
+        r#"{"access_token":"at_midrun_ok","refresh_token":"rt_midrun_rotated","expires_in":600}"#,
+    )]);
+
+    let empty_assets = tempfile::tempdir().unwrap();
+    let manifest = Manifest::load(dir.path()).unwrap();
+    let dotenv = load_dotenv_files(dir.path(), &manifest.dotenv);
+    let resolver = crate::secrets::SecretResolver::new(None, dotenv);
+    let mut session = ConnectionSession::new_with_updates(
+        &manifest,
+        dir.path(),
+        &dir.path().join("db.duckdb"),
+        &resolver,
+        None,
+        None,
+    );
+    session.set_snowflake_oauth_base(Some(base));
+    session.set_assets_dir(Some(empty_assets.path().to_path_buf()));
+    session.set_asset_options(crate::local_assets::run_plan::AssetRunOptions {
+        no_download: true,
+        ..Default::default()
+    });
+
+    // Simulate step 1 generating `models/pull.sql` naming `warehouse` mid-run.
+    std::fs::create_dir_all(dir.path().join("models")).unwrap();
+    let sql_path = dir.path().join("models/pull.sql");
+    std::fs::write(
+        &sql_path,
+        "CREATE TABLE pulled AS SELECT * FROM warehouse.public.orders;",
+    )
+    .unwrap();
+
+    let mut extensions = ExtensionRecheck::default();
+    let step = manifest
+        .leaves()
+        .into_iter()
+        .find(|s| s.name == "pull")
+        .expect("pull step");
+    let engine = MockEngine::new();
+    engine
+        .statically_linked
+        .borrow_mut()
+        .insert("snowflake".into());
+
+    // 1. With missing driver pack and `no_download: true`, `for_step_sql` refuses with
+    //    `LocalAssetDownloadRefused` and NEVER contacts Snowflake OAuth (`hits == 0`).
+    let Err(err) = session.for_step_sql(&manifest, step, &sql_path, &engine, &mut extensions)
+    else {
+        panic!("missing driver under no_download must refuse before OAuth exchange");
+    };
+    assert!(
+        matches!(err, Error::LocalAssetDownloadRefused { .. }),
+        "expected LocalAssetDownloadRefused, got: {err:?}"
+    );
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "mid-run Snowflake OAuth must not be contacted when driver pack check refuses"
+    );
+
+    // 2. Once a driver path is available, the same mid-run step exchanges the refresh
+    //    token once and returns both the live access token prelude and driver env var.
+    let fake_driver = dir.path().join("libadbc_driver_snowflake.dylib");
+    std::fs::write(&fake_driver, b"fake-driver").unwrap();
+    session.set_snowflake_driver_path(Some(fake_driver.clone()));
+    let sql_session = session
+        .for_step_sql(&manifest, step, &sql_path, &engine, &mut extensions)
+        .expect("mid-run step succeeds once driver is available");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    let prelude_sql = sql_session.prelude_sql.expect("prelude SQL built");
+    assert!(
+        prelude_sql.contains("TOKEN 'at_midrun_ok'"),
+        "{prelude_sql}"
+    );
+    assert!(
+        !prelude_sql.contains("__arc_preflight_placeholder__"),
+        "{prelude_sql}"
+    );
+    assert_eq!(
+        sql_session
+            .env_vars
+            .get(crate::local_assets::catalogue::SNOWFLAKE_DRIVER_ENV)
+            .map(String::as_str),
+        Some(fake_driver.to_string_lossy().as_ref())
+    );
+}
