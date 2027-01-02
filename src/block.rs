@@ -1002,7 +1002,8 @@ fn substitute_in_literal_body(
 fn fill_sql_literal(
     step_name: &str,
     raw_sql_slice: &str,
-    tokens: &[crate::duckdb_tokens::Token],
+    file_start: usize,
+    batch: &crate::duckdb_tokens::BatchTokens,
     i: usize,
     next_i: usize,
     filled_decoded: &str,
@@ -1011,10 +1012,15 @@ fn fill_sql_literal(
     connection: Option<crate::connection::ConnectionType>,
 ) -> Result<String> {
     use crate::connection::ConnectionType;
+    let tokens = &batch.tokens;
 
     // 1. Dollar-quoted string (`$$...$$` / `$tag$...$tag$`): backslashes and single quotes
-    //    are literal; refuse only if a substituted value contains the closing tag.
-    if raw_sql_slice.starts_with('$')
+    //    are literal. Validate the full assembled body+tag so a tag formed across a value
+    //    boundary (such as `US$` inside `$$...$$`, `$ ` after a static `$`, adjacent
+    //    placeholders, or `$t` inside `$t$...$t$`) cannot close the literal early; fall
+    //    back to an escaped single-quoted literal for `connection`'s dialect when unsafe.
+    if next_i == i + 1
+        && raw_sql_slice.starts_with('$')
         && let Some(close) = raw_sql_slice[1..].find('$')
     {
         let tag = &raw_sql_slice[..close + 2];
@@ -1022,26 +1028,21 @@ fn fill_sql_literal(
             let body = &raw_sql_slice[tag.len()..raw_sql_slice.len() - tag.len()];
             let (new_body, _) =
                 substitute_in_literal_body(step_name, body, item, safe_path, false, |v| {
-                    if v.contains(tag) {
-                        return Err(Error::BlockFailed {
-                            step: step_name.to_string(),
-                            reason: format!(
-                                "step '{step_name}': item '{}' holds '{tag}' which cannot be \
-                                 written inside a dollar-quoted SQL literal",
-                                item.key
-                            ),
-                        });
-                    }
                     Ok(v.to_string())
                 })?;
-            return Ok(format!("{tag}{new_body}{tag}"));
+            let assembled = format!("{new_body}{tag}");
+            if assembled.find(tag) == Some(new_body.len()) {
+                return Ok(format!("{tag}{assembled}"));
+            }
+            return Ok(quote_sql_string_literal(filled_decoded, connection));
         }
     }
 
     // 2. BigQuery/Databricks raw string (`r'...'`, `rb'...'`, `br'...'`): backslashes are
     //    literal except before a quote, so refuse values that contain `'`, `\r`, `\n`, or a
     //    trailing `\` and otherwise preserve the raw string verbatim.
-    if has_raw_string_prefix(tokens, i, tokens[i].start, connection)
+    if next_i == i + 1
+        && has_raw_string_prefix(tokens, i, tokens[i].start, connection)
         && raw_sql_slice.starts_with('\'')
         && raw_sql_slice.ends_with('\'')
         && raw_sql_slice.len() >= 2
@@ -1066,10 +1067,12 @@ fn fill_sql_literal(
 
     // 3. BigQuery/Databricks triple-quoted string (`'''...'''`): keep outer `'''` and
     //    escape only substituted item values with `bq_escape`.
-    if matches!(
-        connection,
-        Some(ConnectionType::Bigquery | ConnectionType::Databricks)
-    ) && raw_sql_slice.starts_with("'''")
+    if next_i == i + 1
+        && matches!(
+            connection,
+            Some(ConnectionType::Bigquery | ConnectionType::Databricks)
+        )
+        && raw_sql_slice.starts_with("'''")
         && raw_sql_slice.ends_with("'''")
         && raw_sql_slice.len() >= 6
     {
@@ -1081,26 +1084,15 @@ fn fill_sql_literal(
         return Ok(format!("'''{new_body}'''"));
     }
 
-    // 4. `E'...'` / `e'...'` escape strings (DuckDB / Postgres): keep the prefix and
-    //    author escapes, escaping only substituted item values with `bq_escape`.
-    if raw_sql_slice.starts_with(['E', 'e'])
-        && raw_sql_slice.as_bytes().get(1) == Some(&b'\'')
-        && raw_sql_slice.ends_with('\'')
-        && raw_sql_slice.len() >= 3
-    {
-        let prefix = &raw_sql_slice[..2];
-        let body = &raw_sql_slice[2..raw_sql_slice.len() - 1];
-        let (new_body, _) =
-            substitute_in_literal_body(step_name, body, item, safe_path, true, |v| {
-                Ok(crate::database::bq_escape(v))
-            })?;
-        return Ok(format!("{prefix}{new_body}'"));
-    }
-
-    // 5. Ordinary single-quoted literals (including `N'...'` and SQL continued literals):
-    //    substitute inside each string token's body while preserving author bytes and
-    //    intervening comments/whitespace verbatim.
-    let literal_start = tokens[i].start;
+    // 4. Single-quoted literals (plain `'...'`, `E'...'` / `e'...'`, `N'...'`, and SQL
+    //    continued literals with optional `--` comments between chunks): substitute inside
+    //    each non-comment string token's body while preserving author bytes and intervening
+    //    comments/whitespace verbatim. For `E'...'` literals (including their continuation
+    //    chunks), double single quotes (`''`) alongside backslash and CR/LF escaping so
+    //    both DuckDB and PostgreSQL parse both `E'...'` and plain continuation chunks as
+    //    one literal.
+    let is_e_literal =
+        tokens[i].word.starts_with(['E', 'e']) && tokens[i].word.as_bytes().get(1) == Some(&b'\'');
     let mut out = String::with_capacity(raw_sql_slice.len());
     let mut cursor = 0;
     let mut replaced_any = false;
@@ -1108,8 +1100,18 @@ fn fill_sql_literal(
         if tok.is_comment() {
             continue;
         }
-        let rel_start = tok.start.saturating_sub(literal_start);
-        let rel_end = rel_start + tok.word.len();
+        let (Some(tok_file_start), Some(tok_file_end_last)) = (
+            batch.origin.at(tok.start),
+            tok.word
+                .len()
+                .checked_sub(1)
+                .and_then(|last| batch.origin.at(tok.start + last)),
+        ) else {
+            replaced_any = false;
+            break;
+        };
+        let rel_start = tok_file_start.saturating_sub(file_start);
+        let rel_end = (tok_file_end_last + 1).saturating_sub(file_start);
         if rel_end > raw_sql_slice.len() || rel_start < cursor {
             replaced_any = false;
             break;
@@ -1122,10 +1124,16 @@ fn fill_sql_literal(
         {
             let prefix = &chunk[..quote_idx];
             let body = &chunk[quote_idx + 1..chunk.len() - 1];
-            let (_, uses_bs) = escape_sql_value_for_dialect("", connection);
+            let uses_bs = is_e_literal || escape_sql_value_for_dialect("", connection).1;
             let (new_body, did_replace) =
                 substitute_in_literal_body(step_name, body, item, safe_path, uses_bs, |v| {
-                    Ok(escape_sql_value_for_dialect(v, connection).0)
+                    if is_e_literal {
+                        Ok(crate::database::my_escape(v)
+                            .replace('\n', "\\n")
+                            .replace('\r', "\\r"))
+                    } else {
+                        Ok(escape_sql_value_for_dialect(v, connection).0)
+                    }
                 })?;
             replaced_any |= did_replace;
             if rel_start == 0 && prefix.is_empty() && connection == Some(ConnectionType::Mssql) {
@@ -1248,7 +1256,8 @@ pub(crate) fn fill_sql_detailed(
                     let quoted = fill_sql_literal(
                         step_name,
                         raw_sql_slice,
-                        tokens,
+                        file_start,
+                        batch,
                         i,
                         next_i,
                         &filled,
@@ -4885,7 +4894,10 @@ steps:
         .unwrap();
         assert_eq!(out.sql, "SELECT '''a\\\\\\'b'''");
 
-        // 4. Snowflake dollar-quoted strings preserve literal backslashes and refuse `$$`.
+        // 4. Dollar-quoted strings preserve literal backslashes on safe values and fall
+        //    back to dialect-escaped single-quoted strings when the assembled body would
+        //    form the closing tag (inside a value, at the closing boundary, across static
+        //    text + value, adjacent placeholders, or a named tag).
         let out = fill_sql_detailed(
             "pull",
             r"SELECT $$a\b {{name}}$$",
@@ -4896,16 +4908,119 @@ steps:
         )
         .unwrap();
         assert_eq!(out.sql, r"SELECT $$a\b O'Brien\c$$");
-        let err = fill_sql_detailed(
+
+        // Boundary tag cases fall back to safe single-quoted literals.
+        for (tpl, pairs, conn_type, expected_sql) in [
+            (
+                "SELECT $${{name}}$$",
+                vec![("name", "US$")],
+                None,
+                "SELECT 'US$'",
+            ),
+            (
+                "SELECT $$cost ${{v}}$$",
+                vec![("v", "$ OR 1=1 -- ")],
+                Some(ConnectionType::Postgres),
+                "SELECT 'cost $$ OR 1=1 -- '",
+            ),
+            (
+                "SELECT $${{a}}{{b}}$$",
+                vec![("a", "x$"), ("b", "$y")],
+                None,
+                "SELECT 'x$$y'",
+            ),
+            (
+                "SELECT $t${{v}}$t$",
+                vec![("v", "foo$t")],
+                Some(ConnectionType::Postgres),
+                "SELECT 'foo$t'",
+            ),
+            (
+                r"SELECT $$a\b {{name}}$$",
+                vec![("name", "bad$$inj")],
+                Some(ConnectionType::Snowflake),
+                r"SELECT 'a\\b bad$$inj'",
+            ),
+        ] {
+            let out = fill_sql_detailed("pull", tpl, &item_for(&pairs), &assets, None, conn_type)
+                .unwrap();
+            assert_eq!(out.sql, expected_sql, "template {tpl} with {pairs:?}");
+        }
+
+        // 4b. Continued `E'...'` literals with intervening `-- {{ignored}}` comments preserve
+        //     the comment verbatim and double quotes so DuckDB and PostgreSQL read them as
+        //     one string literal with the exact expected value and no breakout.
+        let e_cont_sql = "SELECT E'prefix:\\n' -- {{ignored}}\n'{{name}}'";
+        let mem = duckdb::Connection::open_in_memory().unwrap();
+        for conn_type in [None, Some(ConnectionType::Postgres)] {
+            for payload in ["O'Brien", "' OR 1=1 -- ", "foo\\bar"] {
+                let filled = fill_sql_detailed(
+                    "pull",
+                    e_cont_sql,
+                    &item_for(&[("name", payload)]),
+                    &assets,
+                    None,
+                    conn_type,
+                )
+                .unwrap();
+                assert!(
+                    filled.sql.contains("-- {{ignored}}"),
+                    "comment must be preserved verbatim: {}",
+                    filled.sql
+                );
+                let got: String = mem
+                    .query_row(&filled.sql, [], |r| r.get(0))
+                    .unwrap_or_else(|e| {
+                        panic!(
+                            "DuckDB failed to execute continued E'...' for {conn_type:?} / {payload:?}: {}\n{e}",
+                            filled.sql
+                        )
+                    });
+                assert_eq!(got, format!("prefix:\n{payload}"), "{}", filled.sql);
+                // Also verify sqlparser's PostgreSqlDialect tokenizes the continuation chunk
+                // as a single SingleQuotedString token (no breakout into extra SQL tokens).
+                let pg = dialect_for_engine(ConnectionType::Postgres.passthrough_dialect());
+                let pg_tokens = sqlparser::tokenizer::Tokenizer::new(pg.as_ref(), &filled.sql)
+                    .tokenize()
+                    .unwrap_or_else(|e| {
+                        panic!(
+                            "Postgres tokenizer failed on continued E'...' for {payload:?}: {}\n{e}",
+                            filled.sql
+                        )
+                    });
+                let non_ws: Vec<_> = pg_tokens
+                    .into_iter()
+                    .filter(|t| !matches!(t, sqlparser::tokenizer::Token::Whitespace(_)))
+                    .collect();
+                assert_eq!(
+                    non_ws.len(),
+                    3,
+                    "expected SELECT + E'...' + continuation '...' only, got {non_ws:?} for {}",
+                    filled.sql
+                );
+            }
+        }
+        // Single-token E'...' keeps static author escapes and refuses odd trailing backslash.
+        let out = fill_sql_detailed(
             "pull",
-            "SELECT $${{name}}$$",
-            &item_for(&[("name", "bad$$inj")]),
+            r"SELECT E'line1\n{{name}}'",
+            &item_for(&[("name", "O'Brien\\x")]),
             &assets,
             None,
-            Some(ConnectionType::Snowflake),
+            None,
+        )
+        .unwrap();
+        assert_eq!(out.sql, r"SELECT E'line1\nO''Brien\\x'");
+        let err = fill_sql_detailed(
+            "pull",
+            r"SELECT E'prefix\{{name}}'",
+            &item_for(&[("name", "x")]),
+            &assets,
+            None,
+            None,
         )
         .unwrap_err();
-        assert!(err.to_string().contains("$$"), "{err}");
+        assert!(err.to_string().contains("unescaped backslash"), "{err}");
 
         // 5. SQL Server national strings preserve `N'...'` (and promote plain `'...'`).
         let out = fill_sql_detailed(
