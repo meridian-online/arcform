@@ -1162,6 +1162,7 @@ impl ConnectionSession {
         prior_session: &crate::connection::SessionCatalog,
         has_step_extensions: bool,
         classify_session: bool,
+        retain_session_scratch: bool,
     ) -> crate::connection::ItemViewAnalysis {
         crate::connection::item_created_views(
             sql,
@@ -1171,6 +1172,7 @@ impl ConnectionSession {
             prior_session,
             has_step_extensions,
             classify_session,
+            retain_session_scratch,
         )
     }
 

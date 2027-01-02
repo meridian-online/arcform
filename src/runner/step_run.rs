@@ -2578,6 +2578,7 @@ impl StepRun<'_> {
             force_run_sql,
             preflight_freshness,
             has_later_table_mutator,
+            later_may_use_scratch,
             session_catalog,
             runtime_step_assets,
             sql_table_producers,
@@ -3086,6 +3087,7 @@ impl StepRun<'_> {
                         session_catalog,
                         !step.extensions.is_empty(),
                         classify_session,
+                        later_may_use_scratch,
                     );
                     if classify_session {
                         next_session_catalog = Some(analysis.session);
@@ -3914,6 +3916,7 @@ pub(super) struct ItemSqlMode<'a> {
     pub(super) force_run_sql: bool,
     pub(super) preflight_freshness: Option<ItemFreshness>,
     pub(super) has_later_table_mutator: bool,
+    pub(super) later_may_use_scratch: bool,
     pub(super) session_catalog: &'a mut crate::connection::SessionCatalog,
     pub(super) runtime_step_assets: &'a mut HashMap<String, crate::asset::StepAssets>,
     pub(super) sql_table_producers: &'a mut HashMap<String, String>,
@@ -5317,6 +5320,7 @@ mod tests {
                 force_run_sql: false,
                 preflight_freshness: None,
                 has_later_table_mutator: false,
+                later_may_use_scratch: false,
                 session_catalog: &mut session_catalog,
                 runtime_step_assets: &mut runtime_step_assets,
                 sql_table_producers: &mut sql_table_producers,

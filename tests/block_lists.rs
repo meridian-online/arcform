@@ -16757,4 +16757,127 @@ steps:
         [["0"]],
         "scratch views must never be published into main"
     );
+
+    // (c) A single-step list with a leftover dangling `__arc_v` scratch view (whose source
+    // table was dropped after materialising `out`) succeeds without trying to evaluate `__arc_v`.
+    let dangling_scratch_dir = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each: { values: [ACME], key: ticker }
+    steps:
+      - name: s1
+        sql: s1.sql
+"#,
+        ),
+        (
+            "s1.sql",
+            "CREATE TABLE raw AS SELECT 1 AS x;\n\
+             CREATE VIEW __arc_v AS SELECT x FROM raw;\n\
+             CREATE TABLE out AS SELECT * FROM __arc_v;\n\
+             DROP TABLE raw;",
+        ),
+    ]);
+    run_ok(dangling_scratch_dir.path());
+    assert_eq!(
+        rows(dangling_scratch_dir.path(), "SELECT ticker, x FROM out"),
+        [["ACME", "1"]]
+    );
+}
+
+#[test]
+fn list_sql_alter_renames_and_temp_shadow_drops_preserve_view_materialisation() {
+    // 1. Same-step `ALTER TABLE a RENAME TO b` keeps `b` as a table when `CREATE VIEW IF NOT
+    //    EXISTS b` follows, and lets `CREATE VIEW IF NOT EXISTS a` materialise its session value.
+    //    Temp-first `DROP VIEW`/`DROP TABLE` leaves the underlying persistent view/table intact.
+    let single_dir = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each: { values: [ACME, APEX], key: ticker }
+    steps:
+      - name: s1
+        sql: s1.sql
+"#,
+        ),
+        (
+            "s1.sql",
+            "CREATE TABLE a AS SELECT 1 AS x;\n\
+             ALTER TABLE a RENAME TO b;\n\
+             CREATE VIEW IF NOT EXISTS b AS SELECT 2 AS x;\n\
+             CREATE VIEW IF NOT EXISTS a AS SELECT getenv('ARC_ITEM_TICKER') AS k;\n\
+             CREATE VIEW v AS SELECT getenv('ARC_ITEM_TICKER') AS k;\n\
+             CREATE TEMP VIEW v AS SELECT 'tmp' AS k;\n\
+             DROP VIEW v;\n\
+             CREATE TABLE t AS SELECT 1 AS x;\n\
+             CREATE TEMP TABLE t AS SELECT 2 AS x;\n\
+             DROP TABLE t;\n\
+             CREATE VIEW IF NOT EXISTS t AS SELECT 3 AS x;",
+        ),
+    ]);
+    run_ok(single_dir.path());
+    assert_eq!(
+        rows(single_dir.path(), "SELECT ticker, x FROM b ORDER BY ticker"),
+        [["ACME", "1"], ["APEX", "1"]]
+    );
+    assert_eq!(
+        rows(single_dir.path(), "SELECT ticker, k FROM a ORDER BY ticker"),
+        [["ACME", "ACME"], ["APEX", "APEX"]]
+    );
+    assert_eq!(
+        rows(single_dir.path(), "SELECT ticker, k FROM v ORDER BY ticker"),
+        [["ACME", "ACME"], ["APEX", "APEX"]]
+    );
+    assert_eq!(
+        rows(single_dir.path(), "SELECT ticker, x FROM t ORDER BY ticker"),
+        [["ACME", "1"], ["APEX", "1"]]
+    );
+
+    // 2. Across two steps: step 1 creates `a`, step 2 renames `a` to `b` and creates a
+    //    session-dependent `CREATE VIEW IF NOT EXISTS a` which must be materialised despite
+    //    `a` having existed before step 2.
+    let two_step_dir = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each: { values: [ACME, APEX], key: ticker }
+    steps:
+      - name: s1
+        sql: s1.sql
+      - name: s2
+        sql: s2.sql
+"#,
+        ),
+        ("s1.sql", "CREATE VIEW a AS SELECT 1 AS x;"),
+        (
+            "s2.sql",
+            "ALTER VIEW a RENAME TO b;\n\
+             CREATE VIEW IF NOT EXISTS b AS SELECT 99 AS x;\n\
+             CREATE VIEW IF NOT EXISTS a AS SELECT getenv('ARC_ITEM_TICKER') AS k;",
+        ),
+    ]);
+    run_ok(two_step_dir.path());
+    assert_eq!(
+        rows(
+            two_step_dir.path(),
+            "SELECT ticker, x FROM b ORDER BY ticker"
+        ),
+        [["ACME", "1"], ["APEX", "1"]]
+    );
+    assert_eq!(
+        rows(
+            two_step_dir.path(),
+            "SELECT ticker, k FROM a ORDER BY ticker"
+        ),
+        [["ACME", "ACME"], ["APEX", "APEX"]]
+    );
 }

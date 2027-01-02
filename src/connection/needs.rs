@@ -1882,7 +1882,9 @@ impl<'a> Lexer<'a> {
     }
 }
 
-/// A persistent non-scratch view left in `_arcform_item` by a list SQL step.
+/// A persistent view left in `_arcform_item` by a list SQL step that may need
+/// in-process materialisation (including `__arc_*` scratch views only when
+/// `retain_session_scratch` is `true` and the view depends on session-local state).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ItemCreatedView {
     pub(crate) name: String,
@@ -1918,15 +1920,22 @@ pub(crate) struct ItemViewAnalysis {
     pub(crate) session: SessionCatalog,
 }
 
-/// Extract the persistent non-scratch views left in `_arcform_item` at the end of a list
-/// SQL step, preserving each view's written identifier casing and statement order.
+/// Extract the persistent views left in `_arcform_item` at the end of a list SQL step,
+/// preserving each view's written identifier casing and statement order.
 ///
 /// When `classify_session` is `true`, also classifies per view whether its definition
 /// requires in-process materialisation (including transitively through persistent macros
 /// or views in the Protocol database or earlier steps of the same item) and returns the
 /// updated [`SessionCatalog`]. When `classify_session` is `false` (for example when no
-/// later step can mutate local tables), skips per-view SQL re-parsing and leaves
-/// `needs_session_materialization` as `true`.
+/// later step can mutate local tables), skips per-view SQL re-parsing for non-scratch
+/// views and leaves their `needs_session_materialization` as `true`.
+///
+/// `__arc_*` scratch views are excluded from the returned `views` unless
+/// `retain_session_scratch` is `true` and the scratch view's own body depends on
+/// session-local state (checked via `view_stmt_needs_session` even when
+/// `classify_session` is `false`), so dangling or pure scratch views are never evaluated
+/// while session-dependent scratch views used by a later step still materialise in-process.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn item_created_views(
     sql: &str,
     conn_names: &BTreeSet<String>,
@@ -1935,19 +1944,19 @@ pub(crate) fn item_created_views(
     prior_session: &SessionCatalog,
     has_step_extensions: bool,
     classify_session: bool,
+    retain_session_scratch: bool,
 ) -> ItemViewAnalysis {
     let (batches, commands) = cli_batches_and_commands(sql.as_bytes());
     let mut views: Vec<(String, ItemCreatedView)> = Vec::new();
     let mut local_tables: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut existing_views: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut temp_tables: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut temp_views: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut temp_objects: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut dropped_preexisting: std::collections::HashSet<String> =
         std::collections::HashSet::new();
     let mut session = prior_session.clone();
-    let mut local_defs = if classify_session {
-        defs.clone()
-    } else {
-        Definitions::default()
-    };
+    let mut local_defs = defs.clone();
     let mut step_wide_session = !commands.is_empty() || has_step_extensions;
 
     for batch in &batches {
@@ -1961,6 +1970,9 @@ pub(crate) fn item_created_views(
                 stmt,
                 &mut views,
                 &mut local_tables,
+                &mut existing_views,
+                &mut temp_tables,
+                &mut temp_views,
                 &mut temp_objects,
                 &mut dropped_preexisting,
                 &mut session,
@@ -1969,6 +1981,7 @@ pub(crate) fn item_created_views(
                 &mut local_defs,
                 catalog,
                 classify_session,
+                retain_session_scratch,
             );
         }
     }
@@ -1978,7 +1991,7 @@ pub(crate) fn item_created_views(
             .into_iter()
             .filter(|(lower, v)| {
                 !lower.starts_with(crate::introspect::SCRATCH_PREFIX)
-                    || v.needs_session_materialization
+                    || (retain_session_scratch && v.needs_session_materialization)
             })
             .map(|(_, v)| v)
             .collect(),
@@ -2255,7 +2268,10 @@ fn body_tokens_need_session(
                                         .views
                                         .contains(&(default_schema.to_string(), name_s))
                                 } else {
-                                    session.views.contains(&("main".to_string(), name_s))
+                                    session
+                                        .views
+                                        .contains(&("_arcform_item".to_string(), name_s.clone()))
+                                        || session.views.contains(&("main".to_string(), name_s))
                                 }
                             }
                             [.., schema, name] => session
@@ -2477,6 +2493,9 @@ fn apply_item_view_stmt(
     stmt: &str,
     views: &mut Vec<(String, ItemCreatedView)>,
     local_tables: &mut std::collections::HashSet<String>,
+    existing_views: &mut std::collections::HashSet<String>,
+    temp_tables: &mut std::collections::HashSet<String>,
+    temp_views: &mut std::collections::HashSet<String>,
     temp_objects: &mut std::collections::HashSet<String>,
     dropped_preexisting: &mut std::collections::HashSet<String>,
     session: &mut SessionCatalog,
@@ -2485,47 +2504,43 @@ fn apply_item_view_stmt(
     defs: &mut Definitions,
     catalog: &crate::connection::ConnectionCatalog,
     classify_session: bool,
+    retain_session_scratch: bool,
 ) {
     let mut cur = Lexer::new(stmt);
     let Some(first) = cur.next_word() else {
         return;
     };
-    if classify_session {
-        if first.is_kw("install")
-            || first.is_kw("load")
-            || first.is_kw("use")
-            || first.is_kw("pragma")
-        {
+    if first.is_kw("install") || first.is_kw("load") || first.is_kw("use") || first.is_kw("pragma")
+    {
+        *step_wide_session = true;
+        return;
+    }
+    if first.is_kw("attach") {
+        let tokens = tokenize_sql(stmt);
+        let mut found_alias = false;
+        for (idx, tok) in tokens.iter().enumerate() {
+            if matches!(tok, SqlTok::Ident { text, quoted: false } if text == "as")
+                && let Some(SqlTok::Ident { text: alias, .. }) = tokens.get(idx + 1)
+            {
+                temp_objects.insert(alias.clone());
+                found_alias = true;
+            }
+        }
+        if !found_alias {
             *step_wide_session = true;
-            return;
         }
-        if first.is_kw("attach") {
-            let tokens = tokenize_sql(stmt);
-            let mut found_alias = false;
-            for (idx, tok) in tokens.iter().enumerate() {
-                if matches!(tok, SqlTok::Ident { text, quoted: false } if text == "as")
-                    && let Some(SqlTok::Ident { text: alias, .. }) = tokens.get(idx + 1)
-                {
-                    temp_objects.insert(alias.clone());
-                    found_alias = true;
-                }
-            }
-            if !found_alias {
-                *step_wide_session = true;
-            }
-            return;
+        return;
+    }
+    if first.is_kw("set") {
+        let next = cur.next_word();
+        let is_set_variable = next.as_ref().is_some_and(|w| {
+            w.is_kw("variable")
+                || (w.is_kw("local") && cur.next_word().is_some_and(|w2| w2.is_kw("variable")))
+        });
+        if !is_set_variable {
+            *step_wide_session = true;
         }
-        if first.is_kw("set") {
-            let next = cur.next_word();
-            let is_set_variable = next.as_ref().is_some_and(|w| {
-                w.is_kw("variable")
-                    || (w.is_kw("local") && cur.next_word().is_some_and(|w2| w2.is_kw("variable")))
-            });
-            if !is_set_variable {
-                *step_wide_session = true;
-            }
-            return;
-        }
+        return;
     }
     if first.is_kw("create") {
         let Some(mut word) = cur.next_word() else {
@@ -2561,9 +2576,6 @@ fn apply_item_view_stmt(
             return;
         }
         if is_temp {
-            if !classify_session {
-                return;
-            }
             if !word.is_kw("view")
                 && !word.is_kw("table")
                 && !word.is_kw("macro")
@@ -2596,7 +2608,13 @@ fn apply_item_view_stmt(
                         break;
                     }
                 }
-                temp_objects.insert(name.to_lowercase());
+                let lower = name.to_lowercase();
+                if word.is_kw("table") {
+                    temp_tables.insert(lower.clone());
+                } else if word.is_kw("view") {
+                    temp_views.insert(lower.clone());
+                }
+                temp_objects.insert(lower);
             }
             return;
         }
@@ -2606,13 +2624,8 @@ fn apply_item_view_stmt(
         if !is_view && !is_table && !is_macro {
             return;
         }
-        if is_macro {
-            if !classify_session {
-                return;
-            }
-            if cur.peek_word().is_some_and(|w| w.is_kw("table")) {
-                cur.next_word();
-            }
+        if is_macro && cur.peek_word().is_some_and(|w| w.is_kw("table")) {
+            cur.next_word();
         }
         let mut if_not_exists = false;
         if cur.peek_word().is_some_and(|w| w.is_kw("if")) {
@@ -2652,7 +2665,9 @@ fn apply_item_view_stmt(
             return;
         }
         if is_view {
-            let needs_session_materialization = if !classify_session {
+            let is_scratch = lower.starts_with(crate::introspect::SCRATCH_PREFIX);
+            let should_classify = classify_session || (retain_session_scratch && is_scratch);
+            let needs_session_materialization = if !should_classify {
                 true
             } else {
                 *step_wide_session
@@ -2666,11 +2681,19 @@ fn apply_item_view_stmt(
                         catalog,
                     )
             };
-            // If this step explicitly dropped `lower` before `CREATE VIEW IF NOT EXISTS`,
-            // any pre-step relation is gone so the replacement must be materialised.
+            // If this step explicitly dropped or renamed away `lower` before
+            // `CREATE VIEW IF NOT EXISTS`, any pre-step relation is gone so the
+            // replacement must be materialised.
             let effective_ine = if_not_exists && !dropped_preexisting.contains(&lower);
+            let item_view_key = ("_arcform_item".to_string(), lower.clone());
             if if_not_exists {
-                if !local_tables.contains(&lower) && !views.iter().any(|(k, _)| k == &lower) {
+                if !local_tables.contains(&lower)
+                    && !existing_views.contains(&lower)
+                    && !views.iter().any(|(k, _)| k == &lower)
+                {
+                    if should_classify && needs_session_materialization {
+                        session.views.insert(item_view_key);
+                    }
                     views.push((
                         lower,
                         ItemCreatedView {
@@ -2682,6 +2705,14 @@ fn apply_item_view_stmt(
                 }
             } else {
                 local_tables.remove(&lower);
+                existing_views.remove(&lower);
+                if should_classify {
+                    if needs_session_materialization {
+                        session.views.insert(item_view_key);
+                    } else {
+                        session.views.remove(&item_view_key);
+                    }
+                }
                 if let Some((_, slot)) = views.iter_mut().find(|(k, _)| k == &lower) {
                     *slot = ItemCreatedView {
                         name,
@@ -2699,19 +2730,36 @@ fn apply_item_view_stmt(
                     ));
                 }
             }
-        } else if !if_not_exists || !views.iter().any(|(k, _)| k == &lower) {
+        } else if !if_not_exists
+            || (!views.iter().any(|(k, _)| k == &lower) && !existing_views.contains(&lower))
+        {
             local_tables.insert(lower);
         }
     } else if first.is_kw("drop") {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum DropKind {
+            Any,
+            TempOnly,
+            PersistentOnly,
+        }
         let Some(mut word) = cur.next_word() else {
             return;
         };
-        if word.is_kw("persistent") {
+        let scope = if word.is_kw("temp") || word.is_kw("temporary") {
             let Some(next) = cur.next_word() else {
                 return;
             };
             word = next;
-        }
+            DropKind::TempOnly
+        } else if word.is_kw("persistent") {
+            let Some(next) = cur.next_word() else {
+                return;
+            };
+            word = next;
+            DropKind::PersistentOnly
+        } else {
+            DropKind::Any
+        };
         let is_view = word.is_kw("view");
         let is_table = word.is_kw("table");
         let is_macro = word.is_kw("macro") || word.is_kw("function");
@@ -2731,12 +2779,36 @@ fn apply_item_view_stmt(
             if let Some(name) = maybe_name {
                 let lower = name.to_lowercase();
                 if is_view {
-                    views.retain(|(k, _)| k != &lower);
-                    dropped_preexisting.insert(lower);
+                    let drop_persistent = match scope {
+                        DropKind::TempOnly => {
+                            temp_views.remove(&lower);
+                            false
+                        }
+                        DropKind::PersistentOnly => true,
+                        DropKind::Any => !temp_views.remove(&lower),
+                    };
+                    if drop_persistent {
+                        views.retain(|(k, _)| k != &lower);
+                        existing_views.remove(&lower);
+                        session
+                            .views
+                            .remove(&("_arcform_item".to_string(), lower.clone()));
+                        dropped_preexisting.insert(lower);
+                    }
                 } else if is_table {
-                    local_tables.remove(&lower);
-                    dropped_preexisting.insert(lower);
-                } else if classify_session {
+                    let drop_persistent = match scope {
+                        DropKind::TempOnly => {
+                            temp_tables.remove(&lower);
+                            false
+                        }
+                        DropKind::PersistentOnly => true,
+                        DropKind::Any => !temp_tables.remove(&lower),
+                    };
+                    if drop_persistent {
+                        local_tables.remove(&lower);
+                        dropped_preexisting.insert(lower);
+                    }
+                } else if scope != DropKind::TempOnly {
                     session
                         .macros
                         .remove(&("_arcform_item".to_string(), lower.clone()));
@@ -2755,7 +2827,9 @@ fn apply_item_view_stmt(
         let Some(word) = cur.next_word() else {
             return;
         };
-        if !word.is_kw("view") {
+        let is_view = word.is_kw("view");
+        let is_table = word.is_kw("table");
+        if !is_view && !is_table {
             return;
         }
         if cur.peek_word().is_some_and(|w| w.is_kw("if")) {
@@ -2776,9 +2850,38 @@ fn apply_item_view_stmt(
             return;
         };
         let old_lower = old.to_lowercase();
-        if let Some(pos) = views.iter().position(|(k, _)| k == &old_lower) {
-            views[pos].0 = new_word.text.to_lowercase();
-            views[pos].1.name = new_word.text;
+        let new_lower = new_word.text.to_lowercase();
+        if is_view {
+            if temp_views.remove(&old_lower) {
+                temp_views.insert(new_lower.clone());
+                temp_objects.insert(new_lower);
+            } else {
+                dropped_preexisting.insert(old_lower.clone());
+                dropped_preexisting.remove(&new_lower);
+                if session
+                    .views
+                    .remove(&("_arcform_item".to_string(), old_lower.clone()))
+                {
+                    session
+                        .views
+                        .insert(("_arcform_item".to_string(), new_lower.clone()));
+                }
+                if let Some(pos) = views.iter().position(|(k, _)| k == &old_lower) {
+                    views[pos].0 = new_lower;
+                    views[pos].1.name = new_word.text;
+                } else {
+                    existing_views.remove(&old_lower);
+                    existing_views.insert(new_lower);
+                }
+            }
+        } else if temp_tables.remove(&old_lower) {
+            temp_tables.insert(new_lower.clone());
+            temp_objects.insert(new_lower);
+        } else {
+            local_tables.remove(&old_lower);
+            dropped_preexisting.insert(old_lower);
+            dropped_preexisting.remove(&new_lower);
+            local_tables.insert(new_lower);
         }
     }
 }
@@ -3925,7 +4028,17 @@ mod tests {
         let no_cat = crate::connection::ConnectionCatalog::default();
         let no_session = SessionCatalog::default();
         let parse = |sql: &str| {
-            item_created_views(sql, &no_conns, &no_defs, &no_cat, &no_session, false, true).views
+            item_created_views(
+                sql,
+                &no_conns,
+                &no_defs,
+                &no_cat,
+                &no_session,
+                false,
+                true,
+                false,
+            )
+            .views
         };
 
         let sql = "\
@@ -4041,6 +4154,7 @@ mod tests {
             &no_session,
             false,
             true,
+            false,
         )
         .views;
         assert_eq!(
@@ -4074,11 +4188,13 @@ mod tests {
         let fast = item_created_views(
             "CREATE TEMP TABLE tmp_t AS SELECT 1;\n\
              CREATE MACRO pure_m(x) AS x + 1;\n\
+             CREATE VIEW __arc_dangling AS SELECT * FROM raw;\n\
              CREATE VIEW fast_v AS SELECT sum(x) FROM raw;",
             &conns,
             &defs,
             &cat,
             &no_session,
+            false,
             false,
             false,
         );
@@ -4147,6 +4263,7 @@ mod tests {
             &no_session,
             false,
             true,
+            false,
         );
         let plain_names = [
             "v_plain",
@@ -4201,6 +4318,7 @@ mod tests {
             &per_view_analysis.session,
             false,
             true,
+            false,
         );
         assert!(next_step.views[0].needs_session_materialization);
 
@@ -4214,6 +4332,7 @@ mod tests {
             &no_session,
             false,
             true,
+            false,
         );
         assert_eq!(
             dropped_then_ine.views,
@@ -4239,7 +4358,8 @@ mod tests {
         ] {
             let sql = format!("{prefix}CREATE VIEW v AS SELECT * FROM raw;");
             let views =
-                item_created_views(&sql, &conns, &defs, &cat, &no_session, false, true).views;
+                item_created_views(&sql, &conns, &defs, &cat, &no_session, false, true, false)
+                    .views;
             assert_eq!(views.len(), 1, "{prefix}");
             assert!(
                 views[0].needs_session_materialization,
@@ -4254,6 +4374,7 @@ mod tests {
             &no_session,
             true,
             true,
+            false,
         );
         assert!(ext_step.views[0].needs_session_materialization);
         assert!(
@@ -4365,6 +4486,7 @@ mod tests {
             &found,
             false,
             true,
+            false,
         )
         .views;
         assert_eq!(
@@ -4404,6 +4526,7 @@ mod tests {
             &found,
             false,
             true,
+            false,
         );
         assert_eq!(multi_drop_views.views.len(), 1);
         assert_eq!(multi_drop_views.views[0].name, "b");
@@ -4412,14 +4535,17 @@ mod tests {
 
         // Scratch (`__arc_*`) views renamed to non-scratch names keep their session
         // classification, pure views remaining under `__arc_*` (in any case) are filtered
-        // out, session-dependent views remaining under `__arc_*` are retained so they are
-        // materialised in-process (supporting cross-step renames and same-step callers),
-        // and session-dependent `__arc_*` macros taint views that call them.
-        let scratch_views = item_created_views(
-            "CREATE VIEW __arc_tmp AS SELECT getenv('ARC_ITEM_K') AS k;\n\
+        // out even when `retain_session_scratch` is true (and even when `classify_session`
+        // is false), session-dependent views remaining under `__arc_*` are retained only
+        // when `retain_session_scratch` is true, non-scratch views reading a session-
+        // dependent `__arc_*` view are tainted via `session.views`, and session-dependent
+        // `__arc_*` macros taint views that call them.
+        let scratch_sql = "CREATE VIEW __arc_tmp AS SELECT getenv('ARC_ITEM_K') AS k;\n\
              ALTER VIEW __arc_tmp RENAME TO out_v;\n\
              CREATE VIEW __arc_sess AS SELECT getenv('ARC_ITEM_K') AS k;\n\
+             CREATE VIEW caller_of_sess AS SELECT k FROM __arc_sess;\n\
              CREATE VIEW __arc_pure AS SELECT 1 AS x;\n\
+             CREATE VIEW caller_of_pure AS SELECT x FROM __arc_pure;\n\
              CREATE VIEW v_swap AS SELECT getenv('ARC_ITEM_K') AS k;\n\
              ALTER VIEW v_swap RENAME TO __ARC_HOLD;\n\
              ALTER VIEW __arc_hold RENAME TO swapped_out;\n\
@@ -4429,16 +4555,19 @@ mod tests {
              DROP VIEW __arc_drop;\n\
              ALTER VIEW __arc_drop RENAME TO never_kept;\n\
              CREATE MACRO __arc_m(x) AS x * getvariable('factor');\n\
-             CREATE VIEW macro_v AS SELECT __arc_m(x) FROM raw;",
+             CREATE VIEW macro_v AS SELECT __arc_m(x) FROM raw;";
+        let scratch_retain = item_created_views(
+            scratch_sql,
             &no_conns,
             &no_defs,
             &no_cat,
             &found,
             false,
             true,
+            true,
         );
         assert_eq!(
-            scratch_views
+            scratch_retain
                 .views
                 .iter()
                 .map(|v| (v.name.as_str(), v.needs_session_materialization))
@@ -4446,8 +4575,120 @@ mod tests {
             vec![
                 ("out_v", true),
                 ("__arc_sess", true),
+                ("caller_of_sess", true),
+                ("caller_of_pure", false),
                 ("swapped_out", true),
                 ("macro_v", true),
+            ]
+        );
+        let scratch_no_retain = item_created_views(
+            scratch_sql,
+            &no_conns,
+            &no_defs,
+            &no_cat,
+            &found,
+            false,
+            true,
+            false,
+        );
+        assert_eq!(
+            scratch_no_retain
+                .views
+                .iter()
+                .map(|v| (v.name.as_str(), v.needs_session_materialization))
+                .collect::<Vec<_>>(),
+            vec![
+                ("out_v", true),
+                ("caller_of_sess", true),
+                ("caller_of_pure", false),
+                ("swapped_out", true),
+                ("macro_v", true),
+            ]
+        );
+        // When `classify_session` is false and `retain_session_scratch` is true, pure
+        // scratch views are still classified and excluded while session-dependent scratch
+        // views are retained.
+        let scratch_fast_retain = item_created_views(
+            "CREATE VIEW __arc_pure AS SELECT 1 AS x;\n\
+             CREATE VIEW __arc_env AS SELECT getenv('ARC_ITEM_K') AS k;\n\
+             CREATE VIEW non_scratch AS SELECT 1 AS x;",
+            &no_conns,
+            &no_defs,
+            &no_cat,
+            &found,
+            false,
+            false,
+            true,
+        );
+        assert_eq!(
+            scratch_fast_retain
+                .views
+                .iter()
+                .map(|v| (v.name.as_str(), v.needs_session_materialization))
+                .collect::<Vec<_>>(),
+            vec![("__arc_env", true), ("non_scratch", true)]
+        );
+
+        // `ALTER TABLE` / `ALTER VIEW` renames update `local_tables`, `existing_views`,
+        // and `dropped_preexisting`, and `DROP` / `ALTER` honour DuckDB's temp-first
+        // precedence even when `classify_session` is false.
+        let alter_and_temp = item_created_views(
+            "CREATE TABLE a AS SELECT 1 AS x;\n\
+             ALTER TABLE a RENAME TO b;\n\
+             CREATE VIEW IF NOT EXISTS b AS SELECT 2 AS x;\n\
+             CREATE VIEW IF NOT EXISTS a AS SELECT getenv('ARC_ITEM_K') AS k;\n\
+             ALTER VIEW pre_v RENAME TO renamed_pre;\n\
+             CREATE VIEW IF NOT EXISTS renamed_pre AS SELECT 3 AS x;\n\
+             CREATE VIEW IF NOT EXISTS pre_v AS SELECT getenv('ARC_ITEM_K') AS k;\n\
+             CREATE VIEW keep_v AS SELECT getenv('ARC_ITEM_K') AS k;\n\
+             CREATE TEMP VIEW keep_v AS SELECT 'tmp' AS k;\n\
+             DROP VIEW keep_v;\n\
+             CREATE VIEW drop_pers_v AS SELECT 1 AS x;\n\
+             CREATE TEMP VIEW drop_pers_v AS SELECT 2 AS x;\n\
+             DROP PERSISTENT VIEW drop_pers_v;\n\
+             CREATE VIEW drop_temp_v AS SELECT 1 AS x;\n\
+             CREATE TEMP VIEW drop_temp_v AS SELECT 2 AS x;\n\
+             DROP TEMP VIEW drop_temp_v;\n\
+             CREATE TABLE keep_t AS SELECT 1 AS x;\n\
+             CREATE TEMP TABLE keep_t AS SELECT 2 AS x;\n\
+             DROP TABLE keep_t;\n\
+             CREATE VIEW IF NOT EXISTS keep_t AS SELECT 3 AS x;\n\
+             CREATE TABLE drop_pers_t AS SELECT 1 AS x;\n\
+             CREATE TEMP TABLE drop_pers_t AS SELECT 2 AS x;\n\
+             DROP PERSISTENT TABLE drop_pers_t;\n\
+             CREATE VIEW IF NOT EXISTS drop_pers_t AS SELECT 4 AS x;\n\
+             CREATE TABLE drop_temp_t AS SELECT 1 AS x;\n\
+             CREATE TEMP TABLE drop_temp_t AS SELECT 2 AS x;\n\
+             DROP TEMP TABLE drop_temp_t;\n\
+             CREATE VIEW IF NOT EXISTS drop_temp_t AS SELECT 5 AS x;\n\
+             CREATE VIEW shadow_rv AS SELECT 1 AS x;\n\
+             CREATE TEMP VIEW shadow_rv AS SELECT 2 AS x;\n\
+             ALTER VIEW shadow_rv RENAME TO shadow_rv2;\n\
+             CREATE TABLE shadow_rt AS SELECT 1 AS x;\n\
+             CREATE TEMP TABLE shadow_rt AS SELECT 2 AS x;\n\
+             ALTER TABLE shadow_rt RENAME TO shadow_rt2;\n\
+             CREATE VIEW IF NOT EXISTS shadow_rt AS SELECT 6 AS x;",
+            &no_conns,
+            &no_defs,
+            &no_cat,
+            &found,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(
+            alter_and_temp
+                .views
+                .iter()
+                .map(|v| (v.name.as_str(), v.if_not_exists))
+                .collect::<Vec<_>>(),
+            vec![
+                ("a", false),
+                ("pre_v", false),
+                ("keep_v", false),
+                ("drop_temp_v", false),
+                ("drop_pers_t", false),
+                ("shadow_rv", false),
             ]
         );
 

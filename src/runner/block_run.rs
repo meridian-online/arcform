@@ -3084,6 +3084,8 @@ fn run_list_block(
                                     .or_else(|| run.asset_graph.steps.get(&later.name))
                                     .is_none_or(|sa| sa.mutates_local_database)
                         });
+                    let later_may_use_scratch =
+                        later_steps_may_use_scratch(&filled_steps[step_idx + 1..], &raw_sql_files);
                     run.run_item_step(
                         filled,
                         item,
@@ -3093,6 +3095,7 @@ fn run_list_block(
                             force_run_sql: item_sql_due,
                             preflight_freshness,
                             has_later_table_mutator,
+                            later_may_use_scratch,
                             session_catalog: &mut item_session_catalog,
                             runtime_step_assets: &mut runtime_step_assets,
                             sql_table_producers: &mut sql_table_producers,
@@ -6453,6 +6456,29 @@ fn list_tables_published_key(block_name: &str) -> String {
     format!(":list_tables_published:{block_name}")
 }
 
+/// Whether any later SQL or check step in the same list block may reference a `__arc_*`
+/// scratch view left by the current step (either because its loaded SQL text mentions
+/// `__arc_`, its SQL file was not preloaded, or an intervening command/operator step could
+/// rewrite its SQL file before it runs).
+fn later_steps_may_use_scratch(
+    later_steps: &[crate::manifest::Step],
+    raw_sql_files: &HashMap<String, String>,
+) -> bool {
+    later_steps.iter().enumerate().any(|(offset, later)| {
+        if later.sql.is_none() && later.check.is_none() {
+            return false;
+        }
+        let has_intervening_writer = later_steps[..offset]
+            .iter()
+            .any(|mid| mid.command.is_some() || mid.op.is_some());
+        has_intervening_writer
+            || raw_sql_files.get(&later.name).is_none_or(|src| {
+                src.to_ascii_lowercase()
+                    .contains(crate::introspect::SCRATCH_PREFIX)
+            })
+    })
+}
+
 /// Lowercased normalised paths of declared local-file connections in `conn_catalog`.
 pub(super) fn declared_conn_file_paths(
     conn_catalog: &std::collections::BTreeMap<String, crate::connection::ConnectionAssetTarget>,
@@ -8979,5 +9005,46 @@ steps:
                 ("out/static.parquet".to_string(), false, false),
             ]
         );
+    }
+
+    #[test]
+    fn later_steps_may_use_scratch_detects_scratch_refs_and_intervening_writers() {
+        let mut sql_plain = crate::manifest::Step::new("s2");
+        sql_plain.sql = Some("s2.sql".to_string());
+        let mut sql_scratch = crate::manifest::Step::new("s_arc");
+        sql_scratch.sql = Some("s_arc.sql".to_string());
+        let mut chk = crate::manifest::Step::new("c1");
+        chk.check = Some("c1.sql".to_string());
+        let mut cmd = crate::manifest::Step::new("gen");
+        cmd.command = Some("true".to_string());
+        let mut op = crate::manifest::Step::new("fetch");
+        op.op = Some("http_fetch@1".to_string());
+
+        let files = HashMap::from([
+            ("s2".to_string(), "INSERT INTO raw VALUES (2);".to_string()),
+            (
+                "s_arc".to_string(),
+                "ALTER VIEW __ARC_TMP RENAME TO out_v;".to_string(),
+            ),
+            (
+                "c1".to_string(),
+                "SELECT * FROM out_v WHERE false;".to_string(),
+            ),
+        ]);
+
+        assert!(!later_steps_may_use_scratch(&[], &files));
+        assert!(!later_steps_may_use_scratch(&[cmd.clone()], &files));
+        assert!(!later_steps_may_use_scratch(&[sql_plain.clone()], &files));
+        assert!(!later_steps_may_use_scratch(&[chk.clone()], &files));
+        assert!(later_steps_may_use_scratch(&[sql_scratch], &files));
+        assert!(later_steps_may_use_scratch(
+            &[cmd, sql_plain.clone()],
+            &files
+        ));
+        assert!(later_steps_may_use_scratch(
+            &[op, sql_plain.clone()],
+            &files
+        ));
+        assert!(later_steps_may_use_scratch(&[sql_plain], &HashMap::new()));
     }
 }
