@@ -1610,11 +1610,19 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
             json!({
                 "path": { "type": "string", "description": "The PDF, relative to the protocol dir." },
                 "output": { "type": "string", "description": "Destination table created or replaced in the pipeline database (`table` or `schema.table`)." },
+                "words": { "type": "string", "description": "Optional table of positioned words: one row per word (`page`, `line`, `word`, `text`, `x0`, `x1`, `top`, `bottom`, `font_size`, `page_width`, `page_height`), ordered by page, printed line and left-to-right position." },
+                "lines": { "type": "string", "description": "Optional table of printed lines: one row per line (`page`, `line`, `text`, `x0`, `x1`, `top`, `bottom`, `word_count`, `page_width`, `page_height`), ordered top to bottom on each page." },
+                "line_tolerance": {
+                    "type": "number",
+                    "minimum": 0.0,
+                    "default": 2.0,
+                    "description": "Vertical distance in points within which words are grouped onto the same printed line when `words` or `lines` is set."
+                },
                 "on_error": {
                     "type": "string",
                     "enum": ["fail", "skip"],
                     "default": "fail",
-                    "description": "What to do with a page whose text cannot be read: `fail` the step, or `skip` it, leaving its `text` NULL and naming the page in the step's output."
+                    "description": "What to do with a page whose text cannot be read: `fail` the step, or `skip` it, leaving its `text` NULL (and omitting its rows from `words` and `lines`) and naming the page in the step's output."
                 }
             }),
             &["path", "output"],
@@ -4117,25 +4125,25 @@ const DESCRIBED: &[Described] = &[
         name: "pdf_read",
         stage: crate::words::Stage::Connect,
         explorer_facing: true,
-        summary: "Reads the text of a PDF into a table, a row for each page with the document's title, author and dates beside it.",
+        summary: "Reads the text of a PDF into a table, a row for each page with the document's title, author and dates beside it, and optionally its positioned words and printed lines as separate tables.",
         wraps: &[
             Wraps {
                 id: "pdf-extract",
                 name: "pdf-extract",
                 url: "https://github.com/jrmuizel/pdf-extract",
-                use_: "Turns each page's drawing instructions into plain text.",
+                use_: "Turns each page's drawing instructions into plain text, positioned words and printed lines.",
             },
             Wraps {
                 id: "lopdf",
                 name: "lopdf",
                 url: "https://github.com/J-F-Liu/lopdf",
-                use_: "Opens the document and reads its pages and metadata.",
+                use_: "Opens the document and reads its pages, rotation and metadata.",
             },
             Wraps {
                 id: "duckdb",
                 name: "DuckDB",
                 url: "https://duckdb.org",
-                use_: "Holds the table written, replaced in one transaction.",
+                use_: "Holds the tables written, all of them replaced in one transaction.",
             },
         ],
         example: r#"- name: report_pages
@@ -4143,17 +4151,31 @@ const DESCRIBED: &[Described] = &[
   with:
     path: raw/annual-report.pdf
     output: report_pages
+    words: report_words
+    lines: report_lines
 "#,
         reads: &[role(
             "path",
             "file",
             "The PDF, which must open without a password.",
         )],
-        writes: &[role(
-            "output",
-            "table",
-            "The table written in the pipeline's database: `page` (from 1), `text`, `page_count`, `title`, `author`, `subject`, `keywords`, `creator`, `producer`, `created_at` and `modified_at` (UTC), with empty `text` for a page with no text layer, such as a scan.",
-        )],
+        writes: &[
+            role(
+                "output",
+                "table",
+                "The table written in the pipeline's database: `page` (from 1), `text`, `page_count`, `title`, `author`, `subject`, `keywords`, `creator`, `producer`, `created_at` and `modified_at` (UTC), with empty `text` for a page with no text layer, such as a scan.",
+            ),
+            role(
+                "words",
+                "table",
+                "Optional table with a row for each positioned word: `page`, `line`, `word`, `text`, `x0`, `x1`, `top`, `bottom`, `font_size`, `page_width` and `page_height` (all coordinates in points from the page's visual top-left corner).",
+            ),
+            role(
+                "lines",
+                "table",
+                "Optional table with a row for each printed line: `page`, `line`, `text`, `x0`, `x1`, `top`, `bottom`, `word_count`, `page_width` and `page_height`.",
+            ),
+        ],
         sources: &[],
     },
     Described {

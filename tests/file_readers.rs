@@ -610,7 +610,13 @@ fn pdf_read_fails_on_a_damaged_page_or_leaves_its_text_null() {
     let run = |on_error: &str| {
         let protocol = Protocol::operator(
             "pdf_read",
-            &json!({"path": "raw/report.pdf", "output": "pages", "on_error": on_error}),
+            &json!({
+                "path": "raw/report.pdf",
+                "output": "pages",
+                "words": "words",
+                "lines": "lines",
+                "on_error": on_error
+            }),
         );
         std::fs::write(protocol.dir().join("raw/report.pdf"), &report).unwrap();
         protocol
@@ -625,6 +631,211 @@ fn pdf_read_fails_on_a_damaged_page_or_leaves_its_text_null() {
         protocol.query("SELECT page FROM pages WHERE text IS NULL"),
         ["3"]
     );
+    assert_eq!(
+        protocol.query("SELECT DISTINCT page FROM words ORDER BY page"),
+        ["1"]
+    );
+    assert_eq!(
+        protocol.query("SELECT page, line, text FROM lines ORDER BY page, line"),
+        ["1,1,Rainfall report"]
+    );
+}
+
+#[test]
+fn pdf_read_writes_positioned_words_and_printed_lines_tables() {
+    let protocol = Protocol::operator(
+        "pdf_read",
+        &json!({
+            "path": "raw/report.pdf",
+            "output": "pages",
+            "words": "words",
+            "lines": "lines"
+        }),
+    );
+    protocol.run();
+    assert_eq!(
+        protocol.columns("words"),
+        [
+            "page INTEGER",
+            "line INTEGER",
+            "word INTEGER",
+            "text VARCHAR",
+            "x0 DOUBLE",
+            "x1 DOUBLE",
+            "top DOUBLE",
+            "bottom DOUBLE",
+            "font_size DOUBLE",
+            "page_width DOUBLE",
+            "page_height DOUBLE",
+        ]
+    );
+    assert_eq!(
+        protocol.columns("lines"),
+        [
+            "page INTEGER",
+            "line INTEGER",
+            "text VARCHAR",
+            "x0 DOUBLE",
+            "x1 DOUBLE",
+            "top DOUBLE",
+            "bottom DOUBLE",
+            "word_count INTEGER",
+            "page_width DOUBLE",
+            "page_height DOUBLE",
+        ]
+    );
+    assert_eq!(
+        protocol.query("SELECT page, line, word, text FROM words ORDER BY page, line, word"),
+        [
+            "1,1,1,Rainfall",
+            "1,1,2,report",
+            "3,1,1,Closing",
+            "3,1,2,notes",
+        ]
+    );
+    assert_eq!(
+        protocol.query("SELECT page, line, word_count, text FROM lines ORDER BY page, line"),
+        ["1,1,2,Rainfall report", "3,1,2,Closing notes"]
+    );
+    assert_eq!(
+        protocol.query(
+            "SELECT count(*) FROM words \
+             WHERE x0 < x1 AND top < bottom AND font_size > 0 \
+               AND page_width > 0 AND page_height > 0"
+        ),
+        ["4"]
+    );
+    // Words joined by line match the lines table exactly.
+    assert_eq!(
+        protocol.query(
+            "SELECT page, line, string_agg(text, ' ' ORDER BY word) AS text FROM words GROUP BY page, line \
+             EXCEPT SELECT page, line, text FROM lines"
+        ),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn pdf_read_extracts_columnar_layout_for_sql_parsing() {
+    // Minimal 1-page PDF with two columns ("OLD" at x=50, "NEW" at x=150, "UNIT" at x=280),
+    // drawn out of column order and with a 1.5pt baseline offset on row 1's unit cell.
+    let stream = "\
+BT
+/F1 10 Tf
+1 0 0 1 50 750 Tm
+(OLD) Tj
+1 0 0 1 150 750 Tm
+(NEW) Tj
+1 0 0 1 280 750 Tm
+(UNIT) Tj
+1 0 0 1 280 731.5 Tm
+(KG) Tj
+1 0 0 1 50 730 Tm
+(1001) Tj
+1 0 0 1 150 715 Tm
+(2002) Tj
+1 0 0 1 280 715 Tm
+(NO) Tj
+ET
+";
+    let mut pdf = Vec::new();
+    pdf.extend_from_slice(b"%PDF-1.4\n");
+    let mut offsets = vec![0usize];
+    let mut push_obj = |body: &str| {
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(body.as_bytes());
+    };
+    push_obj("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+    push_obj("2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
+    push_obj(
+        "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 800] \
+         /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>\nendobj\n",
+    );
+    push_obj("4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n");
+    push_obj(&format!(
+        "5 0 obj\n<< /Length {} >>\nstream\n{stream}endstream\nendobj\n",
+        stream.len()
+    ));
+    let xref_pos = pdf.len();
+    pdf.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len()).as_bytes());
+    for off in &offsets[1..] {
+        pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n",
+            offsets.len()
+        )
+        .as_bytes(),
+    );
+
+    let protocol = Protocol::operator(
+        "pdf_read",
+        &json!({
+            "path": "raw/table.pdf",
+            "output": "pages",
+            "words": "words",
+            "lines": "lines",
+            "line_tolerance": 2.0
+        }),
+    );
+    std::fs::write(protocol.dir().join("raw/table.pdf"), &pdf).unwrap();
+    protocol.run();
+
+    // Reconstruct columns purely in SQL using header x0 anchors.
+    assert_eq!(
+        protocol.query(
+            "WITH anchors AS (\
+               SELECT \
+                 min(x0) FILTER (WHERE text = 'OLD') AS old_x, \
+                 min(x0) FILTER (WHERE text = 'NEW') AS new_x, \
+                 min(x0) FILTER (WHERE text = 'UNIT') AS unit_x \
+               FROM words WHERE line = 1\
+             ) \
+             SELECT \
+               w.line, \
+               max(w.text) FILTER (WHERE w.x0 < a.unit_x - 20 AND abs(w.x0 - a.old_x) < abs(w.x0 - a.new_x)) AS old_code, \
+               max(w.text) FILTER (WHERE w.x0 < a.unit_x - 20 AND abs(w.x0 - a.new_x) < abs(w.x0 - a.old_x)) AS new_code, \
+               max(w.text) FILTER (WHERE w.x0 >= a.unit_x - 20) AS unit \
+             FROM words w CROSS JOIN anchors a \
+             WHERE w.line > 1 \
+             GROUP BY w.line ORDER BY w.line"
+        ),
+        ["2,1001,NULL,KG", "3,NULL,2002,NO"]
+    );
+    assert_eq!(
+        protocol.query("SELECT line, text FROM lines ORDER BY line"),
+        ["1,OLD NEW UNIT", "2,1001 KG", "3,2002 NO"]
+    );
+}
+
+#[test]
+fn pdf_read_keeps_earlier_words_and_lines_tables_when_a_later_run_fails() {
+    let protocol = Protocol::operator(
+        "pdf_read",
+        &json!({
+            "path": "raw/report.pdf",
+            "output": "pages",
+            "words": "words",
+            "lines": "lines"
+        }),
+    );
+    protocol.run();
+    assert_eq!(protocol.query("SELECT count(*) FROM words"), ["4"]);
+    assert_eq!(protocol.query("SELECT count(*) FROM lines"), ["2"]);
+
+    // Damage page 3's font reference and re-run under default `on_error: fail`.
+    let mut report = std::fs::read(fixtures().join("report.pdf")).unwrap();
+    let font = b"/F1 3 0 R";
+    let last = report.windows(font.len()).rposition(|w| w == font).unwrap();
+    report[last..last + font.len()].copy_from_slice(b"/F1 1 0 R");
+    std::fs::write(protocol.dir().join("raw/report.pdf"), &report).unwrap();
+
+    let said = protocol.failing_run();
+    assert!(said.contains("page 3 of"), "{said}");
+    assert_eq!(protocol.query("SELECT count(*) FROM pages"), ["3"]);
+    assert_eq!(protocol.query("SELECT count(*) FROM words"), ["4"]);
+    assert_eq!(protocol.query("SELECT count(*) FROM lines"), ["2"]);
 }
 
 // ---------------------------------------------------------------- evtx_read

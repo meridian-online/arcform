@@ -1,11 +1,17 @@
 //! `pdf_read@1`: the text of a PDF as a table, a row for each page with the document's
-//! metadata beside it, over the `pdf-extract` crate and the `lopdf` it re-exports.
+//! metadata beside it, plus optional positioned-word (`words`) and printed-line (`lines`)
+//! tables, over the `pdf-extract` crate and the `lopdf` it re-exports.
+//!
+//! Tier 2 (Rust): no permissively licensed DuckDB extension reads PDFs, and `pdf-extract`
+//! with `lopdf` already ships behind `file-readers`, giving deterministic layout extraction
+//! in a single binary without a managed Python runtime.
 
 #![cfg_attr(not(feature = "file-readers"), allow(dead_code))]
 
 use serde::Deserialize;
 use serde_yaml::Value;
 
+use super::column_transform::{validate_distinct_tables, validate_table_ref};
 use super::table_load::{self, OnError};
 use super::{OpAssets, OpContext, Operator};
 use crate::asset_kind::AssetKind;
@@ -13,6 +19,11 @@ use crate::engine::StepOutput;
 use crate::error::{Error, Result};
 
 const NAME: &str = "pdf_read";
+const DEFAULT_LINE_TOLERANCE: f64 = 2.0;
+
+fn default_line_tolerance() -> f64 {
+    DEFAULT_LINE_TOLERANCE
+}
 
 /// Typed `with:` configuration for `pdf_read@1`.
 #[derive(Debug, Clone, Deserialize)]
@@ -22,6 +33,15 @@ pub(crate) struct PdfReadConfig {
     pub(crate) path: String,
     /// Destination table created or replaced in the pipeline database.
     pub(crate) output: String,
+    /// Optional table of positioned words: one row per word, ordered by page, line and word.
+    #[serde(default)]
+    pub(crate) words: Option<String>,
+    /// Optional table of printed lines: one row per line, ordered by page and line.
+    #[serde(default)]
+    pub(crate) lines: Option<String>,
+    /// Vertical tolerance in points for grouping words onto one printed line. Default: `2.0`.
+    #[serde(default = "default_line_tolerance")]
+    pub(crate) line_tolerance: f64,
     /// What to do with a page whose text cannot be read. Default: `fail`.
     #[serde(default)]
     pub(crate) on_error: OnError,
@@ -33,6 +53,37 @@ impl PdfReadConfig {
             Error::ManifestValidation(format!("{NAME}: invalid `with:` config: {e}"))
         })?;
         table_load::validate(NAME, &cfg.path, &cfg.output)?;
+        if !cfg.line_tolerance.is_finite() || cfg.line_tolerance < 0.0 {
+            return Err(Error::ManifestValidation(format!(
+                "{NAME}: `line_tolerance` must be a non-negative finite number"
+            )));
+        }
+        if let Some(words) = &cfg.words {
+            validate_table_ref(NAME, "words", words)?;
+            if validate_distinct_tables(NAME, &cfg.output, words).is_err() {
+                return Err(Error::ManifestValidation(format!(
+                    "{NAME}: `words` and `output` must name different tables, and both name \
+                     '{words}'"
+                )));
+            }
+        }
+        if let Some(lines) = &cfg.lines {
+            validate_table_ref(NAME, "lines", lines)?;
+            if validate_distinct_tables(NAME, &cfg.output, lines).is_err() {
+                return Err(Error::ManifestValidation(format!(
+                    "{NAME}: `lines` and `output` must name different tables, and both name \
+                     '{lines}'"
+                )));
+            }
+            if let Some(words) = &cfg.words
+                && validate_distinct_tables(NAME, words, lines).is_err()
+            {
+                return Err(Error::ManifestValidation(format!(
+                    "{NAME}: `lines` and `words` must name different tables, and both name \
+                     '{lines}'"
+                )));
+            }
+        }
         Ok(cfg)
     }
 }
@@ -53,6 +104,12 @@ impl Operator for PdfRead {
         let mut assets = OpAssets::default();
         assets.record_reads(cfg.path, AssetKind::File);
         assets.record_produces(cfg.output, AssetKind::Table);
+        if let Some(words) = cfg.words {
+            assets.record_produces(words, AssetKind::Table);
+        }
+        if let Some(lines) = cfg.lines {
+            assets.record_produces(lines, AssetKind::Table);
+        }
         Ok(assets)
     }
 
@@ -74,11 +131,15 @@ impl Operator for PdfRead {
 
 #[cfg(feature = "file-readers")]
 mod read {
+    use std::collections::HashSet;
     use std::path::Path;
     use std::time::UNIX_EPOCH;
 
     use duckdb::types::{TimeUnit, Value};
-    use pdf_extract::{Document, PlainTextOutput, decode_text_string, output_doc_page};
+    use pdf_extract::{
+        Document, MediaBox, ObjectId, OutputDev, OutputError, PlainTextOutput, Transform,
+        decode_text_string, output_doc_page,
+    };
 
     use super::super::table_load::{
         Column, Loader, OnError, cause, failed, no_panic, step_output, text,
@@ -87,6 +148,465 @@ mod read {
     use crate::engine::StepOutput;
     use crate::error::Result;
     use crate::operator::OpContext;
+
+    /// One positioned word extracted from a PDF page, in top-down visual page coordinates.
+    #[derive(Debug, Clone)]
+    pub(super) struct PositionedWord {
+        pub(super) page: i32,
+        pub(super) line: i32,
+        pub(super) word: i32,
+        pub(super) text: String,
+        pub(super) x0: f64,
+        pub(super) x1: f64,
+        pub(super) top: f64,
+        pub(super) bottom: f64,
+        pub(super) font_size: f64,
+        pub(super) page_width: f64,
+        pub(super) page_height: f64,
+    }
+
+    /// One printed line assembled from positioned words on a page.
+    #[derive(Debug, Clone)]
+    pub(super) struct PrintedLine {
+        pub(super) page: i32,
+        pub(super) line: i32,
+        pub(super) text: String,
+        pub(super) x0: f64,
+        pub(super) x1: f64,
+        pub(super) top: f64,
+        pub(super) bottom: f64,
+        pub(super) word_count: i32,
+        pub(super) page_width: f64,
+        pub(super) page_height: f64,
+    }
+
+    #[derive(Debug, Clone)]
+    struct RawWord {
+        text: String,
+        x0: f64,
+        x1: f64,
+        top: f64,
+        bottom: f64,
+        last_x0: f64,
+        font_size: f64,
+        stream_order: usize,
+    }
+
+    /// Output device that collects positioned words for one page in visual top-down coordinates
+    /// (points from the page's top-left corner after applying `/Rotate`).
+    struct LayoutCollector {
+        rotation: i32,
+        line_tolerance: f64,
+        media_box: MediaBox,
+        page_width: f64,
+        page_height: f64,
+        current: Option<RawWord>,
+        words: Vec<RawWord>,
+        next_order: usize,
+    }
+
+    impl LayoutCollector {
+        fn new(rotation: i32, line_tolerance: f64) -> Self {
+            Self {
+                rotation,
+                line_tolerance,
+                media_box: MediaBox {
+                    llx: 0.0,
+                    lly: 0.0,
+                    urx: 0.0,
+                    ury: 0.0,
+                },
+                page_width: 0.0,
+                page_height: 0.0,
+                current: None,
+                words: Vec::new(),
+                next_order: 0,
+            }
+        }
+
+        fn flush(&mut self) {
+            if let Some(word) = self.current.take()
+                && !word.text.is_empty()
+            {
+                self.words.push(word);
+            }
+        }
+
+        /// Map a point `(px, py)` in PDF user space (bottom-left origin) to visual page
+        /// coordinates `(vx, vy)` (top-left origin) after applying `/Rotate`.
+        fn to_visual(&self, px: f64, py: f64) -> (f64, f64) {
+            let mb = self.media_box;
+            match self.rotation {
+                90 => (py - mb.lly, px - mb.llx),
+                180 => (mb.urx - px, py - mb.lly),
+                270 => (mb.ury - py, mb.urx - px),
+                _ => (px - mb.llx, mb.ury - py),
+            }
+        }
+
+        fn push_piece(
+            &mut self,
+            piece: &str,
+            x0: f64,
+            x1: f64,
+            top: f64,
+            bottom: f64,
+            font_size: f64,
+        ) {
+            let can_join = if let Some(cur) = &self.current {
+                let base_size = cur.font_size.max(font_size);
+                let y_tol = if base_size > 0.0 {
+                    (base_size * 0.5).min(self.line_tolerance.max(0.5))
+                } else {
+                    self.line_tolerance.max(0.5)
+                };
+                let max_x_gap = if base_size > 0.0 {
+                    (base_size * 0.15).max(0.5)
+                } else {
+                    1.0
+                };
+                let min_x_gap = if base_size > 0.0 {
+                    -(base_size * 0.5).max(0.5)
+                } else {
+                    -1.0
+                };
+                let x_gap = x0 - cur.x1;
+                (top - cur.top).abs() <= y_tol
+                    && x_gap <= max_x_gap
+                    && x_gap >= min_x_gap
+                    && x0 >= cur.last_x0 - 0.5
+            } else {
+                false
+            };
+
+            if can_join {
+                let cur = self.current.as_mut().expect("checked Some");
+                cur.text.push_str(piece);
+                cur.x0 = cur.x0.min(x0);
+                cur.x1 = cur.x1.max(x1);
+                cur.top = cur.top.min(top);
+                cur.bottom = cur.bottom.max(bottom);
+                cur.last_x0 = x0;
+                cur.font_size = cur.font_size.max(font_size);
+            } else {
+                self.flush();
+                let order = self.next_order;
+                self.next_order += 1;
+                self.current = Some(RawWord {
+                    text: piece.to_string(),
+                    x0,
+                    x1,
+                    top,
+                    bottom,
+                    last_x0: x0,
+                    font_size,
+                    stream_order: order,
+                });
+            }
+        }
+
+        fn finish(mut self, page: i32) -> (Vec<PositionedWord>, Vec<PrintedLine>) {
+            self.flush();
+            if self.words.is_empty() {
+                return (Vec::new(), Vec::new());
+            }
+            self.words.sort_by(|a, b| {
+                a.top
+                    .total_cmp(&b.top)
+                    .then_with(|| a.x0.total_cmp(&b.x0))
+                    .then_with(|| a.stream_order.cmp(&b.stream_order))
+            });
+
+            // Group words into printed lines: a word joins the open line when its `top`
+            // sits within `line_tolerance` points of the line's topmost word.
+            let mut grouped: Vec<(f64, Vec<RawWord>)> = Vec::new();
+            for word in self.words {
+                if let Some((line_top, line_words)) = grouped.last_mut()
+                    && (word.top - *line_top) <= self.line_tolerance
+                {
+                    line_words.push(word);
+                } else {
+                    grouped.push((word.top, vec![word]));
+                }
+            }
+
+            let mut out_words = Vec::new();
+            let mut out_lines = Vec::with_capacity(grouped.len());
+            for (line_idx, (_, mut line_words)) in grouped.into_iter().enumerate() {
+                line_words.sort_by(|a, b| {
+                    a.x0.total_cmp(&b.x0)
+                        .then_with(|| a.top.total_cmp(&b.top))
+                        .then_with(|| a.stream_order.cmp(&b.stream_order))
+                });
+                let line_num = i32::try_from(line_idx + 1).unwrap_or(i32::MAX);
+                let mut line_text = String::new();
+                let mut line_x0 = f64::INFINITY;
+                let mut line_x1 = f64::NEG_INFINITY;
+                let mut line_top = f64::INFINITY;
+                let mut line_bottom = f64::NEG_INFINITY;
+                let word_count = i32::try_from(line_words.len()).unwrap_or(i32::MAX);
+
+                for (word_idx, w) in line_words.into_iter().enumerate() {
+                    if !line_text.is_empty() {
+                        line_text.push(' ');
+                    }
+                    line_text.push_str(&w.text);
+                    line_x0 = line_x0.min(w.x0);
+                    line_x1 = line_x1.max(w.x1);
+                    line_top = line_top.min(w.top);
+                    line_bottom = line_bottom.max(w.bottom);
+                    out_words.push(PositionedWord {
+                        page,
+                        line: line_num,
+                        word: i32::try_from(word_idx + 1).unwrap_or(i32::MAX),
+                        text: w.text,
+                        x0: w.x0,
+                        x1: w.x1,
+                        top: w.top,
+                        bottom: w.bottom,
+                        font_size: w.font_size,
+                        page_width: self.page_width,
+                        page_height: self.page_height,
+                    });
+                }
+
+                out_lines.push(PrintedLine {
+                    page,
+                    line: line_num,
+                    text: line_text,
+                    x0: line_x0,
+                    x1: line_x1,
+                    top: line_top,
+                    bottom: line_bottom,
+                    word_count,
+                    page_width: self.page_width,
+                    page_height: self.page_height,
+                });
+            }
+
+            (out_words, out_lines)
+        }
+    }
+
+    impl OutputDev for LayoutCollector {
+        fn begin_page(
+            &mut self,
+            _page_num: u32,
+            media_box: &MediaBox,
+            _art_box: Option<(f64, f64, f64, f64)>,
+        ) -> std::result::Result<(), OutputError> {
+            self.media_box = MediaBox {
+                llx: media_box.llx.min(media_box.urx),
+                lly: media_box.lly.min(media_box.ury),
+                urx: media_box.llx.max(media_box.urx),
+                ury: media_box.lly.max(media_box.ury),
+            };
+            let raw_w = self.media_box.urx - self.media_box.llx;
+            let raw_h = self.media_box.ury - self.media_box.lly;
+            (self.page_width, self.page_height) = match self.rotation {
+                90 | 270 => (raw_h, raw_w),
+                _ => (raw_w, raw_h),
+            };
+            Ok(())
+        }
+
+        fn end_page(&mut self) -> std::result::Result<(), OutputError> {
+            self.flush();
+            Ok(())
+        }
+
+        fn output_character(
+            &mut self,
+            trm: &Transform,
+            width: f64,
+            _spacing: f64,
+            font_size: f64,
+            ch: &str,
+        ) -> std::result::Result<(), OutputError> {
+            if ch.is_empty() || ch.chars().all(char::is_whitespace) {
+                self.flush();
+                return Ok(());
+            }
+            if !font_size.is_finite()
+                || !width.is_finite()
+                || !trm.m11.is_finite()
+                || !trm.m12.is_finite()
+                || !trm.m21.is_finite()
+                || !trm.m22.is_finite()
+                || !trm.m31.is_finite()
+                || !trm.m32.is_finite()
+            {
+                return Ok(());
+            }
+            let adv = width * font_size;
+            let corners = [(0.0, 0.0), (adv, 0.0), (0.0, font_size), (adv, font_size)];
+            let mut x0 = f64::INFINITY;
+            let mut x1 = f64::NEG_INFINITY;
+            let mut top = f64::INFINITY;
+            let mut bottom = f64::NEG_INFINITY;
+            for (cx, cy) in corners {
+                let px = trm.m11 * cx + trm.m21 * cy + trm.m31;
+                let py = trm.m12 * cx + trm.m22 * cy + trm.m32;
+                let (vx, vy) = self.to_visual(px, py);
+                x0 = x0.min(vx);
+                x1 = x1.max(vx);
+                top = top.min(vy);
+                bottom = bottom.max(vy);
+            }
+            let eff_font_size = (trm.m21 * font_size).hypot(trm.m22 * font_size);
+            if !x0.is_finite()
+                || !x1.is_finite()
+                || !top.is_finite()
+                || !bottom.is_finite()
+                || !eff_font_size.is_finite()
+            {
+                return Ok(());
+            }
+
+            if ch.chars().any(char::is_whitespace) {
+                let starts_ws = ch.chars().next().is_some_and(char::is_whitespace);
+                let ends_ws = ch.chars().last().is_some_and(char::is_whitespace);
+                if starts_ws {
+                    self.flush();
+                }
+                for (i, part) in ch.split_whitespace().enumerate() {
+                    if i > 0 {
+                        self.flush();
+                    }
+                    self.push_piece(part, x0, x1, top, bottom, eff_font_size);
+                }
+                if ends_ws {
+                    self.flush();
+                }
+            } else {
+                self.push_piece(ch, x0, x1, top, bottom, eff_font_size);
+            }
+            Ok(())
+        }
+
+        fn begin_word(&mut self) -> std::result::Result<(), OutputError> {
+            Ok(())
+        }
+
+        fn end_word(&mut self) -> std::result::Result<(), OutputError> {
+            Ok(())
+        }
+
+        fn end_line(&mut self) -> std::result::Result<(), OutputError> {
+            Ok(())
+        }
+    }
+
+    /// Runs `PlainTextOutput` and an optional `LayoutCollector` in a single pass over one page.
+    struct PageOutput<'a> {
+        plain: PlainTextOutput<&'a mut String>,
+        layout: Option<LayoutCollector>,
+    }
+
+    impl OutputDev for PageOutput<'_> {
+        fn begin_page(
+            &mut self,
+            page_num: u32,
+            media_box: &MediaBox,
+            art_box: Option<(f64, f64, f64, f64)>,
+        ) -> std::result::Result<(), OutputError> {
+            self.plain.begin_page(page_num, media_box, art_box)?;
+            if let Some(layout) = &mut self.layout {
+                layout.begin_page(page_num, media_box, art_box)?;
+            }
+            Ok(())
+        }
+
+        fn end_page(&mut self) -> std::result::Result<(), OutputError> {
+            self.plain.end_page()?;
+            if let Some(layout) = &mut self.layout {
+                layout.end_page()?;
+            }
+            Ok(())
+        }
+
+        fn output_character(
+            &mut self,
+            trm: &Transform,
+            width: f64,
+            spacing: f64,
+            font_size: f64,
+            ch: &str,
+        ) -> std::result::Result<(), OutputError> {
+            self.plain
+                .output_character(trm, width, spacing, font_size, ch)?;
+            if let Some(layout) = &mut self.layout {
+                layout.output_character(trm, width, spacing, font_size, ch)?;
+            }
+            Ok(())
+        }
+
+        fn begin_word(&mut self) -> std::result::Result<(), OutputError> {
+            self.plain.begin_word()?;
+            if let Some(layout) = &mut self.layout {
+                layout.begin_word()?;
+            }
+            Ok(())
+        }
+
+        fn end_word(&mut self) -> std::result::Result<(), OutputError> {
+            self.plain.end_word()?;
+            if let Some(layout) = &mut self.layout {
+                layout.end_word()?;
+            }
+            Ok(())
+        }
+
+        fn end_line(&mut self) -> std::result::Result<(), OutputError> {
+            self.plain.end_line()?;
+            if let Some(layout) = &mut self.layout {
+                layout.end_line()?;
+            }
+            Ok(())
+        }
+    }
+
+    /// Read a page's inherited `/Rotate` attribute (normalised to 0, 90, 180 or 270).
+    fn page_rotation(document: &Document, object_id: ObjectId) -> i32 {
+        let mut seen = HashSet::new();
+        let mut current = object_id;
+        while seen.insert(current) && seen.len() <= 64 {
+            let Ok(dict) = document.get_dictionary(current) else {
+                break;
+            };
+            if let Ok(rot) = dict.get(b"Rotate")
+                && let Ok((_, obj)) = document.dereference(rot)
+                && let Ok(deg) = obj.as_i64()
+            {
+                return match deg.rem_euclid(360) {
+                    90 => 90,
+                    180 => 180,
+                    270 => 270,
+                    _ => 0,
+                };
+            }
+            let Ok(parent) = dict.get(b"Parent").and_then(|p| p.as_reference()) else {
+                break;
+            };
+            current = parent;
+        }
+        0
+    }
+
+    /// Extract the positioned words and printed lines of one page. Used directly by tests.
+    #[cfg(test)]
+    pub(super) fn extract_page_layout(
+        document: &Document,
+        page: u32,
+        object_id: ObjectId,
+        line_tolerance: f64,
+    ) -> std::result::Result<(Vec<PositionedWord>, Vec<PrintedLine>), OutputError> {
+        let mut collector =
+            LayoutCollector::new(page_rotation(document, object_id), line_tolerance);
+        output_doc_page(document, &mut collector, page)?;
+        let page_i32 = i32::try_from(page).unwrap_or(i32::MAX);
+        Ok(collector.finish(page_i32))
+    }
 
     /// A PDF date, `D:YYYYMMDDHHmmSS` and an offset such as `+10'00'`, as microseconds
     /// since the Unix epoch. Everything after the year may be left out; a time with no
@@ -191,7 +711,7 @@ mod read {
             date("CreationDate"),
             date("ModDate"),
         ];
-        let columns = [
+        let page_columns = [
             Column::new("page", "INTEGER"),
             Column::new("text", "VARCHAR"),
             Column::new("page_count", "INTEGER"),
@@ -205,20 +725,45 @@ mod read {
             Column::new("modified_at", "TIMESTAMP"),
         ];
 
+        let want_layout = cfg.words.is_some() || cfg.lines.is_some();
+        let mut all_words = Vec::new();
+        let mut all_lines = Vec::new();
         let mut unread = Vec::new();
+
         let loader = Loader::open(NAME, ctx.db_path)?;
-        loader.table(&cfg.output, &columns, |push| {
+        loader.table(&cfg.output, &page_columns, |push| {
             // Page by page: reading them together stops, with no error, at the first
             // page that fails.
-            for page in pages.into_keys() {
+            for (page, object_id) in pages {
+                let page_i32 = i32::try_from(page).unwrap_or(i32::MAX);
                 let read = no_panic(NAME, path, || {
                     let mut content = String::new();
-                    output_doc_page(&document, &mut PlainTextOutput::new(&mut content), page)
-                        .map_err(|e| failed(NAME, e))?;
-                    Ok(content.trim().to_string())
+                    let layout = want_layout.then(|| {
+                        LayoutCollector::new(
+                            page_rotation(&document, object_id),
+                            cfg.line_tolerance,
+                        )
+                    });
+                    let mut out = PageOutput {
+                        plain: PlainTextOutput::new(&mut content),
+                        layout,
+                    };
+                    output_doc_page(&document, &mut out, page).map_err(|e| failed(NAME, e))?;
+                    let extracted = out.layout.map(|collector| collector.finish(page_i32));
+                    Ok((content.trim().to_string(), extracted))
                 });
                 let content = match read {
-                    Ok(content) => Some(content),
+                    Ok((content, extracted)) => {
+                        if let Some((words, lines)) = extracted {
+                            if cfg.words.is_some() {
+                                all_words.extend(words);
+                            }
+                            if cfg.lines.is_some() {
+                                all_lines.extend(lines);
+                            }
+                        }
+                        Some(content)
+                    }
                     Err(_) if cfg.on_error == OnError::Skip => {
                         unread.push(page.to_string());
                         None
@@ -245,6 +790,73 @@ mod read {
             }
             Ok(())
         })?;
+
+        if let Some(words_table) = &cfg.words {
+            let word_columns = [
+                Column::new("page", "INTEGER"),
+                Column::new("line", "INTEGER"),
+                Column::new("word", "INTEGER"),
+                Column::new("text", "VARCHAR"),
+                Column::new("x0", "DOUBLE"),
+                Column::new("x1", "DOUBLE"),
+                Column::new("top", "DOUBLE"),
+                Column::new("bottom", "DOUBLE"),
+                Column::new("font_size", "DOUBLE"),
+                Column::new("page_width", "DOUBLE"),
+                Column::new("page_height", "DOUBLE"),
+            ];
+            loader.table(words_table, &word_columns, |push| {
+                for w in all_words {
+                    push(vec![
+                        Value::Int(w.page),
+                        Value::Int(w.line),
+                        Value::Int(w.word),
+                        Value::Text(w.text),
+                        Value::Double(w.x0),
+                        Value::Double(w.x1),
+                        Value::Double(w.top),
+                        Value::Double(w.bottom),
+                        Value::Double(w.font_size),
+                        Value::Double(w.page_width),
+                        Value::Double(w.page_height),
+                    ])?;
+                }
+                Ok(())
+            })?;
+        }
+
+        if let Some(lines_table) = &cfg.lines {
+            let line_columns = [
+                Column::new("page", "INTEGER"),
+                Column::new("line", "INTEGER"),
+                Column::new("text", "VARCHAR"),
+                Column::new("x0", "DOUBLE"),
+                Column::new("x1", "DOUBLE"),
+                Column::new("top", "DOUBLE"),
+                Column::new("bottom", "DOUBLE"),
+                Column::new("word_count", "INTEGER"),
+                Column::new("page_width", "DOUBLE"),
+                Column::new("page_height", "DOUBLE"),
+            ];
+            loader.table(lines_table, &line_columns, |push| {
+                for l in all_lines {
+                    push(vec![
+                        Value::Int(l.page),
+                        Value::Int(l.line),
+                        Value::Text(l.text),
+                        Value::Double(l.x0),
+                        Value::Double(l.x1),
+                        Value::Double(l.top),
+                        Value::Double(l.bottom),
+                        Value::Int(l.word_count),
+                        Value::Double(l.page_width),
+                        Value::Double(l.page_height),
+                    ])?;
+                }
+                Ok(())
+            })?;
+        }
+
         loader.finish()?;
         Ok(step_output(if unread.is_empty() {
             String::new()
@@ -260,6 +872,60 @@ mod read {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use pdf_extract::{Dictionary, Object, Stream, dictionary};
+
+        /// Build a single-page PDF document in memory for layout unit tests.
+        fn synthetic_pdf(
+            media_box: [f64; 4],
+            page_rotate: Option<i64>,
+            parent_rotate: Option<i64>,
+            stream: &[u8],
+        ) -> Document {
+            let mut doc = Document::with_version("1.4");
+            let pages_id = doc.new_object_id();
+            let font_id = doc.add_object(dictionary! {
+                "Type" => "Font",
+                "Subtype" => "Type1",
+                "BaseFont" => "Helvetica",
+            });
+            let resources_id = doc.add_object(dictionary! {
+                "Font" => dictionary! {
+                    "F1" => font_id,
+                },
+            });
+            let content_id = doc.add_object(Stream::new(Dictionary::new(), stream.to_vec()));
+            let mut page_dict = dictionary! {
+                "Type" => "Page",
+                "Parent" => pages_id,
+                "MediaBox" => vec![
+                    Object::Real(media_box[0] as f32),
+                    Object::Real(media_box[1] as f32),
+                    Object::Real(media_box[2] as f32),
+                    Object::Real(media_box[3] as f32),
+                ],
+                "Resources" => resources_id,
+                "Contents" => content_id,
+            };
+            if let Some(rot) = page_rotate {
+                page_dict.set("Rotate", rot);
+            }
+            let page_id = doc.add_object(page_dict);
+            let mut pages_dict = dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![page_id.into()],
+                "Count" => 1,
+            };
+            if let Some(rot) = parent_rotate {
+                pages_dict.set("Rotate", rot);
+            }
+            doc.objects.insert(pages_id, Object::Dictionary(pages_dict));
+            let catalog_id = doc.add_object(dictionary! {
+                "Type" => "Catalog",
+                "Pages" => pages_id,
+            });
+            doc.trailer.set("Root", catalog_id);
+            doc
+        }
 
         #[test]
         fn a_pdf_date_is_read_in_utc_with_its_missing_parts_filled() {
@@ -285,6 +951,96 @@ mod read {
                 assert_eq!(pdf_date(date), want, "{date}");
             }
         }
+
+        #[test]
+        fn layout_groups_out_of_order_columns_and_respects_line_tolerance() {
+            // Right column drawn before left column, kerning inside "Hello",
+            // and a 1.5pt baseline offset between the two columns on row 1.
+            let stream = b"\
+BT
+/F1 10 Tf
+1 0 0 1 200 701.5 Tm
+(RIGHT) Tj
+1 0 0 1 50 700 Tm
+[(H)10 (e)-5 (llo)] TJ
+1 0 0 1 50 680 Tm
+(SECOND LINE) Tj
+ET
+";
+            let doc = synthetic_pdf([0.0, 0.0, 612.0, 792.0], None, None, stream);
+            let (&page, &oid) = doc.get_pages().iter().next().unwrap();
+
+            let (words, lines) = extract_page_layout(&doc, page, oid, 2.0).unwrap();
+            assert_eq!(lines.len(), 2);
+            assert_eq!(lines[0].text, "Hello RIGHT");
+            assert_eq!(lines[0].word_count, 2);
+            assert_eq!(lines[1].text, "SECOND LINE");
+            assert_eq!(lines[1].word_count, 2);
+            assert_eq!(words[0].text, "Hello");
+            assert_eq!(words[1].text, "RIGHT");
+            assert!(words[0].x0 < words[1].x0);
+            assert!(words[0].x0 < words[0].x1);
+            assert!((words[0].font_size - 10.0).abs() < 1e-6);
+
+            // Narrowing line_tolerance below 1.5pt splits the offset word onto its own line.
+            let (_, split_lines) = extract_page_layout(&doc, page, oid, 0.5).unwrap();
+            assert_eq!(split_lines.len(), 3);
+            assert_eq!(split_lines[0].text, "RIGHT");
+            assert_eq!(split_lines[1].text, "Hello");
+            assert_eq!(split_lines[2].text, "SECOND LINE");
+        }
+
+        #[test]
+        fn layout_normalises_nonzero_mediabox_and_inherited_rotation() {
+            // Non-zero MediaBox [-20, 10, 580, 410] => 600 x 400 raw page.
+            let stream = b"\
+BT
+/F1 12 Tf
+1 0 0 1 30 350 Tm
+(ALPHA) Tj
+1 0 0 1 180 350 Tm
+(BETA) Tj
+ET
+";
+            let doc = synthetic_pdf([-20.0, 10.0, 580.0, 410.0], None, None, stream);
+            let (&page, &oid) = doc.get_pages().iter().next().unwrap();
+            let (words, lines) = extract_page_layout(&doc, page, oid, 2.0).unwrap();
+            assert_eq!(lines.len(), 1);
+            assert_eq!(lines[0].text, "ALPHA BETA");
+            assert!((words[0].page_width - 600.0).abs() < 1e-6);
+            assert!((words[0].page_height - 400.0).abs() < 1e-6);
+            // x0 = 30 - (-20) = 50; baseline y = 410 - 350 = 60, top = 60 - 12 = 48.
+            assert!((words[0].x0 - 50.0).abs() < 1e-6);
+            assert!((words[0].top - 48.0).abs() < 1e-6);
+            assert!((words[0].bottom - 60.0).abs() < 1e-6);
+
+            // Inherited /Rotate 90 swaps page dimensions (600x400 -> 400x600). Text
+            // drawn upright for a 90-degree clockwise page advances along +y (0 1 -1 0 Tm),
+            // which projects to visual left-to-right on one printed line.
+            let rotated_stream = b"\
+BT
+/F1 12 Tf
+0 1 -1 0 100 50 Tm
+(ALPHA) Tj
+0 1 -1 0 100 200 Tm
+(BETA) Tj
+ET
+";
+            let rotated =
+                synthetic_pdf([-20.0, 10.0, 580.0, 410.0], None, Some(90), rotated_stream);
+            let (&rpage, &roid) = rotated.get_pages().iter().next().unwrap();
+            let (rwords, rlines) = extract_page_layout(&rotated, rpage, roid, 2.0).unwrap();
+            assert_eq!(rwords.len(), 2);
+            assert_eq!(rlines.len(), 1);
+            assert_eq!(rlines[0].text, "ALPHA BETA");
+            assert!((rwords[0].page_width - 400.0).abs() < 1e-6);
+            assert!((rwords[0].page_height - 600.0).abs() < 1e-6);
+            assert!(rwords[0].x0 < rwords[1].x0);
+            for w in &rwords {
+                assert!(w.x0 >= 0.0 && w.x1 <= w.page_width, "{w:?}");
+                assert!(w.top >= 0.0 && w.bottom <= w.page_height, "{w:?}");
+            }
+        }
     }
 }
 
@@ -295,6 +1051,48 @@ pub(crate) fn plan(with: &Value) -> Result<serde_json::Value> {
     Ok(serde_json::json!({
         "path": cfg.path,
         "output": cfg.output,
+        "words": cfg.words,
+        "lines": cfg.lines,
+        "line_tolerance": cfg.line_tolerance,
         "on_error": cfg.on_error.as_str(),
     }))
+}
+
+#[cfg(test)]
+mod config_tests {
+    use super::*;
+
+    fn yaml(s: &str) -> Value {
+        serde_yaml::from_str(s).unwrap()
+    }
+
+    #[test]
+    fn config_rejects_duplicate_table_names_and_bad_line_tolerance() {
+        for bad in [
+            "path: a.pdf\noutput: pages\nwords: pages",
+            "path: a.pdf\noutput: main.pages\nwords: PAGES",
+            "path: a.pdf\noutput: pages\nlines: pages",
+            "path: a.pdf\noutput: pages\nwords: toks\nlines: main.toks",
+            "path: a.pdf\noutput: pages\nline_tolerance: -0.5",
+            "path: a.pdf\noutput: pages\nline_tolerance: .nan",
+            "path: a.pdf\noutput: pages\nline_tolerance: .inf",
+        ] {
+            assert!(
+                PdfReadConfig::parse(&yaml(bad)).is_err(),
+                "expected refusal for:\n{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn assets_declare_optional_words_and_lines_tables() {
+        let op = PdfRead;
+        let assets = op
+            .assets(&yaml(
+                "path: raw/doc.pdf\noutput: pages\nwords: doc_words\nlines: doc_lines\n",
+            ))
+            .unwrap();
+        let produced: Vec<&str> = assets.produces.iter().map(String::as_str).collect();
+        assert_eq!(produced, ["pages", "doc_words", "doc_lines"]);
+    }
 }
