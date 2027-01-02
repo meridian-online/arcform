@@ -15810,6 +15810,14 @@ fn list_sql_refuses_static_sniff_and_import_database_outside_folder_and_preserve
             "double_paren_comma_outside",
             "CREATE OR REPLACE TABLE s AS SELECT * FROM (((SELECT 1 AS a), '../outside.csv'));",
         ),
+        (
+            "named_first_concat_outside",
+            "CREATE OR REPLACE TABLE s AS SELECT * FROM read_csv(header = true, '../' || 'outside.csv');",
+        ),
+        (
+            "named_first_sniff_outside",
+            "CREATE OR REPLACE TABLE s AS SELECT * FROM sniff_csv(sample_size = 10, '../outside.csv');",
+        ),
     ] {
         let proto = outer.path().join(label);
         std::fs::create_dir_all(&proto).unwrap();
@@ -15927,6 +15935,16 @@ steps:
             "CREATE OR REPLACE TABLE prices AS SELECT 1 AS v;\nEXPLAIN ANALYZE ALTER TABLE prices RENAME TO archived;\nDELETE FROM prices;",
             "changes 'prices'",
         ),
+        (
+            "multi_drop_scratch_rename_then_delete",
+            "CREATE TABLE a AS SELECT 1 AS v;\nCREATE TABLE __arc_work AS SELECT 1 AS v;\nDROP TABLE a, __arc_work;\nALTER TABLE IF EXISTS __arc_work RENAME TO prices;\nDELETE FROM prices;",
+            "changes '__arc_work'",
+        ),
+        (
+            "quoted_main_dot_table_does_not_authorize_delete",
+            "CREATE TABLE \"main.prices\" AS SELECT 1 AS v;\nDELETE FROM prices;",
+            "changes 'prices'",
+        ),
     ] {
         let proto = outer.path().join(label);
         std::fs::create_dir_all(&proto).unwrap();
@@ -15993,14 +16011,21 @@ steps:
     // 1a-prepare-shared. A `PREPARE`d `CREATE TEMP TABLE` or `ALTER TABLE ... RENAME TO`
     // is refused explicitly as prepared table DDL inside a list, preventing a subsequent
     // `DROP TABLE` from reaching `main.shared_out`.
-    for (label, sql) in [
+    for (label, sql, expected_substr) in [
         (
             "prepare_temp_then_drop_outside",
             "PREPARE p AS CREATE TEMP TABLE shared_out AS SELECT 2 AS v;\nDROP TABLE shared_out;",
+            "uses PREPARE with table DDL",
         ),
         (
             "prepare_rename_temp_then_drop_outside",
             "CREATE TEMP TABLE a AS SELECT 1 AS v;\nPREPARE p AS ALTER TABLE a RENAME TO shared_out;\nDROP TABLE shared_out;",
+            "uses PREPARE with table DDL",
+        ),
+        (
+            "quoted_main_dot_temp_then_drop_outside",
+            "CREATE TEMP TABLE \"main.shared_out\" AS SELECT 1 AS v;\nDROP TABLE shared_out;",
+            "writes 'shared_out', which each item shares",
         ),
     ] {
         let dir = folder(&[
@@ -16028,8 +16053,8 @@ steps:
             "case '{label}' should be refused:\nstdout:\n{stdout}\nstderr:\n{stderr}"
         );
         assert!(
-            stderr.contains("uses PREPARE with table DDL"),
-            "case '{label}' expected prepared table DDL refusal, got:\n{stderr}"
+            stderr.contains(expected_substr),
+            "case '{label}' expected '{expected_substr}', got:\n{stderr}"
         );
     }
 

@@ -2495,7 +2495,8 @@ fn collect_file_call_path_literals(
                     i += 1;
                     continue;
                 }
-                for (arg_idx, (arg_start, arg_end)) in args.into_iter().enumerate() {
+                let mut positional_idx = 0usize;
+                for (arg_start, arg_end) in args {
                     let (a_start, a_end) = trim_expr_bounds(tokens, arg_start, arg_end);
                     if a_start >= a_end {
                         continue;
@@ -2520,7 +2521,11 @@ fn collect_file_call_path_literals(
                     }
                     let is_path_arg = match named.as_deref() {
                         Some(p) => matches!(p, "file" | "files" | "path" | "paths"),
-                        None => arg_idx == 0,
+                        None => {
+                            let is_first = positional_idx == 0;
+                            positional_idx += 1;
+                            is_first
+                        }
                     };
                     if !is_path_arg {
                         continue;
@@ -4716,11 +4721,11 @@ pub(crate) fn refuse_list_sql_isolation_escape(
             if unwrapped.is_plain_explain {
                 continue;
             }
-            let words = &unwrapped.words;
-            let Some(first) = words.first() else {
+            let words = unwrapped.words();
+            let Some(&first) = words.first() else {
                 continue;
             };
-            let f = first.as_str();
+            let f = first;
             if f == "use" {
                 return Err(make_err(format!(
                     "step '{step_name}' uses USE inside a list, which would redirect writes out \
@@ -4731,13 +4736,13 @@ pub(crate) fn refuse_list_sql_isolation_escape(
                 let mut idx = 1;
                 if words
                     .get(idx)
-                    .is_some_and(|w| matches!(w.as_str(), "local" | "global" | "session"))
+                    .is_some_and(|w| matches!(*w, "local" | "global" | "session"))
                 {
                     idx += 1;
                 }
                 if words.get(idx).is_some_and(|w| {
                     matches!(
-                        w.as_str(),
+                        *w,
                         "search_path" | "schema" | "current_schema" | "default_schema"
                     )
                 }) {
@@ -4750,7 +4755,7 @@ pub(crate) fn refuse_list_sql_isolation_escape(
             if f == "pragma"
                 && words.get(1).is_some_and(|w| {
                     matches!(
-                        w.as_str(),
+                        *w,
                         "search_path" | "schema" | "current_schema" | "default_schema"
                     )
                 })
@@ -4763,7 +4768,7 @@ pub(crate) fn refuse_list_sql_isolation_escape(
             if f == "call"
                 && words
                     .get(1)
-                    .is_some_and(|w| w == "set_search_path" || w == "set_schema")
+                    .is_some_and(|w| *w == "set_search_path" || *w == "set_schema")
             {
                 return Err(make_err(format!(
                     "step '{step_name}' changes the schema or search_path inside a list, which \
@@ -4785,12 +4790,38 @@ pub(crate) fn refuse_list_sql_isolation_escape(
     Ok(())
 }
 
+/// A word or `.` qualifier separator emitted by [`unwrap_stmt_prefixes`].
+#[derive(Debug, PartialEq, Eq)]
+enum StmtPiece {
+    Word(String),
+    Dot,
+}
+
 /// Result of stripping leading interleaved `EXPLAIN [(options)] [ANALYZE|ANALYSE]` and
 /// `PREPARE <name> [(types)] AS` wrappers from a single SQL statement.
 struct UnwrappedStmt {
-    words: Vec<String>,
+    pieces: Vec<StmtPiece>,
     is_plain_explain: bool,
     is_prepared: bool,
+}
+
+impl UnwrappedStmt {
+    fn words(&self) -> Vec<&str> {
+        self.pieces
+            .iter()
+            .filter_map(|p| match p {
+                StmtPiece::Word(w) => Some(w.as_str()),
+                StmtPiece::Dot => None,
+            })
+            .collect()
+    }
+
+    fn first_word(&self) -> Option<&str> {
+        self.pieces.iter().find_map(|p| match p {
+            StmtPiece::Word(w) => Some(w.as_str()),
+            StmtPiece::Dot => None,
+        })
+    }
 }
 
 /// Tokenise a single statement into lightweight punctuation, word, and string-literal
@@ -4802,6 +4833,7 @@ fn unwrap_stmt_prefixes(stmt: &str) -> UnwrappedStmt {
         LParen,
         RParen,
         Comma,
+        Dot,
         Word(String),
         StringLit(String),
     }
@@ -4826,13 +4858,15 @@ fn unwrap_stmt_prefixes(stmt: &str) -> UnwrappedStmt {
             b'(' => toks.push(Tok::LParen),
             b')' => toks.push(Tok::RParen),
             b',' => toks.push(Tok::Comma),
+            b'.' => toks.push(Tok::Dot),
             b'\'' => {
                 let inner = stmt.get(i + 1..end.saturating_sub(1)).unwrap_or("");
                 toks.push(Tok::StringLit(inner.to_lowercase()));
             }
             b'"' | b'`' => {
-                let inner = stmt.get(i + 1..end.saturating_sub(1)).unwrap_or("");
-                toks.push(Tok::Word(inner.to_lowercase()));
+                toks.push(Tok::Word(
+                    unquote_duckdb_ident(&stmt[i..end]).to_lowercase(),
+                ));
             }
             b if crate::engine::is_tag_byte(b, true) || b.is_ascii_digit() => {
                 toks.push(Tok::Word(stmt[i..end].to_lowercase()));
@@ -4930,15 +4964,16 @@ fn unwrap_stmt_prefixes(stmt: &str) -> UnwrappedStmt {
         }
     }
 
-    let words = toks[pos..]
+    let pieces = toks[pos..]
         .iter()
         .filter_map(|t| match t {
-            Tok::Word(w) => Some(w.clone()),
+            Tok::Word(w) => Some(StmtPiece::Word(w.clone())),
+            Tok::Dot => Some(StmtPiece::Dot),
             _ => None,
         })
         .collect();
     UnwrappedStmt {
-        words,
+        pieces,
         is_plain_explain,
         is_prepared,
     }
@@ -4951,49 +4986,51 @@ struct StmtLifetime {
     is_temp_create: bool,
     rename_pair: Option<(String, String)>,
     created_scratch: Option<String>,
-    dropped_scratch: Option<String>,
+    dropped_scratch: Vec<String>,
 }
 
 /// Classify an already-unwrapped statement's DDL lifetime effect for
 /// `refuse_list_block_sql_rules` and `surviving_item_sql_tables`: whether it creates a
-/// `TEMP`/`TEMPORARY` relation, renames `old -> new`, or creates/drops an unqualified
-/// `__arc_*` scratch relation (which `introspect` routes into `stmt.internal`).
+/// `TEMP`/`TEMPORARY` relation, renames `old -> new`, or creates/drops unqualified
+/// `__arc_*` scratch relations (which `introspect` routes into `stmt.internal`).
 fn classify_unwrapped_lifetime(unwrapped: &UnwrappedStmt) -> StmtLifetime {
     if unwrapped.is_plain_explain {
         return StmtLifetime::default();
     }
-    let words = &unwrapped.words;
-    let Some(first) = words.first().map(String::as_str) else {
+    let pieces = &unwrapped.pieces;
+    let word_at = |idx: usize| -> Option<&str> {
+        match pieces.get(idx) {
+            Some(StmtPiece::Word(w)) => Some(w.as_str()),
+            _ => None,
+        }
+    };
+    let is_dot = |idx: usize| matches!(pieces.get(idx), Some(StmtPiece::Dot));
+    let Some(first) = word_at(0) else {
         return StmtLifetime::default();
     };
     if first == "create" {
         let mut idx = 1;
-        if words.get(idx).map(String::as_str) == Some("or")
-            && words.get(idx + 1).map(String::as_str) == Some("replace")
-        {
+        if word_at(idx) == Some("or") && word_at(idx + 1) == Some("replace") {
             idx += 2;
         }
-        let is_temp_create = matches!(
-            words.get(idx).map(String::as_str),
-            Some("temp" | "temporary")
-        );
-        if is_temp_create || words.get(idx).map(String::as_str) == Some("persistent") {
+        let is_temp_create = matches!(word_at(idx), Some("temp" | "temporary"));
+        if is_temp_create || word_at(idx) == Some("persistent") {
             idx += 1;
         }
         let mut created_scratch = None;
-        if matches!(words.get(idx).map(String::as_str), Some("table" | "view")) {
+        if matches!(word_at(idx), Some("table" | "view")) {
             idx += 1;
-            if words.get(idx).map(String::as_str) == Some("if")
-                && words.get(idx + 1).map(String::as_str) == Some("not")
-                && words.get(idx + 2).map(String::as_str) == Some("exists")
+            if word_at(idx) == Some("if")
+                && word_at(idx + 1) == Some("not")
+                && word_at(idx + 2) == Some("exists")
             {
                 idx += 3;
             }
-            if let Some(name) = words.get(idx) {
-                let norm = normalize_local_table_ident(name);
-                if norm.starts_with(crate::introspect::SCRATCH_PREFIX) {
-                    created_scratch = Some(norm);
-                }
+            if let Some(name) = word_at(idx)
+                && !is_dot(idx + 1)
+                && name.starts_with(crate::introspect::SCRATCH_PREFIX)
+            {
+                created_scratch = Some(name.to_string());
             }
         }
         return StmtLifetime {
@@ -5002,39 +5039,58 @@ fn classify_unwrapped_lifetime(unwrapped: &UnwrappedStmt) -> StmtLifetime {
             ..StmtLifetime::default()
         };
     }
-    if first == "drop" && matches!(words.get(1).map(String::as_str), Some("table" | "view")) {
-        let mut idx = 2;
-        if words.get(idx).map(String::as_str) == Some("if")
-            && words.get(idx + 1).map(String::as_str) == Some("exists")
-        {
-            idx += 2;
+    if first == "drop" {
+        let mut idx = 1;
+        if matches!(word_at(idx), Some("temp" | "temporary" | "persistent")) {
+            idx += 1;
         }
-        let dropped_scratch = words
-            .get(idx)
-            .map(|name| normalize_local_table_ident(name))
-            .filter(|norm| norm.starts_with(crate::introspect::SCRATCH_PREFIX));
-        return StmtLifetime {
-            dropped_scratch,
-            ..StmtLifetime::default()
-        };
+        if matches!(word_at(idx), Some("table" | "view")) {
+            idx += 1;
+            if word_at(idx) == Some("if") && word_at(idx + 1) == Some("exists") {
+                idx += 2;
+            }
+            let mut dropped_scratch = Vec::new();
+            while idx < pieces.len() {
+                if matches!(word_at(idx), Some("cascade" | "restrict")) {
+                    break;
+                }
+                if let Some(name) = word_at(idx) {
+                    idx += 1;
+                    let mut qualified = false;
+                    while is_dot(idx) {
+                        qualified = true;
+                        idx += 1;
+                        if word_at(idx).is_some() {
+                            idx += 1;
+                        }
+                    }
+                    if !qualified && name.starts_with(crate::introspect::SCRATCH_PREFIX) {
+                        dropped_scratch.push(name.to_string());
+                    }
+                } else {
+                    idx += 1;
+                }
+            }
+            return StmtLifetime {
+                dropped_scratch,
+                ..StmtLifetime::default()
+            };
+        }
     }
-    if first == "alter" && matches!(words.get(1).map(String::as_str), Some("table" | "view")) {
+    if first == "alter" && matches!(word_at(1), Some("table" | "view")) {
         let mut idx = 2;
-        if words.get(idx).map(String::as_str) == Some("if")
-            && words.get(idx + 1).map(String::as_str) == Some("exists")
-        {
+        if word_at(idx) == Some("if") && word_at(idx + 1) == Some("exists") {
             idx += 2;
         }
-        if let Some(old_name) = words.get(idx)
-            && words.get(idx + 1).map(String::as_str) == Some("rename")
-            && words.get(idx + 2).map(String::as_str) == Some("to")
-            && let Some(new_name) = words.get(idx + 3)
+        if let Some(old_name) = word_at(idx)
+            && !is_dot(idx + 1)
+            && word_at(idx + 1) == Some("rename")
+            && word_at(idx + 2) == Some("to")
+            && let Some(new_name) = word_at(idx + 3)
+            && !is_dot(idx + 4)
         {
             return StmtLifetime {
-                rename_pair: Some((
-                    normalize_local_table_ident(old_name),
-                    normalize_local_table_ident(new_name),
-                )),
+                rename_pair: Some((old_name.to_string(), new_name.to_string())),
                 ..StmtLifetime::default()
             };
         }
@@ -5076,11 +5132,11 @@ pub(crate) fn surviving_item_sql_tables(
                 });
                 let lifetime = stmt_slice.map(classify_stmt_lifetime).unwrap_or_default();
                 for destroyed in &stmt.destroys {
-                    let norm = normalize_local_table_ident(destroyed);
+                    let norm = destroyed.to_lowercase();
                     surviving.remove(&norm);
                     step_temps.remove(&norm);
                 }
-                if let Some(scratch) = lifetime.dropped_scratch {
+                for scratch in lifetime.dropped_scratch {
                     surviving.remove(&scratch);
                     step_temps.remove(&scratch);
                 }
@@ -5104,7 +5160,7 @@ pub(crate) fn surviving_item_sql_tables(
                     if stmt.kinds.get(created).copied().unwrap_or(AssetKind::Table)
                         == AssetKind::Table
                     {
-                        let norm = normalize_local_table_ident(created);
+                        let norm = created.to_lowercase();
                         if renamed_target.as_deref() == Some(norm.as_str()) {
                             continue;
                         }
@@ -5202,7 +5258,17 @@ pub(crate) fn refuse_list_block_sql_rules(
         if inner.sql.is_none() {
             continue;
         }
-        if let Some(sa) = graph.steps.get(&inner.name) {
+        if let Some(step_sql) = step_sqls.get(&inner.name) {
+            for stmt in &step_sql.statements {
+                for created in &stmt.creates {
+                    if stmt.kinds.get(created).copied().unwrap_or(AssetKind::Table)
+                        == AssetKind::Table
+                    {
+                        block_sql_tables.insert(created.to_lowercase());
+                    }
+                }
+            }
+        } else if let Some(sa) = graph.steps.get(&inner.name) {
             for created in &sa.creates {
                 if sa
                     .declared_kind
@@ -5211,18 +5277,7 @@ pub(crate) fn refuse_list_block_sql_rules(
                     .unwrap_or(AssetKind::Table)
                     == AssetKind::Table
                 {
-                    block_sql_tables.insert(normalize_local_table_ident(created));
-                }
-            }
-        }
-        if let Some(step_sql) = step_sqls.get(&inner.name) {
-            for stmt in &step_sql.statements {
-                for created in &stmt.creates {
-                    if stmt.kinds.get(created).copied().unwrap_or(AssetKind::Table)
-                        == AssetKind::Table
-                    {
-                        block_sql_tables.insert(normalize_local_table_ident(created));
-                    }
+                    block_sql_tables.insert(created.to_lowercase());
                 }
             }
         }
@@ -5383,10 +5438,7 @@ pub(crate) fn refuse_list_block_sql_rules(
             if unwrapped.as_ref().is_some_and(|u| {
                 u.is_prepared
                     && !u.is_plain_explain
-                    && matches!(
-                        u.words.first().map(String::as_str),
-                        Some("create" | "alter" | "drop")
-                    )
+                    && matches!(u.first_word(), Some("create" | "alter" | "drop"))
             }) {
                 return Err(make_err(
                     &inner.name,
@@ -5405,7 +5457,7 @@ pub(crate) fn refuse_list_block_sql_rules(
 
             for input in &stmt.inputs {
                 if stmt.kinds.get(input).copied().unwrap_or(AssetKind::Table) == AssetKind::Table {
-                    let norm = normalize_local_table_ident(input);
+                    let norm = input.to_lowercase();
                     if block_sql_tables.contains(&norm)
                         && !is_live(&norm, &item_created_tables, &step_temp_tables)
                     {
@@ -5421,7 +5473,7 @@ pub(crate) fn refuse_list_block_sql_rules(
                 }
             }
             for target in &stmt.destroys {
-                let norm = normalize_local_table_ident(target);
+                let norm = target.to_lowercase();
                 if is_reserved_internal_table(&norm) {
                     return Err(make_err(
                         &inner.name,
@@ -5454,7 +5506,7 @@ pub(crate) fn refuse_list_block_sql_rules(
             }
             for target in &stmt.changes {
                 if stmt.kinds.get(target).copied().unwrap_or(AssetKind::Table) == AssetKind::Table {
-                    let norm = normalize_local_table_ident(target);
+                    let norm = target.to_lowercase();
                     if is_reserved_internal_table(&norm) {
                         return Err(make_err(
                             &inner.name,
@@ -5487,11 +5539,11 @@ pub(crate) fn refuse_list_block_sql_rules(
                 }
             }
             for destroyed in &stmt.destroys {
-                let norm = normalize_local_table_ident(destroyed);
+                let norm = destroyed.to_lowercase();
                 item_created_tables.remove(&norm);
                 step_temp_tables.remove(&norm);
             }
-            if let Some(scratch) = lifetime.dropped_scratch {
+            for scratch in lifetime.dropped_scratch {
                 item_created_tables.remove(&scratch);
                 step_temp_tables.remove(&scratch);
             }
@@ -5544,7 +5596,7 @@ pub(crate) fn refuse_list_block_sql_rules(
             for created in &stmt.creates {
                 if stmt.kinds.get(created).copied().unwrap_or(AssetKind::Table) == AssetKind::Table
                 {
-                    let norm = normalize_local_table_ident(created);
+                    let norm = created.to_lowercase();
                     if renamed_target.as_deref() == Some(norm.as_str()) {
                         continue;
                     }
@@ -8049,16 +8101,40 @@ steps:
         assert_eq!(
             classify_stmt_lifetime("DROP TABLE IF EXISTS __arc_work"),
             StmtLifetime {
-                dropped_scratch: Some("__arc_work".to_string()),
+                dropped_scratch: vec!["__arc_work".to_string()],
                 ..StmtLifetime::default()
             }
         );
         assert_eq!(
             classify_stmt_lifetime("DROP VIEW __arc_tmp"),
             StmtLifetime {
-                dropped_scratch: Some("__arc_tmp".to_string()),
+                dropped_scratch: vec!["__arc_tmp".to_string()],
                 ..StmtLifetime::default()
             }
+        );
+        assert_eq!(
+            classify_stmt_lifetime(
+                "DROP TEMP TABLE IF EXISTS a, main.__arc_qual, __arc_one, __arc_two CASCADE"
+            ),
+            StmtLifetime {
+                dropped_scratch: vec!["__arc_one".to_string(), "__arc_two".to_string()],
+                ..StmtLifetime::default()
+            }
+        );
+        assert_eq!(
+            classify_stmt_lifetime("CREATE TABLE main.__arc_qual AS SELECT 1"),
+            StmtLifetime::default()
+        );
+        assert_eq!(
+            classify_stmt_lifetime("ALTER TABLE \"a\"\"b\" RENAME TO \"c.d\""),
+            StmtLifetime {
+                rename_pair: Some(("a\"b".to_string(), "c.d".to_string())),
+                ..StmtLifetime::default()
+            }
+        );
+        assert_eq!(
+            classify_stmt_lifetime("ALTER TABLE main.a RENAME TO b"),
+            StmtLifetime::default()
         );
 
         // `surviving_item_sql_tables` tracks `__arc_*` scratch creates/drops/renames,
@@ -8148,6 +8224,9 @@ ALTER TABLE __arc_drop RENAME TO ghost;\n";
                 true
             )
             .is_err()
+        );
+        assert!(
+            refuse_list_sql_isolation_escape("s", "SET LOCAL search_path = 'main';", true).is_err()
         );
         assert!(
             refuse_list_sql_isolation_escape(
@@ -8535,6 +8614,61 @@ ALTER TABLE __arc_drop RENAME TO ghost;\n";
             )
             .is_err(),
             "aliased dynamic file reader must still fail closed"
+        );
+
+        // Leading named options before the first positional path argument stay enforced.
+        let named_first = fill_sql_detailed(
+            "s",
+            "SELECT * FROM read_csv(header = true, 'data/{{src}}.csv')",
+            &traversal_item,
+            &empty_assets,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(
+            named_first
+                .sql
+                .contains("read_csv(header = true, 'data/%2E.%2F..%2Fother%2Fsecret.csv')"),
+            "{}",
+            named_first.sql
+        );
+        assert_eq!(
+            named_first.local_read_paths,
+            vec![(
+                "data/%2E.%2F..%2Fother%2Fsecret.csv".to_string(),
+                AssetKind::File
+            )]
+        );
+        for named_first_outside in [
+            "SELECT * FROM read_csv(header = true, '../' || 'outside.csv')",
+            "SELECT * FROM sniff_csv(sample_size = 10, '../outside.csv')",
+        ] {
+            let f = fill_sql_detailed(
+                "s",
+                named_first_outside,
+                &traversal_item,
+                &empty_assets,
+                None,
+                None,
+            )
+            .unwrap();
+            assert!(
+                !f.local_read_paths.is_empty(),
+                "named-first reader call `{named_first_outside}` must record local_read_paths"
+            );
+        }
+        assert!(
+            fill_sql_detailed(
+                "s",
+                "SELECT * FROM read_csv(header = true, concat('../', 'outside.csv'))",
+                &traversal_item,
+                &empty_assets,
+                None,
+                None,
+            )
+            .is_err(),
+            "named-first dynamic reader path must fail closed"
         );
 
         // DDL/DML/CTE/macro declarations and 2-argument scalar `glob(str, pat)` are NOT

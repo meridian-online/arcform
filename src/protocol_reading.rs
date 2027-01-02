@@ -1614,6 +1614,68 @@ steps:
             .to_string();
         assert!(err.contains("changes '__arc_work'"), "{err}");
 
+        // Multi-table DROP retires `__arc_*` scratch tables too, and quoted identifiers
+        // with dots (`"main.prices"`) or doubled quotes (`"a""b"`) are matched literally.
+        let multi_drop_scratch_dir = tempfile::tempdir().unwrap();
+        write(
+            multi_drop_scratch_dir.path(),
+            yaml,
+            &[(
+                "s.sql",
+                "CREATE TABLE a AS SELECT 1 AS v;\n\
+                 CREATE TABLE __arc_work AS SELECT 1 AS v;\n\
+                 DROP TABLE a, __arc_work;\n\
+                 ALTER TABLE IF EXISTS __arc_work RENAME TO prices;\n\
+                 DELETE FROM prices;",
+            )],
+        );
+        let err = read_protocol(multi_drop_scratch_dir.path(), &ReadOptions::default())
+            .expect_err("multi-table DROP must retire __arc_work before rename")
+            .to_string();
+        assert!(err.contains("changes '__arc_work'"), "{err}");
+
+        let dotted_ident_dir = tempfile::tempdir().unwrap();
+        write(
+            dotted_ident_dir.path(),
+            yaml,
+            &[(
+                "s.sql",
+                "CREATE TABLE \"main.prices\" AS SELECT 1 AS v;\nDELETE FROM prices;",
+            )],
+        );
+        let err = read_protocol(dotted_ident_dir.path(), &ReadOptions::default())
+            .expect_err("quoted \"main.prices\" must not make unqualified prices live")
+            .to_string();
+        assert!(err.contains("changes 'prices'"), "{err}");
+
+        let escaped_quote_rename_dir = tempfile::tempdir().unwrap();
+        write(
+            escaped_quote_rename_dir.path(),
+            yaml,
+            &[(
+                "s.sql",
+                "CREATE TABLE \"a\"\"b\" AS SELECT 1 AS v;\n\
+                 ALTER TABLE \"a\"\"b\" RENAME TO c;\n\
+                 DELETE FROM c;",
+            )],
+        );
+        read_protocol(escaped_quote_rename_dir.path(), &ReadOptions::default())
+            .expect("escaped double-quote table rename must match its created name");
+
+        let read_before_make_dir = tempfile::tempdir().unwrap();
+        write(
+            read_before_make_dir.path(),
+            two_step_yaml,
+            &[
+                ("s1.sql", "CREATE TABLE early AS SELECT * FROM later_t;"),
+                ("s2.sql", "CREATE TABLE later_t AS SELECT 1 AS v;"),
+            ],
+        );
+        let err = read_protocol(read_before_make_dir.path(), &ReadOptions::default())
+            .expect_err("reading a block table before creating it must be refused")
+            .to_string();
+        assert!(err.contains("reads 'later_t' before the item"), "{err}");
+
         // DuckDB-less `read_protocol` callers still refuse unquoted placeholders via fallback.
         let no_duckdb_dir = tempfile::tempdir().unwrap();
         write(
