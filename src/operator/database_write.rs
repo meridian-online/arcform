@@ -1167,22 +1167,11 @@ impl Write<'_> {
             .map(crate::connection::snowflake_signin::normalize_snowflake_account)
             .filter(|a| !a.is_empty());
         let made_address_for_record = self.handed.made.as_ref().map(|m| m.address.as_str());
-        let made_json = here.as_ref().and_then(|_| {
-            self.handed.made.as_ref().and_then(|made| {
-                let prefix = sf_account.as_deref().map(|a| format!("snowflake://{a}/"))?;
-                let made_db = made.address.strip_prefix(&prefix)?;
-                if made_db.is_empty() {
-                    return None;
-                }
-                let parsed = made.table.parse::<TableRef>().ok();
-                Some(serde_json::json!({
-                    "database": made_db,
-                    "schema": parsed.as_ref().and_then(|r| r.schema.as_deref()),
-                    "table": parsed.as_ref().map_or(made.table.as_str(), |r| r.name.as_str()),
-                    "columns": made.columns,
-                }))
-            })
-        });
+        let made_json = snowflake_made_json(
+            here.as_deref(),
+            sf_account.as_deref(),
+            self.handed.made.as_ref(),
+        );
 
         let request_payload = serde_json::json!({
             "connection_name": self.handed.name,
@@ -3674,6 +3663,31 @@ fn reads_rows_first(mode: &Mode, kind: ConnectionType) -> bool {
         )
 }
 
+/// Build the `made` JSON payload handed to `snowflake_write.py` when the current
+/// connection has a known address (`here`), a normalised Snowflake account, and a prior
+/// ownership record on that same account with a non-empty database name.
+fn snowflake_made_json(
+    here: Option<&str>,
+    sf_account: Option<&str>,
+    made: Option<&crate::state::MadeTable>,
+) -> Option<serde_json::Value> {
+    here?;
+    let acct = sf_account?;
+    let made = made?;
+    let prefix = format!("snowflake://{acct}/");
+    let made_db = made.address.strip_prefix(&prefix)?;
+    if made_db.is_empty() {
+        return None;
+    }
+    let parsed = made.table.parse::<TableRef>().ok();
+    Some(serde_json::json!({
+        "database": made_db,
+        "schema": parsed.as_ref().and_then(|r| r.schema.as_deref()),
+        "table": parsed.as_ref().map_or(made.table.as_str(), |r| r.name.as_str()),
+        "columns": made.columns,
+    }))
+}
+
 /// Build the `uv run` argument list for the copy of `snowflake_write.py` materialised
 /// inside the private per-attempt `AnswerDir`. Passing `--isolated --no-project
 /// --python >=3.11 --with snowflake-connector-python==5.4.0 -- python <script>` isolates
@@ -4699,6 +4713,49 @@ mod tests {
             crate::operator::uv::script_declared_dependencies(SNOWFLAKE_WRITE_PY).unwrap(),
             vec![SNOWFLAKE_WRITE_DEP.to_string()],
             "SNOWFLAKE_WRITE_DEP must match snowflake_write.py PEP 723 dependencies"
+        );
+
+        // Ownership handoff (`snowflake_made_json`) matches account prefix, requires a
+        // current address and non-empty database name, and rejects other accounts.
+        let prior = crate::state::MadeTable {
+            address: "snowflake://org-acct/ANALYTICS".to_string(),
+            table: "PUBLIC.orders".to_string(),
+            columns: vec![("id".to_string(), "BIGINT".to_string())],
+        };
+        let handed = snowflake_made_json(
+            Some("snowflake://org-acct/analytics"),
+            Some("org-acct"),
+            Some(&prior),
+        )
+        .expect("same-account ownership record must be handed to helper");
+        assert_eq!(handed["database"], "ANALYTICS");
+        assert_eq!(handed["schema"], "PUBLIC");
+        assert_eq!(handed["table"], "orders");
+        assert!(snowflake_made_json(None, Some("org-acct"), Some(&prior)).is_none());
+        assert!(
+            snowflake_made_json(
+                Some("snowflake://other-acct/ANALYTICS"),
+                Some("other-acct"),
+                Some(&prior),
+            )
+            .is_none()
+        );
+        assert!(
+            snowflake_made_json(Some("snowflake://org-acct/ANALYTICS"), None, Some(&prior))
+                .is_none()
+        );
+        let empty_db_prior = crate::state::MadeTable {
+            address: "snowflake://org-acct/".to_string(),
+            table: "PUBLIC.orders".to_string(),
+            columns: vec![],
+        };
+        assert!(
+            snowflake_made_json(
+                Some("snowflake://org-acct/ANALYTICS"),
+                Some("org-acct"),
+                Some(&empty_db_prior),
+            )
+            .is_none()
         );
     }
 
