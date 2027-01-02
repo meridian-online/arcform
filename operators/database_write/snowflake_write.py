@@ -472,12 +472,14 @@ def execute_write(
     else:
         deadline = None
 
-    def refresh_statement_timeout(
+    headroom_seconds = 2.0
+    near_deadline_margin_seconds = 2.0
+
+    def remaining_statement_timeout(
         altered: list[list[str]] | None = None,
-        headroom_seconds: float = 2.0,
-    ) -> None:
+    ) -> int | None:
         if deadline is None:
-            return
+            return None
         left = deadline - clock()
         if left <= 0:
             if altered:
@@ -488,8 +490,30 @@ def execute_write(
                     altered,
                 )
             raise WriteError("timeout", "the step's time limit ran out")
-        limit = max(1, int(left - headroom_seconds))
+        return max(1, int(left - headroom_seconds))
+
+    def refresh_statement_timeout(
+        altered: list[list[str]] | None = None,
+    ) -> None:
+        limit = remaining_statement_timeout(altered)
+        if limit is None:
+            return
         cursor.execute(f"ALTER SESSION SET STATEMENT_TIMEOUT_IN_SECONDS = {limit}")
+
+    def execute_bounded(
+        sql: str,
+        altered: list[list[str]] | None = None,
+    ) -> None:
+        limit = remaining_statement_timeout(altered)
+        if limit is None:
+            cursor.execute(sql)
+        else:
+            cursor.execute(sql, timeout=limit)
+
+    def is_step_deadline_timeout(exc: BaseException) -> bool:
+        if deadline is None or not _is_statement_timeout(exc):
+            return False
+        return (deadline - clock()) <= (headroom_seconds + near_deadline_margin_seconds)
 
     database = _resolve_database(cursor, raw_db)
     resolved_schema = _resolve_existing_schema(cursor, database, raw_schema)
@@ -616,6 +640,7 @@ def execute_write(
         for (col, _), sf_ty in zip(source, temp_col_types)
     )
     try:
+        refresh_statement_timeout()
         cursor.execute(f"CREATE TEMPORARY TABLE {temp_full} ({col_defs})")
 
         if offered_rows > 0:
@@ -623,6 +648,7 @@ def execute_write(
             cursor.execute(
                 f"PUT {sf_file_uri(parquet_path)} @{stage_full} AUTO_COMPRESS=FALSE OVERWRITE=TRUE"
             )
+            refresh_statement_timeout()
             cursor.execute(
                 f"COPY INTO {temp_full} FROM @{stage_full} "
                 "FILE_FORMAT = (TYPE = PARQUET) "
@@ -663,7 +689,7 @@ def execute_write(
     except WriteError:
         raise
     except Exception as exc:
-        if deadline is not None and _is_statement_timeout(exc):
+        if is_step_deadline_timeout(exc):
             raise WriteError("timeout", "the step's time limit ran out") from exc
         raise
 
@@ -752,12 +778,13 @@ def execute_write(
         try:
             cursor.execute("BEGIN")
             if mode == "replace":
-                cursor.execute(f"DELETE FROM {full_dest}")
+                execute_bounded(f"DELETE FROM {full_dest}", altered_columns)
                 deleted = _affected_count(cursor, 0)
                 if offered_rows > 0:
-                    cursor.execute(
+                    execute_bounded(
                         f"INSERT INTO {full_dest} ({dst_insert_cols}) "
-                        f"SELECT {src_select} FROM {temp_full}"
+                        f"SELECT {src_select} FROM {temp_full}",
+                        altered_columns,
                     )
                     inserted = _affected_count(cursor, offered_rows)
                 else:
@@ -768,11 +795,12 @@ def execute_write(
                     for dk, sk in zip(dst_keys, src_keys)
                 )
                 src_vals = ", ".join(f"S.{sf_ident(c)}" for c, _ in source)
-                cursor.execute(
+                execute_bounded(
                     f"MERGE INTO {full_dest} AS T "
                     f"USING {temp_full} AS S "
                     f"ON {on_clause} "
-                    f"WHEN NOT MATCHED THEN INSERT ({dst_insert_cols}) VALUES ({src_vals})"
+                    f"WHEN NOT MATCHED THEN INSERT ({dst_insert_cols}) VALUES ({src_vals})",
+                    altered_columns,
                 )
                 inserted = _affected_count(cursor, 0)
                 already_present = max(0, offered_rows - inserted)
@@ -793,6 +821,8 @@ def execute_write(
                     f"so look at {into} before running this again: {exc}",
                     altered_columns,
                 ) from exc
+            if isinstance(exc, WriteError):
+                raise
             if altered_columns:
                 added_names = _list_names([c for c, _ in altered_columns])
                 raise WriteError(
@@ -801,7 +831,7 @@ def execute_write(
                     f"Added column(s) {added_names} stayed on {into}",
                     altered_columns,
                 ) from exc
-            if deadline is not None and _is_statement_timeout(exc):
+            if is_step_deadline_timeout(exc):
                 raise WriteError("timeout", "the step's time limit ran out") from exc
             raise WriteError(
                 "failed",
@@ -990,11 +1020,18 @@ def run_cli(
     try:
         req = _load_json_file(args.request_file, "--request-file")
         auth = _load_json_file(args.auth_file, "--auth-file")
+        connect_timeout = req.get("timeout_seconds")
+        raw_deadline = req.get("deadline_epoch")
+        if raw_deadline is not None:
+            remaining = float(raw_deadline) - time.time()
+            if remaining <= 0:
+                raise WriteError("timeout", "the step's time limit ran out")
+            connect_timeout = max(1, int(remaining))
         params, secrets = build_connect_params(
             auth,
             database=req.get("database"),
             schema=req.get("schema"),
-            timeout_seconds=req.get("timeout_seconds"),
+            timeout_seconds=connect_timeout,
         )
         conn = connector(params)
         cur = conn.cursor()

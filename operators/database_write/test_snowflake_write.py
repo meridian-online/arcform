@@ -41,6 +41,7 @@ class FakeCursor:
         fail_on: dict[str, Exception] | None = None,
     ) -> None:
         self.statements: list[str] = []
+        self.timeouts: list[tuple[str, float | None]] = []
         self.schemas = list(schemas if schemas is not None else ["PUBLIC"])
         self.tables = list(tables or [])
         self.views = list(views or [])
@@ -57,8 +58,11 @@ class FakeCursor:
         self.rowcount: int = -1
         self.closed = False
 
-    def execute(self, sql: str, params: Any = None) -> "FakeCursor":
+    def execute(
+        self, sql: str, params: Any = None, *, timeout: float | None = None
+    ) -> "FakeCursor":
         self.statements.append(sql)
+        self.timeouts.append((sql, timeout))
         upper = sql.strip().upper()
         for needle, exc in self.fail_on.items():
             if needle.upper() in upper:
@@ -808,10 +812,12 @@ class SnowflakeWriteTests(unittest.TestCase):
         now = [100.0]
 
         class AdvancingCursor(FakeCursor):
-            def execute(self, sql: str, params: Any = None) -> "AdvancingCursor":
+            def execute(
+                self, sql: str, params: Any = None, **kwargs: Any
+            ) -> "AdvancingCursor":
                 if sql.strip().upper().startswith("COPY INTO"):
                     now[0] += 10.0
-                return super().execute(sql, params)
+                return super().execute(sql, params, **kwargs)
 
         cur = AdvancingCursor(
             tables=[("PUBLIC", "region_summary")],
@@ -826,10 +832,11 @@ class SnowflakeWriteTests(unittest.TestCase):
         timeout_stmts = [
             s for s in cur.statements if "STATEMENT_TIMEOUT_IN_SECONDS" in s.upper()
         ]
-        self.assertEqual(len(timeout_stmts), 1, cur.statements)
-        # 60 - 10 elapsed - 2 headroom = 48 (< 50).
-        self.assertIn("= 48", timeout_stmts[0])
-        alter_i = cur.statements.index(timeout_stmts[0])
+        # Refreshed before staging (58s), before COPY INTO (58s), and before BEGIN (48s).
+        self.assertEqual(len(timeout_stmts), 3, cur.statements)
+        self.assertIn("= 58", timeout_stmts[0])
+        self.assertIn("= 48", timeout_stmts[-1])
+        alter_i = cur.statements.index(timeout_stmts[-1])
         begin_i = [s.strip().upper() for s in cur.statements].index("BEGIN")
         self.assertLess(alter_i, begin_i)
 
@@ -838,10 +845,12 @@ class SnowflakeWriteTests(unittest.TestCase):
         now = [100.0]
 
         class SlowSetupCursor(FakeCursor):
-            def execute(self, sql: str, params: Any = None) -> "SlowSetupCursor":
+            def execute(
+                self, sql: str, params: Any = None, **kwargs: Any
+            ) -> "SlowSetupCursor":
                 if sql.strip().upper().startswith("COPY INTO"):
                     now[0] += 70.0
-                return super().execute(sql, params)
+                return super().execute(sql, params, **kwargs)
 
         cur = SlowSetupCursor(
             tables=[("PUBLIC", "region_summary")],
@@ -861,8 +870,10 @@ class SnowflakeWriteTests(unittest.TestCase):
         now2 = [100.0]
 
         class SlowAlterCursor(FakeCursor):
-            def execute(self, sql: str, params: Any = None) -> "SlowAlterCursor":
-                res = super().execute(sql, params)
+            def execute(
+                self, sql: str, params: Any = None, **kwargs: Any
+            ) -> "SlowAlterCursor":
+                res = super().execute(sql, params, **kwargs)
                 if sql.strip().upper().startswith("ALTER TABLE "):
                     now2[0] += 70.0
                 return res
@@ -892,12 +903,28 @@ class SnowflakeWriteTests(unittest.TestCase):
         self.assertEqual(ctx2.exception.added_columns, [["extra", "BIGINT"]])
         self.assertIn("extra", ctx2.exception.message)
 
-    def test_absolute_deadline_epoch_deducts_startup_and_in_statement_timeout_rolls_back_as_timeout(
+    def test_absolute_deadline_epoch_deducts_startup_and_distinguishes_warehouse_timeout(
         self,
     ) -> None:
-        # 1. `deadline_epoch` anchored in Rust (e.g. t0 + 60s) deducts 20s spent in uv/login
-        #    before execute_write starts -> 60 - 20 - 2 headroom = 38s.
-        cur = FakeCursor(
+        class StatementTimeoutError(Exception):
+            errno = 604
+            sqlstate = "57014"
+
+        # 1. `deadline_epoch` deducts 20s spent in uv/login before staging, AND time spent in
+        #    DELETE (15s) reduces INSERT's per-execute timeout from 38s to 23s without emitting
+        #    ALTER SESSION inside the open transaction.
+        now = [1020.0]
+
+        class SlowDeleteCursor(FakeCursor):
+            def execute(
+                self, sql: str, params: Any = None, **kwargs: Any
+            ) -> "SlowDeleteCursor":
+                res = super().execute(sql, params, **kwargs)
+                if sql.strip().upper().startswith("DELETE FROM"):
+                    now[0] += 15.0
+                return res
+
+        cur = SlowDeleteCursor(
             tables=[("PUBLIC", "region_summary")],
             columns=_existing_columns(),
             existing_rows=2,
@@ -905,21 +932,61 @@ class SnowflakeWriteTests(unittest.TestCase):
         sw.execute_write(
             cur,
             _base_request(mode="replace", existing=True, deadline_epoch=1060.0),
-            clock=lambda: 1020.0,
+            clock=lambda: now[0],
         )
         timeout_stmts = [
             s for s in cur.statements if "STATEMENT_TIMEOUT_IN_SECONDS" in s.upper()
         ]
-        self.assertEqual(len(timeout_stmts), 1)
+        self.assertGreaterEqual(len(timeout_stmts), 3)
         self.assertIn("= 38", timeout_stmts[0])
+        upper_stmts = [s.strip().upper() for s in cur.statements]
+        begin_i = upper_stmts.index("BEGIN")
+        commit_i = upper_stmts.index("COMMIT")
+        in_tx = upper_stmts[begin_i + 1 : commit_i]
+        self.assertFalse(
+            any("ALTER SESSION" in s for s in in_tx),
+            f"must not run ALTER SESSION inside open transaction: {in_tx}",
+        )
+        delete_to = [t for s, t in cur.timeouts if s.strip().upper().startswith("DELETE FROM")]
+        insert_to = [t for s, t in cur.timeouts if s.strip().upper().startswith("INSERT INTO")]
+        self.assertEqual(delete_to, [38])
+        self.assertEqual(insert_to, [23])
 
-        # 2. Snowflake statement timeout error inside INSERT (before COMMIT, no ALTER)
-        #    rolls back and emits kind="timeout" so retry.on: [timeout] fires.
-        class StatementTimeoutError(Exception):
-            errno = 604
-            sqlstate = "57014"
+        # 2. Warehouse/account timeout far before step deadline (e.g. 60s warehouse limit on a
+        #    3600s step) rolls back and reports kind="failed" preserving Snowflake's message.
+        cur_wh = FakeCursor(
+            tables=[("PUBLIC", "region_summary")],
+            columns=_existing_columns(),
+            existing_rows=2,
+            fail_on={
+                "INSERT INTO": StatementTimeoutError(
+                    "000604 (57014): Statement reached its statement or warehouse timeout of 60 second(s) and was canceled."
+                )
+            },
+        )
+        with self.assertRaises(sw.WriteError) as ctx_wh:
+            sw.execute_write(
+                cur_wh,
+                _base_request(mode="replace", existing=True, deadline_epoch=4600.0),
+                clock=lambda: 1060.0,
+            )
+        self.assertEqual(ctx_wh.exception.kind, "failed")
+        self.assertIn("timeout of 60 second(s)", ctx_wh.exception.message)
+        self.assertIn("ROLLBACK", [s.strip().upper() for s in cur_wh.statements])
 
-        cur_to = FakeCursor(
+        # 3. Statement timeout near step deadline rolls back and emits kind="timeout" so
+        #    retry.on: [timeout] fires.
+        now_to = [1020.0]
+
+        class StepTimeoutCursor(FakeCursor):
+            def execute(
+                self, sql: str, params: Any = None, **kwargs: Any
+            ) -> "StepTimeoutCursor":
+                if sql.strip().upper().startswith("INSERT INTO"):
+                    now_to[0] = 1058.0
+                return super().execute(sql, params, **kwargs)
+
+        cur_to = StepTimeoutCursor(
             tables=[("PUBLIC", "region_summary")],
             columns=_existing_columns(),
             existing_rows=2,
@@ -929,15 +996,43 @@ class SnowflakeWriteTests(unittest.TestCase):
                 )
             },
         )
-        with self.assertRaises(sw.WriteError) as ctx:
+        with self.assertRaises(sw.WriteError) as ctx_to:
             sw.execute_write(
                 cur_to,
                 _base_request(mode="replace", existing=True, deadline_epoch=1060.0),
-                clock=lambda: 1020.0,
+                clock=lambda: now_to[0],
             )
-        self.assertEqual(ctx.exception.kind, "timeout")
+        self.assertEqual(ctx_to.exception.kind, "timeout")
         self.assertIn("ROLLBACK", [s.strip().upper() for s in cur_to.statements])
         self.assertNotIn("COMMIT", [s.strip().upper() for s in cur_to.statements])
+
+        # 4. Deadline expiring during DELETE rolls back before sending INSERT and reports timeout.
+        now_exp = [1020.0]
+
+        class ExhaustedAfterDeleteCursor(FakeCursor):
+            def execute(
+                self, sql: str, params: Any = None, **kwargs: Any
+            ) -> "ExhaustedAfterDeleteCursor":
+                res = super().execute(sql, params, **kwargs)
+                if sql.strip().upper().startswith("DELETE FROM"):
+                    now_exp[0] = 1061.0
+                return res
+
+        cur_exp = ExhaustedAfterDeleteCursor(
+            tables=[("PUBLIC", "region_summary")],
+            columns=_existing_columns(),
+            existing_rows=2,
+        )
+        with self.assertRaises(sw.WriteError) as ctx_exp:
+            sw.execute_write(
+                cur_exp,
+                _base_request(mode="replace", existing=True, deadline_epoch=1060.0),
+                clock=lambda: now_exp[0],
+            )
+        self.assertEqual(ctx_exp.exception.kind, "timeout")
+        exp_upper = [s.strip().upper() for s in cur_exp.statements]
+        self.assertIn("ROLLBACK", exp_upper)
+        self.assertFalse(any(s.startswith("INSERT INTO") for s in exp_upper))
 
 
 if __name__ == "__main__":
