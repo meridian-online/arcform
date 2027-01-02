@@ -31,6 +31,7 @@
 
 use std::collections::BTreeSet;
 use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -293,9 +294,101 @@ fn reference_index_url(catalog: &Url) -> Result<Url> {
     })
 }
 
-/// Read every table's readable-copy URL from the catalogue's `meta.descriptors`.
-fn catalogue_dataset_urls(catalog: &Url) -> Result<Vec<Url>> {
+/// Scratch directory removed on drop, used to hold the origin catalogue copy while
+/// DuckDB reads `meta.descriptors`.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn make() -> Result<Self> {
+        for _ in 0..16 {
+            let dir = std::env::temp_dir().join(format!(
+                "arc-edge-check-{:x}-{}",
+                std::process::id(),
+                fresh_nonce()
+            ));
+            match std::fs::create_dir(&dir) {
+                Ok(()) => return Ok(Scratch(dir)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(fault(format!("a scratch folder could not be made: {e}"))),
+            }
+        }
+        Err(fault(
+            "a scratch folder could not be made: every name tried was taken",
+        ))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Download origin's copy of `catalog` (via a cache-busting query parameter and
+/// `agent`, honouring `--timeout`, `ARC_USER_AGENT` and no-redirect) into `dest`.
+fn download_origin_catalogue(agent: &ureq::Agent, catalog: &Url, dest: &Path) -> Result<()> {
+    let busted = bust(catalog);
+    let resp = match agent.get(busted.as_str()).call() {
+        Ok(resp) => resp,
+        Err(ureq::Error::Status(code, _)) => {
+            return Err(fault(format!(
+                "cannot read catalogue {catalog}: HTTP {code}"
+            )));
+        }
+        Err(ureq::Error::Transport(t)) => {
+            return Err(fault(format!("cannot read catalogue {catalog}: {t}")));
+        }
+    };
+    match resp.status() {
+        200 => {}
+        code @ 300..=399 => {
+            return Err(fault(format!(
+                "cannot read catalogue {catalog}: HTTP {code}, a redirect to {}; \
+                 arc follows no redirect when checking edge handover",
+                resp.header("location")
+                    .unwrap_or("an address it did not give")
+            )));
+        }
+        code => {
+            return Err(fault(format!(
+                "cannot read catalogue {catalog}: HTTP {code}"
+            )));
+        }
+    }
+    let announced: Option<u64> = resp
+        .header("content-length")
+        .and_then(|n| n.trim().parse().ok());
+    let mut file = std::fs::File::create(dest)
+        .map_err(|e| fault(format!("cannot write scratch catalogue for {catalog}: {e}")))?;
+    let written = std::io::copy(&mut resp.into_reader(), &mut file).map_err(|e| {
+        fault(format!(
+            "cannot read catalogue {catalog}: download failed: {e}"
+        ))
+    })?;
+    file.flush()
+        .map_err(|e| fault(format!("cannot write scratch catalogue for {catalog}: {e}")))?;
+    if let Some(expected) = announced
+        && written != expected
+    {
+        return Err(fault(format!(
+            "cannot read catalogue {catalog}: download stopped at {written} of {expected} bytes"
+        )));
+    }
+    Ok(())
+}
+
+/// Read every table's readable-copy URL from origin's copy of the catalogue's
+/// `meta.descriptors`.
+fn catalogue_dataset_urls(agent: &ureq::Agent, catalog: &Url) -> Result<Vec<Url>> {
     let catalog_str = catalog.as_str();
+    let scratch = Scratch::make()?;
+    let local_catalog = scratch.path().join("open.ducklake");
+    download_origin_catalogue(agent, catalog, &local_catalog)?;
+
     let db = |context: &'static str| {
         move |e: duckdb::Error| {
             fault(format!(
@@ -306,9 +399,14 @@ fn catalogue_dataset_urls(catalog: &Url) -> Result<Vec<Url>> {
     let conn = crate::scratch_duckdb::open_in_memory().map_err(db("open duckdb"))?;
     conn.execute_batch("INSTALL ducklake; LOAD ducklake; INSTALL httpfs; LOAD httpfs;")
         .map_err(db("load ducklake and httpfs"))?;
+    if let Ok(Some(caller)) = crate::user_agent::caller() {
+        conn.execute_batch(&crate::user_agent::duckdb_sql(&caller))
+            .map_err(db("configure httpfs user-agent"))?;
+    }
+    let local_spec = format!("ducklake:{}", local_catalog.display());
     conn.execute_batch(&format!(
         "ATTACH {} AS lake (READ_ONLY);",
-        sql_string_literal(&format!("ducklake:{catalog_str}"))
+        sql_string_literal(&local_spec)
     ))
     .map_err(db("attach catalogue"))?;
 
@@ -373,7 +471,7 @@ fn dedup_urls(urls: Vec<Url>) -> Vec<Url> {
 }
 
 /// Resolve CLI arguments into the ordered, deduplicated list of URLs to check.
-fn resolve(opts: &Options) -> Result<Vec<Url>> {
+fn resolve(opts: &Options, agent: &ureq::Agent) -> Result<Vec<Url>> {
     let lake_base = opts.lake.as_deref().map(parse_lake_base).transpose()?;
     let catalog_url = match (&opts.catalog, &lake_base) {
         (Some(cat), _) => Some(parse_catalog_url(cat)?),
@@ -394,7 +492,7 @@ fn resolve(opts: &Options) -> Result<Vec<Url>> {
         if opts.reference_index {
             urls.push(reference_index_url(&catalog)?);
         }
-        urls.extend(catalogue_dataset_urls(&catalog)?);
+        urls.extend(catalogue_dataset_urls(agent, &catalog)?);
         return Ok(dedup_urls(urls));
     }
 
@@ -559,9 +657,9 @@ pub(crate) fn run(opts: &Options, out: &mut impl Write) -> Result<()> {
     let interval = parse_duration(opts.interval, "--interval", false)?;
     let timeout = parse_duration(opts.timeout, "--timeout", false)?;
 
-    let urls = resolve(opts)?;
-    let total = urls.len();
     let agent = build_agent(timeout);
+    let urls = resolve(opts, &agent)?;
+    let total = urls.len();
 
     let start = Instant::now();
     let mut pending = urls;
@@ -769,7 +867,8 @@ mod tests {
             timeout: 30.0,
             max_age: 60,
         };
-        let urls: Vec<String> = resolve(&opts)
+        let agent = build_agent(Duration::from_secs(5));
+        let urls: Vec<String> = resolve(&opts, &agent)
             .unwrap()
             .into_iter()
             .map(String::from)
@@ -794,7 +893,7 @@ mod tests {
             timeout: 30.0,
             max_age: 60,
         };
-        let urls: Vec<String> = resolve(&url_only)
+        let urls: Vec<String> = resolve(&url_only, &agent)
             .unwrap()
             .into_iter()
             .map(String::from)
@@ -814,7 +913,8 @@ mod tests {
             timeout: 30.0,
             max_age: 60,
         };
-        let err = resolve(&no_lake).unwrap_err();
+        let agent = build_agent(Duration::from_secs(5));
+        let err = resolve(&no_lake, &agent).unwrap_err();
         assert_eq!(err.exit_code(), 2);
         assert!(err.to_string().contains("--lake"), "{err}");
 
@@ -828,7 +928,7 @@ mod tests {
             timeout: 30.0,
             max_age: 60,
         };
-        assert_eq!(resolve(&nothing).unwrap_err().exit_code(), 2);
+        assert_eq!(resolve(&nothing, &agent).unwrap_err().exit_code(), 2);
 
         let bad_lake_query = Options {
             addresses: vec!["fda/ndc".into()],
@@ -840,7 +940,7 @@ mod tests {
             timeout: 30.0,
             max_age: 60,
         };
-        assert_eq!(resolve(&bad_lake_query).unwrap_err().exit_code(), 2);
+        assert_eq!(resolve(&bad_lake_query, &agent).unwrap_err().exit_code(), 2);
     }
 
     #[test]

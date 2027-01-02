@@ -17,6 +17,7 @@ use serde_json::json;
 #[derive(Clone)]
 struct ServedObject {
     body: Vec<u8>,
+    stale_body: Option<Vec<u8>>,
     etag: String,
     stale_etag: Option<String>,
     stale_for: usize,
@@ -101,6 +102,7 @@ impl MockLake {
 fn ok_obj(etag: &str) -> ServedObject {
     ServedObject {
         body: b"PAR1".to_vec(),
+        stale_body: None,
         etag: etag.to_string(),
         stale_etag: None,
         stale_for: 0,
@@ -173,14 +175,16 @@ fn handle_connection(stream: TcpStream, state: &Arc<Mutex<MockLakeState>>) -> st
                 if let Some(loc) = &obj.redirect_to {
                     return (None, String::new(), String::new(), None, Some(loc.clone()));
                 }
-                let (etag, status) = if !head && !as_origin && obj.stale_for > 0 {
+                let (body, etag, status) = if !head && !as_origin && obj.stale_for > 0 {
                     obj.stale_for -= 1;
                     (
+                        obj.stale_body.clone().unwrap_or_else(|| obj.body.clone()),
                         obj.stale_etag.clone().unwrap_or_else(|| obj.etag.clone()),
                         "HIT".to_string(),
                     )
                 } else {
                     (
+                        obj.body.clone(),
                         obj.etag.clone(),
                         if as_origin {
                             "DYNAMIC".to_string()
@@ -189,13 +193,7 @@ fn handle_connection(stream: TcpStream, state: &Arc<Mutex<MockLakeState>>) -> st
                         },
                     )
                 };
-                (
-                    Some(obj.body.clone()),
-                    etag,
-                    status,
-                    obj.cache_control.clone(),
-                    None,
-                )
+                (Some(body), etag, status, obj.cache_control.clone(), None)
             })
         };
 
@@ -741,5 +739,116 @@ fn custom_max_age_flag_adjusts_threshold_and_caller_user_agent_is_sent() {
         uas.iter()
             .all(|ua| ua.starts_with("EdgeTestCaller/1.0 arc/")),
         "unexpected User-Agent headers: {uas:?}"
+    );
+}
+
+#[test]
+fn no_arg_mode_reads_catalogue_from_origin_not_stale_edge() {
+    let old_dir = tempfile::tempdir().unwrap();
+    let new_dir = tempfile::tempdir().unwrap();
+    let lake = MockLake::start();
+    let old_catalog = build_catalogue(old_dir.path(), &[("fda.ndc", lake.url("fda/ndc.parquet"))]);
+    let new_catalog = build_catalogue(
+        new_dir.path(),
+        &[
+            ("fda.ndc", lake.url("fda/ndc.parquet")),
+            ("census.new_table", lake.url("census/new_table.parquet")),
+        ],
+    );
+
+    lake.put("/fda/ndc.parquet", ok_obj("\"n\""));
+    lake.put(
+        "/census/new_table.parquet",
+        ServedObject {
+            cache_control: None,
+            ..ok_obj("\"t\"")
+        },
+    );
+    lake.put(
+        "/catalog/open.ducklake",
+        ServedObject {
+            body: new_catalog.clone(),
+            stale_body: Some(old_catalog.clone()),
+            stale_etag: Some("\"c1\"".into()),
+            stale_for: 2,
+            ..ok_obj("\"c2\"")
+        },
+    );
+
+    // Even while the edge still serves the old catalogue missing census.new_table,
+    // discovery downloads origin's catalogue and catches the new table's missing max-age.
+    let (code, stdout, stderr) = run_edge_check_env(
+        &lake.base_url(),
+        "2",
+        &[],
+        &[("ARC_USER_AGENT", "OriginDiscovery/1.0")],
+    );
+    assert_eq!(code, Some(1), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        stdout.contains("new_table.parquet: the origin sends cache-control (none)"),
+        "stdout:\n{stdout}"
+    );
+    let uas = lake.user_agents();
+    assert!(!uas.is_empty());
+    assert!(
+        uas.iter()
+            .all(|ua| ua.starts_with("OriginDiscovery/1.0 arc/")),
+        "unexpected User-Agent headers: {uas:?}"
+    );
+
+    // Once the new table carries a short max-age, no-arg mode checks all three addresses
+    // and passes as soon as the edge catalogue hands over.
+    lake.put("/census/new_table.parquet", ok_obj("\"t\""));
+    lake.put(
+        "/catalog/open.ducklake",
+        ServedObject {
+            body: new_catalog,
+            stale_body: Some(old_catalog),
+            stale_etag: Some("\"c1\"".into()),
+            stale_for: 2,
+            ..ok_obj("\"c2\"")
+        },
+    );
+    let (code, stdout, stderr) = run_edge_check(&lake.base_url(), "2", &[]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    for path in [
+        "catalog/open.ducklake",
+        "fda/ndc.parquet",
+        "census/new_table.parquet",
+    ] {
+        assert!(
+            stdout.contains(&format!("ok   {}: edge matches origin", lake.url(path))),
+            "missing {path} in:\n{stdout}"
+        );
+    }
+}
+
+#[test]
+fn redirect_on_catalogue_in_no_arg_mode_is_not_followed_and_exits_2() {
+    let dir = tempfile::tempdir().unwrap();
+    let lake = MockLake::start();
+    let catalog_bytes = build_catalogue(dir.path(), &[("fda.ndc", lake.url("fda/ndc.parquet"))]);
+    lake.put(
+        "/other/open.ducklake",
+        ServedObject {
+            body: catalog_bytes,
+            ..ok_obj("\"c\"")
+        },
+    );
+    lake.put(
+        "/catalog/open.ducklake",
+        ServedObject {
+            redirect_to: Some(lake.url("other/open.ducklake")),
+            ..ok_obj("\"c\"")
+        },
+    );
+
+    let (code, stdout, stderr) = run_edge_check(&lake.base_url(), "2", &[]);
+    assert_eq!(code, Some(2), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(stderr.contains("redirect"), "stderr:\n{stderr}");
+    assert!(stderr.contains("other/open.ducklake"), "stderr:\n{stderr}");
+    assert!(
+        !lake.requested_paths().contains("/other/open.ducklake"),
+        "catalogue redirect target must not be fetched"
     );
 }
