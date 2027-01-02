@@ -1876,7 +1876,9 @@ pub(crate) struct ItemCreatedView {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct SessionCatalog {
     pub(crate) macros: std::collections::HashSet<String>,
-    pub(crate) views: std::collections::HashSet<String>,
+    /// Lowercased `(schema, view_name)` pairs for persistent views whose definitions
+    /// depend on session-local state.
+    pub(crate) views: std::collections::HashSet<(String, String)>,
 }
 
 /// Result of inspecting a list SQL step for views to materialise and persistent macros/views
@@ -2014,11 +2016,11 @@ pub(crate) fn database_session_objects(
             catalog_relations.insert(name.to_lowercase());
         }
     }
-    let mut stored_views: Vec<(String, String)> = Vec::new();
+    let mut stored_views: Vec<(String, String, String)> = Vec::new();
     {
         let mut stmt = conn
             .prepare(
-                "SELECT view_name, sql FROM duckdb_views() \
+                "SELECT schema_name, view_name, sql FROM duckdb_views() \
                  WHERE NOT internal AND NOT temporary \
                    AND NOT starts_with(schema_name, '_arcform_')",
             )
@@ -2030,13 +2032,17 @@ pub(crate) fn database_session_objects(
             .next()
             .map_err(|e| map_err("read persistent view row", e))?
         {
-            let name: String = row
+            let schema: String = row
                 .get(0)
+                .map_err(|e| map_err("read persistent view schema", e))?;
+            let name: String = row
+                .get(1)
                 .map_err(|e| map_err("read persistent view name", e))?;
+            let schema_lower = schema.to_lowercase();
             let lower = name.to_lowercase();
             catalog_relations.insert(lower.clone());
             let view_sql: Option<String> = row
-                .get(1)
+                .get(2)
                 .map_err(|e| map_err("read persistent view definition", e))?;
             if let Some(sql_text) = view_sql {
                 let body = parse_definition_stmt(&sql_text, conn_names)
@@ -2045,7 +2051,7 @@ pub(crate) fn database_session_objects(
                         DefStmt::Drop { .. } | DefStmt::Rename { .. } => None,
                     })
                     .unwrap_or(sql_text);
-                stored_views.push((lower, body));
+                stored_views.push((schema_lower, lower, body));
             }
         }
     }
@@ -2068,8 +2074,9 @@ pub(crate) fn database_session_objects(
                 changed = true;
             }
         }
-        for (name, body) in &stored_views {
-            if !session.views.contains(name)
+        for (schema, name, body) in &stored_views {
+            let key = (schema.clone(), name.clone());
+            if !session.views.contains(&key)
                 && macro_body_needs_session(
                     body,
                     &empty_temps,
@@ -2079,7 +2086,7 @@ pub(crate) fn database_session_objects(
                     Some(&catalog_relations),
                 )
             {
-                session.views.insert(name.clone());
+                session.views.insert(key);
                 changed = true;
             }
         }
@@ -2141,25 +2148,23 @@ fn body_tokens_need_session(
             match tok {
                 SqlTok::Str(_) if check_file_readers => return true,
                 SqlTok::Ident { text, quoted } => {
-                    // Check `<schema>.<view>` (advance across `main.v` as well as bare `v`).
-                    let is_schema_prefix = matches!(tokens.get(idx + 1), Some(SqlTok::Punct(b'.')));
-                    let target_name =
-                        if is_schema_prefix && matches!(text.as_str(), "main" | "_arcform_item") {
-                            match tokens.get(idx + 2) {
-                                Some(SqlTok::Ident { text: inner, .. }) => Some(inner.as_str()),
-                                _ => None,
-                            }
-                        } else if !is_schema_prefix {
-                            Some(text.as_str())
-                        } else {
-                            None
-                        };
-                    if let Some(rel) = target_name
-                        && !matches!(tokens.get(idx + 1), Some(SqlTok::Punct(b'(')))
-                        && session.views.contains(rel)
+                    if let Some((parts, next)) = read_ident_chain(tokens, idx)
+                        && !matches!(tokens.get(next), Some(SqlTok::Punct(b'(')))
                     {
-                        return true;
+                        let matched_view = match parts.as_slice() {
+                            [name] => session
+                                .views
+                                .contains(&("main".to_string(), (*name).to_string())),
+                            [.., schema, name] => session
+                                .views
+                                .contains(&((*schema).to_string(), (*name).to_string())),
+                            [] => false,
+                        };
+                        if matched_view {
+                            return true;
+                        }
                     }
+                    let is_schema_prefix = matches!(tokens.get(idx + 1), Some(SqlTok::Punct(b'.')));
                     if check_file_readers
                         && *quoted
                         && !is_schema_prefix
@@ -2532,7 +2537,6 @@ fn apply_item_view_stmt(
                 }
             }
         } else if !if_not_exists || !views.iter().any(|(k, _)| k == &lower) {
-            session.views.remove(&lower);
             local_tables.insert(lower);
         }
     } else if first.is_kw("drop") {
@@ -4075,6 +4079,9 @@ mod tests {
              CREATE MACRO dyn_macro() AS TABLE SELECT * FROM query('SELECT 1');
              CREATE MACRO quoted_table() AS TABLE SELECT \"a.csv\" FROM \"MyTable\";
              CREATE MACRO catalog_csv_table() AS TABLE SELECT * FROM \"local.csv\";
+             CREATE SCHEMA staging;
+             CREATE TABLE main.prices AS SELECT 10 AS price;
+             CREATE VIEW staging.prices AS SELECT * FROM read_csv('{csv_sql}', header=true);
              CREATE VIEW main_env_v AS SELECT current_setting('threads') AS cur_threads;
              CREATE VIEW main_chained_v AS SELECT * FROM main_env_v;
              CREATE VIEW main_csv_v AS SELECT * FROM read_csv('{csv_sql}', header=true);
@@ -4094,17 +4101,41 @@ mod tests {
         assert!(!found.macros.contains("pure_double"));
         assert!(!found.macros.contains("quoted_table"));
         assert!(!found.macros.contains("catalog_csv_table"));
-        assert!(found.views.contains("main_env_v"));
-        assert!(found.views.contains("main_chained_v"));
-        assert!(found.views.contains("main_csv_v"));
-        assert!(!found.views.contains("main_pure_v"));
+        assert!(
+            found
+                .views
+                .contains(&("main".to_string(), "main_env_v".to_string()))
+        );
+        assert!(
+            found
+                .views
+                .contains(&("main".to_string(), "main_chained_v".to_string()))
+        );
+        assert!(
+            found
+                .views
+                .contains(&("main".to_string(), "main_csv_v".to_string()))
+        );
+        assert!(
+            found
+                .views
+                .contains(&("staging".to_string(), "prices".to_string()))
+        );
+        assert!(
+            !found
+                .views
+                .contains(&("main".to_string(), "main_pure_v".to_string()))
+        );
 
-        // Views reading a session-dependent `main` view (bare or `main.`-qualified) need
-        // materialisation, while selecting a column with the same name from a plain table
+        // Views reading a session-dependent view (bare `main`, `main.`-qualified, or
+        // `staging.`-qualified) need materialisation, while a bare read of `main.prices`
+        // alongside `staging.prices`, a column with the same name, or a pure `main` view
         // does not.
         let list_views = item_created_views(
             "CREATE VIEW v_reads_env AS SELECT * FROM main_env_v;\n\
              CREATE VIEW v_reads_qual_env AS SELECT * FROM main.main_chained_v;\n\
+             CREATE VIEW v_reads_staging_csv AS SELECT * FROM staging.prices;\n\
+             CREATE VIEW v_reads_main_prices AS SELECT * FROM prices;\n\
              CREATE VIEW v_col_same_name AS SELECT main_env_v FROM \"MyTable\";\n\
              CREATE VIEW v_reads_pure AS SELECT * FROM main_pure_v;",
             &no_conns,
@@ -4123,6 +4154,8 @@ mod tests {
             vec![
                 ("v_reads_env", true),
                 ("v_reads_qual_env", true),
+                ("v_reads_staging_csv", true),
+                ("v_reads_main_prices", false),
                 ("v_col_same_name", false),
                 ("v_reads_pure", false),
             ]
