@@ -608,8 +608,9 @@ impl Attached {
                             link.references.iter().map(|c| dbx_ident(c)).collect(),
                         )
                     } else if kind == Kind::Snowflake {
+                        let sf_db = self.sf_effective_database();
                         (
-                            sf_table(self.sf_database(), schema, &link.parent.name),
+                            sf_table(sf_db.as_deref(), schema, &link.parent.name),
                             link.references.iter().map(|c| sf_ident(c)).collect(),
                         )
                     } else {

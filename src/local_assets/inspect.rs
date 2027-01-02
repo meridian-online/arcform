@@ -656,6 +656,17 @@ fn load_protocol_context(protocol_dir: &Path) -> Result<ProtocolContext> {
             }
         }
     }
+    let uses_snowflake = manifest
+        .connections
+        .values()
+        .any(|c| c.r#type == crate::connection::ConnectionType::Snowflake)
+        || crate::connection::ConnectionType::from_engine_name(&manifest.engine)
+            == Some(crate::connection::ConnectionType::Snowflake);
+    if uses_snowflake
+        && let Some((pack_id, _)) = crate::local_assets::catalogue::snowflake_driver_pack_for_host()
+    {
+        used_pack_ids.insert(pack_id.to_string());
+    }
     Ok(ProtocolContext {
         manifest,
         used_pack_ids,
@@ -1195,5 +1206,24 @@ mod tests {
             compute_pack_status(&def, Some(&entry_new), &[inst_new], false),
             OperatorPackStatus::InstalledCurrent
         );
+    }
+
+    #[test]
+    fn load_protocol_context_marks_snowflake_driver_pack_used_when_connection_declared() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("arcform.yaml"),
+            "name: sf_proto\nconnections:\n  wh:\n    type: snowflake\n    host: acme\n    database: ANALYTICS\nsteps: []\n",
+        )
+        .unwrap();
+        let ctx = load_protocol_context(dir.path()).unwrap();
+        if let Some((pack_id, _)) = crate::local_assets::catalogue::snowflake_driver_pack_for_host()
+        {
+            assert!(
+                ctx.used_pack_ids.contains(pack_id),
+                "expected Snowflake driver pack '{pack_id}' in used_pack_ids: {:?}",
+                ctx.used_pack_ids
+            );
+        }
     }
 }

@@ -819,6 +819,8 @@ fn open_attached_inner(
         cancel: RefCell::new(None),
         pins,
         rotated_secret_var,
+        sf_resolved_db: RefCell::new(None),
+        sf_resolved_schema: RefCell::new(None),
     };
     attached.attach()?;
     Ok(attached)
@@ -990,6 +992,10 @@ pub(crate) struct Attached {
     /// Variable name whose Snowflake OAuth refresh token was rotated during opening, if any.
     #[cfg_attr(not(feature = "mcp"), allow(dead_code))]
     rotated_secret_var: Option<String>,
+    /// Cached Snowflake database name after exact-first / uppercase-fallback resolution.
+    pub(super) sf_resolved_db: RefCell<Option<Option<String>>>,
+    /// Cached Snowflake configured schema name after exact-first / uppercase-fallback resolution.
+    pub(super) sf_resolved_schema: RefCell<Option<Option<String>>>,
 }
 
 /// When a request must have finished by, and whether a caller cancelled it.

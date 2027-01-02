@@ -281,6 +281,29 @@ fn snowflake_foreign_keys(imported: &[Row], exported: &[Row]) -> Vec<ForeignKey>
     links
 }
 
+/// Resolve a configured Snowflake identifier (`database:` or `schema:`): if it is already
+/// all-uppercase return it directly without probing; otherwise try the exact spelling
+/// first (preserving genuinely lowercase/mixed-case quoted identifiers) and fall back to
+/// `to_ascii_uppercase()` only when Snowflake reports `is_sf_missing_or_denied`.
+fn resolve_sf_casing<F>(raw: &str, mut probe: F) -> Result<String, DatabaseError>
+where
+    F: FnMut(&str) -> Result<(), DatabaseError>,
+{
+    let upper = raw.to_ascii_uppercase();
+    if upper == raw {
+        return Ok(raw.to_string());
+    }
+    match probe(raw) {
+        Ok(()) => Ok(raw.to_string()),
+        Err(first_err) if is_sf_missing_or_denied(&first_err) => match probe(&upper) {
+            Ok(()) => Ok(upper),
+            Err(second_err) if is_sf_missing_or_denied(&second_err) => Err(first_err),
+            Err(second_err) => Err(second_err),
+        },
+        Err(first_err) => Err(first_err),
+    }
+}
+
 struct SfRelation {
     schema: String,
     name: String,
@@ -289,8 +312,8 @@ struct SfRelation {
 }
 
 impl Attached {
-    /// The database this Snowflake connection targets, if declared.
-    pub(super) fn sf_database(&self) -> Option<&str> {
+    /// The raw database configured on this Snowflake connection, if declared.
+    fn sf_database_raw(&self) -> Option<&str> {
         self.connection
             .database
             .as_deref()
@@ -298,27 +321,79 @@ impl Attached {
             .filter(|d| !d.is_empty())
     }
 
-    fn sf_scope_clause(&self) -> String {
-        match (
-            self.sf_database(),
-            self.connection
-                .schema
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty()),
-        ) {
-            (Some(db), Some(schema)) => format!("IN SCHEMA {}.{}", sf_ident(db), sf_ident(schema)),
-            (None, Some(schema)) => format!("IN SCHEMA {}", sf_ident(schema)),
-            (Some(db), None) => format!("IN DATABASE {}", sf_ident(db)),
-            (None, None) => String::new(),
-        }
+    /// The raw schema configured on this Snowflake connection, if declared.
+    fn sf_schema_raw(&self) -> Option<&str> {
+        self.connection
+            .schema
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
     }
 
-    fn sf_schema_scope(&self, schema: &str) -> String {
-        match self.sf_database() {
-            Some(db) => format!("IN SCHEMA {}.{}", sf_ident(db), sf_ident(schema)),
-            None => format!("IN SCHEMA {}", sf_ident(schema)),
+    /// The effective Snowflake database name: the resolved casing when already resolved
+    /// during this session, otherwise the declared database.
+    pub(super) fn sf_effective_database(&self) -> Option<String> {
+        if let Some(ref cached) = *self.sf_resolved_db.borrow() {
+            return cached.clone();
         }
+        self.sf_database_raw().map(str::to_string)
+    }
+
+    /// Resolve the configured Snowflake `database:` casing once (exact spelling first,
+    /// falling back to `to_ascii_uppercase()` when Snowflake reports missing/denied).
+    fn sf_resolve_database(&self, clock: &Clock) -> Result<Option<String>, DatabaseError> {
+        if let Some(ref cached) = *self.sf_resolved_db.borrow() {
+            return Ok(cached.clone());
+        }
+        let Some(raw) = self.sf_database_raw() else {
+            *self.sf_resolved_db.borrow_mut() = Some(None);
+            return Ok(None);
+        };
+        let resolved = resolve_sf_casing(raw, |candidate| {
+            self.sf_select(
+                clock,
+                "\"name\"::VARCHAR",
+                &format!("SHOW SCHEMAS IN DATABASE {} LIMIT 1", sf_ident(candidate)),
+                "",
+            )
+            .map(|_| ())
+        })?;
+        *self.sf_resolved_db.borrow_mut() = Some(Some(resolved.clone()));
+        Ok(Some(resolved))
+    }
+
+    /// Resolve the configured Snowflake `schema:` casing once (exact spelling first,
+    /// falling back to `to_ascii_uppercase()` when Snowflake reports missing/denied).
+    fn sf_resolve_schema(
+        &self,
+        clock: &Clock,
+        db: Option<&str>,
+    ) -> Result<Option<String>, DatabaseError> {
+        if let Some(ref cached) = *self.sf_resolved_schema.borrow() {
+            return Ok(cached.clone());
+        }
+        let Some(raw) = self.sf_schema_raw() else {
+            *self.sf_resolved_schema.borrow_mut() = Some(None);
+            return Ok(None);
+        };
+        let resolved = resolve_sf_casing(raw, |candidate| {
+            let scope = sf_schema_scope_for(db, candidate);
+            self.sf_select(
+                clock,
+                "\"name\"::VARCHAR",
+                &format!("SHOW TABLES {scope} LIMIT 1"),
+                "",
+            )
+            .map(|_| ())
+        })?;
+        *self.sf_resolved_schema.borrow_mut() = Some(Some(resolved.clone()));
+        Ok(Some(resolved))
+    }
+
+    fn sf_scope_clause_resolved(&self, clock: &Clock) -> Result<String, DatabaseError> {
+        let db = self.sf_resolve_database(clock)?;
+        let schema = self.sf_resolve_schema(clock, db.as_deref())?;
+        Ok(sf_scope_for(db.as_deref(), schema.as_deref()))
     }
 
     /// Run a `SHOW` or `SELECT` command in Snowflake via `snowflake_query` and project
@@ -353,9 +428,10 @@ impl Attached {
     fn sf_list_schemas(
         &self,
         clock: &Clock,
+        db: Option<&str>,
         page_size: usize,
     ) -> Result<Vec<String>, DatabaseError> {
-        let scope = match self.sf_database() {
+        let scope = match db {
             Some(db) => format!("IN DATABASE {}", sf_ident(db)),
             None => String::new(),
         };
@@ -378,11 +454,12 @@ impl Attached {
     fn sf_list_kind(
         &self,
         clock: &Clock,
+        db: Option<&str>,
+        scope: &str,
         show_verb: &str,
         projection: &str,
         page_size: usize,
     ) -> Result<Vec<Row>, DatabaseError> {
-        let scope = self.sf_scope_clause();
         let non_info = "upper(\"schema_name\") <> 'INFORMATION_SCHEMA'";
         let first_cmd = format!(
             "{} LIMIT {page_size}",
@@ -411,10 +488,10 @@ impl Attached {
                 self.sf_select(clock, projection, &sql, non_info)
             });
         }
-        let schemas = self.sf_list_schemas(clock, page_size)?;
+        let schemas = self.sf_list_schemas(clock, db, page_size)?;
         let mut all = Vec::new();
         for schema in schemas {
-            let schema_scope = self.sf_schema_scope(&schema);
+            let schema_scope = sf_schema_scope_for(db, &schema);
             let rows = page_show_rows(page_size, 1, |after| {
                 let sql = match after {
                     Some(cursor) => format!(
@@ -435,9 +512,12 @@ impl Attached {
         clock: &Clock,
     ) -> Result<(Vec<Row>, Vec<Row>), DatabaseError> {
         let page_size = SNOWFLAKE_SHOW_PAGE_SIZE;
-        let scope = self.sf_scope_clause();
+        let db = self.sf_resolve_database(clock)?;
+        let scope = self.sf_scope_clause_resolved(clock)?;
         let mut tables = self.sf_list_kind(
             clock,
+            db.as_deref(),
+            &scope,
             "SHOW TABLES",
             "\"schema_name\"::VARCHAR, \"name\"::VARCHAR, 'BASE TABLE'::VARCHAR, \
              \"rows\"::VARCHAR, \"bytes\"::VARCHAR",
@@ -445,6 +525,8 @@ impl Attached {
         )?;
         let views = self.sf_list_kind(
             clock,
+            db.as_deref(),
+            &scope,
             "SHOW VIEWS",
             "\"schema_name\"::VARCHAR, \"name\"::VARCHAR, 'VIEW'::VARCHAR, \
              NULL::VARCHAR, NULL::VARCHAR",
@@ -487,11 +569,12 @@ impl Attached {
     fn sf_find_relation(
         &self,
         clock: &Clock,
+        db: Option<&str>,
         schema: &str,
         name: &str,
     ) -> Result<SfRelation, DatabaseError> {
         let try_schema = |s: &str| -> Result<Option<SfRelation>, DatabaseError> {
-            let scope = self.sf_schema_scope(s);
+            let scope = sf_schema_scope_for(db, s);
             let like = sf_like_exact(name);
             let table_rows = self.sf_select(
                 clock,
@@ -555,13 +638,14 @@ impl Attached {
         schema: &str,
         name: &str,
     ) -> Result<Facts, DatabaseError> {
+        let db = self.sf_resolve_database(clock)?;
         let SfRelation {
             schema: actual_schema,
             name: actual_name,
             kind,
             estimated_rows,
-        } = self.sf_find_relation(clock, schema, name)?;
-        let full = sf_table(self.sf_database(), &actual_schema, &actual_name);
+        } = self.sf_find_relation(clock, db.as_deref(), schema, name)?;
+        let full = sf_table(db.as_deref(), &actual_schema, &actual_name);
         let obj_kind = if kind == TableKind::View {
             "VIEW"
         } else {
@@ -690,7 +774,8 @@ impl Attached {
         schema: &str,
         name: &str,
     ) -> Result<BTreeSet<String>, DatabaseError> {
-        let full = sf_table(self.sf_database(), schema, name);
+        let db = self.sf_resolve_database(clock)?;
+        let full = sf_table(db.as_deref(), schema, name);
         let rows = self.sf_select(
             clock,
             "\"column_name\"::VARCHAR, \"default\"::VARCHAR, \"autoincrement\"::VARCHAR",
@@ -718,7 +803,8 @@ impl Attached {
         rows: u64,
         path: &Path,
     ) -> Result<(u64, &'static str), DatabaseError> {
-        let table = sf_table(self.sf_database(), facts.schema(), &facts.description.name);
+        let db = self.sf_resolve_database(clock)?;
+        let table = sf_table(db.as_deref(), facts.schema(), &facts.description.name);
         if facts.kind == TableKind::Table {
             match self.copy_remote(
                 clock,
@@ -736,6 +822,22 @@ impl Attached {
         let taken =
             self.copy_remote(clock, &format!("SELECT * FROM {table} LIMIT {rows}"), path)?;
         Ok((taken, "limit"))
+    }
+}
+
+fn sf_scope_for(db: Option<&str>, schema: Option<&str>) -> String {
+    match (db, schema) {
+        (Some(db), Some(schema)) => format!("IN SCHEMA {}.{}", sf_ident(db), sf_ident(schema)),
+        (None, Some(schema)) => format!("IN SCHEMA {}", sf_ident(schema)),
+        (Some(db), None) => format!("IN DATABASE {}", sf_ident(db)),
+        (None, None) => String::new(),
+    }
+}
+
+fn sf_schema_scope_for(db: Option<&str>, schema: &str) -> String {
+    match db {
+        Some(db) => format!("IN SCHEMA {}.{}", sf_ident(db), sf_ident(schema)),
+        None => format!("IN SCHEMA {}", sf_ident(schema)),
     }
 }
 
@@ -940,5 +1042,58 @@ mod tests {
         .unwrap();
         assert_eq!(calls, 2);
         assert_eq!(stuck.len(), 4);
+    }
+
+    #[test]
+    fn resolve_sf_casing_tries_exact_first_falls_back_to_uppercase_and_fails_closed() {
+        // Already uppercase skips probing completely.
+        let mut calls = Vec::new();
+        let got = resolve_sf_casing("TPCH_SF1", |c| {
+            calls.push(c.to_string());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(got, "TPCH_SF1");
+        assert!(calls.is_empty());
+
+        // Exact lowercase/mixed-case match wins without probing uppercase.
+        let mut calls = Vec::new();
+        let got = resolve_sf_casing("MyMixedDb", |c| {
+            calls.push(c.to_string());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(got, "MyMixedDb");
+        assert_eq!(calls, vec!["MyMixedDb"]);
+
+        // Missing exact lowercase falls back to uppercase on Snowflake missing/denied error.
+        let mut calls = Vec::new();
+        let got = resolve_sf_casing("tpch_sf1", |c| {
+            calls.push(c.to_string());
+            if c == "TPCH_SF1" {
+                Ok(())
+            } else {
+                Err(DatabaseError::new(
+                    DatabaseErrorCode::Failed,
+                    "SQL compilation error: Schema 'tpch_sf1' does not exist or not authorized.",
+                ))
+            }
+        })
+        .unwrap();
+        assert_eq!(got, "TPCH_SF1");
+        assert_eq!(calls, vec!["tpch_sf1", "TPCH_SF1"]);
+
+        // Network/auth errors fail closed immediately without falling back.
+        let mut calls = Vec::new();
+        let err = resolve_sf_casing("analytics", |c| {
+            calls.push(c.to_string());
+            Err(DatabaseError::new(
+                DatabaseErrorCode::Unreachable,
+                "connection dropped",
+            ))
+        })
+        .unwrap_err();
+        assert_eq!(err.code, DatabaseErrorCode::Unreachable);
+        assert_eq!(calls, vec!["analytics"]);
     }
 }
