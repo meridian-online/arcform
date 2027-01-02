@@ -1350,7 +1350,7 @@ fn run_list_block(
             } else if kind == AssetKind::Table {
                 outside_table_producers.push((
                     step_name.clone(),
-                    crate::block::normalize_local_table_ident(p),
+                    crate::block::outside_table_key(run.manifest, step_name, p),
                 ));
             }
         }

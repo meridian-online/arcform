@@ -1856,6 +1856,36 @@ impl<'a> Lexer<'a> {
         }
         Some(name)
     }
+
+    /// Consume one target in a `DROP` comma-separated target list, returning `None` at
+    /// end-of-statement or `CASCADE`/`RESTRICT`, `Some(Some(name))` for an unqualified or
+    /// `_arcform_item`-qualified non-scratch target, and `Some(None)` for any other schema
+    /// or `__arc_*` scratch target (so the caller can advance past it to later targets).
+    fn next_drop_target_item_name(&mut self) -> Option<Option<String>> {
+        let peek = self.peek_word()?;
+        if peek.is_kw("cascade") || peek.is_kw("restrict") {
+            return None;
+        }
+        let mut parts = vec![self.next_word()?.text];
+        loop {
+            self.skip_trivia();
+            if self.src.as_bytes().get(self.pos) == Some(&b'.') {
+                self.pos += 1;
+                parts.push(self.next_word()?.text);
+            } else {
+                break;
+            }
+        }
+        let name = match parts.as_slice() {
+            [name] => name.clone(),
+            [schema, name] if schema.eq_ignore_ascii_case("_arcform_item") => name.clone(),
+            _ => return Some(None),
+        };
+        if name.starts_with(crate::introspect::SCRATCH_PREFIX) {
+            return Some(None);
+        }
+        Some(Some(name))
+    }
 }
 
 /// A persistent non-scratch view left in `_arcform_item` by a list SQL step.
@@ -2696,22 +2726,29 @@ fn apply_item_view_stmt(
                 return;
             }
         }
-        let Some(name) = cur.next_item_object_name() else {
-            return;
-        };
-        let lower = name.to_lowercase();
-        if is_view {
-            views.retain(|(k, _)| k != &lower);
-            dropped_preexisting.insert(lower);
-        } else if is_table {
-            local_tables.remove(&lower);
-            dropped_preexisting.insert(lower);
-        } else if classify_session {
-            session
-                .macros
-                .remove(&("_arcform_item".to_string(), lower.clone()));
-            session.pure_item_macros.remove(&lower);
-            defs.record_sql(stmt, conn_names);
+        while let Some(maybe_name) = cur.next_drop_target_item_name() {
+            if let Some(name) = maybe_name {
+                let lower = name.to_lowercase();
+                if is_view {
+                    views.retain(|(k, _)| k != &lower);
+                    dropped_preexisting.insert(lower);
+                } else if is_table {
+                    local_tables.remove(&lower);
+                    dropped_preexisting.insert(lower);
+                } else if classify_session {
+                    session
+                        .macros
+                        .remove(&("_arcform_item".to_string(), lower.clone()));
+                    session.pure_item_macros.remove(&lower);
+                    defs.record_sql(stmt, conn_names);
+                }
+            }
+            cur.skip_trivia();
+            if cur.src.as_bytes().get(cur.pos) == Some(&b',') {
+                cur.pos += 1;
+            } else {
+                break;
+            }
         }
     } else if first.is_kw("alter") {
         let Some(word) = cur.next_word() else {
@@ -4354,6 +4391,28 @@ mod tests {
                 ("v_reads_pure", false),
             ]
         );
+        // Multi-target `DROP VIEW v1, v2`, `DROP TABLE __arc_tmp, b`, and `DROP TABLE a, b`
+        // followed by `CREATE VIEW IF NOT EXISTS b` all track every target in the drop list.
+        let multi_drop_views = item_created_views(
+            "CREATE VIEW v1 AS SELECT 1 AS x;\n\
+             CREATE VIEW v2 AS SELECT 2 AS x;\n\
+             DROP VIEW v1, v2;\n\
+             CREATE VIEW v3 AS SELECT 3 AS x;\n\
+             DROP VIEW __arc_tmp, v3 CASCADE;\n\
+             DROP TABLE a, b;\n\
+             CREATE VIEW IF NOT EXISTS b AS SELECT getenv('ARC_ITEM_TICKER') AS k;",
+            &no_conns,
+            &no_defs,
+            &no_cat,
+            &found,
+            false,
+            true,
+        );
+        assert_eq!(multi_drop_views.views.len(), 1);
+        assert_eq!(multi_drop_views.views[0].name, "b");
+        assert!(!multi_drop_views.views[0].if_not_exists);
+        assert!(multi_drop_views.views[0].needs_session_materialization);
+
         // Also pin `looks_like_rendered_file_target` for relative filenames without `/`.
         assert!(looks_like_rendered_file_target("a.csv"));
         assert!(looks_like_rendered_file_target("s3://bucket/a"));

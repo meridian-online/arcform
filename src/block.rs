@@ -4979,6 +4979,15 @@ fn unwrap_stmt_prefixes(stmt: &str) -> UnwrappedStmt {
     }
 }
 
+/// Scope of a `DROP` statement for `temp`-first resolution in list SQL lifetime checks.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum DropScope {
+    #[default]
+    Any,
+    TempOnly,
+    PersistentOnly,
+}
+
 /// DDL lifetime effect of a single statement for `surviving_item_sql_tables` and
 /// `refuse_list_block_sql_rules`.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -4986,7 +4995,54 @@ struct StmtLifetime {
     is_temp_create: bool,
     rename_pair: Option<(String, String)>,
     created_scratch: Option<String>,
-    dropped_scratch: Vec<String>,
+    dropped_tables: Vec<String>,
+    drop_scope: DropScope,
+}
+
+/// Remove `norm` from `temps`/`persistent` following DuckDB's `temp`-first resolution
+/// order and any explicit `TEMP`/`PERSISTENT` drop modifier.
+fn remove_dropped_from_sets(
+    norm: &str,
+    scope: DropScope,
+    persistent: &mut BTreeSet<String>,
+    temps: &mut BTreeSet<String>,
+) {
+    match scope {
+        DropScope::TempOnly => {
+            temps.remove(norm);
+        }
+        DropScope::PersistentOnly => {
+            persistent.remove(norm);
+        }
+        DropScope::Any => {
+            if !temps.remove(norm) {
+                persistent.remove(norm);
+            }
+        }
+    }
+}
+
+/// Remove `norm` from `temps`/`surviving` following DuckDB's `temp`-first resolution
+/// order and any explicit `TEMP`/`PERSISTENT` drop modifier.
+fn remove_dropped_from_map(
+    norm: &str,
+    scope: DropScope,
+    surviving: &mut HashMap<String, String>,
+    temps: &mut BTreeSet<String>,
+) {
+    match scope {
+        DropScope::TempOnly => {
+            temps.remove(norm);
+        }
+        DropScope::PersistentOnly => {
+            surviving.remove(norm);
+        }
+        DropScope::Any => {
+            if !temps.remove(norm) {
+                surviving.remove(norm);
+            }
+        }
+    }
 }
 
 /// Classify an already-unwrapped statement's DDL lifetime effect for
@@ -5041,15 +5097,23 @@ fn classify_unwrapped_lifetime(unwrapped: &UnwrappedStmt) -> StmtLifetime {
     }
     if first == "drop" {
         let mut idx = 1;
-        if matches!(word_at(idx), Some("temp" | "temporary" | "persistent")) {
-            idx += 1;
-        }
+        let drop_scope = match word_at(idx) {
+            Some("temp" | "temporary") => {
+                idx += 1;
+                DropScope::TempOnly
+            }
+            Some("persistent") => {
+                idx += 1;
+                DropScope::PersistentOnly
+            }
+            _ => DropScope::Any,
+        };
         if matches!(word_at(idx), Some("table" | "view")) {
             idx += 1;
             if word_at(idx) == Some("if") && word_at(idx + 1) == Some("exists") {
                 idx += 2;
             }
-            let mut dropped_scratch = Vec::new();
+            let mut dropped_tables = Vec::new();
             while idx < pieces.len() {
                 if matches!(word_at(idx), Some("cascade" | "restrict")) {
                     break;
@@ -5064,15 +5128,16 @@ fn classify_unwrapped_lifetime(unwrapped: &UnwrappedStmt) -> StmtLifetime {
                             idx += 1;
                         }
                     }
-                    if !qualified && name.starts_with(crate::introspect::SCRATCH_PREFIX) {
-                        dropped_scratch.push(name.to_string());
+                    if !qualified {
+                        dropped_tables.push(name.to_string());
                     }
                 } else {
                     idx += 1;
                 }
             }
             return StmtLifetime {
-                dropped_scratch,
+                dropped_tables,
+                drop_scope,
                 ..StmtLifetime::default()
             };
         }
@@ -5131,21 +5196,23 @@ pub(crate) fn surviving_item_sql_tables(
                         .and_then(|(s, e)| src.get(s..e))
                 });
                 let lifetime = stmt_slice.map(classify_stmt_lifetime).unwrap_or_default();
-                for destroyed in &stmt.destroys {
-                    let norm = destroyed.to_lowercase();
-                    surviving.remove(&norm);
-                    step_temps.remove(&norm);
-                }
-                for scratch in lifetime.dropped_scratch {
-                    surviving.remove(&scratch);
-                    step_temps.remove(&scratch);
+                let mut dropped: BTreeSet<String> =
+                    stmt.destroys.iter().map(|d| d.to_lowercase()).collect();
+                dropped.extend(lifetime.dropped_tables);
+                for norm in dropped {
+                    remove_dropped_from_map(
+                        &norm,
+                        lifetime.drop_scope,
+                        &mut surviving,
+                        &mut step_temps,
+                    );
                 }
                 let mut renamed_target: Option<String> = None;
                 if let Some((old_norm, new_norm)) = lifetime.rename_pair {
-                    if surviving.remove(&old_norm).is_some() {
-                        surviving.insert(new_norm.clone(), inner.name.clone());
-                    } else if step_temps.remove(&old_norm) {
+                    if step_temps.remove(&old_norm) {
                         step_temps.insert(new_norm.clone());
+                    } else if surviving.remove(&old_norm).is_some() {
+                        surviving.insert(new_norm.clone(), inner.name.clone());
                     }
                     renamed_target = Some(new_norm);
                 }
@@ -5181,7 +5248,7 @@ pub(crate) fn surviving_item_sql_tables(
                     .unwrap_or(AssetKind::Table)
                     == AssetKind::Table
                 {
-                    let norm = normalize_local_table_ident(created);
+                    let norm = created.to_lowercase();
                     if !sa.destroys.contains(&norm) {
                         surviving.insert(norm, inner.name.clone());
                     }
@@ -5191,6 +5258,30 @@ pub(crate) fn surviving_item_sql_tables(
     }
     surviving.retain(|name, _| !name.starts_with(crate::introspect::SCRATCH_PREFIX));
     surviving
+}
+
+/// Normalise a table name produced by `step_name` outside a list block for collision
+/// checks. SQL-discovered names in `AssetGraph` are already unquoted single-component
+/// identifiers (preserving literal dots such as `"main.prices"`), whereas operator/command
+/// steps and explicit YAML `produces:` entries are parsed as SQL/manifest identifiers so
+/// `main.orders` strips its schema prefix.
+pub(crate) fn outside_table_key(manifest: &Manifest, step_name: &str, produced: &str) -> String {
+    let from_sql = manifest
+        .in_run_order()
+        .into_iter()
+        .find(|step| step.name == step_name)
+        .is_some_and(|step| {
+            step.sql.is_some()
+                && !step
+                    .produces
+                    .iter()
+                    .any(|decl| decl.eq_ignore_ascii_case(produced))
+        });
+    if from_sql {
+        produced.to_lowercase()
+    } else {
+        normalize_local_table_ident(produced)
+    }
 }
 
 /// Refuse SQL, wait, and operator patterns inside a single `for_each` block that would
@@ -5242,7 +5333,7 @@ pub(crate) fn refuse_list_block_sql_rules(
             block.only_if.is_some() && owner_block.is_some_and(|b| b.only_if.is_some());
         for p in &sa.produces {
             if sa.declared_kind.get(p).copied().unwrap_or(AssetKind::Table) == AssetKind::Table {
-                let norm = normalize_local_table_ident(p);
+                let norm = outside_table_key(manifest, step_name, p);
                 outside_tables.insert(norm.clone());
                 if !other_conditional {
                     outside_create_tables.insert(norm);
@@ -5538,14 +5629,16 @@ pub(crate) fn refuse_list_block_sql_rules(
                     }
                 }
             }
-            for destroyed in &stmt.destroys {
-                let norm = destroyed.to_lowercase();
-                item_created_tables.remove(&norm);
-                step_temp_tables.remove(&norm);
-            }
-            for scratch in lifetime.dropped_scratch {
-                item_created_tables.remove(&scratch);
-                step_temp_tables.remove(&scratch);
+            let mut dropped: BTreeSet<String> =
+                stmt.destroys.iter().map(|d| d.to_lowercase()).collect();
+            dropped.extend(lifetime.dropped_tables);
+            for norm in dropped {
+                remove_dropped_from_sets(
+                    &norm,
+                    lifetime.drop_scope,
+                    &mut item_created_tables,
+                    &mut step_temp_tables,
+                );
             }
             let mut renamed_target: Option<String> = None;
             if let Some((old_norm, new_norm)) = lifetime.rename_pair {
@@ -5558,22 +5651,23 @@ pub(crate) fn refuse_list_block_sql_rules(
                         ),
                     ));
                 }
-                let was_persistent = item_created_tables.remove(&old_norm);
-                let was_temp = step_temp_tables.remove(&old_norm);
-                if !was_temp && outside_create_tables.contains(&new_norm) {
-                    return Err(make_err(
-                        &inner.name,
-                        format!(
-                            "step '{}' writes '{new_norm}', which each item shares: write a \
-                             table without a schema, and arc stacks them",
-                            inner.name
-                        ),
-                    ));
-                }
-                if was_persistent {
-                    item_created_tables.insert(new_norm.clone());
-                } else if was_temp {
+                // Match DuckDB's `temp`-first resolution order: a shadowing `TEMP` table
+                // is renamed inside `temp` without touching the underlying `_arcform_item`
+                // table of the same name.
+                if step_temp_tables.remove(&old_norm) {
                     step_temp_tables.insert(new_norm.clone());
+                } else if item_created_tables.remove(&old_norm) {
+                    if outside_create_tables.contains(&new_norm) {
+                        return Err(make_err(
+                            &inner.name,
+                            format!(
+                                "step '{}' writes '{new_norm}', which each item shares: write a \
+                                 table without a schema, and arc stacks them",
+                                inner.name
+                            ),
+                        ));
+                    }
+                    item_created_tables.insert(new_norm.clone());
                 } else {
                     return Err(make_err(
                         &inner.name,
@@ -8101,14 +8195,14 @@ steps:
         assert_eq!(
             classify_stmt_lifetime("DROP TABLE IF EXISTS __arc_work"),
             StmtLifetime {
-                dropped_scratch: vec!["__arc_work".to_string()],
+                dropped_tables: vec!["__arc_work".to_string()],
                 ..StmtLifetime::default()
             }
         );
         assert_eq!(
             classify_stmt_lifetime("DROP VIEW __arc_tmp"),
             StmtLifetime {
-                dropped_scratch: vec!["__arc_tmp".to_string()],
+                dropped_tables: vec!["__arc_tmp".to_string()],
                 ..StmtLifetime::default()
             }
         );
@@ -8117,7 +8211,20 @@ steps:
                 "DROP TEMP TABLE IF EXISTS a, main.__arc_qual, __arc_one, __arc_two CASCADE"
             ),
             StmtLifetime {
-                dropped_scratch: vec!["__arc_one".to_string(), "__arc_two".to_string()],
+                dropped_tables: vec![
+                    "a".to_string(),
+                    "__arc_one".to_string(),
+                    "__arc_two".to_string(),
+                ],
+                drop_scope: DropScope::TempOnly,
+                ..StmtLifetime::default()
+            }
+        );
+        assert_eq!(
+            classify_stmt_lifetime("DROP PERSISTENT TABLE a"),
+            StmtLifetime {
+                dropped_tables: vec!["a".to_string()],
+                drop_scope: DropScope::PersistentOnly,
                 ..StmtLifetime::default()
             }
         );
@@ -8148,7 +8255,22 @@ CREATE TEMP TABLE __arc_tmp AS SELECT 1 AS v;\n\
 ALTER TABLE __arc_tmp RENAME TO ephemeral;\n\
 CREATE TABLE __arc_drop AS SELECT 1 AS v;\n\
 DROP TABLE __arc_drop;\n\
-ALTER TABLE __arc_drop RENAME TO ghost;\n";
+ALTER TABLE __arc_drop RENAME TO ghost;\n\
+CREATE TABLE shadowed AS SELECT 1 AS v;\n\
+CREATE TEMP TABLE shadowed AS SELECT 2 AS v;\n\
+ALTER TABLE shadowed RENAME TO temp_only;\n\
+CREATE TABLE drop_shadow AS SELECT 1 AS v;\n\
+CREATE TEMP TABLE drop_shadow AS SELECT 2 AS v;\n\
+DROP TABLE drop_shadow;\n\
+CREATE TABLE drop_pers AS SELECT 1 AS v;\n\
+CREATE TEMP TABLE drop_pers AS SELECT 2 AS v;\n\
+DROP PERSISTENT TABLE drop_pers;\n\
+CREATE TABLE keep_under_temp AS SELECT 1 AS v;\n\
+CREATE TEMP TABLE keep_under_temp AS SELECT 2 AS v;\n\
+DROP TEMP TABLE keep_under_temp;\n\
+CREATE TEMP TABLE temp_only_drop AS SELECT 1 AS v;\n\
+DROP TEMP TABLE temp_only_drop;\n\
+ALTER TABLE temp_only_drop RENAME TO temp_only_ghost;\n";
             let mut step = Step::new("s1");
             step.sql = Some("s1.sql".to_string());
             let raw_files = HashMap::from([("s1".to_string(), sql_text.to_string())]);
@@ -8158,6 +8280,12 @@ ALTER TABLE __arc_drop RENAME TO ghost;\n";
             let empty_graph = crate::asset::AssetGraph::build(&empty_manifest, Path::new("."));
             let surv = surviving_item_sql_tables(&[step], &raw_files, &step_sqls, &empty_graph);
             assert_eq!(surv.get("kept").map(String::as_str), Some("s1"));
+            assert_eq!(surv.get("shadowed").map(String::as_str), Some("s1"));
+            assert_eq!(surv.get("drop_shadow").map(String::as_str), Some("s1"));
+            assert_eq!(surv.get("keep_under_temp").map(String::as_str), Some("s1"));
+            assert!(!surv.contains_key("temp_only"));
+            assert!(!surv.contains_key("drop_pers"));
+            assert!(!surv.contains_key("temp_only_ghost"));
             assert!(!surv.contains_key("__arc_leftover"));
             assert!(!surv.contains_key("ephemeral"));
             assert!(!surv.contains_key("ghost"));

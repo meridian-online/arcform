@@ -16058,6 +16058,83 @@ steps:
         );
     }
 
+    // 1a-shadow-rename. Shadowing `CREATE TEMP TABLE a` renamed to `shared_out` renames
+    // `temp.a` (expiring on step 1 exit), so step 2's `DROP TABLE shared_out` must be refused.
+    let shadow_rename_dir = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: setup
+    sql: setup.sql
+  - name: items
+    for_each: { values: [ACME], key: ticker }
+    steps:
+      - name: s1
+        sql: s1.sql
+      - name: s2
+        sql: s2.sql
+"#,
+        ),
+        ("setup.sql", "CREATE TABLE shared_out AS SELECT 1 AS v;"),
+        (
+            "s1.sql",
+            "CREATE TABLE a AS SELECT 1 AS v;\n\
+             CREATE TEMP TABLE a AS SELECT 2 AS v;\n\
+             ALTER TABLE a RENAME TO shared_out;",
+        ),
+        ("s2.sql", "DROP TABLE shared_out;"),
+    ]);
+    let (code, stdout, stderr) = run(shadow_rename_dir.path());
+    assert_ne!(
+        code,
+        Some(0),
+        "step 2 DROP TABLE shared_out after shadowing TEMP rename must be refused:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("writes 'shared_out', which each item shares"),
+        "expected shared table refusal for shadowing temp rename, got:\n{stderr}"
+    );
+
+    // 1a-drop-recreate-view. Dropping a pre-existing table `b` and recreating it as a
+    // session-dependent `CREATE VIEW IF NOT EXISTS b` materialises `b` inside the step.
+    let drop_recreate_view_dir = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each: { values: [ACME, BETA], key: ticker }
+    steps:
+      - name: s1
+        sql: s1.sql
+      - name: s2
+        sql: s2.sql
+"#,
+        ),
+        (
+            "s1.sql",
+            "CREATE TABLE b AS SELECT 2 AS n;\n\
+             CREATE VIEW v1 AS SELECT 1 AS n;\n\
+             DROP VIEW v1;",
+        ),
+        (
+            "s2.sql",
+            "DROP TABLE b;\n\
+             CREATE VIEW IF NOT EXISTS b AS SELECT getenv('ARC_ITEM_TICKER') AS env_ticker;",
+        ),
+    ]);
+    run_ok(drop_recreate_view_dir.path());
+    assert_eq!(
+        rows(
+            drop_recreate_view_dir.path(),
+            "SELECT ticker, env_ticker FROM b ORDER BY ticker"
+        ),
+        [["ACME", "ACME"], ["BETA", "BETA"]]
+    );
+
     // 1a-symlink. Unmodeled in-folder `UNPIVOT` and `PIVOT_LONGER` pointing through a symlink
     // outside the Protocol folder are refused before DuckDB runs.
     #[cfg(unix)]

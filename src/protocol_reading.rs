@@ -1676,6 +1676,152 @@ steps:
             .to_string();
         assert!(err.contains("reads 'later_t' before the item"), "{err}");
 
+        // Outside SQL `"main.prices"` collides with list `"main.prices"` (not plain `prices`),
+        // while an outside operator's `main.prices` still collides with plain `prices`.
+        let outside_and_list_yaml = r#"name: p
+db: build/p.duckdb
+steps:
+  - name: setup
+    sql: setup.sql
+  - name: items
+    for_each: { values: [ACME], key: ticker }
+    steps:
+      - name: s1
+        sql: s1.sql
+      - name: s2
+        sql: s2.sql
+"#;
+        let dotted_collision_dir = tempfile::tempdir().unwrap();
+        write(
+            dotted_collision_dir.path(),
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: setup
+    sql: setup.sql
+  - name: items
+    for_each: { values: [ACME], key: ticker }
+    steps:
+      - name: s
+        sql: s.sql
+"#,
+            &[
+                (
+                    "setup.sql",
+                    "CREATE TABLE \"main.prices\" AS SELECT 1 AS v;",
+                ),
+                ("s.sql", "CREATE TABLE \"main.prices\" AS SELECT 2 AS v;"),
+            ],
+        );
+        let err = read_protocol(dotted_collision_dir.path(), &ReadOptions::default())
+            .expect_err("outside and list SQL both creating \"main.prices\" must collide")
+            .to_string();
+        assert!(err.contains("which each item shares"), "{err}");
+
+        let dotted_distinct_dir = tempfile::tempdir().unwrap();
+        write(
+            dotted_distinct_dir.path(),
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: setup
+    sql: setup.sql
+  - name: items
+    for_each: { values: [ACME], key: ticker }
+    steps:
+      - name: s
+        sql: s.sql
+"#,
+            &[
+                (
+                    "setup.sql",
+                    "CREATE TABLE \"main.prices\" AS SELECT 1 AS v;",
+                ),
+                ("s.sql", "CREATE TABLE prices AS SELECT 2 AS v;"),
+            ],
+        );
+        read_protocol(dotted_distinct_dir.path(), &ReadOptions::default())
+            .expect("outside \"main.prices\" and list plain prices are distinct tables");
+
+        // DuckDB `temp`-first precedence: shadowing `CREATE TEMP TABLE a` renamed to
+        // `shared_out` renames only `temp.a`, so step 2's `DROP TABLE shared_out` must fail;
+        // and `DROP TABLE a` drops only `temp.a`, leaving `_arcform_item.a` live in step 2.
+        let shadow_rename_dir = tempfile::tempdir().unwrap();
+        write(
+            shadow_rename_dir.path(),
+            outside_and_list_yaml,
+            &[
+                ("setup.sql", "CREATE TABLE shared_out AS SELECT 1 AS v;"),
+                (
+                    "s1.sql",
+                    "CREATE TABLE a AS SELECT 1 AS v;\n\
+                     CREATE TEMP TABLE a AS SELECT 2 AS v;\n\
+                     ALTER TABLE a RENAME TO shared_out;",
+                ),
+                ("s2.sql", "DROP TABLE shared_out;"),
+            ],
+        );
+        let err = read_protocol(shadow_rename_dir.path(), &ReadOptions::default())
+            .expect_err("shadowing TEMP rename must not make shared_out live in step 2")
+            .to_string();
+        assert!(
+            err.contains("writes 'shared_out', which each item shares"),
+            "{err}"
+        );
+
+        let shadow_drop_keeps_persistent_dir = tempfile::tempdir().unwrap();
+        write(
+            shadow_drop_keeps_persistent_dir.path(),
+            two_step_yaml,
+            &[
+                (
+                    "s1.sql",
+                    "CREATE TABLE a AS SELECT 1 AS v;\n\
+                     CREATE TEMP TABLE a AS SELECT 2 AS v;\n\
+                     DROP TABLE a;",
+                ),
+                ("s2.sql", "DELETE FROM a;"),
+            ],
+        );
+        read_protocol(
+            shadow_drop_keeps_persistent_dir.path(),
+            &ReadOptions::default(),
+        )
+        .expect("unqualified DROP of shadowing TEMP table must leave persistent a live in step 2");
+
+        let drop_persistent_retires_dir = tempfile::tempdir().unwrap();
+        write(
+            drop_persistent_retires_dir.path(),
+            two_step_yaml,
+            &[
+                (
+                    "s1.sql",
+                    "CREATE TABLE a AS SELECT 1 AS v;\n\
+                     CREATE TEMP TABLE a AS SELECT 2 AS v;\n\
+                     DROP PERSISTENT TABLE a;",
+                ),
+                ("s2.sql", "DELETE FROM a;"),
+            ],
+        );
+        let err = read_protocol(drop_persistent_retires_dir.path(), &ReadOptions::default())
+            .expect_err("DROP PERSISTENT TABLE must retire persistent a before step 2")
+            .to_string();
+        assert!(err.contains("changes 'a'"), "{err}");
+
+        let drop_temp_retires_dir = tempfile::tempdir().unwrap();
+        write(
+            drop_temp_retires_dir.path(),
+            yaml,
+            &[(
+                "s.sql",
+                "CREATE TEMP TABLE t AS SELECT 1 AS v;\nDROP TEMP TABLE t;\nDELETE FROM t;",
+            )],
+        );
+        let err = read_protocol(drop_temp_retires_dir.path(), &ReadOptions::default())
+            .expect_err("DROP TEMP TABLE must retire t in the same step")
+            .to_string();
+        assert!(err.contains("changes 't'"), "{err}");
+
         // DuckDB-less `read_protocol` callers still refuse unquoted placeholders via fallback.
         let no_duckdb_dir = tempfile::tempdir().unwrap();
         write(
