@@ -2,7 +2,7 @@
 
 > Local-first data analysis and SQL pipelines in one binary, for people and their agents.
 
-Arcform's command, `arc`, runs a data workflow from one folder: `arcform.yaml` and the SQL files beside it (a Protocol). One binary fetches external data, models it in DuckDB SQL, runs analytics through built-in operators, exports results, and records a local version history of every change. Because `arc` reads each SQL query to trace the tables it loads and writes, `arc run` orders steps automatically and skips steps whose inputs and SQL have not changed. When an AI agent explores data through `arc mcp`, it leaves behind a versioned Protocol anyone can inspect and re-run.
+Arcform's command, `arc`, runs a data workflow from one folder: `arcform.yaml` and the SQL files beside it (a Protocol). One binary fetches external data, models it in DuckDB SQL, runs analytics through built-in operators, exports results, and records a local version history of every change. Because `arc` reads each SQL query to trace the tables it loads and writes, `arc run` verifies that declared step order matches those dependencies (refusing out-of-order steps) and skips steps whose inputs and SQL have not changed. When an AI agent explores data through `arc mcp`, it leaves behind a versioned Protocol anyone can inspect and re-run.
 
 Full documentation and the operations catalogue live at [meridian.online/docs/arcform](https://meridian.online/docs/arcform). Arcform is MIT-licensed and pre-1.0: on `main`, this README can describe changes not yet in a release (listed under `[Unreleased]` in [CHANGELOG.md](https://github.com/meridian-online/arcform/blob/main/CHANGELOG.md)). For a released version, read the README at its tag on the [releases page](https://github.com/meridian-online/arcform/releases).
 
@@ -76,14 +76,14 @@ The database lives outside the Protocol folder, in `~/.arcform/db`, unless `arc 
 
 ## Commands
 
-Beyond creating, recording, and running a Protocol, each part of the workflow has its own CLI verb and a matching `arc mcp` tool.
+Beyond creating, recording, and running a Protocol, each part of the workflow has its own CLI verb; most also have a matching `arc mcp` tool (`arc protocol check`, `arc protocol readme`, and `arc test` are CLI-only).
 
 ### Authoring and running Protocols
 
 | Command | What it does |
 | --- | --- |
 | `arc create-protocol <dir> [--db <file>]` | Create a new Protocol folder with `arcform.yaml`, `.gitignore`, and `.gitattributes`. |
-| `arc run` | Run stale steps in dependency order and skip steps whose inputs and SQL have not changed. |
+| `arc run` | Validate declared step order against inferred data dependencies, run stale steps in declared order, and skip steps whose inputs and SQL have not changed. |
 | `arc sql record "<sql>" --name <step>` | Record a SQL query as a new step in `arcform.yaml` without running it. |
 | `arc sql query "<sql>"` | Run read-only `SELECT` statements against the Protocol's database and print rows as JSON. |
 | `arc operator describe [<operator>]` | List available operators, or print the JSON Schema of one operator's `with:` block. |
@@ -98,12 +98,12 @@ Beyond creating, recording, and running a Protocol, each part of the workflow ha
 | Command | What it does |
 | --- | --- |
 | `arc protocol read [--dir <dir>] [--json]` | Read a Protocol without running it, opening its database, or writing to the folder: prints each step's kind, resolved operator, SQL statements, reads, creates, changes, declared dependencies, assets, and graph warnings. Refuses the same defects `arc run` refuses; `--json` matches `protocol_read`. |
-| `arc protocol check [DIR]... [--min N] [--floor DIR=N]` | Load and validate one Protocol or every `arcform.yaml` under one or more directories without reading SQL files or running steps. Each directory must exist and hold at least one manifest (or its `--floor` count). Exits 1 if any manifest is refused, or 2 if the walk itself is refused. Refuses two steps declaring the same written file or directory unless each sits in a distinct `only_if:` block. |
-| `arc protocol readme [DIR]... [--write] [--min N]` | Compare byte for byte (or rewrite with `--write`) the generated step-list block (shell-step summary sentence and step table, with a 12-character SHA-256 fingerprint for any `command:` step) between `<!-- protocol-steps:... -->` and `<!-- /protocol-steps -->` in each Protocol's `README.md`. Exits 1 on disagreement or 2 on a missing README, invalid manifest, or ambiguous markers; `--write` appends `## The step list` when no markers exist yet. |
+| `arc protocol check [DIR]... [--min N] [--floor DIR=N]` | Load and validate one Protocol or every `arcform.yaml` under one or more directories without reading SQL files or running steps (CLI-only). Each directory must exist and hold at least one manifest (or its `--floor` count). Exits 1 if any manifest is refused, or 2 if the walk itself is refused. Refuses two steps declaring the same written file or directory unless each sits in a distinct `only_if:` block. |
+| `arc protocol readme [DIR]... [--write] [--min N]` | Compare byte for byte (or rewrite with `--write`) the generated step-list block (shell-step summary sentence and step table, with a 12-character SHA-256 fingerprint for any `command:` step) between `<!-- protocol-steps:... -->` and `<!-- /protocol-steps -->` in each Protocol's `README.md` (CLI-only). Exits 1 on disagreement or 2 on a missing README, invalid manifest, or ambiguous markers; `--write` appends `## The step list` when no markers exist yet. |
 | `arc table describe <table>` | Print a table's row count, column names, types, null counts, and up to five sample rows as JSON (read-only). |
 | `arc table profile <table> [--format json-schema]` | Profile a table's columns with FineType; `--format json-schema` outputs a JSON Schema its rows pass. |
 | `arc table validate <table> --schema <file>` | Validate a table against a JSON Schema in DuckDB using FineType's extension (installed from DuckDB's community repository on first use, or set via `FINETYPE_DUCKDB_EXT`). |
-| `arc test [--junit <file>]` | Run Protocol tests from `tests.yaml` in a temporary copy; exits 1 on any failure (`--junit` writes JUnit XML for CI). |
+| `arc test [--junit <file>]` | Run Protocol tests from `tests.yaml` in a temporary copy (CLI-only); exits 1 on any failure (`--junit` writes JUnit XML for CI). |
 
 ### Charts, reports, and history
 
