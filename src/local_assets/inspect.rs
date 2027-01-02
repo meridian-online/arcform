@@ -1143,6 +1143,7 @@ mod tests {
             name: "Demo".into(),
             description: "Demo".into(),
             operators: vec![],
+            connections: Vec::new(),
             policy: PackPolicy::Rolling,
             revisions: vec![rev2, rev1],
         };

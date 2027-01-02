@@ -2443,14 +2443,20 @@ fn a_replaced_refresh_token_is_reported_by_secret_updates_and_reused_in_run() {
     let engine = MockEngine::new();
     let state = MockStateBackend::new();
 
-    // Even when the run fails afterwards (here because the snowflake extension is not yet
-    // vetted), preflight still exchanged the refresh token and persisted the rotated token
-    // to `--secret-updates` at mode 0600.
+    // Run offline with no installed Snowflake driver pack so the run stops right after
+    // preflight (before step 1), proving preflight exchanged the refresh token and
+    // persisted the rotated refresh token to `--secret-updates` at mode 0600 even when
+    // the run subsequently fails.
     let run_res = run_with_request(
         dir.path(),
         &engine,
         &state,
         RunRequest {
+            assets: AssetRunOptions {
+                no_download: true,
+                offline: true,
+                ..Default::default()
+            },
             overrides: RunOverrides {
                 secret_updates: Some(updates_path.clone()),
                 ..Default::default()
@@ -2460,10 +2466,15 @@ fn a_replaced_refresh_token_is_reported_by_secret_updates_and_reused_in_run() {
         },
     );
     srv.join().unwrap();
-    assert!(
-        matches!(run_res, Err(Error::ExtensionRefused { .. })),
-        "expected unvetted snowflake extension refusal after token exchange, got: {run_res:?}"
-    );
+    // If the developer machine already has the Snowflake driver pack cached in the user
+    // asset store, the run succeeds and executes both steps; otherwise offline mode stops
+    // cleanly at LocalAssetDownloadRefused. Either way, one OAuth exchange occurred and
+    // `--secret-updates` holds the rotated token at mode 0600.
+    match &run_res {
+        Ok(()) => {}
+        Err(Error::LocalAssetDownloadRefused { .. }) => {}
+        other => panic!("unexpected run outcome: {other:?}"),
+    }
     assert_eq!(hits.load(Ordering::SeqCst), 1);
 
     // `--secret-updates` wrote the rotated refresh token as JSON at mode 0600.

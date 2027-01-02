@@ -255,7 +255,10 @@ impl ConnectionType {
 /// Whether a connection of `kind` has no DuckDB extension build for Intel Macs, and
 /// therefore requires a Mac with Apple silicon on macOS.
 pub fn needs_apple_silicon(kind: ConnectionType) -> bool {
-    matches!(kind, ConnectionType::Mssql | ConnectionType::Databricks)
+    matches!(
+        kind,
+        ConnectionType::Mssql | ConnectionType::Databricks | ConnectionType::Snowflake
+    )
 }
 
 /// Refusal message when `kind` requires Apple silicon and `intel_mac` is true.
@@ -1456,6 +1459,19 @@ steps:
         );
         assert_eq!(
             apple_silicon_refusal_for(ConnectionType::Databricks, false),
+            None
+        );
+    }
+
+    #[test]
+    fn snowflake_is_refused_on_an_intel_mac() {
+        assert!(needs_apple_silicon(ConnectionType::Snowflake));
+        assert_eq!(
+            apple_silicon_refusal_for(ConnectionType::Snowflake, true).as_deref(),
+            Some("Snowflake needs a Mac with Apple silicon")
+        );
+        assert_eq!(
+            apple_silicon_refusal_for(ConnectionType::Snowflake, false),
             None
         );
     }

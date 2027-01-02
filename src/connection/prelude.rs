@@ -1089,7 +1089,14 @@ fn attach(
             }
             secret.push("TYPE snowflake".into());
             push_param(&mut secret, "ACCOUNT", Some(account));
-            push_param(&mut secret, "USER", cred("user"));
+            // DuckDB's snowflake extension requires the USER field on CREATE SECRET even
+            // for OAuth; passing an empty string lets Snowflake identify the user from the
+            // OAuth access token when `credentials.user` is not set.
+            if let Some(user) = cred("user") {
+                push_param(&mut secret, "USER", Some(user));
+            } else if cred("token").is_some() {
+                push_param(&mut secret, "USER", Some(""));
+            }
             if cred("private_key").is_some() {
                 secret.push("AUTH_TYPE 'key_pair'".into());
                 push_param(&mut secret, "PRIVATE_KEY", cred("private_key"));
@@ -1113,6 +1120,7 @@ fn attach(
             }
             attach_options.push("TYPE snowflake".into());
             attach_options.push(format!("SECRET {secret_name}"));
+            attach_options.push("enable_pushdown true".into());
         }
         ConnectionType::Athena | ConnectionType::Redshift => {
             secret.push("TYPE aws".into());
@@ -1945,7 +1953,7 @@ steps:
                 "CREATE TEMP SECRET __arc_conn_sf (TYPE snowflake, ACCOUNT 'xy12345', \
                  USER 'u', PASSWORD 'sfpw', DATABASE 'ANALYTICS', WAREHOUSE 'wh', \
                  ROLE 'analyst');",
-                "ATTACH '' AS \"sf\" (TYPE snowflake, SECRET __arc_conn_sf, READ_ONLY);",
+                "ATTACH '' AS \"sf\" (TYPE snowflake, SECRET __arc_conn_sf, enable_pushdown true, READ_ONLY);",
             ]
         );
         assert_eq!(p.secret_values, ["sfpw"]);

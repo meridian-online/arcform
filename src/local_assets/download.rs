@@ -1279,6 +1279,7 @@ mod tests {
             name: format!("Test pack {id}"),
             description: "Fixture pack for local HTTP tests".to_string(),
             operators: vec!["test.op".to_string()],
+            connections: Vec::new(),
             policy,
             revisions: vec![rev.clone()],
         };
@@ -1582,6 +1583,7 @@ mod tests {
             name: "CLIP".to_string(),
             description: "Embeddings".to_string(),
             operators: vec!["model.text.embed".to_string()],
+            connections: Vec::new(),
             policy: PackPolicy::Pinned,
             revisions: vec![rev.clone()],
         };
@@ -2075,6 +2077,7 @@ mod tests {
             name: "Repair pack".to_string(),
             description: "Fixture".to_string(),
             operators: vec!["test.op".to_string()],
+            connections: Vec::new(),
             policy: PackPolicy::Pinned,
             revisions: vec![good_rev.clone()],
         };

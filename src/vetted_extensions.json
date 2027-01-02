@@ -1,6 +1,6 @@
 {
   "registry_commit": "2bd7a4b4aadd",
-  "probed": "2027-01-01",
+  "probed": "2027-01-02",
   "platforms": ["linux_amd64", "osx_arm64"],
   "extensions": [
     {
@@ -98,6 +98,14 @@
       "repository": "redraiment/rusty-sheet",
       "duckdb_versions": ["v2.0.1"],
       "proof": "read a sheet of an OpenDocument spreadsheet"
+    },
+    {
+      "name": "snowflake",
+      "source": "community",
+      "licence": "MIT",
+      "repository": "iqea-ai/duckdb-snowflake",
+      "duckdb_versions": ["v2.0.1"],
+      "proof": "browse, sample, join and query tables in Snowflake with browser OAuth"
     },
     {
       "name": "splink_udfs",

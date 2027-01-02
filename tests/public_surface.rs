@@ -281,7 +281,7 @@ const WORDS_EXPORTED: [(&str, &str); 8] = [
 
 /// Every module file in the crate. Frozen so a new one cannot be added without
 /// passing under the checks below.
-const MODULE_FILES: [&str; 247] = [
+const MODULE_FILES: [&str; 248] = [
     "asset.rs",
     "asset_kind.rs",
     // Who made a version, and the configuration file that names the explorer.
@@ -344,6 +344,9 @@ const MODULE_FILES: [&str; 247] = [
     // `arc database serve`: one long-lived JSON-lines browsing session. Private to the
     // crate.
     "database/serve.rs",
+    // Snowflake specifics for `arc database`: SHOW-based metadata reads, SAMPLE sampling,
+    // and Snowflake SQL quoting. Private to the crate.
+    "database/snowflake.rs",
     // The answers `arc database` gives, as plain values.
     "database/types.rs",
     // Reads a DuckDB SQL step from DuckDB 2.0's own parse of it. Private to the crate.

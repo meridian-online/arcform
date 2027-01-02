@@ -2099,16 +2099,21 @@ mod tests {
         assert_eq!(attached_catalogues(&conn), ["memory"]);
     }
 
-    /// A connection whose extension `arc run` does not admit is not loaded: Snowflake is
-    /// not on the vetted list, so it is skipped with `arc run`'s reason, before its secret
-    /// is handed to DuckDB.
+    /// A connection whose extension `arc run` does not admit is not loaded: Athena's AWS
+    /// repository has no pinned public key yet, so it is skipped with `arc run`'s reason,
+    /// before its secret is handed to DuckDB.
     #[test]
     fn a_connection_extension_arc_run_does_not_admit_is_skipped() {
         let (dir, manifest) = manifest(
-            "name: p\ndb: data.duckdb\nconnections:\n  wh:\n    type: snowflake\n    \
-             host: acct\n    credentials:\n      password: SF_PW\nsteps: []\n",
+            "name: p\ndb: data.duckdb\nconnections:\n  wh:\n    type: athena\n    \
+             database: lake\n    options:\n      region: ap-southeast-2\n    \
+             credentials:\n      key_id: AWS_KEY\n      secret: AWS_SECRET\nsteps: []\n",
         );
-        let env: HashMap<String, String> = [("SF_PW".to_string(), "k-123456".to_string())].into();
+        let env: HashMap<String, String> = [
+            ("AWS_KEY".to_string(), "AKIAEXAMPLE".to_string()),
+            ("AWS_SECRET".to_string(), "k-123456".to_string()),
+        ]
+        .into();
         let conn = crate::scratch_duckdb::open_in_memory().unwrap();
         let before = std::fs::read_dir(dir.path()).unwrap().count();
         let attached = attach_connections(
@@ -2117,14 +2122,14 @@ mod tests {
             dir.path(),
             &env,
             &|_| None,
-            &installed(&["snowflake"]),
+            &installed(&["athena"]),
             PostgresSession::default(),
         );
         assert_eq!(attached.skipped.len(), 1);
         let reason = &attached.skipped[0].reason;
         assert!(
-            reason.contains("connection 'wh' needs the snowflake extension")
-                && reason.contains("not on the vetted list"),
+            reason.contains("connection 'wh' needs the athena extension")
+                && reason.contains("pinned no public key"),
             "{reason}"
         );
         assert!(!reason.contains("k-123456"));

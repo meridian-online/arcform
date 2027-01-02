@@ -1128,11 +1128,11 @@ fn what_arc_cannot_open_is_refused_without_repeating_a_secret() {
                 "tables",
                 "--json",
                 "--connection-json",
-                r#"{"type": "snowflake", "host": "acme"}"#
+                r#"{"type": "redshift", "database": "sales"}"#
             ],
             ""
         ),
-        "arc cannot browse a snowflake database"
+        "arc cannot browse a redshift database"
     );
     // A secret where a setting belongs: in a field the entry does not have, in a value
     // of the wrong type, and inline in an address.

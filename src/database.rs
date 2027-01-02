@@ -40,6 +40,7 @@ pub(crate) mod mongodb;
 mod mssql;
 mod sample;
 pub(crate) mod serve;
+mod snowflake;
 pub(crate) mod types;
 
 pub(crate) use bigquery::{
@@ -128,7 +129,12 @@ fn ambient_port(kind: Kind) -> Option<&'static str> {
     match kind {
         Kind::Postgres => Some("PGPORT"),
         Kind::Mysql => Some("MYSQL_TCP_PORT"),
-        Kind::Mssql | Kind::Sqlite | Kind::Duckdb | Kind::Bigquery | Kind::Databricks => None,
+        Kind::Mssql
+        | Kind::Sqlite
+        | Kind::Duckdb
+        | Kind::Bigquery
+        | Kind::Databricks
+        | Kind::Snowflake => None,
     }
 }
 
@@ -184,7 +190,7 @@ fn answers_until(
     // and its extension gives up on a host that does not answer.
     if host.contains(',')
         || (kind == Kind::Mysql && host == "localhost")
-        || kind == Kind::Databricks
+        || matches!(kind, Kind::Databricks | Kind::Snowflake)
     {
         return Ok(());
     }
@@ -549,6 +555,7 @@ fn open_attached_with_probe(
         ConnectionType::Duckdb => Kind::Duckdb,
         ConnectionType::Bigquery => Kind::Bigquery,
         ConnectionType::Databricks => Kind::Databricks,
+        ConnectionType::Snowflake => Kind::Snowflake,
         other => {
             return Err(DatabaseError::new(
                 DatabaseErrorCode::Refused,
@@ -559,6 +566,8 @@ fn open_attached_with_probe(
     crate::connection::validate_standalone(name, connection)
         .map_err(|e| DatabaseError::new(DatabaseErrorCode::Refused, e.to_string()))?;
     let mut connection = connection.clone();
+    let mut env = env;
+    let mut extra_secrets: Vec<String> = Vec::new();
     if kind == Kind::Postgres {
         connection
             .options
@@ -578,6 +587,40 @@ fn open_attached_with_probe(
                  environment, what --secrets-stdin gave, and the Protocol's dotenv: files"
             ),
         ));
+    }
+    // One-shot `arc database` commands using Snowflake browser OAuth exchange the
+    // refresh token into an access token here (`arc database serve` does it with a
+    // session-scoped TokenCache before calling `open_handle`).
+    if kind == Kind::Snowflake
+        && let Some(env_var) = connection.credentials.get("refresh_token").cloned()
+        && !["password", "private_key", "token"]
+            .iter()
+            .any(|slot| connection.credentials.contains_key(*slot))
+    {
+        let account = connection.host.as_deref().ok_or_else(|| {
+            DatabaseError::new(
+                DatabaseErrorCode::Refused,
+                "a snowflake connection needs host: the account identifier",
+            )
+        })?;
+        let rt = env.get(&env_var).cloned().unwrap_or_default();
+        let access = crate::connection::snowflake_signin::access_token(account, &rt)
+            .map_err(|e| e.for_connection(name))?;
+        extra_secrets.push(rt);
+        extra_secrets.push(access.token.clone());
+        if let Some(new_rt) = access.replaced {
+            extra_secrets.push(new_rt);
+            crate::terminal::eprintln_warning(crate::runner::snowflake_replaced_warning(&env_var));
+        }
+        connection.credentials.remove("refresh_token");
+        let synthetic_var = "__ARC_SNOWFLAKE_ACCESS_TOKEN";
+        connection
+            .credentials
+            .insert("token".to_string(), synthetic_var.to_string());
+        env.insert(synthetic_var.to_string(), access.token);
+    }
+    if kind == Kind::Snowflake {
+        snowflake::ensure_process_snowflake_driver(offline)?;
     }
     // A read-only attach of a file that is not there would be refused in DuckDB's words,
     // or, for SQLite, could make the file.
@@ -619,7 +662,7 @@ fn open_attached_with_probe(
         connection,
         dir: dir.to_path_buf(),
         env,
-        secrets: RefCell::new(Vec::new()),
+        secrets: RefCell::new(extra_secrets),
         attached: Cell::new(false),
         statement_timeout_ms: Cell::new(
             u64::try_from(remaining.as_millis())
@@ -736,6 +779,7 @@ pub(super) enum Kind {
     Duckdb,
     Bigquery,
     Databricks,
+    Snowflake,
 }
 
 /// Everything a second short-lived connection needs to cancel a running PostgreSQL
@@ -937,7 +981,12 @@ impl Attached {
     pub(super) fn is_network(&self) -> bool {
         matches!(
             self.kind,
-            Kind::Postgres | Kind::Mysql | Kind::Mssql | Kind::Bigquery | Kind::Databricks
+            Kind::Postgres
+                | Kind::Mysql
+                | Kind::Mssql
+                | Kind::Bigquery
+                | Kind::Databricks
+                | Kind::Snowflake
         )
     }
 
@@ -1095,6 +1144,13 @@ impl Attached {
     /// The table function call that runs `sql` in the database. A DuckDB file has no
     /// such function, and is never asked this way: DuckDB reads it as its own.
     pub(super) fn remote_call(&self, sql: &str) -> String {
+        if self.kind == Kind::Snowflake {
+            return format!(
+                "snowflake_query({}, {})",
+                literal(sql),
+                literal(&format!("__arc_conn_{}", self.alias))
+            );
+        }
         let function = match self.kind {
             Kind::Postgres => "postgres_query",
             Kind::Mysql => "mysql_query",
@@ -1102,6 +1158,7 @@ impl Attached {
             Kind::Bigquery => "bigquery_query",
             Kind::Databricks => "databricks_query",
             Kind::Sqlite | Kind::Duckdb => "sqlite_query",
+            Kind::Snowflake => unreachable!(),
         };
         format!("{function}({}, {})", literal(&self.alias), literal(sql))
     }
@@ -1127,7 +1184,12 @@ impl Attached {
                     )
                 })
             }
-            Kind::Postgres | Kind::Mysql | Kind::Mssql | Kind::Bigquery | Kind::Databricks => {
+            Kind::Postgres
+            | Kind::Mysql
+            | Kind::Mssql
+            | Kind::Bigquery
+            | Kind::Databricks
+            | Kind::Snowflake => {
                 crate::connection::extract_single_select(sql, self.connection.r#type)
                     .map_err(|reason| DatabaseError::new(DatabaseErrorCode::Refused, reason))
             }
@@ -1415,6 +1477,7 @@ pub(super) fn query_duckdb_many(
             ConnectionType::Duckdb => Kind::Duckdb,
             ConnectionType::Bigquery => Kind::Bigquery,
             ConnectionType::Databricks => Kind::Databricks,
+            ConnectionType::Snowflake => Kind::Snowflake,
             other => {
                 return Err(DatabaseError::new(
                     DatabaseErrorCode::Refused,
@@ -1422,6 +1485,9 @@ pub(super) fn query_duckdb_many(
                 ));
             }
         };
+        if kind == Kind::Snowflake {
+            snowflake::ensure_process_snowflake_driver(false)?;
+        }
         if let Some(path) = connection.path.as_deref()
             && connection.r#type.is_local_file(Some(path))
         {
@@ -1729,7 +1795,7 @@ impl Remote for Attached {
                         .map_err(|e| map_cancel(&clock, e))?;
                 self.copy(&clock, &wrapped, &path)
             }
-            Kind::Postgres | Kind::Mysql | Kind::Databricks => self
+            Kind::Postgres | Kind::Mysql | Kind::Databricks | Kind::Snowflake => self
                 .within(&clock)
                 .and_then(|()| self.copy_remote(&clock, &wrapped, &path))
                 .map_err(clarify_duplicate_column),
@@ -2309,13 +2375,13 @@ mod tests {
     #[test]
     fn a_kind_arc_has_no_way_into_is_refused_by_name() {
         let connection: Connection =
-            serde_json::from_str(r#"{"type": "snowflake", "host": "acme"}"#).unwrap();
+            serde_json::from_str(r#"{"type": "athena", "database": "analytics"}"#).unwrap();
         let secrets = SecretResolver::new(None, HashMap::new());
         let error = open("db", &connection, &secrets, Path::new("."), 10)
             .err()
             .expect("refused");
         assert_eq!(error.code, DatabaseErrorCode::Refused);
-        assert_eq!(error.message, "arc cannot browse a snowflake database");
+        assert_eq!(error.message, "arc cannot browse a athena database");
     }
 
     #[test]

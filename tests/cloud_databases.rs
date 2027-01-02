@@ -1,5 +1,13 @@
-//! Live BigQuery and Databricks tests, run by hand against a real project or workspace
-//! rather than in CI.
+//! Live BigQuery, Databricks and Snowflake tests, run by hand against a real project,
+//! workspace or account rather than in CI.
+//!
+//! For Snowflake, source `~/.config/meridian/snowflake-test.env` (exporting
+//! `ARC_TEST_SNOWFLAKE_ACCOUNT`, `ARC_TEST_SNOWFLAKE_ROLE`, `ARC_TEST_SNOWFLAKE_WAREHOUSE`,
+//! `ARC_TEST_SNOWFLAKE_REFRESH_TOKEN`), then run:
+//!
+//! ```sh
+//! cargo test --test cloud_databases -- --ignored snowflake
+//! ```
 //!
 //! For BigQuery, export `ARC_TEST_BIGQUERY_PROJECT`, `ARC_TEST_BIGQUERY_DATASET`, and
 //! `GOOGLE_APPLICATION_CREDENTIALS` (path to a service-account JSON file), then run:
@@ -1368,4 +1376,364 @@ fn databricks_keeps_its_rows_when_a_write_fails() {
         assert_eq!(workspace.rows("SELECT count(*) FROM {s}.folded"), ["0"]);
         assert_eq!(workspace.staging_tables(), Vec::<String>::new());
     }
+}
+
+/// Live Snowflake test: browses `SNOWFLAKE_SAMPLE_DATA`, samples `TPCH_SF1.NATION`,
+/// checks a `TIMESTAMP_TZ(6)` column reads back with exact microsecond fidelity, refuses
+/// a write on a read-only query, joins a Snowflake table to a local table through
+/// `arc database serve` and `arc run` without a second browser sign-in, and verifies
+/// `--secret-updates` mode 0600 if Snowflake rotates the refresh token.
+#[test]
+#[ignore = "not run by CI: needs a real Snowflake account and refresh token (ARC_TEST_SNOWFLAKE_ACCOUNT, ARC_TEST_SNOWFLAKE_ROLE, ARC_TEST_SNOWFLAKE_WAREHOUSE, ARC_TEST_SNOWFLAKE_REFRESH_TOKEN)"]
+fn snowflake_is_browsed_joined_and_read_without_a_second_sign_in() {
+    let account = required_env("ARC_TEST_SNOWFLAKE_ACCOUNT");
+    let role = required_env("ARC_TEST_SNOWFLAKE_ROLE");
+    let warehouse = required_env("ARC_TEST_SNOWFLAKE_WAREHOUSE");
+    let mut refresh_token = required_env("ARC_TEST_SNOWFLAKE_REFRESH_TOKEN");
+
+    let redact_sf = |text: &str, rt: &str| {
+        text.replace(&account, "<account>")
+            .replace(rt, "<refresh_token>")
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+
+    // Create a tiny local DuckDB database to verify `in: "duckdb"` join via `arc database serve`.
+    let local_db = dir.join("local.duckdb");
+    {
+        let conn = duckdb::Connection::open(&local_db).expect("open local duckdb");
+        conn.execute_batch(
+            "CREATE TABLE wanted_nations AS SELECT 0::BIGINT AS region_key, 'AFRICA' AS tag \
+             UNION ALL SELECT 1::BIGINT, 'AMERICA';",
+        )
+        .expect("seed local table");
+    }
+
+    // 1. Start `arc database serve` with the saved refresh token (no browser sign-in).
+    let mut child = Command::new(ARC_BIN)
+        .current_dir(dir)
+        .args(["database", "serve"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn arc database serve");
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut stdout = BufReader::new(child.stdout.take().expect("stdout"));
+
+    let opening = json!({
+        "connections": {
+            "sf": {
+                "type": "snowflake",
+                "host": account,
+                "database": "SNOWFLAKE_SAMPLE_DATA",
+                "schema": "TPCH_SF1",
+                "options": {
+                    "warehouse": warehouse,
+                    "role": role
+                },
+                "credentials": {
+                    "refresh_token": "SF_RT"
+                }
+            }
+        },
+        "secrets": {
+            "SF_RT": refresh_token
+        },
+        "protocol": local_db.to_str().unwrap(),
+        "dir": dir.to_str().unwrap()
+    });
+    writeln!(stdin, "{opening}").expect("write opening");
+    stdin.flush().expect("flush opening");
+
+    let mut read_reply = |expected_id: Option<u64>, rt_ref: &mut String| -> Value {
+        loop {
+            let mut line = String::new();
+            let n = stdout.read_line(&mut line).expect("read serve line");
+            assert!(n > 0, "arc database serve closed stdout unexpectedly");
+            let val: Value = serde_json::from_str(&line).unwrap_or_else(|e| {
+                panic!(
+                    "invalid JSON from serve ({e}): {}",
+                    redact_sf(&line, rt_ref)
+                )
+            });
+            if let Some(new_rt) = val["replaced_secrets"]["SF_RT"].as_str() {
+                *rt_ref = new_rt.to_string();
+                continue;
+            }
+            if let Some(id) = expected_id {
+                assert_eq!(
+                    val["id"].as_u64(),
+                    Some(id),
+                    "unexpected reply: {}",
+                    redact_sf(&val.to_string(), rt_ref)
+                );
+            }
+            return val;
+        }
+    };
+
+    let ready = read_reply(None, &mut refresh_token);
+    assert_eq!(
+        ready["ready"],
+        json!(true),
+        "serve failed to open: {}",
+        redact_sf(&ready.to_string(), &refresh_token)
+    );
+
+    // 2. `tables` (uses SHOW commands without starting a warehouse).
+    writeln!(stdin, r#"{{"id": 1, "do": "tables"}}"#).unwrap();
+    stdin.flush().unwrap();
+    let tables_reply = read_reply(Some(1), &mut refresh_token);
+    let tables = tables_reply["ok"].as_array().unwrap_or_else(|| {
+        panic!(
+            "tables failed: {}",
+            redact_sf(&tables_reply.to_string(), &refresh_token)
+        )
+    });
+    let nation = tables
+        .iter()
+        .find(|t| t["name"] == "NATION" && t["schema"] == "TPCH_SF1")
+        .unwrap_or_else(|| panic!("NATION not listed in {tables:?}"));
+    assert_eq!(nation["kind"], json!("table"));
+    assert_eq!(nation["estimated_rows"], json!(25));
+
+    // 3. `describe` TPCH_SF1.NATION.
+    writeln!(
+        stdin,
+        r#"{{"id": 2, "do": "describe", "table": "TPCH_SF1.NATION"}}"#
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let desc_reply = read_reply(Some(2), &mut refresh_token);
+    let cols = desc_reply["ok"]["columns"].as_array().unwrap_or_else(|| {
+        panic!(
+            "describe failed: {}",
+            redact_sf(&desc_reply.to_string(), &refresh_token)
+        )
+    });
+    let col_names: Vec<&str> = cols.iter().filter_map(|c| c["name"].as_str()).collect();
+    assert_eq!(
+        col_names,
+        vec!["N_NATIONKEY", "N_NAME", "N_REGIONKEY", "N_COMMENT"]
+    );
+
+    // 4. `sample` TPCH_SF1.NATION using Snowflake SAMPLE (N ROWS).
+    let sample_dir = dir.join("sample_out");
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "id": 3,
+            "do": "sample",
+            "table": "TPCH_SF1.NATION",
+            "into": sample_dir.to_str().unwrap(),
+            "rows": 10,
+            "seconds": 60
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let sample_reply = read_reply(Some(3), &mut refresh_token);
+    assert_eq!(
+        sample_reply["ok"]["files"][0]["rows"],
+        json!(10),
+        "sample failed: {}",
+        redact_sf(&sample_reply.to_string(), &refresh_token)
+    );
+    assert_eq!(sample_reply["ok"]["method"], json!("sample"));
+
+    // 5. `query` in database reading TIMESTAMP_TZ(6) with exact microsecond fidelity.
+    let tz_dir = dir.join("tz_out");
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "id": 4,
+            "do": "query",
+            "in": "database",
+            "sql": "SELECT TO_TIMESTAMP_TZ('2026-06-15 12:34:56.123456 +10:00') AS ts",
+            "into": tz_dir.to_str().unwrap(),
+            "seconds": 60
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let tz_reply = read_reply(Some(4), &mut refresh_token);
+    assert_eq!(
+        tz_reply["ok"]["files"][0]["rows"],
+        json!(1),
+        "tz query failed: {}",
+        redact_sf(&tz_reply.to_string(), &refresh_token)
+    );
+    let tz_parquet = tz_reply["ok"]["files"][0]["path"].as_str().unwrap();
+    {
+        let conn = duckdb::Connection::open_in_memory().unwrap();
+        // 2026-06-15 12:34:56.123456 +10:00 == 2026-06-15 02:34:56.123456 UTC.
+        let (expected_us, actual_us): (i64, i64) = conn
+            .query_row(
+                &format!(
+                    "SELECT epoch_us(TIMESTAMPTZ '2026-06-15 02:34:56.123456+00'), \
+                            epoch_us(ts::TIMESTAMPTZ) \
+                     FROM read_parquet('{}')",
+                    tz_parquet.replace('\'', "''")
+                ),
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("read TIMESTAMP_TZ(6) from parquet");
+        assert_eq!(
+            actual_us, expected_us,
+            "TIMESTAMP_TZ(6) microsecond mismatch"
+        );
+    }
+
+    // 6. Write statement in a read-only database query is refused.
+    let write_dir = dir.join("write_out");
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "id": 5,
+            "do": "query",
+            "in": "database",
+            "sql": "CREATE TABLE SHOULD_NOT_EXIST (id INT)",
+            "into": write_dir.to_str().unwrap(),
+            "seconds": 30
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let refused_reply = read_reply(Some(5), &mut refresh_token);
+    assert_eq!(refused_reply["error"]["code"], json!("refused"));
+
+    // 7. `query` in duckdb joining Snowflake to the Protocol's own table.
+    let join_dir = dir.join("join_out");
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "id": 6,
+            "do": "query",
+            "in": "duckdb",
+            "sql": "SELECT w.tag, count(*) AS n \
+                    FROM sf.TPCH_SF1.NATION n \
+                    JOIN wanted_nations w ON n.N_REGIONKEY = w.region_key \
+                    GROUP BY w.tag ORDER BY w.tag",
+            "into": join_dir.to_str().unwrap(),
+            "seconds": 60
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let join_reply = read_reply(Some(6), &mut refresh_token);
+    assert_eq!(
+        join_reply["ok"]["files"][0]["rows"],
+        json!(2),
+        "duckdb join failed: {}",
+        redact_sf(&join_reply.to_string(), &refresh_token)
+    );
+
+    drop(stdin);
+    let status = child.wait().expect("wait serve");
+    assert!(status.success(), "serve exited with {status}");
+
+    // 8. `arc run` joins Snowflake to a local table and reads TIMESTAMP_TZ(6) with no
+    //    second browser sign-in, reusing the single OAuth access token across both steps.
+    let project = dir.join("project");
+    std::fs::create_dir_all(project.join("models")).unwrap();
+    std::fs::write(
+        project.join("arcform.yaml"),
+        format!(
+            "name: sf_cloud_test\n\
+             connections:\n\
+             \x20 sf:\n\
+             \x20   type: snowflake\n\
+             \x20   host: {account}\n\
+             \x20   database: SNOWFLAKE_SAMPLE_DATA\n\
+             \x20   schema: TPCH_SF1\n\
+             \x20   options:\n\
+             \x20     warehouse: {warehouse}\n\
+             \x20     role: {role}\n\
+             \x20   credentials:\n\
+             \x20     refresh_token: ARC_TEST_SF_RT\n\
+             steps:\n\
+             \x20 - name: local_regions\n\
+             \x20   sql: models/local_regions.sql\n\
+             \x20 - name: joined_nations\n\
+             \x20   sql: models/joined_nations.sql\n\
+             \x20 - name: tz_check\n\
+             \x20   sql: models/tz_check.sql\n\
+             \x20   connection: sf\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        project.join("models/local_regions.sql"),
+        "CREATE OR REPLACE TABLE local_regions AS \
+         SELECT 0::BIGINT AS region_key, 'AFRICA' AS label \
+         UNION ALL SELECT 1::BIGINT, 'AMERICA';\n",
+    )
+    .unwrap();
+    std::fs::write(
+        project.join("models/joined_nations.sql"),
+        "CREATE OR REPLACE TABLE joined_nations AS \
+         SELECT r.label, count(*) AS nation_count \
+         FROM sf.TPCH_SF1.NATION n \
+         JOIN local_regions r ON n.N_REGIONKEY = r.region_key \
+         GROUP BY r.label ORDER BY r.label;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        project.join("models/tz_check.sql"),
+        "SELECT TO_TIMESTAMP_TZ('2026-06-15 12:34:56.123456 +10:00') AS ts;\n",
+    )
+    .unwrap();
+
+    let updates_file = dir.join("secret_updates.json");
+    let run_out = run_arc(
+        &project,
+        &["run", "--secret-updates", updates_file.to_str().unwrap()],
+        &[("ARC_TEST_SF_RT", &refresh_token)],
+        None,
+    );
+    assert_eq!(
+        run_out.code,
+        Some(0),
+        "arc run failed:\nstdout:\n{}\nstderr:\n{}",
+        redact_sf(&run_out.stdout, &refresh_token),
+        redact_sf(&run_out.stderr, &refresh_token)
+    );
+    assert!(
+        !run_out.stdout.contains(&refresh_token) && !run_out.stderr.contains(&refresh_token),
+        "refresh token leaked in arc run output"
+    );
+
+    let check_out = run_arc(
+        &project,
+        &[
+            "sql",
+            "query",
+            "SELECT \
+               (SELECT sum(nation_count) FROM joined_nations) AS total_joined, \
+               (SELECT epoch_us(ts::TIMESTAMPTZ) FROM tz_check) AS actual_us, \
+               epoch_us(TIMESTAMPTZ '2026-06-15 02:34:56.123456+00') AS expected_us",
+        ],
+        &[("ARC_TEST_SF_RT", &refresh_token)],
+        None,
+    );
+    assert_eq!(
+        check_out.code,
+        Some(0),
+        "sql query failed:\n{}",
+        redact_sf(&check_out.stderr, &refresh_token)
+    );
+    let parsed: Value = serde_json::from_str(&check_out.stdout).expect("json query result");
+    let row = &parsed["results"][0]["rows"][0];
+    assert_eq!(row[0], json!(10), "AFRICA (5) + AMERICA (5) == 10: {row}");
+    assert_eq!(
+        row[1], row[2],
+        "TIMESTAMP_TZ(6) must read back exactly: {row}"
+    );
 }

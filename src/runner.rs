@@ -744,6 +744,9 @@ struct ConnectionSession {
     /// How many entries of `resolved_secrets` have already been merged into the run-level
     /// `SecretScrubber`.
     synced_scrubber_len: usize,
+    /// Path to the verified Snowflake ADBC driver library from the local asset pack,
+    /// injected as `SNOWFLAKE_ADBC_DRIVER_PATH` only into processes that attach Snowflake.
+    snowflake_driver_path: Option<PathBuf>,
 }
 
 /// Warning printed to stderr when Snowflake rotates a refresh token during a run without
@@ -796,6 +799,24 @@ impl ConnectionSession {
             warned_replaced: std::collections::BTreeSet::new(),
             resolved_secrets: Vec::new(),
             synced_scrubber_len: 0,
+            snowflake_driver_path: None,
+        }
+    }
+
+    fn set_snowflake_driver_path(&mut self, path: Option<PathBuf>) {
+        self.snowflake_driver_path = path;
+    }
+
+    fn inject_snowflake_driver_env(&self, prelude: &mut crate::connection::ConnectionPrelude) {
+        let attaches_snowflake = prelude
+            .descriptors
+            .iter()
+            .any(|d| d.r#type == crate::connection::ConnectionType::Snowflake);
+        if attaches_snowflake && let Some(ref driver) = self.snowflake_driver_path {
+            prelude.env_vars.insert(
+                crate::local_assets::catalogue::SNOWFLAKE_DRIVER_ENV.to_string(),
+                driver.display().to_string(),
+            );
         }
     }
 
@@ -1294,8 +1315,10 @@ impl ConnectionSession {
             self.check_extensions(eff_manifest, &prelude, engine, extensions)?;
             Ok::<_, Error>((prelude, resolved))
         };
-        let (prelude, resolved_own) = build(&own, false)?;
-        let (sources, resolved_others) = build(&others, true)?;
+        let (mut prelude, resolved_own) = build(&own, false)?;
+        let (mut sources, resolved_others) = build(&others, true)?;
+        self.inject_snowflake_driver_env(&mut prelude);
+        self.inject_snowflake_driver_env(&mut sources);
         let mut scrub = connection_scrub_list(
             resolved_own.as_ref().map_or(manifest, |(m, _)| m),
             resolved_own.as_ref().map_or(&self.lookup, |(_, l)| l),
@@ -1396,7 +1419,7 @@ impl ConnectionSession {
         }
         let statically_linked = extensions.statically_linked(engine).clone();
         let resolved = self.resolve_snowflake_oauth(manifest, &needs)?;
-        let prelude = {
+        let mut prelude = {
             let (eff_manifest, eff_lookup) = match &resolved {
                 Some((m, l)) => (m, l),
                 None => (manifest, &self.lookup),
@@ -1419,6 +1442,7 @@ impl ConnectionSession {
             let eff_manifest = resolved.as_ref().map_or(manifest, |(m, _)| m);
             self.check_extensions(eff_manifest, &prelude, engine, extensions)?;
         }
+        self.inject_snowflake_driver_env(&mut prelude);
         let statements: Vec<&str> = prelude
             .install_statements
             .iter()
@@ -2589,6 +2613,11 @@ pub(crate) fn run_with_request(
     #[cfg(test)]
     session.set_snowflake_oauth_base(snowflake_oauth_base);
     let mut planned_connections = session.plan_needs(&manifest, dir, &step_sqls)?;
+    pack_plan.add_connection_packs(
+        &manifest,
+        &planned_connections.steps,
+        &planned_connections.hooks,
+    )?;
 
     // Initialise the state backend (creates tables if needed).
     state.init()?;
@@ -2716,10 +2745,22 @@ pub(crate) fn run_with_request(
     )
     .map_err(refuse)?;
 
-    // Every pack a step that will run needs, present and checked before the first step:
-    // downloaded where the run may, refused by name where it may not. A step that is
+    // Every pack a step or hook that will run needs, present and checked before the first
+    // step: downloaded where the run may, refused by name where it may not. A step that is
     // skipped needs none of its packs.
-    pack_plan.ensure(&will_run, assets).map_err(refuse)?;
+    pack_plan
+        .add_connection_packs(
+            &manifest,
+            &planned_connections.steps,
+            &planned_connections.hooks,
+        )
+        .map_err(refuse)?;
+    let mut ensure_steps = will_run.clone();
+    if pack_plan.hooks_require_packs() {
+        ensure_steps.insert(crate::local_assets::run_plan::HOOK_PACK_KEY.to_string());
+    }
+    pack_plan.ensure(&ensure_steps, assets).map_err(refuse)?;
+    session.set_snowflake_driver_path(pack_plan.snowflake_driver_path());
 
     // The shared fetch cache, resolved once for the run and handed to every operator
     // step. `None` when `$ARCFORM_FETCH_CACHE` says `off` or there is no home
@@ -3657,15 +3698,24 @@ pub(crate) fn preflight_assets(
     let mut manifest = Manifest::load(dir)?;
     manifest.select_target(dir, target)?;
     apply_read_only_overrides(&mut manifest, read_only_connections)?;
-    let packs = PackPlan::build(&manifest)?;
+    let mut packs = PackPlan::build(&manifest)?;
+    let built = AssetGraph::build_with_sql(&manifest, dir, None);
+    let db_path = manifest.db_path(dir).unwrap_or_default();
+    let dotenv_vars = load_dotenv_files(dir, &manifest.dotenv);
+    let resolver = crate::secrets::SecretResolver::new(None, dotenv_vars);
+    let session = ConnectionSession::new(&manifest, dir, &db_path, &resolver, None);
+    let planned = session.plan_needs(&manifest, dir, &built.sql_steps)?;
+    packs.add_connection_packs(&manifest, &planned.steps, &planned.hooks)?;
     let mut steps: std::collections::HashSet<String> = std::collections::HashSet::new();
     if force {
         steps.extend(manifest.leaves().into_iter().map(|s| s.name.clone()));
     } else if !packs.is_empty() {
-        let asset_graph = AssetGraph::build(&manifest, dir);
-        let would = would_run_with(&manifest, dir, &asset_graph, &packs, cli_params)?;
+        let would = would_run_with(&manifest, dir, &built.graph, &packs, cli_params)?;
         steps.extend(would.stale);
         steps.extend(would.undecided);
+    }
+    if packs.hooks_require_packs() {
+        steps.insert(crate::local_assets::run_plan::HOOK_PACK_KEY.to_string());
     }
     packs.preflight(&steps)
 }

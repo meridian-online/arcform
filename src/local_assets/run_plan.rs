@@ -10,7 +10,9 @@ use std::path::PathBuf;
 
 use serde::Serialize;
 
-use super::catalogue::{PackCatalogue, PackDef, PackPolicy, PackRevision};
+use super::catalogue::{
+    PackCatalogue, PackDef, PackPolicy, PackRevision, snowflake_driver_pack_for_host,
+};
 use super::download::{DownloadEvent, pull_pack};
 use super::inspect::format_bytes;
 use super::store::{AssetStore, InstalledRevision, InstalledVia};
@@ -249,11 +251,14 @@ pub(crate) struct PackPlan {
     store: Option<AssetStore>,
 }
 
+/// Synthetic step key tracking packs required by lifecycle hooks.
+pub(crate) const HOOK_PACK_KEY: &str = "__arc_hooks__";
+
 impl PackPlan {
     /// Resolve the packs `manifest`'s operator steps require. Opens neither the catalogue
     /// file nor the store when no step requires a pack.
     pub(crate) fn build(manifest: &Manifest) -> Result<Self> {
-        let mut by_step: HashMap<String, Vec<PackRequirement>> = HashMap::new();
+        let mut plan = Self::default();
         let mut order: Vec<(String, PackRequirement)> = Vec::new();
         for step in manifest.leaves_to_read() {
             let Some(op_ref) = step.op.as_deref() else {
@@ -266,18 +271,102 @@ impl PackPlan {
             for req in &reqs {
                 order.push((step.name.clone(), req.clone()));
             }
-            by_step.insert(step.name.clone(), reqs);
+            plan.by_step.insert(step.name.clone(), reqs);
         }
         if order.is_empty() {
-            return Ok(Self::default());
+            return Ok(plan);
         }
+        plan.resolve_requirements(manifest, order)?;
+        Ok(plan)
+    }
 
+    /// Add packs required by connections that planned steps or lifecycle hooks use
+    /// (currently the host's pinned Snowflake ADBC driver pack whenever a step or hook
+    /// attaches a Snowflake connection).
+    pub(crate) fn add_connection_packs(
+        &mut self,
+        manifest: &Manifest,
+        step_needs: &HashMap<String, crate::connection::Needs>,
+        hook_needs: &[crate::connection::Needs],
+    ) -> Result<()> {
+        let Some((pack_id, _)) = snowflake_driver_pack_for_host() else {
+            return Ok(());
+        };
+        let implicit_snowflake =
+            crate::connection::ConnectionType::from_engine_name(&manifest.engine)
+                == Some(crate::connection::ConnectionType::Snowflake);
+        let needs_snowflake = |needs: &crate::connection::Needs| {
+            manifest.connections.iter().any(|(name, conn)| {
+                conn.r#type == crate::connection::ConnectionType::Snowflake && needs.includes(name)
+            }) || (implicit_snowflake && needs.includes(crate::connection::IMPLICIT_ENGINE_ALIAS))
+        };
+
+        let mut order: Vec<(String, PackRequirement)> = Vec::new();
+        let reason = "Snowflake ADBC driver for DuckDB's snowflake extension";
+        let mut step_names: Vec<&String> = step_needs.keys().collect();
+        step_names.sort();
+        for step_name in step_names {
+            let needs = &step_needs[step_name];
+            if needs_snowflake(needs) {
+                let req = PackRequirement {
+                    pack_id: pack_id.to_string(),
+                    reason: reason.to_string(),
+                };
+                let entry = self.by_step.entry(step_name.clone()).or_default();
+                if !entry.iter().any(|r| r.pack_id == pack_id) {
+                    entry.push(req.clone());
+                    order.push((step_name.clone(), req));
+                }
+            }
+        }
+        if hook_needs.iter().any(needs_snowflake) {
+            let req = PackRequirement {
+                pack_id: pack_id.to_string(),
+                reason: reason.to_string(),
+            };
+            let entry = self.by_step.entry(HOOK_PACK_KEY.to_string()).or_default();
+            if !entry.iter().any(|r| r.pack_id == pack_id) {
+                entry.push(req.clone());
+                order.push((HOOK_PACK_KEY.to_string(), req));
+            }
+        }
+        if !order.is_empty() {
+            self.resolve_requirements(manifest, order)?;
+        }
+        Ok(())
+    }
+
+    /// Whether any lifecycle hook requires a pack.
+    pub(crate) fn hooks_require_packs(&self) -> bool {
+        self.by_step.contains_key(HOOK_PACK_KEY)
+    }
+
+    /// Full path to the installed Snowflake ADBC driver library on this host, once ensured.
+    pub(crate) fn snowflake_driver_path(&self) -> Option<PathBuf> {
+        let (pack_id, lib_name) = snowflake_driver_pack_for_host()?;
+        let installed = self.targets.get(pack_id)?.installed.as_ref()?;
+        Some(installed.data_dir().join(lib_name))
+    }
+
+    fn resolve_requirements(
+        &mut self,
+        manifest: &Manifest,
+        order: Vec<(String, PackRequirement)>,
+    ) -> Result<()> {
         let catalogue = PackCatalogue::from_env()?;
-        let store = AssetStore::from_env()?;
-        let mut targets: BTreeMap<String, PackTarget> = BTreeMap::new();
+        let store = match &self.store {
+            Some(store) => store.clone(),
+            None => {
+                let store = AssetStore::from_env()?;
+                self.store = Some(store.clone());
+                store
+            }
+        };
         for (step_name, req) in order {
-            if let Some(target) = targets.get_mut(&req.pack_id) {
-                target.steps.push((step_name, req.reason));
+            if let Some(target) = self.targets.get_mut(&req.pack_id) {
+                if !target.steps.iter().any(|(s, _)| s == &step_name) {
+                    target.steps.push((step_name, req.reason));
+                }
                 continue;
             }
             let def = catalogue.get(&req.pack_id).cloned().ok_or_else(|| {
@@ -291,7 +380,7 @@ impl PackPlan {
                 None => def.latest_revision().cloned(),
             };
             let installed = store.resolve_installed(&def.id, pin.as_ref(), def.policy)?;
-            targets.insert(
+            self.targets.insert(
                 req.pack_id.clone(),
                 PackTarget {
                     def,
@@ -302,11 +391,7 @@ impl PackPlan {
                 },
             );
         }
-        Ok(Self {
-            by_step,
-            targets,
-            store: Some(store),
-        })
+        Ok(())
     }
 
     /// Whether any step requires a pack.
@@ -588,6 +673,52 @@ impl PackPlan {
     }
 }
 
+/// Ensure the host's pinned Snowflake ADBC driver pack is installed and return the path
+/// to its shared library (`libadbc_driver_snowflake.{dylib,so}`), for standalone callers
+/// such as `arc database` that run outside `arc run`.
+pub(crate) fn ensure_snowflake_driver_path(offline: bool) -> Result<PathBuf> {
+    let Some((pack_id, lib_name)) = snowflake_driver_pack_for_host() else {
+        return Err(Error::ConnectionUnavailable {
+            connection: "snowflake".to_string(),
+            reason: "no pinned Snowflake ADBC driver pack is published for this platform"
+                .to_string(),
+        });
+    };
+    let catalogue = PackCatalogue::from_env()?;
+    let store = AssetStore::from_env()?;
+    let def = catalogue
+        .get(pack_id)
+        .ok_or_else(|| Error::LocalAssetUnknownPack {
+            pack_id: pack_id.to_string(),
+        })?;
+    let revision = def
+        .latest_revision()
+        .ok_or_else(|| Error::LocalAssetUnknownRevision {
+            pack_id: pack_id.to_string(),
+            rev: "latest".to_string(),
+        })?;
+    if let Some(installed) = store.resolve_installed(pack_id, None, def.policy)? {
+        store.fast_check(&installed)?;
+        return Ok(installed.data_dir().join(lib_name));
+    }
+    if offline || offline_from_env() {
+        return Err(Error::LocalAssetDownloadRefused {
+            is_are: "is",
+            pack_ids: pack_id.to_string(),
+            pull: format!("`arc assets pull {pack_id}`"),
+        });
+    }
+    let installed = pull_pack(
+        &store,
+        def,
+        revision,
+        InstalledVia::Rolling,
+        false,
+        &mut stderr_progress(),
+    )?;
+    Ok(installed.data_dir().join(lib_name))
+}
+
 /// A pack that failed its check on load, named as the `arc assets pull --force`
 /// argument that repairs the revision the run loads: `<id>@<rev>` for a pin, since the
 /// bare id would install the newest revision and leave the pinned one broken.
@@ -704,6 +835,7 @@ impl PackPlan {
                     name: pack_id.to_string(),
                     description: String::new(),
                     operators: vec![],
+                    connections: Vec::new(),
                     policy: PackPolicy::Rolling,
                     revisions: vec![],
                 },
@@ -746,6 +878,7 @@ mod tests {
                 name: "P".into(),
                 description: "d".into(),
                 operators: vec![],
+                connections: Vec::new(),
                 policy,
                 revisions: vec![],
             },
