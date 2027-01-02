@@ -84,7 +84,43 @@ pub(super) struct DucklakeWriteConfig {
     /// The key prefix, ending in `/`, the run log is uploaded under.
     #[serde(default = "default_runs")]
     runs: String,
+    /// Optional compact ReferenceIndex v1 built and uploaded after a live publish.
+    #[serde(default)]
+    reference_index: Option<ReferenceIndexStepConfig>,
     credential: CredentialConfig,
+}
+
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(Debug))]
+#[serde(deny_unknown_fields)]
+struct ReferenceIndexStepConfig {
+    /// Object key in the bucket. Omitted: `reference-index.json.gz` beside `catalog`.
+    #[serde(default)]
+    key: Option<String>,
+    /// Optional YAML or JSON policy file, relative to the Protocol directory.
+    #[serde(default)]
+    config: Option<String>,
+    /// Read catalogue and Parquet copies through the edge cache instead of origin.
+    #[serde(default)]
+    no_bypass_edge: bool,
+    /// Upload even when the remote object's SHA-256 and cache policy already match.
+    #[serde(default)]
+    force: bool,
+}
+
+impl ReferenceIndexStepConfig {
+    fn resolved_key(&self, catalog: &str) -> String {
+        if let Some(key) = &self.key {
+            return key.clone();
+        }
+        let trimmed = catalog.trim_matches('/');
+        match trimmed.rsplit_once('/') {
+            Some((parent, _)) if !parent.is_empty() => {
+                format!("{parent}/reference-index.json.gz")
+            }
+            _ => "reference-index.json.gz".to_string(),
+        }
+    }
 }
 
 fn default_runs() -> String {
@@ -221,6 +257,21 @@ fn check_key(field: &str, key: &str) -> Result<()> {
     Ok(())
 }
 
+/// A file object key: relative, no leading/trailing `/`, no empty segment, `.` or `..`.
+fn check_file_key(field: &str, key: &str) -> Result<()> {
+    check_key(field, key)?;
+    if key.ends_with('/')
+        || key
+            .split('/')
+            .any(|part| part.is_empty() || part == "." || part == "..")
+    {
+        return Err(invalid(format!(
+            "`{field}: {key}` must be a relative file key without trailing `/`, empty segments, `.` or `..`"
+        )));
+    }
+    Ok(())
+}
+
 /// https, or plain http to this machine (for tests), ending in `/`.
 fn check_public_base(base: &str) -> Result<()> {
     let refuse = || {
@@ -300,20 +351,32 @@ impl DucklakeWriteConfig {
         for f in &self.files {
             check_key("files.to", &f.to)?;
         }
+        if let Some(ri) = &self.reference_index {
+            let key = ri.resolved_key(&self.catalog);
+            check_file_key("reference_index.key", &key)?;
+            if let Some(cfg_path) = &ri.config
+                && cfg_path.trim().is_empty()
+            {
+                return Err(invalid("`reference_index.config` must not be empty"));
+            }
+        }
         self.check_keys_apart()?;
         self.check_out_of_the_data_path()?;
         self.credential.validate()
     }
 
     /// DuckLake's orphan cleanup deletes what it does not know under the data path,
-    /// so the catalogue, run logs and pinned copies stay out of it.
+    /// so the catalogue, run logs, pinned copies and reference index stay out of it.
     fn check_out_of_the_data_path(&self) -> Result<()> {
         let data = self.data_prefix();
-        let owned: Vec<(&str, String)> = vec![
+        let mut owned: Vec<(&str, String)> = vec![
             ("catalog", self.catalog.clone()),
             ("catalog", pinned_prefix(&self.catalog)),
             ("runs", self.runs.clone()),
         ];
+        if let Some(ri) = &self.reference_index {
+            owned.push(("reference_index.key", ri.resolved_key(&self.catalog)));
+        }
         for (field, key) in owned {
             if key.starts_with(&data) {
                 return Err(invalid(format!(
@@ -325,17 +388,34 @@ impl DucklakeWriteConfig {
         Ok(())
     }
 
-    /// A readable copy or a `files.to` key must not land on the lake's own objects:
-    /// the catalogue, the data path, the pinned catalogue prefix or the run logs.
-    /// Equal, under a prefix, or a prefix of one all collide.
+    /// A readable copy, `files.to`, or `reference_index.key` must not land on the
+    /// lake's own objects: the catalogue, the data path, the pinned catalogue prefix
+    /// or the run logs. Equal, under a prefix, or a prefix of one all collide.
     fn check_keys_apart(&self) -> Result<()> {
         // (field, value, is a prefix)
-        let owned: Vec<(&str, String, bool)> = vec![
+        let mut owned: Vec<(&str, String, bool)> = vec![
             ("catalog", self.catalog.clone(), false),
             ("data_path", self.data_prefix(), true),
             ("catalog", pinned_prefix(&self.catalog), true),
             ("runs", self.runs.clone(), true),
         ];
+        if let Some(ri) = &self.reference_index {
+            let ri_key = ri.resolved_key(&self.catalog);
+            for (other, value, is_prefix) in &owned {
+                let hit = if *is_prefix {
+                    ri_key.starts_with(value.as_str())
+                } else {
+                    ri_key == *value
+                };
+                if hit {
+                    return Err(invalid(format!(
+                        "`reference_index.key: {ri_key}` collides with the lake's own `{other}: {value}`; \
+                         keep the reference index apart from it"
+                    )));
+                }
+            }
+            owned.push(("reference_index.key", ri_key, false));
+        }
         // (field, key, whether the key may also be a folder's prefix)
         let mut keys: Vec<(&str, &str, bool)> = Vec::new();
         for t in &self.tables {
@@ -503,6 +583,12 @@ pub(super) fn plan(
         "tables": cfg.tables.iter().map(|t| serde_json::json!({
             "key": t.match_key(primary_key),
         })).collect::<Vec<_>>(),
+        "reference_index": cfg.reference_index.as_ref().map(|ri| serde_json::json!({
+            "key": ri.resolved_key(&cfg.catalog),
+            "config": ri.config.as_ref().map(|p| dir.join(p).display().to_string()),
+            "no_bypass_edge": ri.no_bypass_edge,
+            "force": ri.force,
+        })),
         "credential": {
             "bucket": credential.bucket,
             "key_id": credential.key_id,
@@ -751,6 +837,19 @@ impl Drop for Work {
     }
 }
 
+/// Reference-index update summary recorded in the live publish report.
+#[derive(Serialize)]
+#[cfg(feature = "http-fetch")]
+struct ReferenceIndexReport {
+    key: String,
+    /// `uploaded`, `unchanged`, or `superseded`.
+    status: &'static str,
+    datasets: usize,
+    filters: usize,
+    bytes: u64,
+    sha256: String,
+}
+
 /// What the step reports, in the run log.
 #[derive(Serialize)]
 #[cfg(feature = "http-fetch")]
@@ -776,6 +875,9 @@ struct Report {
     /// Live only: where the run's record is uploaded when the run ends.
     #[serde(skip_serializing_if = "Option::is_none")]
     run_log: Option<String>,
+    /// Live only: reference-index update outcome when `reference_index:` is configured.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reference_index: Option<ReferenceIndexReport>,
     /// Local only: the variables the live lake needs.
     #[serde(skip_serializing_if = "Option::is_none")]
     missing_credential: Option<Vec<String>>,
@@ -801,6 +903,7 @@ impl Report {
                 .collect(),
             pinned_catalog: published.pinned_catalog,
             run_log: None,
+            reference_index: None,
             missing_credential: None,
         }
     }
@@ -995,6 +1098,41 @@ impl Job<'_> {
         )?;
         let mut report = Report::new("live", lake, published);
         report.run_log = queued.then_some(log_key);
+        if let Some(ri) = &self.cfg.reference_index {
+            let policy = match &ri.config {
+                Some(path) => crate::lake::reference_index::ReferenceIndexPolicy::from_path(
+                    &self.dir.join(path),
+                )
+                .map_err(failed)?,
+                None => crate::lake::reference_index::ReferenceIndexPolicy::default(),
+            };
+            let index_key = ri.resolved_key(&self.cfg.catalog);
+            let catalog_url = format!("{}{}", self.cfg.public_base, self.cfg.catalog);
+            let opts = crate::lake::reference_index::BuildOptions {
+                catalog: catalog_url,
+                local_catalog_copy: None,
+                policy,
+                bypass_edge: !ri.no_bypass_edge,
+                generated_at: None,
+                verbose: false,
+            };
+            let outcome = crate::lake::reference_index::publish_index_for_catalog(
+                &opts,
+                store.as_ref(),
+                &lake.catalog_key,
+                &index_key,
+                ri.force,
+            )
+            .map_err(failed)?;
+            report.reference_index = Some(ReferenceIndexReport {
+                key: outcome.key,
+                status: outcome.status,
+                datasets: outcome.datasets,
+                filters: outcome.filters,
+                bytes: outcome.bytes,
+                sha256: outcome.sha256,
+            });
+        }
         Ok(report)
     }
 }
@@ -1044,6 +1182,11 @@ impl Operator for DucklakeWrite {
                 AssetKind::File
             };
             assets.record_reads(f.from.clone(), kind);
+        }
+        if let Some(ri) = &cfg.reference_index
+            && let Some(config) = &ri.config
+        {
+            assets.record_reads(config.clone(), AssetKind::File);
         }
         Ok(assets)
     }
@@ -1160,6 +1303,14 @@ impl Operator for DucklakeWrite {
             }
             cfg.check_local_destinations(ctx.dir)?;
         }
+        // Validate any configured reference-index policy up front, even on a local
+        // fallback run, so a malformed policy fails offline before publishing.
+        if let Some(ri) = &cfg.reference_index
+            && let Some(path) = &ri.config
+        {
+            crate::lake::reference_index::ReferenceIndexPolicy::from_path(&ctx.dir.join(path))
+                .map_err(failed)?;
+        }
         let prepared = cfg
             .tables
             .iter()
@@ -1197,6 +1348,12 @@ impl Operator for DucklakeWrite {
             for c in &t.descriptor_changes {
                 eprintln!("{NAME}: {} descriptor {}", t.table, c.describe());
             }
+        }
+        if let Some(ri) = &report.reference_index {
+            eprintln!(
+                "{NAME}: reference index {} at {} ({} datasets, {} filters, {} gzip bytes)",
+                ri.status, ri.key, ri.datasets, ri.filters, ri.bytes
+            );
         }
         Ok(StepOutput {
             stderr: String::new(),
@@ -2327,5 +2484,47 @@ credential:
             .unwrap_err()
             .to_string();
         assert!(!err.contains("9BAD_KEY"), "{err}");
+    }
+
+    #[test]
+    fn reference_index_config_validates_key_and_records_config_asset() {
+        let valid =
+            format!("{BASE}reference_index:\n  config: ../../datasets/reference-index.yaml\n");
+        let cfg = DucklakeWriteConfig::parse(&with(&valid)).unwrap();
+        let ri = cfg.reference_index.as_ref().unwrap();
+        assert_eq!(
+            ri.resolved_key(&cfg.catalog),
+            "catalog/reference-index.json.gz"
+        );
+        let assets = DucklakeWrite.assets(&with(&valid)).unwrap();
+        assert!(
+            assets
+                .reads
+                .iter()
+                .any(|p| p == "../../datasets/reference-index.yaml"),
+            "{:?}",
+            assets.reads
+        );
+
+        // Unsafe or colliding reference_index.key is refused.
+        for bad_key in [
+            "/catalog/index.json.gz",
+            "catalog/",
+            "catalog//index.json.gz",
+            "catalog/./index.json.gz",
+            "../index.json.gz",
+            "catalog/test.ducklake",
+            "lake/index.json.gz",
+            "runs/index.json.gz",
+            "demo/codes.parquet",
+            "demo/search/index.json.gz",
+        ] {
+            let yaml = format!("{BASE}reference_index:\n  key: {bad_key}\n");
+            let msg = refusal(&yaml);
+            assert!(
+                msg.contains("reference_index.key") || msg.contains("collides"),
+                "for {bad_key:?}: {msg}"
+            );
+        }
     }
 }

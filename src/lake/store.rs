@@ -27,6 +27,8 @@ pub struct ObjectHead {
     /// `x-amz-meta-sha256` this client sets on every upload. `None` for an object
     /// uploaded without it.
     pub sha256: Option<String>,
+    /// The `Cache-Control` header returned on HEAD, when present.
+    pub cache_control: Option<String>,
 }
 
 /// The user metadata an S3 upload carries its content's SHA-256 in, returned on HEAD.
@@ -83,6 +85,18 @@ pub trait ObjectStore: Send + Sync {
         cache_control: Option<&str>,
     ) -> Result<ETag, StoreError>;
 
+    /// Like [`Self::put`], additionally setting `Content-Type` when given.
+    fn put_typed(
+        &self,
+        key: &str,
+        bytes: &[u8],
+        cond: PutCondition,
+        cache_control: Option<&str>,
+        _content_type: Option<&str>,
+    ) -> Result<ETag, StoreError> {
+        self.put(key, bytes, cond, cache_control)
+    }
+
     fn put_file(
         &self,
         key: &str,
@@ -108,6 +122,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
 /// A store backed by a directory: keys are paths under `root`.
 pub struct DirStore {
     root: PathBuf,
+    cache_controls: std::sync::Mutex<std::collections::HashMap<String, String>>,
 }
 
 /// Holds an advisory lock on a key's sidecar lock file. The kernel drops the lock
@@ -119,7 +134,10 @@ struct LockGuard(
 
 impl DirStore {
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        DirStore { root: root.into() }
+        DirStore {
+            root: root.into(),
+            cache_controls: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }
     }
 
     fn path_of(&self, key: &str) -> PathBuf {
@@ -166,10 +184,17 @@ impl DirStore {
 impl ObjectStore for DirStore {
     /// The ETag is the content's SHA-256, so it is the content hash too.
     fn head(&self, key: &str) -> Result<Option<ObjectHead>, StoreError> {
+        let cache_control = self
+            .cache_controls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+            .cloned();
         Ok(
             Self::etag_of_existing(&self.path_of(key))?.map(|etag| ObjectHead {
                 sha256: Some(etag.0.clone()),
                 etag,
+                cache_control,
             }),
         )
     }
@@ -190,7 +215,7 @@ impl ObjectStore for DirStore {
         key: &str,
         bytes: &[u8],
         cond: PutCondition,
-        _cache_control: Option<&str>,
+        cache_control: Option<&str>,
     ) -> Result<ETag, StoreError> {
         let path = self.path_of(key);
         if let Some(parent) = path.parent() {
@@ -214,6 +239,18 @@ impl ObjectStore for DirStore {
         f.sync_all().map_err(other)?;
         drop(f);
         fs::rename(&tmp, &path).map_err(other)?;
+        let mut map = self
+            .cache_controls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match cache_control {
+            Some(cc) => {
+                map.insert(key.to_string(), cc.to_string());
+            }
+            None => {
+                map.remove(key);
+            }
+        }
         Ok(ETag(sha256_hex(bytes)))
     }
 
@@ -283,6 +320,21 @@ fn agent() -> ureq::Agent {
         .build()
 }
 
+/// An agent that never follows redirects, used for signed object-store requests
+/// (whose presigned URLs carry credentials) and cache-bypassing reads.
+fn no_redirect_agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .user_agent(&crate::user_agent::naming_caller(concat!(
+            "arc/",
+            env!("CARGO_PKG_VERSION")
+        )))
+        .redirects(0)
+        .timeout_connect(Duration::from_secs(10))
+        .timeout_read(Duration::from_secs(120))
+        .timeout_write(Duration::from_secs(120))
+        .build()
+}
+
 /// The response's ETag, or an error: a store that omits it cannot be written to
 /// conditionally afterwards.
 fn etag_of(resp: &ureq::Response, key: &str) -> Result<ETag, StoreError> {
@@ -327,7 +379,7 @@ impl S3Store {
         Ok(S3Store {
             bucket,
             credentials: Credentials::new(key_id, secret),
-            agent: agent(),
+            agent: no_redirect_agent(),
         })
     }
 
@@ -339,21 +391,25 @@ impl S3Store {
         key: &str,
         cond: &PutCondition,
     ) -> PreparedRequest {
-        self.request_with(method, key, cond, None)
+        self.request_with(method, key, cond, None, None)
     }
 
-    /// [`Self::request`], for a PUT carrying its content's SHA-256 as user metadata,
-    /// signed like the condition.
+    /// [`Self::request`], for a PUT carrying its content's SHA-256 as user metadata
+    /// and an optional `Content-Type`, signed like the condition.
     fn request_with(
         &self,
         method: Method,
         key: &str,
         cond: &PutCondition,
         sha256: Option<&str>,
+        content_type: Option<&str>,
     ) -> PreparedRequest {
         let mut headers: Vec<(String, String)> = Vec::new();
         if let Some(sha) = sha256 {
             headers.push((SHA256_META.into(), sha.to_string()));
+        }
+        if let Some(ct) = content_type {
+            headers.push(("content-type".into(), ct.to_string()));
         }
         match cond {
             PutCondition::Any => {}
@@ -389,6 +445,10 @@ impl S3Store {
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal helper pairing key, body, hash, condition, cache policy and content type"
+    )]
     fn send_put(
         &self,
         key: &str,
@@ -397,8 +457,9 @@ impl S3Store {
         body: impl std::io::Read,
         cond: PutCondition,
         cache_control: Option<&str>,
+        content_type: Option<&str>,
     ) -> Result<ETag, StoreError> {
-        let prepared = self.request_with(Method::Put, key, &cond, Some(sha256));
+        let prepared = self.request_with(Method::Put, key, &cond, Some(sha256), content_type);
         let mut req = self
             .agent
             .put(&prepared.url)
@@ -410,7 +471,11 @@ impl S3Store {
             req = req.set("Cache-Control", cc);
         }
         match req.send(body) {
-            Ok(resp) => etag_of(&resp, key),
+            Ok(resp) if (200..300).contains(&resp.status()) => etag_of(&resp, key),
+            Ok(resp) => Err(StoreError::Other(format!(
+                "the object store answered HTTP {} for `{key}`",
+                resp.status()
+            ))),
             Err(e) => Err(map_ureq_error(e, key)),
         }
     }
@@ -440,7 +505,7 @@ fn read_get_response(
     key: &str,
 ) -> Result<Option<(Vec<u8>, ETag)>, StoreError> {
     match result {
-        Ok(resp) => {
+        Ok(resp) if (200..300).contains(&resp.status()) => {
             let etag = etag_of(&resp, key)?;
             let mut bytes = Vec::new();
             resp.into_reader()
@@ -448,6 +513,10 @@ fn read_get_response(
                 .map_err(|_| other("reading the object-store response failed"))?;
             Ok(Some((bytes, etag)))
         }
+        Ok(resp) => Err(StoreError::Other(format!(
+            "the object store answered HTTP {} for `{key}`",
+            resp.status()
+        ))),
         Err(ureq::Error::Status(404, _)) => Ok(None),
         Err(e) => Err(map_ureq_error(e, key)),
     }
@@ -455,16 +524,21 @@ fn read_get_response(
 
 use std::io::Read as _;
 
-/// A HEAD response's ETag and content hash, `None` on 404.
+/// A HEAD response's ETag, content hash and cache-control policy, `None` on 404.
 fn read_head_response(
     result: Result<ureq::Response, ureq::Error>,
     key: &str,
 ) -> Result<Option<ObjectHead>, StoreError> {
     match result {
-        Ok(resp) => Ok(Some(ObjectHead {
+        Ok(resp) if (200..300).contains(&resp.status()) => Ok(Some(ObjectHead {
             etag: etag_of(&resp, key)?,
             sha256: resp.header(SHA256_META).map(str::to_string),
+            cache_control: resp.header("cache-control").map(str::to_string),
         })),
+        Ok(resp) => Err(StoreError::Other(format!(
+            "the object store answered HTTP {} for `{key}`",
+            resp.status()
+        ))),
         Err(ureq::Error::Status(404, _)) => Ok(None),
         Err(e) => Err(map_ureq_error(e, key)),
     }
@@ -489,7 +563,35 @@ impl ObjectStore for S3Store {
         cache_control: Option<&str>,
     ) -> Result<ETag, StoreError> {
         let sha = sha256_hex(bytes);
-        self.send_put(key, bytes.len() as u64, &sha, bytes, cond, cache_control)
+        self.send_put(
+            key,
+            bytes.len() as u64,
+            &sha,
+            bytes,
+            cond,
+            cache_control,
+            None,
+        )
+    }
+
+    fn put_typed(
+        &self,
+        key: &str,
+        bytes: &[u8],
+        cond: PutCondition,
+        cache_control: Option<&str>,
+        content_type: Option<&str>,
+    ) -> Result<ETag, StoreError> {
+        let sha = sha256_hex(bytes);
+        self.send_put(
+            key,
+            bytes.len() as u64,
+            &sha,
+            bytes,
+            cond,
+            cache_control,
+            content_type,
+        )
     }
 
     fn put_file(
@@ -509,7 +611,7 @@ impl ObjectStore for S3Store {
             .map(|b| format!("{b:02x}"))
             .collect();
         let file = fs::File::open(path).map_err(other)?;
-        self.send_put(key, len, &sha, file, cond, cache_control)
+        self.send_put(key, len, &sha, file, cond, cache_control, None)
     }
 }
 
@@ -536,15 +638,54 @@ fn range_total(header: &str) -> Option<u64> {
     header.rsplit_once('/')?.1.trim().parse().ok()
 }
 
+/// Append a cache-busting `?v=<nonce>` (or `&v=<nonce>`) parameter to an http(s) URL.
+pub(crate) fn cache_bust_url(url: &str, nonce: &str) -> String {
+    let sep = if url.contains('?') { '&' } else { '?' };
+    format!("{url}{sep}v={nonce}")
+}
+
+/// Generate a unique 16-hex-char cache-busting nonce.
+pub(crate) fn cache_bust_nonce() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let input = format!("{}-{nanos}-{seq}", std::process::id());
+    sha256_hex(input.as_bytes())[..16].to_string()
+}
+
 /// The length of the publicly readable object at `url`, read without its bytes: a
 /// ranged GET for its first byte, whose `Content-Range` states the whole length, or
 /// the `Content-Length` of a server that ignores the range. `None` on 404. No
 /// credential is sent, so following a redirect carries none.
+#[cfg(test)]
 pub fn public_length(url: &str) -> Result<Option<u64>, StoreError> {
+    public_length_with_bypass(url, false)
+}
+
+/// [`public_length`], optionally appending a cache-busting nonce and refusing
+/// redirects so reads reach the origin rather than an edge cache.
+pub(crate) fn public_length_with_bypass(
+    url: &str,
+    bypass_edge: bool,
+) -> Result<Option<u64>, StoreError> {
+    let target = if bypass_edge {
+        cache_bust_url(url, &cache_bust_nonce())
+    } else {
+        url.to_string()
+    };
+    let client = if bypass_edge {
+        no_redirect_agent()
+    } else {
+        agent()
+    };
     let stated = |total: Option<u64>| {
         total.ok_or_else(|| StoreError::Other(format!("{url} did not state its length")))
     };
-    match agent().get(url).set("Range", "bytes=0-0").call() {
+    match client.get(&target).set("Range", "bytes=0-0").call() {
         Ok(resp) if resp.status() == 206 => {
             stated(resp.header("content-range").and_then(range_total)).map(Some)
         }
@@ -562,6 +703,45 @@ pub fn public_length(url: &str) -> Result<Option<u64>, StoreError> {
             stated(resp.header("content-range").and_then(range_total)).map(Some)
         }
         Err(ureq::Error::Status(404, _)) => Ok(None),
+        Err(e) => Err(map_ureq_error(e, url)),
+    }
+}
+
+/// Download a publicly readable object at `url` (no credentials), capping the response
+/// at `max_bytes` (returning `Ok(Err(actual_at_least))` when it exceeds `max_bytes` so
+/// callers can distinguish a budget overrun from a transport fault). When `bypass_edge`
+/// is set, appends a cache-busting nonce and refuses redirects.
+pub(crate) fn fetch_public_bytes(
+    url: &str,
+    bypass_edge: bool,
+    max_bytes: usize,
+) -> Result<std::result::Result<Vec<u8>, usize>, StoreError> {
+    let target = if bypass_edge {
+        cache_bust_url(url, &cache_bust_nonce())
+    } else {
+        url.to_string()
+    };
+    let client = if bypass_edge {
+        no_redirect_agent()
+    } else {
+        agent()
+    };
+    match client.get(&target).call() {
+        Ok(resp) if resp.status() == 200 => {
+            let mut bytes = Vec::new();
+            resp.into_reader()
+                .take(max_bytes.saturating_add(1) as u64)
+                .read_to_end(&mut bytes)
+                .map_err(|_| other(format!("reading {url} failed")))?;
+            if bytes.len() > max_bytes {
+                return Ok(Err(bytes.len()));
+            }
+            Ok(Ok(bytes))
+        }
+        Ok(resp) => Err(StoreError::Other(format!(
+            "{url} answered HTTP {}",
+            resp.status()
+        ))),
         Err(e) => Err(map_ureq_error(e, url)),
     }
 }
@@ -803,10 +983,15 @@ mod tests {
             "ns/a.parquet",
             &PutCondition::Any,
             Some("abc123"),
+            Some("application/gzip"),
         );
         assert!(
             req.headers
                 .contains(&("x-amz-meta-sha256".into(), "abc123".into()))
+        );
+        assert!(
+            req.headers
+                .contains(&("content-type".into(), "application/gzip".into()))
         );
         let url = url::Url::parse(&req.url).unwrap();
         let signed = url
@@ -819,6 +1004,7 @@ mod tests {
             signed.split(';').any(|h| h == "x-amz-meta-sha256"),
             "{signed}"
         );
+        assert!(signed.split(';').any(|h| h == "content-type"), "{signed}");
     }
 
     #[test]

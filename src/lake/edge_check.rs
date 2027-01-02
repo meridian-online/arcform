@@ -209,7 +209,7 @@ fn parse_delta_seconds(raw: &str) -> Option<u64> {
 
 /// Whether `cache_control` sets an explicit `max-age` at or below `limit` and no
 /// `s-maxage` (or repeated `max-age`) above `limit` or malformed.
-fn cache_control_allows_handover(cache_control: Option<&str>, limit: u64) -> bool {
+pub(crate) fn cache_control_allows_handover(cache_control: Option<&str>, limit: u64) -> bool {
     let Some(header) = cache_control else {
         return false;
     };

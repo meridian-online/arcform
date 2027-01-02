@@ -3519,6 +3519,11 @@ const DESCRIBED_FALLBACKS: &[(&str, &str, &str)] = &[
         "tables.0.key",
         "omitted, the descriptor's primaryKey",
     ),
+    (
+        "ducklake_write",
+        "reference_index.key",
+        "omitted, reference-index.json.gz beside catalog",
+    ),
 ];
 
 /// Keys with no stated default that a step from the probe manifest sets and its

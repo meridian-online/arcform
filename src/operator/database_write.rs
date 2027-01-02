@@ -4571,12 +4571,12 @@ mod tests {
             offline: false,
             assets: crate::local_assets::run_plan::AssetRunOptions::default(),
             forwarded_secrets: &forwarded_secrets,
-            rotated_secrets: None,
             secrets: &secrets,
             strip_env: &strip_env,
             scrubber: &scrubber,
             parent_inputs: &parent_inputs,
             connection: None,
+            rotated_secrets: None,
         };
         let connection: Connection = serde_yaml::from_str(
             "type: databricks\nhost: https://shop.example\ndatabase: sales\nread_only: false\n",
