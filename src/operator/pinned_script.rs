@@ -121,14 +121,14 @@ impl CarriedScript<'_> {
         assets
     }
 
-    /// The script's bytes, once they match the digest.
-    ///
-    /// Both refusals are NON-retryable [`Error::StepExecution`]: a script that is absent
-    /// or differs will be so again on the second attempt.
-    pub(super) fn pinned_bytes(&self, dir: &Path) -> Result<Vec<u8>> {
-        let (op, script) = (self.op, self.script);
+    /// Read the script's bytes relative to `dir`, refusing directories/non-regular files
+    /// and unreadable files. Author-written static paths (including shared scripts such as
+    /// `../../scripts/shared.py`) resolve from `dir` and are authenticated by `sha256:`;
+    /// templated `{{column}}` paths are contained separately by block preflight and tree
+    /// checks.
+    pub(super) fn read_script_file(op: &str, script: &str, dir: &Path) -> Result<Vec<u8>> {
         let path = dir.join(script.trim());
-        let bytes = std::fs::read(&path).map_err(|e| {
+        let meta = std::fs::metadata(&path).map_err(|e| {
             refused(
                 op,
                 e.kind(),
@@ -139,6 +139,37 @@ impl CarriedScript<'_> {
                 ),
             )
         })?;
+        if !meta.is_file() {
+            return Err(refused(
+                op,
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "the script {script} is not a regular file at {}. `{op}@1` runs a file \
+                     the Protocol carries.",
+                    path.display()
+                ),
+            ));
+        }
+        std::fs::read(&path).map_err(|e| {
+            refused(
+                op,
+                e.kind(),
+                format!(
+                    "the script {script} is not readable at {}: {e}. `{op}@1` runs a file the \
+                     Protocol carries; it does not fetch one.",
+                    path.display()
+                ),
+            )
+        })
+    }
+
+    /// The script's bytes, once they match the digest.
+    ///
+    /// Both refusals are NON-retryable [`Error::StepExecution`]: a script that is absent
+    /// or differs will be so again on the second attempt.
+    pub(super) fn pinned_bytes(&self, dir: &Path) -> Result<Vec<u8>> {
+        let (op, script) = (self.op, self.script);
+        let bytes = Self::read_script_file(op, script, dir)?;
         let found = crate::state::content_hash(&bytes);
         let expected = self.sha256.trim();
         if found != expected {
@@ -155,6 +186,66 @@ impl CarriedScript<'_> {
         }
         Ok(bytes)
     }
+}
+
+/// Strip the outer `step '<op>' failed:` wrapper from [`Error::StepExecution`] so tree
+/// checks can prefix the step's own manifest name without repeating `step '...' failed:`.
+#[cfg(feature = "cli")]
+fn plain_reason(err: Error) -> String {
+    match err {
+        Error::StepExecution { source, .. } => source.to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Verify a carried-script operator step (`uv`, `bun`, `uvr`) against its script file
+/// resolved from `dir`: validates the config, ensures the script is a readable regular
+/// file, hashes its bytes against `sha256`, and runs the operator's pre-spawn script
+/// header checks (PEP 723 dependency pins on `uv@1`; UTF-8 and absence of an inline
+/// `# /// script` header on `uvr@1`).
+#[cfg(feature = "cli")]
+pub(crate) fn verify_carried_script(
+    op_name: &str,
+    with: Option<&Value>,
+    dir: &Path,
+) -> std::result::Result<(), String> {
+    let with = with.unwrap_or(&Value::Null);
+    match op_name {
+        "uv" => {
+            let cfg = super::uv::UvConfig::parse(with).map_err(plain_reason)?;
+            cfg.validate().map_err(plain_reason)?;
+            super::uv::uv_invocation(&cfg, dir).map_err(plain_reason)?;
+            Ok(())
+        }
+        "bun" => {
+            let cfg = BunConfig::parse(with).map_err(plain_reason)?;
+            cfg.validate().map_err(plain_reason)?;
+            cfg.declared().pinned_bytes(dir).map_err(plain_reason)?;
+            Ok(())
+        }
+        "uvr" => {
+            let cfg = UvrConfig::parse(with).map_err(plain_reason)?;
+            cfg.validate().map_err(plain_reason)?;
+            let bytes = cfg.declared().pinned_bytes(dir).map_err(plain_reason)?;
+            cfg.with_header(bytes).map_err(plain_reason)?;
+            Ok(())
+        }
+        other => unreachable!("verify_carried_script called for non-script operator '{other}'"),
+    }
+}
+
+/// Check that a static `script:` path for a carried-script step exists as a regular file
+/// resolved from `dir`, when `sha256:` is templated from a runtime list and cannot be
+/// hashed yet.
+#[cfg(feature = "cli")]
+pub(crate) fn verify_script_file_present(
+    op_name: &str,
+    script: &str,
+    dir: &Path,
+) -> std::result::Result<(), String> {
+    CarriedScript::read_script_file(op_name, script, dir)
+        .map(|_| ())
+        .map_err(plain_reason)
 }
 
 /// A refusal that a retry would only repeat.
@@ -713,6 +804,78 @@ mod tests {
             assert!(runs_a_carried_script(op), "{op}");
         }
         assert!(!runs_a_carried_script("splink"));
+    }
+
+    #[cfg(feature = "cli")]
+    #[test]
+    fn verify_carried_script_checks_validation_digest_and_headers_for_all_three_operators() {
+        let dir = tempfile::tempdir().unwrap();
+        let py = b"print('py')\n";
+        let js = b"console.log('js');\n";
+        let r = b"cat('r\\n')\n";
+        std::fs::write(dir.path().join("s.py"), py).unwrap();
+        std::fs::write(dir.path().join("s.ts"), js).unwrap();
+        std::fs::write(dir.path().join("s.R"), r).unwrap();
+
+        let py_sha = crate::state::content_hash(py);
+        let js_sha = crate::state::content_hash(js);
+        let r_sha = crate::state::content_hash(r);
+
+        let uv_good: Value = serde_yaml::from_str(&format!(
+            "script: s.py\nsha256: \"{py_sha}\"\nreads: [in.csv]\nproduces: [out.csv]\n"
+        ))
+        .unwrap();
+        let bun_good: Value = serde_yaml::from_str(&format!(
+            "script: s.ts\nsha256: \"{js_sha}\"\nreads: [in.csv]\nproduces: [out.csv]\n"
+        ))
+        .unwrap();
+        let uvr_good: Value = serde_yaml::from_str(&format!(
+            "script: s.R\nsha256: \"{r_sha}\"\nr: \"4.5.1\"\nreads: [in.csv]\nproduces: [out.csv]\n"
+        ))
+        .unwrap();
+
+        verify_carried_script("uv", Some(&uv_good), dir.path()).unwrap();
+        verify_carried_script("bun", Some(&bun_good), dir.path()).unwrap();
+        verify_carried_script("uvr", Some(&uvr_good), dir.path()).unwrap();
+        verify_script_file_present("uv", "s.py", dir.path()).unwrap();
+        assert!(verify_script_file_present("uv", "missing.py", dir.path()).is_err());
+
+        // Validation errors are refused for each operator (not just parse/digest errors).
+        let uv_bad_dep: Value = serde_yaml::from_str(&format!(
+            "script: s.py\nsha256: \"{py_sha}\"\ndeps: [requests]\nreads: [in.csv]\nproduces: [out.csv]\n"
+        ))
+        .unwrap();
+        assert!(
+            verify_carried_script("uv", Some(&uv_bad_dep), dir.path())
+                .unwrap_err()
+                .contains("not pinned")
+        );
+
+        let bun_bad_ext: Value = serde_yaml::from_str(&format!(
+            "script: s.py\nsha256: \"{py_sha}\"\nreads: [in.csv]\nproduces: [out.csv]\n"
+        ))
+        .unwrap();
+        assert!(
+            verify_carried_script("bun", Some(&bun_bad_ext), dir.path())
+                .unwrap_err()
+                .contains("JavaScript or TypeScript")
+        );
+
+        let uvr_bad_r: Value = serde_yaml::from_str(&format!(
+            "script: s.R\nsha256: \"{r_sha}\"\nr: \"4.5\"\nreads: [in.csv]\nproduces: [out.csv]\n"
+        ))
+        .unwrap();
+        assert!(
+            verify_carried_script("uvr", Some(&uvr_bad_r), dir.path())
+                .unwrap_err()
+                .contains("one exact R version")
+        );
+
+        // plain_reason strips the StepExecution wrapper and keeps ManifestValidation text.
+        let step_err = refused("uv", std::io::ErrorKind::InvalidData, "inner msg".into());
+        assert_eq!(plain_reason(step_err), "inner msg");
+        let val_err = Error::ManifestValidation("bad cfg".into());
+        assert!(plain_reason(val_err).contains("bad cfg"));
     }
 
     #[test]

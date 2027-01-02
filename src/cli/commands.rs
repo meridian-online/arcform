@@ -957,11 +957,16 @@ pub enum ProtocolCmd {
     /// or more directories, reporting each refusal with arc's own error message.
     ///
     /// Runs no step, opens no database, reads no SQL file and writes nothing.
+    /// For every carried-script step (`uv@1`, `bun@1`, `uvr@1`), including steps
+    /// inside blocks, hashes the script file beside the manifest against its
+    /// pinned `sha256` and runs the operator's pre-spawn script checks (when a
+    /// `for_each` block reads its list from a `table:` or `file:` and templates
+    /// `script:` or `sha256:`, reports the step as not verifiable until run time).
     /// Each directory given must exist and hold at least one `arcform.yaml`; a
     /// directory holding `arcform.yaml` itself is checked as one protocol without
-    /// descending into its subdirectories. Exits 0 when every manifest loads and
-    /// every floor is met, 1 when at least one manifest is refused, or 2 when the
-    /// walk itself is refused.
+    /// descending into its subdirectories. Exits 0 when every manifest loads,
+    /// every verifiable pinned script agrees and every floor is met, 1 when at
+    /// least one manifest is refused, or 2 when the walk itself is refused.
     Check {
         /// Protocol directories or trees to load (defaults to the current directory).
         #[arg(value_name = "DIR")]
