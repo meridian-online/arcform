@@ -44,6 +44,7 @@ const ALLOWED_ENV_VARS: &[&str] = &[
     "ARC_DUCKDB_BIN",
     "FINETYPE_BIN",
     "FINETYPE_DUCKDB_EXT",
+    "SNOWFLAKE_ADBC_DRIVER_PATH",
     "ARCFORM_ASSETS_DIR",
     "ARCFORM_ASSETS_CATALOGUE",
     "ARCFORM_FETCH_CACHE",
@@ -990,6 +991,13 @@ fn build_secrets_stdin_payload(resolved_secrets: &[(String, String)]) -> Result<
 }
 
 fn build_child_command(spec: ChildCommandSpec<'_>) -> Command {
+    build_child_command_with_env(spec, |var| std::env::var_os(var))
+}
+
+fn build_child_command_with_env(
+    spec: ChildCommandSpec<'_>,
+    mut env_lookup: impl FnMut(&str) -> Option<std::ffi::OsString>,
+) -> Command {
     let mut cmd = Command::new(spec.executable);
     let offline = spec.offline || spec.assets.offline;
     cmd.current_dir(spec.work_dir);
@@ -1042,7 +1050,7 @@ fn build_child_command(spec: ChildCommandSpec<'_>) -> Command {
 
     cmd.env_clear();
     for var in ALLOWED_ENV_VARS {
-        if let Some(val) = std::env::var_os(var) {
+        if let Some(val) = env_lookup(var) {
             cmd.env(var, val);
         }
     }
@@ -2909,6 +2917,51 @@ allow_publish: false
             !envs.contains_key("MY_API_KEY"),
             "forwarded secret must never enter child cmd env: {envs:?}"
         );
+
+        let sf_cmd = build_child_command_with_env(
+            ChildCommandSpec {
+                executable: Path::new("/bin/arc"),
+                work_dir: &work_dir,
+                db_path: &db_path,
+                source_dir: &source_dir,
+                cfg: &cfg,
+                resolved_inputs: &[],
+                forwarded_secret_names: &forwarded_names,
+                secret_updates: None,
+                next_stack: "/a\x1f/b",
+                next_depth: 1,
+                force: false,
+                publish: false,
+                no_publish: false,
+                offline: true,
+                assets: crate::local_assets::run_plan::AssetRunOptions::default(),
+            },
+            |var| match var {
+                "SNOWFLAKE_ADBC_DRIVER_PATH" => Some(std::ffi::OsString::from(
+                    "/opt/adbc/libadbc_driver_snowflake.dylib",
+                )),
+                "MY_API_KEY" => Some(std::ffi::OsString::from("secret_xyz")),
+                "UNLISTED_PARENT_VAR" => Some(std::ffi::OsString::from("should_not_pass")),
+                _ => None,
+            },
+        );
+        let sf_envs: BTreeMap<String, Option<String>> = sf_cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|s| s.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert_eq!(
+            sf_envs
+                .get("SNOWFLAKE_ADBC_DRIVER_PATH")
+                .and_then(|v| v.as_deref()),
+            Some("/opt/adbc/libadbc_driver_snowflake.dylib")
+        );
+        assert!(!sf_envs.contains_key("MY_API_KEY"));
+        assert!(!sf_envs.contains_key("UNLISTED_PARENT_VAR"));
         assert!(
             !args.iter().any(|a| a.contains("secret_xyz")),
             "forwarded secret value must never appear in cmd args: {args:?}"
