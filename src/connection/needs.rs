@@ -2069,44 +2069,109 @@ fn body_tokens_need_session(
     check_file_readers: bool,
     catalog_relations: Option<&std::collections::HashSet<String>>,
 ) -> bool {
+    let mut depth: usize = 0;
+    let mut from_depths: Vec<usize> = Vec::new();
+    let mut expect_table = false;
+
     for (idx, tok) in tokens.iter().enumerate() {
-        let SqlTok::Ident { text, quoted } = tok else {
-            continue;
-        };
-        if temp_objects.contains(text.as_str()) {
-            return true;
-        }
-        if text.as_str() == "temp" && matches!(tokens.get(idx + 1), Some(SqlTok::Punct(b'.'))) {
-            return true;
-        }
-        let followed_by_paren = matches!(tokens.get(idx + 1), Some(SqlTok::Punct(b'(')));
-        if followed_by_paren
-            && (session_macros.contains(text.as_str())
-                || matches!(text.as_str(), "getenv" | "getvariable" | "current_setting"))
-        {
-            return true;
-        }
-        if check_file_readers {
-            if followed_by_paren
-                && (text.starts_with("read_")
-                    || text.ends_with("_scan")
-                    || text.ends_with("_query")
-                    || matches!(text.as_str(), "glob" | "st_read" | "ducklake_snapshots"))
-            {
-                return true;
+        if check_file_readers && expect_table {
+            match tok {
+                SqlTok::Str(_) => return true,
+                SqlTok::Ident {
+                    text: target,
+                    quoted: true,
+                } if catalog_relations.is_some_and(|rels| !rels.contains(target.as_str()))
+                    && looks_like_rendered_file_target(target) =>
+                {
+                    return true;
+                }
+                _ => {}
             }
-            if !*quoted && matches!(text.as_str(), "from" | "join") {
-                match tokens.get(idx + 1) {
-                    Some(SqlTok::Str(_)) => return true,
-                    Some(SqlTok::Ident {
-                        text: target,
-                        quoted: true,
-                    }) if catalog_relations.is_some_and(|rels| !rels.contains(target.as_str()))
-                        && looks_like_rendered_file_target(target) =>
+        }
+        match tok {
+            SqlTok::Punct(b'(') => {
+                depth += 1;
+                if check_file_readers && expect_table {
+                    from_depths.push(depth);
+                } else {
+                    expect_table = false;
+                }
+                continue;
+            }
+            SqlTok::Punct(b')') => {
+                if from_depths.last() == Some(&depth) {
+                    from_depths.pop();
+                }
+                depth = depth.saturating_sub(1);
+                expect_table = false;
+                continue;
+            }
+            SqlTok::Punct(b',') => {
+                expect_table = check_file_readers && from_depths.last() == Some(&depth);
+                continue;
+            }
+            SqlTok::Punct(_) | SqlTok::Str(_) => {
+                expect_table = false;
+                continue;
+            }
+            SqlTok::Ident { text, quoted } => {
+                if temp_objects.contains(text.as_str()) {
+                    return true;
+                }
+                if text.as_str() == "temp"
+                    && matches!(tokens.get(idx + 1), Some(SqlTok::Punct(b'.')))
+                {
+                    return true;
+                }
+                let followed_by_paren = matches!(tokens.get(idx + 1), Some(SqlTok::Punct(b'(')));
+                if followed_by_paren
+                    && (session_macros.contains(text.as_str())
+                        || is_dynamic_fn(text.as_str())
+                        || matches!(text.as_str(), "getenv" | "getvariable" | "current_setting"))
+                {
+                    return true;
+                }
+                if check_file_readers {
+                    if followed_by_paren
+                        && (text.starts_with("read_")
+                            || text.ends_with("_scan")
+                            || text.ends_with("_query")
+                            || matches!(text.as_str(), "glob" | "st_read" | "ducklake_snapshots"))
                     {
                         return true;
                     }
-                    _ => {}
+                    if !*quoted && matches!(text.as_str(), "from" | "join") {
+                        if from_depths.last() != Some(&depth) {
+                            from_depths.push(depth);
+                        }
+                        expect_table = true;
+                    } else if !*quoted
+                        && matches!(
+                            text.as_str(),
+                            "where"
+                                | "group"
+                                | "having"
+                                | "order"
+                                | "limit"
+                                | "offset"
+                                | "qualify"
+                                | "window"
+                                | "union"
+                                | "intersect"
+                                | "except"
+                                | "select"
+                                | "values"
+                                | "returning"
+                                | "set"
+                        )
+                    {
+                        if from_depths.last() == Some(&depth) {
+                            from_depths.pop();
+                        }
+                        expect_table = false;
+                    } else if *quoted || !matches!(text.as_str(), "lateral" | "only") {
+                        expect_table = false;
+                    }
                 }
             }
         }
@@ -3899,13 +3964,17 @@ mod tests {
         let db = dir.path().join("p.duckdb");
         let conn = duckdb::Connection::open(&db).unwrap();
         conn.execute_batch(&format!(
-            "CREATE TABLE \"MyTable\" AS SELECT 1 AS x;
+            "CREATE TABLE \"MyTable\" AS SELECT 1 AS x, 2 AS \"a.csv\";
              CREATE TABLE \"local.csv\" AS SELECT 2 AS x;
              CREATE MACRO pure_double(x) AS x * 2;
              CREATE MACRO scaled(x) AS x * getvariable('factor');
              CREATE MACRO wrapped_scaled(x) AS scaled(x) + 1;
              CREATE MACRO bare_file() AS TABLE SELECT * FROM '{csv_sql}';
-             CREATE MACRO quoted_table() AS TABLE SELECT * FROM \"MyTable\";
+             CREATE MACRO comma_file() AS TABLE SELECT * FROM \"MyTable\", '{csv_sql}';
+             CREATE MACRO bracket_file() AS TABLE SELECT * FROM ('{csv_sql}' JOIN \"MyTable\" ON true);
+             CREATE MACRO subq_comma_file() AS TABLE SELECT * FROM (SELECT * FROM \"MyTable\") sub, '{csv_sql}';
+             CREATE MACRO dyn_macro() AS TABLE SELECT * FROM query('SELECT 1');
+             CREATE MACRO quoted_table() AS TABLE SELECT \"a.csv\" FROM \"MyTable\";
              CREATE MACRO catalog_csv_table() AS TABLE SELECT * FROM \"local.csv\";"
         ))
         .unwrap();
@@ -3915,6 +3984,10 @@ mod tests {
         assert!(found.contains("scaled"));
         assert!(found.contains("wrapped_scaled"));
         assert!(found.contains("bare_file"));
+        assert!(found.contains("comma_file"));
+        assert!(found.contains("bracket_file"));
+        assert!(found.contains("subq_comma_file"));
+        assert!(found.contains("dyn_macro"));
         assert!(!found.contains("pure_double"));
         assert!(!found.contains("quoted_table"));
         assert!(!found.contains("catalog_csv_table"));
