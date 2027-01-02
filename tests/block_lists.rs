@@ -15790,6 +15790,14 @@ fn list_sql_refuses_static_sniff_and_import_database_outside_folder_and_preserve
             "aliased_glob_outside",
             "CREATE OR REPLACE TABLE s AS SELECT * FROM glob('../outside/*.csv') AS g;",
         ),
+        (
+            "join_on_comma_glob_outside",
+            "CREATE OR REPLACE TABLE s AS SELECT * FROM (SELECT 1 AS id) a JOIN (SELECT 1 AS id) b ON a.id = b.id, glob('../' || 'outside*.csv');",
+        ),
+        (
+            "join_on_comma_paren_outside",
+            "CREATE OR REPLACE TABLE s AS SELECT * FROM (SELECT 1 AS id) a JOIN (SELECT 1 AS id) b ON a.id = b.id, ('../outside.csv');",
+        ),
     ] {
         let proto = outer.path().join(label);
         std::fs::create_dir_all(&proto).unwrap();
@@ -15819,9 +15827,10 @@ steps:
         );
     }
 
-    // 1b. Ordinary `VALUES` rows with leading `/` or `..` data values and multi-CTE column lists
-    // run cleanly without false path refusals, and aliased `read_csv('data/{{ticker}}.csv') AS r`
-    // encodes slashes in item values to match the item's local file.
+    // 1b. Ordinary `VALUES` rows, `SIMILAR TO` patterns, `SET VARIABLE ... TO`, and multi-CTE
+    // column lists run cleanly without false path refusals, and aliased
+    // `read_csv('data/{{ticker}}.csv') AS r` encodes slashes in item values to match the item's
+    // local file.
     let values_dir = folder(&[
         (
             "arcform.yaml",
@@ -15838,11 +15847,12 @@ steps:
         ("data/BRK%2FB.csv", "price\n42\n"),
         (
             "load_values.sql",
-            "CREATE OR REPLACE TABLE labels (tag VARCHAR, n INT);\n\
+            "SET VARIABLE prefix TO '/api/v1';\n\
+             CREATE OR REPLACE TABLE labels (tag VARCHAR, n INT);\n\
              INSERT INTO labels VALUES ('a', 1), ('/b', 2), ('/{{ticker}}', 3);\n\
              CREATE OR REPLACE TABLE prices AS \
              WITH a AS (SELECT 1 AS k), read_rows(k, p) AS (SELECT 1, r.price FROM read_csv('data/{{ticker}}.csv', header=true) AS r) \
-             SELECT p FROM read_rows;",
+             SELECT p FROM read_rows WHERE '/api/v1' SIMILAR TO '/api/.*';",
         ),
     ]);
     run_ok(values_dir.path());

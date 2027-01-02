@@ -1970,7 +1970,8 @@ fn comma_is_in_from_clause(tokens: &[crate::duckdb_tokens::Token], comma_idx: us
                         | "returning"
                         | "with"
                         | "into"
-                        | "on"
+                        | "pivot"
+                        | "unpivot"
                 ) {
                     return false;
                 }
@@ -2539,11 +2540,43 @@ fn duckdb_literal_path_position(
         }
         return DuckDbPathPos::TableOrCopy;
     }
-    if matches!(
-        prev_lc.as_str(),
-        "to" | "join" | "using" | "pivot" | "unpivot"
-    ) {
+    if matches!(prev_lc.as_str(), "join" | "using" | "pivot" | "unpivot") {
         return DuckDbPathPos::TableOrCopy;
+    }
+    // Only `COPY ... TO '<path>'` and `EXPORT DATABASE <db> TO '<path>'` take a file or
+    // directory path after `TO`; `SIMILAR TO '<pattern>'` and `SET ... TO '<value>'` are
+    // ordinary data literals.
+    if prev_lc == "to" {
+        if prev_non_comment(prev_idx).is_some_and(|(_, w)| w.eq_ignore_ascii_case("similar")) {
+            return DuckDbPathPos::None;
+        }
+        let mut pdepth = 0usize;
+        let mut scan = prev_idx;
+        let mut first_stmt_word: Option<&str> = None;
+        while let Some((si, sw)) = prev_non_comment(scan) {
+            scan = si;
+            match sw {
+                ")" => pdepth += 1,
+                "(" => {
+                    if pdepth == 0 {
+                        return DuckDbPathPos::None;
+                    }
+                    pdepth -= 1;
+                }
+                ";" if pdepth == 0 => break,
+                _ if pdepth == 0 => {
+                    first_stmt_word = Some(sw);
+                }
+                _ => {}
+            }
+        }
+        return if first_stmt_word
+            .is_some_and(|w| w.eq_ignore_ascii_case("copy") || w.eq_ignore_ascii_case("export"))
+        {
+            DuckDbPathPos::TableOrCopy
+        } else {
+            DuckDbPathPos::None
+        };
     }
     // `FROM '...'` is a table/file path unless it is `IS [NOT] DISTINCT FROM` or inside
     // `EXTRACT`/`TRIM`/`SUBSTRING`/`OVERLAY`.
@@ -7891,6 +7924,10 @@ steps:
             "INSERT INTO t VALUES ('a', 1), ('/b', 2), ('../c', 3), ('~/d', 4)",
             "VALUES ('a', 1), ('/b', 2)",
             "SELECT ('a'), ('/b')",
+            "SELECT * FROM raw WHERE code SIMILAR TO '\\d+'",
+            "SELECT * FROM raw WHERE path SIMILAR TO '/api/v1/.*'",
+            "SET VARIABLE prefix TO '/api/v1'",
+            "SELECT * FROM (PIVOT raw ON a, ('/b'))",
         ] {
             let f =
                 fill_sql_detailed("s", valid_sql, &raw_item, &empty_assets, None, None).unwrap();
@@ -7900,6 +7937,108 @@ steps:
                 f.local_read_paths
             );
         }
+        let similar_placeholder = fill_sql_detailed(
+            "s",
+            "SELECT * FROM raw WHERE path SIMILAR TO '/api/{{col}}'",
+            &raw_item,
+            &empty_assets,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(
+            similar_placeholder
+                .sql
+                .contains("SIMILAR TO '/api/Price/Unit'"),
+            "{}",
+            similar_placeholder.sql
+        );
+        assert!(similar_placeholder.local_read_paths.is_empty());
+        let set_var_placeholder = fill_sql_detailed(
+            "s",
+            "SET VARIABLE prefix TO '/{{col}}'",
+            &raw_item,
+            &empty_assets,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(
+            set_var_placeholder.sql.contains("TO '/Price/Unit'"),
+            "{}",
+            set_var_placeholder.sql
+        );
+        assert!(set_var_placeholder.local_read_paths.is_empty());
+        // `COPY ... TO` and `EXPORT DATABASE db TO` remain enforced as `TableOrCopy`.
+        for copy_export_sql in [
+            "COPY (SELECT 1) TO '../outside.csv'",
+            "COPY t (a, b) TO '../outside.csv'",
+            "EXPORT DATABASE db TO '../outside.csv'",
+        ] {
+            let f = fill_sql_detailed("s", copy_export_sql, &raw_item, &empty_assets, None, None)
+                .unwrap();
+            assert_eq!(
+                f.local_read_paths,
+                vec![("../outside.csv".to_string(), AssetKind::File)],
+                "`{copy_export_sql}` must remain classified as TableOrCopy"
+            );
+        }
+        // Comma-separated table entries after `JOIN ... ON ...` remain enforced for `glob`,
+        // extension readers, and parenthesised file literals.
+        let join_on_glob = fill_sql_detailed(
+            "s",
+            "SELECT * FROM a JOIN b ON a.id = b.id, glob('data/{{src}}/*.csv') AS g",
+            &traversal_item,
+            &empty_assets,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(
+            join_on_glob
+                .sql
+                .contains("glob('data/%2E.%2F..%2Fother%2Fsecret/*.csv') AS g"),
+            "{}",
+            join_on_glob.sql
+        );
+        assert_eq!(
+            join_on_glob.local_read_paths,
+            vec![(
+                "data/%2E.%2F..%2Fother%2Fsecret/*.csv".to_string(),
+                AssetKind::Pattern
+            )]
+        );
+        for join_on_outside in [
+            "SELECT * FROM a JOIN b ON a.id = b.id, glob('../' || 'outside/*.csv')",
+            "SELECT * FROM a JOIN b ON a.id = b.id, ('../outside.csv')",
+            "SELECT * FROM a JOIN b ON a.id = b.id, read_yaml('../outside.yaml')",
+        ] {
+            let f = fill_sql_detailed(
+                "s",
+                join_on_outside,
+                &traversal_item,
+                &empty_assets,
+                None,
+                None,
+            )
+            .unwrap();
+            assert!(
+                !f.local_read_paths.is_empty(),
+                "comma table entry after JOIN ON `{join_on_outside}` must record local_read_paths"
+            );
+        }
+        assert!(
+            fill_sql_detailed(
+                "s",
+                "SELECT * FROM a JOIN b ON a.id = b.id, glob(concat('../', 'outside/*.csv'))",
+                &traversal_item,
+                &empty_assets,
+                None,
+                None,
+            )
+            .is_err(),
+            "dynamic glob after JOIN ON must fail closed"
+        );
         let values_placeholder = fill_sql_detailed(
             "s",
             "INSERT INTO t VALUES ('a', 1), ('/{{col}}', 2)",
