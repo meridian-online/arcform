@@ -175,6 +175,7 @@ impl PackTarget {
                 None => (String::new(), String::new(), 0, 0),
             },
         };
+        let used_by_hooks = self.steps_among(steps).any(|(s, _)| s == HOOK_PACK_KEY);
         PreflightPack {
             pack_id: self.def.id.clone(),
             name: self.def.name.clone(),
@@ -183,7 +184,12 @@ impl PackTarget {
             pack_sha256,
             download_bytes,
             unpacked_bytes,
-            steps: self.steps_among(steps).map(|(s, _)| s.clone()).collect(),
+            steps: self
+                .steps_among(steps)
+                .filter(|(s, _)| s != HOOK_PACK_KEY)
+                .map(|(s, _)| s.clone())
+                .collect(),
+            used_by_hooks,
             reasons: self
                 .steps_among(steps)
                 .map(|(_, r)| r.clone())
@@ -206,6 +212,8 @@ pub(crate) struct PreflightPack {
     pub download_bytes: u64,
     pub unpacked_bytes: u64,
     pub steps: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub used_by_hooks: bool,
     pub reasons: Vec<String>,
     /// The `arc assets pull` argument that installs this revision: `<id>@<rev>` for a
     /// pin, the bare id for an unpinned rolling pack.
@@ -219,6 +227,8 @@ pub(crate) struct UnknownPin {
     pub rev: String,
     pub sha256: String,
     pub steps: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub used_by_hooks: bool,
 }
 
 /// What `arc run --preflight-assets` reports: the packs the steps that would run need,
@@ -264,6 +274,8 @@ pub(crate) struct PackPlan {
     store: Option<AssetStore>,
     #[cfg(test)]
     snowflake_driver_override: bool,
+    #[cfg(test)]
+    simulate_no_snowflake_driver_pack: bool,
 }
 
 /// Synthetic step key tracking packs required by lifecycle hooks.
@@ -305,6 +317,11 @@ impl PackPlan {
         self.snowflake_driver_override = present;
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_simulate_no_snowflake_driver_pack(&mut self, missing: bool) {
+        self.simulate_no_snowflake_driver_pack = missing;
+    }
+
     /// Add packs required by connections that planned steps or lifecycle hooks use
     /// (currently the host's pinned Snowflake ADBC driver pack whenever a step or hook
     /// attaches a Snowflake connection and `SNOWFLAKE_ADBC_DRIVER_PATH` does not already
@@ -315,6 +332,10 @@ impl PackPlan {
         step_needs: &HashMap<String, crate::connection::Needs>,
         hook_needs: &[crate::connection::Needs],
     ) -> Result<()> {
+        #[cfg(test)]
+        if self.simulate_no_snowflake_driver_pack {
+            return Ok(());
+        }
         #[cfg(test)]
         let has_driver =
             process_snowflake_driver_path().is_some() || self.snowflake_driver_override;
@@ -527,11 +548,17 @@ impl PackPlan {
                     rev: String::new(),
                     sha256: String::new(),
                 });
+                let used_by_hooks = target.steps_among(steps).any(|(s, _)| s == HOOK_PACK_KEY);
                 report.unknown_pins.push(UnknownPin {
                     pack_id: target.def.id.clone(),
                     rev: pin.rev,
                     sha256: pin.sha256,
-                    steps: target.steps_among(steps).map(|(s, _)| s.clone()).collect(),
+                    steps: target
+                        .steps_among(steps)
+                        .filter(|(s, _)| s != HOOK_PACK_KEY)
+                        .map(|(s, _)| s.clone())
+                        .collect(),
+                    used_by_hooks,
                 });
                 continue;
             };
@@ -1078,5 +1105,32 @@ mod tests {
             plan_missing.targets.contains_key(pack_id),
             "unset or invalid SNOWFLAKE_ADBC_DRIVER_PATH must still register {pack_id}"
         );
+
+        // Hook-only Snowflake need appears in preflight report with `used_by_hooks: true`
+        // and never leaks the synthetic `HOOK_PACK_KEY` into `steps`.
+        let mut hook_plan = PackPlan::default();
+        hook_plan.set_store(AssetStore::at(dir.path().join("empty_assets")));
+        let mut hook_needs = crate::connection::Needs::none();
+        hook_needs.insert("sf");
+        hook_plan
+            .add_connection_packs_with(&manifest, &HashMap::new(), &[hook_needs], false)
+            .unwrap();
+        let mut ensure = HashSet::new();
+        ensure.insert(HOOK_PACK_KEY.to_string());
+        let report = hook_plan.preflight(&ensure).unwrap();
+        let entries: Vec<&PreflightPack> = report
+            .satisfied
+            .iter()
+            .chain(&report.auto_download)
+            .chain(&report.confirm_required)
+            .collect();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].pack_id, pack_id);
+        assert!(
+            entries[0].steps.is_empty(),
+            "synthetic hook key must not appear in PreflightPack.steps: {:?}",
+            entries[0].steps
+        );
+        assert!(entries[0].used_by_hooks);
     }
 }

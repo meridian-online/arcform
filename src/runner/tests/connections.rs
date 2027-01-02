@@ -3790,3 +3790,112 @@ steps:
         )
         .expect("for_step_sql allows direct snowflake_query write when read_only: false");
 }
+
+#[cfg(feature = "http-fetch")]
+#[test]
+fn host_without_snowflake_driver_pack_refuses_before_step_1_and_oauth() {
+    use std::sync::atomic::Ordering;
+
+    if crate::connection::apple_silicon_refusal(crate::connection::ConnectionType::Snowflake)
+        .is_some()
+        || crate::local_assets::run_plan::process_snowflake_driver_path().is_some()
+    {
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    setup_project(
+        dir.path(),
+        "name: sf_no_pack_host\n\
+         dotenv: [.env]\n\
+         connections:\n\
+         \x20 warehouse:\n\
+         \x20   type: snowflake\n\
+         \x20   host: acme-prod\n\
+         \x20   database: ANALYTICS\n\
+         \x20   credentials:\n\
+         \x20     refresh_token: ARC_TEST_SF_NOPACK_RT\n\
+         steps:\n\
+         \x20 - name: prep\n\
+         \x20   command: echo prep\n\
+         \x20 - name: pull\n\
+         \x20   depends_on: [prep]\n\
+         \x20   sql: pull.sql\n\
+         \x20   connection: warehouse\n",
+        &[
+            ("pull.sql", RECENT_ORDERS),
+            (".env", "ARC_TEST_SF_NOPACK_RT=rt_nopack_must_not_rotate\n"),
+        ],
+    );
+
+    let (base, hits, _srv) = spawn_snowflake_oauth_server(vec![(
+        200,
+        r#"{"access_token":"at_nopack","refresh_token":"rt_nopack_new","expires_in":600}"#,
+    )]);
+    let empty_assets = tempfile::tempdir().unwrap();
+    let engine = MockEngine::new();
+    engine
+        .statically_linked
+        .borrow_mut()
+        .insert("snowflake".into());
+
+    // 1. Without a driver pack and without SNOWFLAKE_ADBC_DRIVER_PATH, refuses before
+    //    step 1 and before contacting Snowflake's OAuth server.
+    let err = run_with_request(
+        dir.path(),
+        &engine,
+        &MockStateBackend::new(),
+        RunRequest {
+            snowflake_oauth_base: Some(base.clone()),
+            assets_dir: Some(empty_assets.path().to_path_buf()),
+            simulate_no_snowflake_driver_pack: true,
+            ..Default::default()
+        },
+    )
+    .expect_err("host without published driver pack must refuse before OAuth");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("no pinned Snowflake ADBC driver pack is published for this platform"),
+        "unexpected error: {msg}"
+    );
+    assert!(
+        msg.contains(crate::local_assets::catalogue::SNOWFLAKE_DRIVER_ENV),
+        "error must mention SNOWFLAKE_ADBC_DRIVER_PATH: {msg}"
+    );
+    assert!(
+        !engine
+            .calls
+            .borrow()
+            .iter()
+            .any(|c| matches!(c, MockCall::Command { .. } | MockCall::Sql { .. })),
+        "no step may execute when host lacks a Snowflake driver"
+    );
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "OAuth token endpoint must not be contacted on a host without a Snowflake driver"
+    );
+
+    // 2. Providing a caller-supplied driver path allows the run on that same host.
+    let fake_driver = dir.path().join("custom_libadbc_driver_snowflake.so");
+    std::fs::write(&fake_driver, b"fake").unwrap();
+    let engine2 = MockEngine::new();
+    engine2
+        .statically_linked
+        .borrow_mut()
+        .insert("snowflake".into());
+    run_with_request(
+        dir.path(),
+        &engine2,
+        &MockStateBackend::new(),
+        RunRequest {
+            snowflake_oauth_base: Some(base),
+            assets_dir: Some(empty_assets.path().to_path_buf()),
+            snowflake_driver_path: Some(fake_driver),
+            simulate_no_snowflake_driver_pack: true,
+            ..Default::default()
+        },
+    )
+    .expect("caller-supplied driver path works on a host without a published pack");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+}

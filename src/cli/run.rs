@@ -212,6 +212,8 @@ pub(super) fn run_pipeline_with_scrubber(
             assets_dir: None,
             #[cfg(test)]
             snowflake_driver_path: None,
+            #[cfg(test)]
+            simulate_no_snowflake_driver_pack: false,
         },
     )
 }

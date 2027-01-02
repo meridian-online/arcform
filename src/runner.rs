@@ -1424,6 +1424,48 @@ impl ConnectionSession {
         Ok(())
     }
 
+    /// Refuse before step 1 (and before any Snowflake OAuth exchange) if any due step or
+    /// SQL hook attaches a Snowflake connection (declared or implicit `engine: snowflake`)
+    /// on a host with no published Snowflake driver pack and no caller-supplied
+    /// `SNOWFLAKE_ADBC_DRIVER_PATH`.
+    fn preflight_snowflake_driver_available(
+        &self,
+        manifest: &Manifest,
+        sets: &[crate::connection::Needs],
+    ) -> Result<()> {
+        use crate::connection::{ConnectionType, IMPLICIT_ENGINE_ALIAS};
+        if self.snowflake_driver_path.is_some() || !self.has_connections() || sets.is_empty() {
+            return Ok(());
+        }
+        let implicit_sf =
+            ConnectionType::from_engine_name(&manifest.engine) == Some(ConnectionType::Snowflake);
+        let reason = format!(
+            "no pinned Snowflake ADBC driver pack is published for this platform; \
+             set {} to a local Snowflake ADBC driver library",
+            crate::local_assets::catalogue::SNOWFLAKE_DRIVER_ENV
+        );
+        for needs in sets {
+            if needs.is_empty() {
+                continue;
+            }
+            if let Some((name, _)) = manifest.connections.iter().find(|(name, conn)| {
+                conn.r#type == ConnectionType::Snowflake && needs.includes(name)
+            }) {
+                return Err(Error::ConnectionUnavailable {
+                    connection: name.clone(),
+                    reason,
+                });
+            }
+            if implicit_sf && needs.includes(IMPLICIT_ENGINE_ALIAS) {
+                return Err(Error::ConnectionUnavailable {
+                    connection: IMPLICIT_ENGINE_ALIAS.to_string(),
+                    reason,
+                });
+            }
+        }
+        Ok(())
+    }
+
     /// Verify that `SNOWFLAKE_ADBC_DRIVER_PATH` in arc's own process environment already
     /// matches `self.snowflake_driver_path`, because `database_write@1` attaches source
     /// connections in-process and cannot pass per-process environment variables to DuckDB.
@@ -2700,6 +2742,10 @@ pub(crate) struct RunRequest<'a> {
     /// Test-only override for a pre-installed Snowflake ADBC driver library path.
     #[cfg(test)]
     pub snowflake_driver_path: Option<PathBuf>,
+    /// Test-only flag simulating a platform with no published Snowflake ADBC driver pack
+    /// (for example `aarch64-unknown-linux-gnu`).
+    #[cfg(test)]
+    pub simulate_no_snowflake_driver_pack: bool,
 }
 
 fn apply_read_only_overrides(manifest: &mut Manifest, names: &[String]) -> Result<()> {
@@ -2737,6 +2783,8 @@ pub(crate) fn run_with_request(
         assets_dir,
         #[cfg(test)]
         snowflake_driver_path,
+        #[cfg(test)]
+        simulate_no_snowflake_driver_pack,
     } = request;
     let mut manifest = Manifest::load(dir)?;
     manifest.select_target(dir, target)?;
@@ -3018,6 +3066,9 @@ pub(crate) fn run_with_request(
         if snowflake_driver_path.is_some() {
             pack_plan.set_snowflake_driver_override(true);
         }
+        if simulate_no_snowflake_driver_pack {
+            pack_plan.set_simulate_no_snowflake_driver_pack(true);
+        }
     }
 
     // Print any warnings from asset discovery (e.g. unparseable SQL).
@@ -3239,6 +3290,9 @@ pub(crate) fn run_with_request(
     let resolved_sf_driver = crate::local_assets::run_plan::process_snowflake_driver_path()
         .or_else(|| pack_plan.snowflake_driver_path());
     session.set_snowflake_driver_path(resolved_sf_driver);
+    session
+        .preflight_snowflake_driver_available(&manifest, &preflight_sets)
+        .map_err(refuse)?;
     session
         .preflight_write_operator_snowflake_sources(
             &manifest,
