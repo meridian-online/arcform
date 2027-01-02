@@ -1903,14 +1903,16 @@ steps:
         read_protocol(drop_temp_shadow_ok_dir.path(), &ReadOptions::default())
             .expect("dropping a TEMP-shadowed table via unqualified or TEMP DROP is allowed");
 
-        // A TEMP-only table with no outside producer stays in `block_sql_tables` so a later
+        // A TEMP-only table with no persistent outside producer stays in `block_sql_tables`
+        // (even when an outside SQL step also runs `CREATE TEMP TABLE staging`) so a later
         // step reading the expired TEMP table is still refused (preventing stale reads from
         // last run's published table).
         let expired_temp_dir = tempfile::tempdir().unwrap();
         write(
             expired_temp_dir.path(),
-            two_step_yaml,
+            outside_and_list_yaml,
             &[
+                ("setup.sql", "CREATE TEMP TABLE staging AS SELECT 0 AS v;"),
                 ("s1.sql", "CREATE TEMP TABLE staging AS SELECT 1 AS v;"),
                 ("s2.sql", "CREATE TABLE out_t AS SELECT v FROM staging;"),
             ],
@@ -1922,6 +1924,39 @@ steps:
             err.contains("reads 'staging' before the item has made it"),
             "{err}"
         );
+
+        // Shadowing a persistent outside table produced by a non-SQL step (and used as
+        // `for_each.table`) with a TEMP table in s1 still allows s2 to read it.
+        let shadow_list_table_yaml = r#"name: p
+steps:
+  - name: seed_tickers
+    command: "true"
+    produces: [tickers]
+  - name: items
+    for_each: { table: tickers, key: ticker }
+    steps:
+      - name: s1
+        sql: s1.sql
+      - name: s2
+        sql: s2.sql
+"#;
+        let shadow_list_table_dir = tempfile::tempdir().unwrap();
+        write(
+            shadow_list_table_dir.path(),
+            shadow_list_table_yaml,
+            &[
+                (
+                    "s1.sql",
+                    "CREATE TEMP TABLE tickers AS SELECT 'X' AS ticker;",
+                ),
+                (
+                    "s2.sql",
+                    "CREATE TABLE out_t AS SELECT ticker FROM tickers;",
+                ),
+            ],
+        );
+        read_protocol(shadow_list_table_dir.path(), &ReadOptions::default())
+            .expect("TEMP shadow of for_each.table must still allow s2 to read for_each.table");
 
         // DuckDB-less `read_protocol` callers still refuse unquoted placeholders via fallback.
         let no_duckdb_dir = tempfile::tempdir().unwrap();

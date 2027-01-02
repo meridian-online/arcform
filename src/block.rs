@@ -5325,10 +5325,12 @@ pub(crate) fn refuse_list_block_sql_rules(
     // Tables made by any step outside this block, plus this block's own `for_each.table`.
     let mut outside_tables: BTreeSet<String> = BTreeSet::new();
     let mut outside_create_tables: BTreeSet<String> = BTreeSet::new();
+    let mut outside_persistent_tables: BTreeSet<String> = BTreeSet::new();
     if let Some(src) = list.table.as_deref() {
         let norm = normalize_local_table_ident(src);
         outside_tables.insert(norm.clone());
-        outside_create_tables.insert(norm);
+        outside_create_tables.insert(norm.clone());
+        outside_persistent_tables.insert(norm);
     }
     for (step_name, sa) in &graph.steps {
         let owner_block = manifest.block_of(step_name);
@@ -5337,12 +5339,36 @@ pub(crate) fn refuse_list_block_sql_rules(
         }
         let other_conditional =
             block.only_if.is_some() && owner_block.is_some_and(|b| b.only_if.is_some());
+        let outside_sql_surviving = manifest
+            .in_run_order()
+            .into_iter()
+            .find(|s| s.name == *step_name)
+            .and_then(|s| {
+                let text = raw_sql_overrides.get(step_name).cloned().or_else(|| {
+                    s.sql_file()
+                        .and_then(|sf| std::fs::read_to_string(dir.join(sf)).ok())
+                });
+                text.map(|text| {
+                    let parsed = step_sqls.get(step_name).cloned().unwrap_or_else(|| {
+                        crate::introspect::read_sql_for_engine(&text, &manifest.engine)
+                    });
+                    let raw_map = HashMap::from([(s.name.clone(), text)]);
+                    let sql_map = std::collections::BTreeMap::from([(s.name.clone(), parsed)]);
+                    surviving_item_sql_tables(std::slice::from_ref(s), &raw_map, &sql_map, graph)
+                })
+            });
         for p in &sa.produces {
             if sa.declared_kind.get(p).copied().unwrap_or(AssetKind::Table) == AssetKind::Table {
                 let norm = outside_table_key(manifest, step_name, p);
                 outside_tables.insert(norm.clone());
                 if !other_conditional {
-                    outside_create_tables.insert(norm);
+                    outside_create_tables.insert(norm.clone());
+                }
+                if outside_sql_surviving
+                    .as_ref()
+                    .is_none_or(|surv| surv.contains_key(&norm))
+                {
+                    outside_persistent_tables.insert(norm);
                 }
             }
         }
@@ -5379,7 +5405,7 @@ pub(crate) fn refuse_list_block_sql_rules(
                         == AssetKind::Table
                     {
                         let norm = created.to_lowercase();
-                        if is_temp && outside_tables.contains(&norm) {
+                        if is_temp && outside_persistent_tables.contains(&norm) {
                             continue;
                         }
                         block_sql_tables.insert(norm);
