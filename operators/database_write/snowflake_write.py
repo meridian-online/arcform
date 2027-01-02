@@ -180,14 +180,37 @@ def _is_missing_or_denied(exc: Exception) -> bool:
 
 
 def _is_confirmed_snowflake_rejection(exc: Exception) -> bool:
+    """Return True only when `exc` is positively a server-side Snowflake SQL rejection.
+
+    Fails closed on transport, HTTP, timeout, cancellation, and unknown exceptions so
+    an ambiguous DDL failure probes `SHOW COLUMNS` or reports `unsure` instead of
+    claiming the server undid it.
+    """
+    cls_name = type(exc).__name__
+    errno = getattr(exc, "errno", None)
+    sqlstate = getattr(exc, "sqlstate", None)
+    is_sf_sql_error = cls_name == "ProgrammingError" or (
+        isinstance(errno, int) and isinstance(sqlstate, str) and bool(sqlstate)
+    )
+    if not is_sf_sql_error:
+        return False
+
+    # Snowflake timeout/cancellation and client/HTTP error numbers are not confirmed rollbacks.
+    if isinstance(errno, int) and (errno == 604 or 250000 <= errno < 300000):
+        return False
+    if isinstance(sqlstate, str) and (sqlstate == "57014" or sqlstate.startswith("08")):
+        return False
+
     lower = str(exc).lower()
     ambiguous = (
         "timed out",
         "timeout",
         "connection reset",
         "connection aborted",
+        "connection closed",
         "broken pipe",
         "unexpected eof",
+        "eof occurred",
         "network",
         "socket",
         "interrupted",
@@ -195,6 +218,12 @@ def _is_confirmed_snowflake_rejection(exc: Exception) -> bool:
         "canceled",
     )
     return not any(word in lower for word in ambiguous)
+
+
+def _emit_milestone(payload: dict[str, Any]) -> None:
+    """Write one flushed JSON progress line to stdout before/after mutating DDL or COMMIT."""
+    sys.stdout.write(json.dumps(payload, separators=(",", ":"), ensure_ascii=False) + "\n")
+    sys.stdout.flush()
 
 
 def _col_map(cursor: Any) -> dict[str, int]:
@@ -421,7 +450,10 @@ def execute_write(cursor: Any, req: dict[str, Any]) -> dict[str, Any]:
     parquet_path = str(req["parquet_path"])
 
     database = _resolve_database(cursor, raw_db)
-    found = _find_relation(cursor, database, raw_schema, raw_table)
+    resolved_schema = _resolve_existing_schema(cursor, database, raw_schema)
+    found = _find_relation(cursor, database, resolved_schema, raw_table)
+    if found is None and resolved_schema != raw_schema:
+        found = _find_relation(cursor, database, raw_schema, raw_table)
 
     create = False
     made_here = False
@@ -432,7 +464,7 @@ def execute_write(cursor: Any, req: dict[str, Any]) -> dict[str, Any]:
     if found is None:
         create = True
         made_here = True
-        actual_schema = _resolve_existing_schema(cursor, database, raw_schema)
+        actual_schema = resolved_schema
         actual_name = raw_table
         into = f"{actual_schema}.{actual_name}"
         dest_cols_for_source = [col for col, _ in source]
@@ -587,11 +619,15 @@ def execute_write(cursor: Any, req: dict[str, Any]) -> dict[str, Any]:
             )
 
     # 3. Add new columns to a table this step made, BEFORE BEGIN (Snowflake DDL commits
-    #    implicitly). Track columns already added so a later failure reports `left`.
+    #    implicitly). Track columns already added so a later failure or timeout reports
+    #    them accurately.
     altered_columns: list[list[str]] = []
     if not create and add_columns:
         for col, duck_ty in add_columns:
             sf_ty = duckdb_type_to_snowflake(duck_ty)
+            _emit_milestone(
+                {"progress": "alter_starting", "column": col, "duck_type": duck_ty}
+            )
             try:
                 cursor.execute(f"ALTER TABLE {full_dest} ADD COLUMN {sf_ident(col)} {sf_ty}")
             except Exception as exc:
@@ -600,6 +636,13 @@ def execute_write(cursor: Any, req: dict[str, Any]) -> dict[str, Any]:
                         now_cols = _show_columns(cursor, full_dest)
                         if any(c["name"].lower() == col.lower() for c in now_cols):
                             altered_columns.append([col, duck_ty])
+                            _emit_milestone(
+                                {
+                                    "progress": "alter_committed",
+                                    "column": col,
+                                    "duck_type": duck_ty,
+                                }
+                            )
                     except Exception:
                         raise WriteError(
                             "unsure",
@@ -620,6 +663,9 @@ def execute_write(cursor: Any, req: dict[str, Any]) -> dict[str, Any]:
                     f"the write to {into} failed and was undone, so it holds what it held before: {exc}",
                 ) from exc
             altered_columns.append([col, duck_ty])
+            _emit_milestone(
+                {"progress": "alter_committed", "column": col, "duck_type": duck_ty}
+            )
 
     # 4. Apply staged rows to the destination atomically.
     src_select = ", ".join(sf_ident(c) for c, _ in source)
@@ -629,6 +675,7 @@ def execute_write(cursor: Any, req: dict[str, Any]) -> dict[str, Any]:
     already_present = 0
 
     if create:
+        _emit_milestone({"progress": "creating"})
         try:
             cursor.execute(
                 f"CREATE TABLE {full_dest} AS SELECT {src_select} FROM {temp_full}"
@@ -679,6 +726,7 @@ def execute_write(cursor: Any, req: dict[str, Any]) -> dict[str, Any]:
                 already_present = max(0, offered_rows - inserted)
 
             committing = True
+            _emit_milestone({"progress": "committing"})
             cursor.execute("COMMIT")
             committing = False
         except Exception as exc:

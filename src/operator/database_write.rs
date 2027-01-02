@@ -31,7 +31,7 @@ use crate::engine::StepOutput;
 use crate::error::{Error, Result};
 use crate::operator::column_transform::{validate_column_name, validate_table_ref};
 use crate::operator::packaged_script::{materialize_frozen_script_as, uv_run_args};
-use crate::operator::process::{OutputMode, run_process_within};
+use crate::operator::process::{CapturedProcessError, run_process_capture_preserving};
 use crate::operator::table_cells::{failed, preview_table};
 use crate::operator::{ConnectionUse, OpAssets, OpConnection, OpContext, Operator};
 use crate::state::MadeTable;
@@ -361,18 +361,17 @@ pub(crate) fn address(
                 .as_deref()
                 .map(str::trim)
                 .filter(|v| !v.is_empty())?;
-            let account = host
+            let lower = host.to_ascii_lowercase();
+            let account = lower
                 .strip_suffix(".snowflakecomputing.com")
-                .or_else(|| host.strip_suffix(".SNOWFLAKECOMPUTING.COM"))
-                .unwrap_or(host);
+                .unwrap_or(&lower);
             let database = connection
                 .database
                 .as_deref()
                 .map(str::trim)
                 .filter(|v| !v.is_empty())?;
             return Some(format!(
-                "snowflake://{}/{}",
-                account.to_ascii_lowercase(),
+                "snowflake://{account}/{}",
                 database.to_ascii_lowercase()
             ));
         }
@@ -1143,7 +1142,9 @@ impl Write<'_> {
             }
             None => None,
         };
-        let timeout_seconds = remaining.map(|d| (d.as_secs_f64().ceil() as u64).max(1));
+        // Give Snowflake's server-side statement timeout headroom inside the process
+        // deadline so Snowflake cancels statements cleanly before arc kills `uv`.
+        let timeout_seconds = remaining.map(|d| d.as_secs().saturating_sub(2).max(1));
 
         let made_json = self.handed.made.as_ref().and_then(|made| {
             (here.as_deref() == Some(made.address.as_str())).then(|| {
@@ -1196,46 +1197,69 @@ impl Write<'_> {
                 .scrub(&crate::engine::scrub_secrets(&s, &self.handed.scrub))
         };
 
-        let output =
-            match run_process_within("uv", &args, self.ctx, remaining, OutputMode::Capture, NAME) {
-                Ok(out) => out,
-                Err(Error::StepTimeout { .. }) => return Err(Stop::TimedOut),
-                Err(Error::StepExecution { source, .. }) => {
-                    if source.kind() == std::io::ErrorKind::NotFound {
-                        return Err(Stop::Failed(
-                            "writing to Snowflake requires `uv` on PATH to run \
-                             snowflake-connector-python (https://docs.astral.sh/uv/)"
-                                .to_string(),
-                        ));
-                    }
-                    return Err(Stop::Failed(scrub_local(&format!(
-                        "could not start `uv` for Snowflake write: {source}"
-                    ))));
+        let made_into = || {
+            self.handed
+                .made
+                .as_ref()
+                .and_then(|m| m.table.parse::<TableRef>().ok())
+                .unwrap_or_else(|| resolved.clone())
+        };
+
+        let output = match run_process_capture_preserving("uv", &args, self.ctx, remaining, NAME) {
+            Ok(out) => out,
+            Err(CapturedProcessError::TimedOut { stdout }) => {
+                let milestones = parse_snowflake_milestones(&stdout);
+                if !milestones.committed_columns.is_empty() && made_json.is_some() {
+                    self.remember_added_columns_at(
+                        here.as_deref(),
+                        &made_into(),
+                        &milestones.committed_columns,
+                    );
                 }
-                Err(Error::StepFailed { stderr, .. }) => {
-                    let decoded = decode_snowflake_error_trailer(&stderr);
-                    if !decoded.added_columns.is_empty() && made_json.is_some() {
-                        let made_into = self
-                            .handed
-                            .made
-                            .as_ref()
-                            .and_then(|m| m.table.parse::<TableRef>().ok())
-                            .unwrap_or_else(|| resolved.clone());
-                        self.remember_added_columns_at(
-                            here.as_deref(),
-                            &made_into,
-                            &decoded.added_columns,
-                        );
-                    }
-                    let msg = scrub_local(&decoded.message);
-                    return Err(match decoded.kind.as_str() {
-                        "unsure" => Stop::Unsure(msg),
-                        "left" => Stop::Left(msg),
-                        _ => Stop::Failed(msg),
-                    });
+                if let Some(reason) = milestones.timeout_ambiguity(&resolved.to_string()) {
+                    return Err(Stop::Unsure(scrub_local(&reason)));
                 }
-                Err(other) => return Err(Stop::Failed(scrub_local(&other.to_string()))),
-            };
+                return Err(Stop::TimedOut);
+            }
+            Err(CapturedProcessError::Spawn(source)) => {
+                if source.kind() == std::io::ErrorKind::NotFound {
+                    return Err(Stop::Failed(
+                        "writing to Snowflake requires `uv` on PATH to run \
+                         snowflake-connector-python (https://docs.astral.sh/uv/)"
+                            .to_string(),
+                    ));
+                }
+                return Err(Stop::Failed(scrub_local(&format!(
+                    "could not start `uv` for Snowflake write: {source}"
+                ))));
+            }
+            Err(CapturedProcessError::Failed { stdout, stderr }) => {
+                let decoded = decode_snowflake_error_trailer(&stderr);
+                let milestones = parse_snowflake_milestones(&stdout);
+                let mut added = decoded.added_columns;
+                for col in &milestones.committed_columns {
+                    if !added.iter().any(|(c, _)| same_name(c, &col.0)) {
+                        added.push(col.clone());
+                    }
+                }
+                if !added.is_empty() && made_json.is_some() {
+                    self.remember_added_columns_at(here.as_deref(), &made_into(), &added);
+                }
+                let msg = scrub_local(&decoded.message);
+                if decoded.kind == "unsure" {
+                    return Err(Stop::Unsure(msg));
+                }
+                if !decoded.had_trailer
+                    && let Some(reason) = milestones.crash_ambiguity(&resolved.to_string(), &msg)
+                {
+                    return Err(Stop::Unsure(scrub_local(&reason)));
+                }
+                if decoded.kind == "left" || !added.is_empty() {
+                    return Err(Stop::Left(msg));
+                }
+                return Err(Stop::Failed(msg));
+            }
+        };
         drop(answer_dir);
 
         let stdout = output.stdout.unwrap_or_default();
@@ -3727,6 +3751,131 @@ struct SnowflakeScriptError {
     kind: String,
     message: String,
     added_columns: Vec<(String, String)>,
+    had_trailer: bool,
+}
+
+/// Progress milestones emitted on stdout by `snowflake_write.py` before/after mutating
+/// DDL (`ALTER TABLE`, `CREATE TABLE`) and `COMMIT`, used to avoid misclassifying a
+/// timeout or abrupt crash as a clean rollback.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct SnowflakeMilestones {
+    alter_in_flight: Option<String>,
+    committed_columns: Vec<(String, String)>,
+    creating: bool,
+    committing: bool,
+}
+
+impl SnowflakeMilestones {
+    fn is_mutating_or_committed(&self) -> bool {
+        self.alter_in_flight.is_some()
+            || !self.committed_columns.is_empty()
+            || self.creating
+            || self.committing
+    }
+
+    fn timeout_ambiguity(&self, into: &str) -> Option<String> {
+        if !self.is_mutating_or_committed() {
+            return None;
+        }
+        let mut detail = if self.committing {
+            format!(
+                "the step's time limit ran out while Snowflake was committing the write to {into}, \
+                 so look at {into} before running this again"
+            )
+        } else if self.creating {
+            format!(
+                "the step's time limit ran out while Snowflake was creating {into}, so look at \
+                 {into} before running this again"
+            )
+        } else if let Some(ref col) = self.alter_in_flight {
+            format!(
+                "the step's time limit ran out while Snowflake was adding column {col} to {into}, \
+                 so look at {into} before running this again"
+            )
+        } else {
+            format!(
+                "the step's time limit ran out after adding columns to {into}, so look at {into} \
+                 before running this again"
+            )
+        };
+        if !self.committed_columns.is_empty() {
+            let names: Vec<&str> = self
+                .committed_columns
+                .iter()
+                .map(|(c, _)| c.as_str())
+                .collect();
+            detail.push_str(&format!(
+                ". Added column(s) {} stayed on {into}",
+                list(&names)
+            ));
+        }
+        Some(detail)
+    }
+
+    fn crash_ambiguity(&self, into: &str, msg: &str) -> Option<String> {
+        if !self.is_mutating_or_committed() {
+            return None;
+        }
+        let mut detail = format!(
+            "the Snowflake helper exited unexpectedly after starting a change on {into}, so look \
+             at {into} before running this again: {msg}"
+        );
+        if !self.committed_columns.is_empty() {
+            let names: Vec<&str> = self
+                .committed_columns
+                .iter()
+                .map(|(c, _)| c.as_str())
+                .collect();
+            detail.push_str(&format!(
+                ". Added column(s) {} stayed on {into}",
+                list(&names)
+            ));
+        }
+        Some(detail)
+    }
+}
+
+fn parse_snowflake_milestones(stdout: &str) -> SnowflakeMilestones {
+    let mut state = SnowflakeMilestones::default();
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            continue;
+        };
+        let Some(progress) = val.get("progress").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        match progress {
+            "alter_starting" => {
+                state.alter_in_flight = val
+                    .get("column")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string);
+            }
+            "alter_committed" => {
+                state.alter_in_flight = None;
+                if let (Some(col), Some(ty)) = (
+                    val.get("column").and_then(serde_json::Value::as_str),
+                    val.get("duck_type").and_then(serde_json::Value::as_str),
+                ) && !state
+                    .committed_columns
+                    .iter()
+                    .any(|(existing, _)| same_name(existing, col))
+                {
+                    state
+                        .committed_columns
+                        .push((col.to_string(), ty.to_string()));
+                }
+            }
+            "creating" => state.creating = true,
+            "committing" => state.committing = true,
+            _ => {}
+        }
+    }
+    state
 }
 
 /// Decode the optional `arc-snowflake-error: <json>` trailer printed by `snowflake_write.py`
@@ -3767,6 +3916,7 @@ fn decode_snowflake_error_trailer(stderr: &str) -> SnowflakeScriptError {
             kind,
             message,
             added_columns,
+            had_trailer: true,
         };
     }
     SnowflakeScriptError {
@@ -3777,6 +3927,7 @@ fn decode_snowflake_error_trailer(stderr: &str) -> SnowflakeScriptError {
             trimmed.to_string()
         },
         added_columns: Vec::new(),
+        had_trailer: false,
     }
 }
 
@@ -4370,9 +4521,42 @@ mod tests {
             address(&sf, dir, |_| None).as_deref(),
             Some("snowflake://org-acct/analytics")
         );
+        let mut mixed = sf.clone();
+        mixed.host = Some("Org-Acct.SnowflakeComputing.com".to_string());
+        assert_eq!(
+            address(&mixed, dir, |_| None).as_deref(),
+            Some("snowflake://org-acct/analytics")
+        );
         let mut no_db = sf.clone();
         no_db.database = None;
         assert_eq!(address(&no_db, dir, |_| None), None);
+
+        // Milestone parser separates safe pre-DDL timeouts from ambiguous DDL/COMMIT timeouts.
+        assert_eq!(
+            parse_snowflake_milestones("").timeout_ambiguity("PUBLIC.dst"),
+            None
+        );
+        let mid_commit = parse_snowflake_milestones(
+            "{\"progress\":\"alter_starting\",\"column\":\"extra\",\"duck_type\":\"BIGINT\"}\n\
+             {\"progress\":\"alter_committed\",\"column\":\"extra\",\"duck_type\":\"BIGINT\"}\n\
+             {\"progress\":\"committing\"}\n",
+        );
+        assert_eq!(
+            mid_commit.committed_columns,
+            vec![("extra".to_string(), "BIGINT".to_string())]
+        );
+        let msg = mid_commit
+            .timeout_ambiguity("PUBLIC.dst")
+            .expect("committing timeout must be unsure");
+        assert!(msg.contains("committing") && msg.contains("extra"), "{msg}");
+
+        let mid_create = parse_snowflake_milestones("{\"progress\":\"creating\"}\n");
+        assert!(
+            mid_create
+                .timeout_ambiguity("PUBLIC.dst")
+                .expect("creating timeout must be unsure")
+                .contains("creating")
+        );
 
         let env = [("SF_TOK".to_string(), "oauth-secret-val".to_string())]
             .into_iter()

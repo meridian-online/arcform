@@ -3222,6 +3222,64 @@ steps:
         !marker.exists(),
         "step 1 must not run when Snowflake sign-in has expired"
     );
+
+    // 3. A pinned `extensions.snowflake` on a write-only Snowflake Protocol must NOT
+    //    trigger DuckDB extension installation (because `database_write@1` writes via Python).
+    let pinned_dir = tempfile::tempdir().unwrap();
+    setup_project(
+        pinned_dir.path(),
+        r#"name: sf_write_pinned_ext
+dotenv: [.env]
+extensions:
+  snowflake:
+    "v2.0.0":
+      osx_arm64: "0000000000000000000000000000000000000000000000000000000000000000"
+      linux_amd64: "0000000000000000000000000000000000000000000000000000000000000000"
+    "v2.0.1":
+      osx_arm64: "0000000000000000000000000000000000000000000000000000000000000000"
+      linux_amd64: "0000000000000000000000000000000000000000000000000000000000000000"
+connections:
+  warehouse:
+    type: snowflake
+    host: acme-test
+    database: ANALYTICS
+    schema: PUBLIC
+    read_only: false
+    credentials:
+      token: SF_TOK_PINNED
+steps:
+  - name: send
+    op: database_write@1
+    with:
+      table: out_tbl
+      connection: warehouse
+      into: dst
+      mode: replace
+"#,
+        &[(".env", "SF_TOK_PINNED=tok_pinned\n")],
+    );
+    let pin_engine = MockEngine::new();
+    let pin_state = MockStateBackend::new();
+    let pin_err = run_with_request(
+        pinned_dir.path(),
+        &pin_engine,
+        &pin_state,
+        RunRequest {
+            simulate_no_snowflake_driver_pack: true,
+            overrides: RunOverrides {
+                read_only_connections: vec!["warehouse".to_string()],
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .expect_err("read-only refusal expected rather than extension install error");
+    assert!(
+        pin_err
+            .to_string()
+            .contains("connection 'warehouse' is read-only"),
+        "write-only Snowflake must skip DuckDB extension pin install, got: {pin_err}"
+    );
 }
 
 #[test]

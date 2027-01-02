@@ -28,6 +28,7 @@ class FakeCursor:
     def __init__(
         self,
         *,
+        schemas: list[str] | None = None,
         tables: list[tuple[str, str]] | None = None,
         views: list[tuple[str, str]] | None = None,
         columns: list[dict[str, Any]] | None = None,
@@ -40,6 +41,7 @@ class FakeCursor:
         fail_on: dict[str, Exception] | None = None,
     ) -> None:
         self.statements: list[str] = []
+        self.schemas = list(schemas if schemas is not None else ["PUBLIC"])
         self.tables = list(tables or [])
         self.views = list(views or [])
         self.columns = list(columns or [])
@@ -68,7 +70,7 @@ class FakeCursor:
 
         if upper.startswith("SHOW SCHEMAS"):
             self.description = [("created_on",), ("name",)]
-            self._rows = [("2026-01-01", "PUBLIC")]
+            self._rows = [("2026-01-01", s) for s in self.schemas]
         elif upper.startswith("SHOW TABLES"):
             # Snowflake SHOW TABLES columns include name (idx 1) and schema_name (idx 3)
             self.description = [
@@ -79,9 +81,18 @@ class FakeCursor:
                 ("kind",),
                 ("rows",),
             ]
+            # Respect schema scope in `IN SCHEMA "DB"."<schema>"` when checking tables.
+            scoped_schema = None
+            marker = 'IN SCHEMA '
+            if marker in upper:
+                tail = sql[upper.index(marker) + len(marker) :].strip()
+                parts = [p.strip().strip('"') for p in tail.split(".")]
+                if parts:
+                    scoped_schema = parts[-1]
             self._rows = [
                 ("2026-01-01", name, "TEST_DB", schema, "TABLE", self.existing_rows)
                 for schema, name in self.tables
+                if scoped_schema is None or schema == scoped_schema
             ]
         elif upper.startswith("SHOW VIEWS"):
             self.description = [
@@ -678,6 +689,119 @@ class SnowflakeWriteTests(unittest.TestCase):
         self.assertEqual(report["table"], "Order Items")
         self.assertEqual(report["made_here"], True)
         self.assertTrue(any('"Order Items"' in s for s in cur.statements))
+
+    def test_mixed_case_existing_schema_finds_existing_table(self) -> None:
+        cur = FakeCursor(
+            schemas=["MySchema"],
+            tables=[("MySchema", "orders")],
+            columns=_existing_columns(),
+            existing_rows=3,
+        )
+        # Without existing: true, an existing table in a mixed-case schema must be refused
+        # rather than missed and routed into CREATE TABLE.
+        with self.assertRaises(sw.WriteError) as ctx:
+            sw.execute_write(
+                cur,
+                _base_request(schema="myschema", table="orders", existing=False, made=None),
+            )
+        self.assertIn("MySchema.orders already exists", ctx.exception.message)
+        self.assertFalse(any("CREATE TABLE " in s.upper() for s in cur.statements))
+
+        # With existing: true, it replaces the existing table in MySchema.
+        cur2 = FakeCursor(
+            schemas=["MySchema"],
+            tables=[("MySchema", "orders")],
+            columns=_existing_columns(),
+            existing_rows=3,
+        )
+        report = sw.execute_write(
+            cur2,
+            _base_request(schema="myschema", table="orders", existing=True),
+        )
+        self.assertEqual(report["created"], False)
+        self.assertEqual(report["schema"], "MySchema")
+        self.assertEqual(report["table"], "orders")
+        self.assertEqual(report["deleted"], 3)
+
+    def test_rejection_classification_fails_closed_on_transport_errors(self) -> None:
+        class ProgrammingError(Exception):
+            def __init__(self, msg: str, *, errno: int, sqlstate: str) -> None:
+                super().__init__(msg)
+                self.errno = errno
+                self.sqlstate = sqlstate
+
+        # Confirmed Snowflake SQL compilation/object error -> kind="failed".
+        confirmed_exc = ProgrammingError(
+            "SQL compilation error: Object 'T' already exists",
+            errno=2002,
+            sqlstate="42S01",
+        )
+        self.assertTrue(sw._is_confirmed_snowflake_rejection(confirmed_exc))
+        cur_confirmed = FakeCursor(
+            tables=[],
+            views=[],
+            fail_on={"CREATE TABLE ": confirmed_exc},
+        )
+        with self.assertRaises(sw.WriteError) as ctx:
+            sw.execute_write(cur_confirmed, _base_request(existing=False))
+        self.assertEqual(ctx.exception.kind, "failed")
+
+        # Snowflake query-cancelled ProgrammingError (errno 604 / SQLSTATE 57014) -> unconfirmed.
+        cancel_exc = ProgrammingError("SQL execution canceled", errno=604, sqlstate="57014")
+        self.assertFalse(sw._is_confirmed_snowflake_rejection(cancel_exc))
+
+        # Transient HTTP/transport/SSL errors without timeout words -> unconfirmed -> kind="unsure".
+        for raw_err in (
+            RuntimeError("502 Bad Gateway"),
+            RuntimeError("503 Service Unavailable"),
+            RuntimeError("RemoteDisconnected: Remote end closed connection without response"),
+            RuntimeError("SSLEOFError: EOF occurred in violation of protocol"),
+            RuntimeError("MaxRetryError: HTTPSConnectionPool"),
+            RuntimeError("Connection closed"),
+        ):
+            self.assertFalse(
+                sw._is_confirmed_snowflake_rejection(raw_err),
+                f"must fail closed for {raw_err}",
+            )
+            cur_unconfirmed = FakeCursor(
+                tables=[],
+                views=[],
+                fail_on={"CREATE TABLE ": raw_err},
+            )
+            with self.assertRaises(sw.WriteError) as ctx:
+                sw.execute_write(cur_unconfirmed, _base_request(existing=False))
+            self.assertEqual(ctx.exception.kind, "unsure", f"expected unsure for {raw_err}")
+
+    def test_progress_milestones_emitted_before_mutating_ddl_and_commit(self) -> None:
+        cur = FakeCursor(
+            tables=[("PUBLIC", "region_summary")],
+            columns=_existing_columns(),
+            existing_rows=2,
+        )
+        req = _base_request(
+            existing=False,
+            made={
+                "schema": "PUBLIC",
+                "table": "region_summary",
+                "columns": [["region", "VARCHAR"], ["amount", "DECIMAL(18,4)"]],
+            },
+            columns=[
+                ["region", "VARCHAR"],
+                ["amount", "DECIMAL(18,4)"],
+                ["extra", "BIGINT"],
+            ],
+        )
+        out_buf = io.StringIO()
+        with redirect_stdout(out_buf):
+            report = sw.execute_write(cur, req)
+        self.assertEqual(report["added_columns"], ["extra"])
+        events = [json.loads(line) for line in out_buf.getvalue().splitlines() if line.strip()]
+        self.assertEqual(
+            [e["progress"] for e in events],
+            ["alter_starting", "alter_committed", "committing"],
+        )
+        self.assertEqual(events[1]["column"], "extra")
+        self.assertEqual(events[1]["duck_type"], "BIGINT")
 
 
 if __name__ == "__main__":

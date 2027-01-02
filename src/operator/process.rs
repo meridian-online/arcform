@@ -71,6 +71,93 @@ where
     run_process_with(program, args, ctx, extra_env, ctx.timeout, mode, name)
 }
 
+/// Outcome of [`run_process_capture_preserving`], retaining whatever stdout/stderr the
+/// child already wrote before a non-zero exit or timeout so callers (such as
+/// `database_write@1` for Snowflake) can inspect progress milestones before deciding
+/// whether a write was undone or left ambiguous.
+pub(super) enum CapturedProcessError {
+    Spawn(std::io::Error),
+    Failed { stdout: String, stderr: String },
+    TimedOut { stdout: String },
+}
+
+/// Like [`run_process_within`] in [`OutputMode::Capture`], but sets `PYTHONUNBUFFERED=1`
+/// (unless overridden) and returns any captured stdout/stderr on failure or timeout.
+pub(super) fn run_process_capture_preserving(
+    program: &str,
+    args: &[String],
+    ctx: &OpContext,
+    timeout: Option<Duration>,
+    name: &str,
+) -> std::result::Result<StepOutput, CapturedProcessError> {
+    use std::process::{Command, Stdio};
+
+    let mut cmd = Command::new(program);
+    crate::secrets::strip_secret_vars(&mut cmd, ctx.strip_env);
+    cmd.args(args).current_dir(ctx.dir).envs(ctx.env);
+    if !ctx.env.contains_key("PYTHONUNBUFFERED") && std::env::var_os("PYTHONUNBUFFERED").is_none() {
+        cmd.env("PYTHONUNBUFFERED", "1");
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(CapturedProcessError::Spawn)?;
+    let started = std::time::Instant::now();
+    let stdout = crate::engine::CapturedPipe::start(child.stdout.take());
+    let stderr = crate::engine::CapturedPipe::start(child.stderr.take());
+    let status = match crate::engine::wait_with_timeout(&mut child, timeout, name) {
+        Ok(status) => status,
+        Err(Error::StepTimeout { .. }) => {
+            let out_bytes = stdout.finish_failed();
+            let _ = stderr.finish_failed();
+            return Err(CapturedProcessError::TimedOut {
+                stdout: ctx.scrubber.scrub(&String::from_utf8_lossy(&out_bytes)),
+            });
+        }
+        Err(other) => {
+            let out_bytes = stdout.finish_failed();
+            let err_bytes = stderr.finish_failed();
+            let err_text = String::from_utf8_lossy(&err_bytes);
+            let combined = if err_text.trim().is_empty() {
+                other.to_string()
+            } else {
+                err_text.into_owned()
+            };
+            return Err(CapturedProcessError::Failed {
+                stdout: ctx.scrubber.scrub(&String::from_utf8_lossy(&out_bytes)),
+                stderr: ctx.scrubber.scrub(&combined),
+            });
+        }
+    };
+    if !status.success() {
+        let out_bytes = stdout.finish_failed();
+        let err_bytes = stderr.finish_failed();
+        return Err(CapturedProcessError::Failed {
+            stdout: ctx.scrubber.scrub(&String::from_utf8_lossy(&out_bytes)),
+            stderr: ctx.scrubber.scrub(&String::from_utf8_lossy(&err_bytes)),
+        });
+    }
+    let left_out = timeout.map(|limit| limit.saturating_sub(started.elapsed()));
+    let Some(out_bytes) = stdout.finish(left_out) else {
+        let _ = stderr.finish_failed();
+        return Err(CapturedProcessError::TimedOut {
+            stdout: String::new(),
+        });
+    };
+    let left_err = timeout.map(|limit| limit.saturating_sub(started.elapsed()));
+    let Some(err_bytes) = stderr.finish(left_err) else {
+        return Err(CapturedProcessError::TimedOut {
+            stdout: ctx.scrubber.scrub(&String::from_utf8_lossy(&out_bytes)),
+        });
+    };
+    Ok(StepOutput {
+        stderr: ctx.scrubber.scrub(&String::from_utf8_lossy(&err_bytes)),
+        stdout: Some(String::from_utf8_lossy(&out_bytes).to_string()),
+        report: None,
+        child_run: None,
+    })
+}
+
 fn run_process_with<K, V>(
     program: &str,
     args: &[String],

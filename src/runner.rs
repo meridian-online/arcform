@@ -682,33 +682,6 @@ impl PlannedConnectionNeeds {
         }
         out
     }
-
-    /// Deduplicated non-empty connection sets needed by each due step (in manifest order)
-    /// and each SQL hook, so preflight checks each process's own prelude without merging
-    /// connections from separate steps into one DuckDB process.
-    fn preflight_sets(
-        &self,
-        manifest: &Manifest,
-        will_run: &std::collections::HashSet<String>,
-    ) -> Vec<crate::connection::Needs> {
-        let mut unique = Vec::new();
-        let mut push = |needs: &crate::connection::Needs| {
-            if !needs.is_empty() && !unique.contains(needs) {
-                unique.push(needs.clone());
-            }
-        };
-        for step in manifest.in_run_order() {
-            if will_run.contains(&step.name)
-                && let Some(needs) = self.steps.get(&step.name)
-            {
-                push(needs);
-            }
-        }
-        for needs in &self.hooks {
-            push(needs);
-        }
-        unique
-    }
 }
 
 /// Read a SQL file during connection planning: `Ok(None)` when the file has not yet been
@@ -980,11 +953,23 @@ impl ConnectionSession {
         manifest: &Manifest,
         needs: &crate::connection::Needs,
     ) -> Result<Option<(Manifest, HashMap<String, String>)>> {
+        self.resolve_snowflake_oauth_with(manifest, needs, false)
+    }
+
+    fn resolve_snowflake_oauth_with(
+        &mut self,
+        manifest: &Manifest,
+        needs: &crate::connection::Needs,
+        allow_intel_mac: bool,
+    ) -> Result<Option<(Manifest, HashMap<String, String>)>> {
         use crate::connection::ConnectionType;
 
-        // On Intel Macs, let `prelude_for` immediately return the Apple silicon refusal
-        // without contacting Snowflake's token endpoint or rotating credentials.
-        if crate::connection::apple_silicon_refusal(ConnectionType::Snowflake).is_some() {
+        // On Intel Macs, DuckDB's Snowflake extension has no build, so let `prelude_for`
+        // return the Apple silicon refusal without contacting Snowflake's token endpoint.
+        // Python-backed `database_write@1` sets `allow_intel_mac = true`.
+        if !allow_intel_mac
+            && crate::connection::apple_silicon_refusal(ConnectionType::Snowflake).is_some()
+        {
             return Ok(None);
         }
 
@@ -1384,18 +1369,87 @@ impl ConnectionSession {
         )
     }
 
+    /// Validate credentials and host for a Snowflake `database_write@1` destination
+    /// without running DuckDB's `snowflake` extension vetting, pin installation, or
+    /// Apple-silicon refusal (because `database_write@1` writes via Python under `uv`).
+    /// Returns `true` when `credentials.refresh_token` needs OAuth exchange.
+    fn validate_snowflake_write_connection(
+        &self,
+        name: &str,
+        conn: &crate::connection::Connection,
+    ) -> Result<bool> {
+        let unavailable = |reason: String| Error::ConnectionUnavailable {
+            connection: name.to_string(),
+            reason,
+        };
+        if conn
+            .host
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .is_none()
+        {
+            return Err(unavailable(
+                "a snowflake connection needs host: the account identifier".to_string(),
+            ));
+        }
+        for (slot, var) in &conn.credentials {
+            let present = self.lookup.get(var).is_some_and(|v| !v.trim().is_empty());
+            if !present {
+                return Err(unavailable(format!(
+                    "credentials.{slot} names {var}, which is set in neither dotenv: nor the \
+                     environment; set it, or remove the slot to let the snowflake extension use \
+                     ambient auth"
+                )));
+            }
+        }
+        let auth_slots: Vec<&str> = ["password", "private_key", "token", "refresh_token"]
+            .into_iter()
+            .filter(|slot| conn.credentials.contains_key(*slot))
+            .collect();
+        if auth_slots.len() > 1 {
+            return Err(unavailable(format!(
+                "a snowflake connection takes only one of password, private_key, token or \
+                 refresh_token; found {}",
+                auth_slots.join(", ")
+            )));
+        }
+        if (conn.credentials.contains_key("password")
+            || conn.credentials.contains_key("private_key"))
+            && !conn.credentials.contains_key("user")
+        {
+            return Err(unavailable(
+                "a snowflake password or key-pair connection needs credentials.user".to_string(),
+            ));
+        }
+        let needs_oauth = conn.credentials.contains_key("refresh_token");
+        if needs_oauth && let Some(ref path) = self.secret_updates {
+            crate::connection::snowflake_signin::validate_secret_updates_path(path).map_err(
+                |e| {
+                    unavailable(format!(
+                        "cannot write rotated Snowflake credential to {}: {e}",
+                        path.display()
+                    ))
+                },
+            )?;
+        }
+        Ok(needs_oauth)
+    }
+
     /// Check local credentials, prelude validity, and extensions for each due step's and
     /// SQL hook's connection set before step 1 without contacting Snowflake's OAuth token
-    /// endpoint.
+    /// endpoint. A `database_write@1` step's own Snowflake destination is validated without
+    /// DuckDB `snowflake` extension vetting or Apple-silicon checks.
     fn preflight_local(
         &mut self,
         manifest: &Manifest,
-        sets: &[crate::connection::Needs],
+        will_run: &std::collections::HashSet<String>,
+        planned: &PlannedConnectionNeeds,
         engine: &dyn Engine,
         extensions: &mut ExtensionRecheck,
     ) -> Result<()> {
-        use crate::connection::{PreludeMode, PreludeOptions, prelude_for};
-        if !self.has_connections() || sets.is_empty() {
+        use crate::connection::{ConnectionType, PreludeMode, PreludeOptions, prelude_for};
+        if !self.has_connections() {
             return Ok(());
         }
         let statically_linked = extensions.statically_linked(engine).clone();
@@ -1406,20 +1460,52 @@ impl ConnectionSession {
             statically_linked,
             installed_extensions: None,
         };
-        for needs in sets {
-            if needs.is_empty() {
-                continue;
+        let mut checked_duckdb_sets: Vec<crate::connection::Needs> = Vec::new();
+        let mut check_duckdb = |this: &mut Self, needs: &crate::connection::Needs| -> Result<()> {
+            if needs.is_empty() || checked_duckdb_sets.contains(needs) {
+                return Ok(());
             }
-            let placeholder = self.local_snowflake_oauth_placeholder(manifest, needs)?;
+            checked_duckdb_sets.push(needs.clone());
+            let placeholder = this.local_snowflake_oauth_placeholder(manifest, needs)?;
             let prelude = {
                 let (eff_manifest, eff_lookup) = match &placeholder {
                     Some((m, l)) => (m, l),
-                    None => (manifest, &self.lookup),
+                    None => (manifest, &this.lookup),
                 };
-                prelude_for(eff_manifest, needs, &self.dir, eff_lookup, &options)?
+                prelude_for(eff_manifest, needs, &this.dir, eff_lookup, &options)?
             };
             let eff_manifest = placeholder.as_ref().map_or(manifest, |(m, _)| m);
-            self.check_extensions(eff_manifest, &prelude, engine, extensions)?;
+            this.check_extensions(eff_manifest, &prelude, engine, extensions)
+        };
+
+        for step in manifest.in_run_order() {
+            if !will_run.contains(&step.name) {
+                continue;
+            }
+            let Some(needs) = planned.steps.get(&step.name) else {
+                continue;
+            };
+            let sf_write_dest = crate::operator::step_connection(step)
+                .filter(|u| u.writes)
+                .and_then(|u| {
+                    let conn = manifest.connections.get(u.name)?;
+                    (conn.r#type == ConnectionType::Snowflake).then_some((u.name, conn))
+                });
+            if let Some((dest_name, dest_conn)) = sf_write_dest {
+                self.validate_snowflake_write_connection(dest_name, dest_conn)?;
+                let mut others = crate::connection::Needs::none();
+                for name in manifest.connections.keys() {
+                    if needs.includes(name) && !name.eq_ignore_ascii_case(dest_name) {
+                        others.insert(name);
+                    }
+                }
+                check_duckdb(self, &others)?;
+            } else {
+                check_duckdb(self, needs)?;
+            }
+        }
+        for needs in &planned.hooks {
+            check_duckdb(self, needs)?;
         }
         Ok(())
     }
@@ -1557,7 +1643,8 @@ impl ConnectionSession {
         if !self.has_connections() {
             return Ok(());
         }
-        let mut combined = crate::connection::Needs::none();
+        let mut duckdb_needs = crate::connection::Needs::none();
+        let mut sf_write_needs = crate::connection::Needs::none();
         for step in manifest.in_run_order() {
             if !will_run.contains(&step.name) {
                 continue;
@@ -1565,27 +1652,36 @@ impl ConnectionSession {
             let Some(needs) = planned.steps.get(&step.name) else {
                 continue;
             };
-            let skip_ro_write = crate::operator::step_connection(step)
+            let sf_write = crate::operator::step_connection(step)
                 .filter(|u| u.writes)
                 .and_then(|u| {
                     let conn = manifest.connections.get(u.name)?;
-                    (conn.r#type == crate::connection::ConnectionType::Snowflake
-                        && conn.read_only != Some(false))
-                    .then_some(u.name)
+                    (conn.r#type == crate::connection::ConnectionType::Snowflake)
+                        .then_some((u.name, conn.read_only == Some(false)))
                 });
             for name in manifest.connections.keys() {
-                if needs.includes(name)
-                    && !skip_ro_write.is_some_and(|dest| dest.eq_ignore_ascii_case(name))
+                if !needs.includes(name) {
+                    continue;
+                }
+                if let Some((dest, writable)) = sf_write
+                    && dest.eq_ignore_ascii_case(name)
                 {
-                    combined.insert(name);
+                    if writable {
+                        sf_write_needs.insert(name);
+                    }
+                } else {
+                    duckdb_needs.insert(name);
                 }
             }
         }
         for needs in &planned.hooks {
-            combined.merge(needs.clone());
+            duckdb_needs.merge(needs.clone());
         }
-        if !combined.is_empty() {
-            let _ = self.resolve_snowflake_oauth(manifest, &combined)?;
+        if !duckdb_needs.is_empty() {
+            let _ = self.resolve_snowflake_oauth_with(manifest, &duckdb_needs, false)?;
+        }
+        if !sf_write_needs.is_empty() {
+            let _ = self.resolve_snowflake_oauth_with(manifest, &sf_write_needs, true)?;
         }
         Ok(())
     }
@@ -1743,16 +1839,37 @@ impl ConnectionSession {
             sf_write_dest && own_conn.is_some_and(|c| c.read_only != Some(false));
         let statically_linked = extensions.statically_linked(engine).clone();
         // Finish all local prelude, extension, and driver checks for both `own` and
-        // `others` before exchanging any Snowflake OAuth refresh token.
-        let (mut prelude, own_needs_oauth) = self.prepare_local_prelude(
-            manifest,
-            &own,
-            false,
-            !sf_write_dest,
-            &statically_linked,
-            engine,
-            extensions,
-        )?;
+        // `others` before exchanging any Snowflake OAuth refresh token. A Snowflake
+        // `database_write@1` destination writes via Python under `uv`, so it skips
+        // DuckDB `snowflake` extension vetting, pin installation, Apple-silicon checks,
+        // and the ADBC driver pack while still validating credentials and options.
+        let (mut prelude, own_needs_oauth) = if sf_write_dest {
+            let own_conn = own_conn.expect("sf_write_dest requires own_conn");
+            let needs_oauth = self.validate_snowflake_write_connection(uses.name, own_conn)?;
+            (
+                crate::connection::ConnectionPrelude {
+                    install_statements: Vec::new(),
+                    attach_statements: Vec::new(),
+                    secret_values: Vec::new(),
+                    descriptors: Vec::new(),
+                    required_extensions: Vec::new(),
+                    env_vars: std::collections::BTreeMap::new(),
+                    temp_files: Vec::new(),
+                    skipped: Vec::new(),
+                },
+                needs_oauth,
+            )
+        } else {
+            self.prepare_local_prelude(
+                manifest,
+                &own,
+                false,
+                true,
+                &statically_linked,
+                engine,
+                extensions,
+            )?
+        };
         let (mut sources, others_needs_oauth) = self.prepare_local_prelude(
             manifest,
             &others,
@@ -1781,24 +1898,26 @@ impl ConnectionSession {
         };
 
         let resolved_own = if own_needs_oauth && !sf_write_read_only {
-            let resolved = self.resolve_snowflake_oauth(manifest, &own)?;
-            let (eff_manifest, eff_lookup) = match &resolved {
-                Some((m, l)) => (m, l),
-                None => (manifest, &self.lookup),
-            };
-            prelude = prelude_for(
-                eff_manifest,
-                &own,
-                &self.dir,
-                eff_lookup,
-                &PreludeOptions {
-                    mode: PreludeMode::Strict,
-                    force_read_only: false,
-                    include_install: true,
-                    statically_linked: statically_linked.clone(),
-                    installed_extensions: None,
-                },
-            )?;
+            let resolved = self.resolve_snowflake_oauth_with(manifest, &own, sf_write_dest)?;
+            if !sf_write_dest {
+                let (eff_manifest, eff_lookup) = match &resolved {
+                    Some((m, l)) => (m, l),
+                    None => (manifest, &self.lookup),
+                };
+                prelude = prelude_for(
+                    eff_manifest,
+                    &own,
+                    &self.dir,
+                    eff_lookup,
+                    &PreludeOptions {
+                        mode: PreludeMode::Strict,
+                        force_read_only: false,
+                        include_install: true,
+                        statically_linked: statically_linked.clone(),
+                        installed_extensions: None,
+                    },
+                )?;
+            }
             resolved
         } else {
             None
@@ -1838,6 +1957,26 @@ impl ConnectionSession {
             resolved_own.as_ref().map_or(&self.lookup, |(_, l)| l),
             &prelude,
         );
+        if sf_write_dest {
+            let eff_m = resolved_own.as_ref().map_or(manifest, |(m, _)| m);
+            let eff_l = resolved_own.as_ref().map_or(&self.lookup, |(_, l)| l);
+            if let Some(conn) = eff_m.connections.get(uses.name) {
+                for slot in [
+                    "password",
+                    "private_key",
+                    "private_key_password",
+                    "token",
+                    "refresh_token",
+                ] {
+                    if let Some(var) = conn.credentials.get(slot)
+                        && let Some(val) = eff_l.get(var)
+                        && !val.trim().is_empty()
+                    {
+                        scrub.push(val.clone());
+                    }
+                }
+            }
+        }
         scrub.extend(connection_scrub_list(
             resolved_others.as_ref().map_or(manifest, |(m, _)| m),
             resolved_others.as_ref().map_or(&self.lookup, |(_, l)| l),
@@ -3269,9 +3408,14 @@ pub(crate) fn run_with_request(
     // Validate local connection preludes, credentials, and extensions for connections
     // actually needed by due steps or SQL hooks (each step/hook checked on its own
     // prelude), before step 1 and without contacting Snowflake OAuth yet.
-    let preflight_sets = planned_connections.preflight_sets(&manifest, &will_run);
     session
-        .preflight_local(&manifest, &preflight_sets, engine, &mut extensions)
+        .preflight_local(
+            &manifest,
+            &will_run,
+            &planned_connections,
+            engine,
+            &mut extensions,
+        )
         .map_err(refuse)?;
     let run_needs = planned_connections.for_runnable(&will_run);
 
