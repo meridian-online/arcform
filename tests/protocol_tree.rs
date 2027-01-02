@@ -1465,10 +1465,11 @@ steps:
     assert_eq!(dyn_ok.code, 0, "{}", dyn_ok.stderr);
     assert!(
         dyn_ok.stdout.contains(
-            "step 'run_dyn': pinned script not verifiable until run time (depends on table 'listed')"
-        ) && dyn_ok
-            .stdout
-            .contains("1 not verifiable until run time"),
+            "        step 'run_dyn': pinned script not verifiable until run time (depends on table 'listed')"
+        ) && !dyn_ok.stdout.contains("deferred ")
+            && dyn_ok
+                .stdout
+                .contains("1 not verifiable until run time"),
         "{}",
         dyn_ok.stdout
     );
@@ -1634,7 +1635,7 @@ steps:
     );
     assert!(
         mixed.stdout.contains(
-            "step 'deferred_uv': pinned script not verifiable until run time (depends on table 'listed')"
+            "deferred mixed_refuse_defer/arcform.yaml: step 'deferred_uv': pinned script not verifiable until run time (depends on table 'listed')"
         ) && mixed.stdout.contains("1 not verifiable until run time"),
         "{}",
         mixed.stdout

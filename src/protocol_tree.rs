@@ -420,9 +420,14 @@ pub(crate) fn run_protocol_check(
                     }
                 }
                 for (step_name, source) in &scripts.deferred {
+                    let prefix = if scripts.refusals.is_empty() {
+                        "       ".to_string()
+                    } else {
+                        format!("deferred {}:", path.display())
+                    };
                     writeln!(
                         out,
-                        "        step '{step_name}': pinned script not verifiable until run time (depends on {source})"
+                        "{prefix} step '{step_name}': pinned script not verifiable until run time (depends on {source})"
                     )?;
                 }
             }
