@@ -2608,6 +2608,10 @@ mod tests {
             })
             .unwrap_err();
         assert_eq!(timeout_err.code, DatabaseErrorCode::TimeLimit);
+        assert_eq!(
+            timeout_err.message,
+            "the database did not answer within the time limit"
+        );
 
         let plain_err = attached
             .guarded(&clock, |c| c.execute_batch("SELECT error('boom')"))
