@@ -803,6 +803,36 @@ class SnowflakeWriteTests(unittest.TestCase):
         self.assertEqual(events[1]["column"], "extra")
         self.assertEqual(events[1]["duck_type"], "BIGINT")
 
+    def test_statement_timeout_refreshes_from_remaining_budget_before_dml(self) -> None:
+        # Simulate 10 seconds elapsed during setup (SHOW + staging) out of a 60s budget.
+        now = [100.0]
+
+        class AdvancingCursor(FakeCursor):
+            def execute(self, sql: str, params: Any = None) -> "AdvancingCursor":
+                if sql.strip().upper().startswith("COPY INTO"):
+                    now[0] += 10.0
+                return super().execute(sql, params)
+
+        cur = AdvancingCursor(
+            tables=[("PUBLIC", "region_summary")],
+            columns=_existing_columns(),
+            existing_rows=2,
+        )
+        sw.execute_write(
+            cur,
+            _base_request(mode="replace", existing=True, timeout_seconds=60),
+            clock=lambda: now[0],
+        )
+        timeout_stmts = [
+            s for s in cur.statements if "STATEMENT_TIMEOUT_IN_SECONDS" in s.upper()
+        ]
+        self.assertEqual(len(timeout_stmts), 1, cur.statements)
+        # 60 - 10 elapsed - 2 headroom = 48 (< 50).
+        self.assertIn("= 48", timeout_stmts[0])
+        alter_i = cur.statements.index(timeout_stmts[0])
+        begin_i = [s.strip().upper() for s in cur.statements].index("BEGIN")
+        self.assertLess(alter_i, begin_i)
+
 
 if __name__ == "__main__":
     unittest.main()

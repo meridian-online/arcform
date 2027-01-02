@@ -434,7 +434,12 @@ def _list_names(names: list[str]) -> str:
     return ", ".join(names)
 
 
-def execute_write(cursor: Any, req: dict[str, Any]) -> dict[str, Any]:
+def execute_write(
+    cursor: Any,
+    req: dict[str, Any],
+    *,
+    clock: Callable[[], float] = time.monotonic,
+) -> dict[str, Any]:
     """Inspect destination, load Parquet into a temporary table, and apply in one transaction."""
     conn_name = str(req["connection_name"])
     step_name = str(req["step_name"])
@@ -448,6 +453,21 @@ def execute_write(cursor: Any, req: dict[str, Any]) -> dict[str, Any]:
     source: list[tuple[str, str]] = [(str(c), str(t)) for c, t in req["columns"]]
     offered_rows = int(req.get("offered_rows", 0))
     parquet_path = str(req["parquet_path"])
+    raw_timeout = req.get("timeout_seconds")
+    deadline = (
+        clock() + float(raw_timeout)
+        if raw_timeout is not None and float(raw_timeout) > 0
+        else None
+    )
+
+    def refresh_statement_timeout(headroom_seconds: float = 2.0) -> None:
+        if deadline is None:
+            return
+        left = deadline - clock()
+        if left <= 0:
+            raise WriteError("failed", "the step's time limit ran out")
+        limit = max(1, int(left - headroom_seconds))
+        cursor.execute(f"ALTER SESSION SET STATEMENT_TIMEOUT_IN_SECONDS = {limit}")
 
     database = _resolve_database(cursor, raw_db)
     resolved_schema = _resolve_existing_schema(cursor, database, raw_schema)
@@ -624,6 +644,7 @@ def execute_write(cursor: Any, req: dict[str, Any]) -> dict[str, Any]:
     altered_columns: list[list[str]] = []
     if not create and add_columns:
         for col, duck_ty in add_columns:
+            refresh_statement_timeout()
             sf_ty = duckdb_type_to_snowflake(duck_ty)
             _emit_milestone(
                 {"progress": "alter_starting", "column": col, "duck_type": duck_ty}
@@ -675,6 +696,7 @@ def execute_write(cursor: Any, req: dict[str, Any]) -> dict[str, Any]:
     already_present = 0
 
     if create:
+        refresh_statement_timeout()
         _emit_milestone({"progress": "creating"})
         try:
             cursor.execute(
@@ -696,6 +718,7 @@ def execute_write(cursor: Any, req: dict[str, Any]) -> dict[str, Any]:
         inserted = 0
         already_present = 0
     else:
+        refresh_statement_timeout()
         committing = False
         try:
             cursor.execute("BEGIN")
