@@ -836,7 +836,7 @@ impl Drop for Work {
 #[cfg(feature = "http-fetch")]
 struct ReferenceIndexReport {
     key: String,
-    /// `uploaded` or `unchanged`.
+    /// `uploaded`, `unchanged`, or `superseded`.
     status: &'static str,
     datasets: usize,
     filters: usize,
@@ -1100,39 +1100,21 @@ impl Job<'_> {
                 .map_err(failed)?,
                 None => crate::lake::reference_index::ReferenceIndexPolicy::default(),
             };
-            let (cat_bytes, _) = store
-                .get(&lake.catalog_key)
-                .map_err(|e| {
-                    failed(format!(
-                        "read `{}` for reference index: {e}",
-                        lake.catalog_key
-                    ))
-                })?
-                .ok_or_else(|| {
-                    failed(format!(
-                        "`{}` was not found after publish for reference index",
-                        lake.catalog_key
-                    ))
-                })?;
-            let local_copy = work.0.join("reference-index-catalog.ducklake");
-            std::fs::write(&local_copy, &cat_bytes)
-                .map_err(|e| failed(format!("stage catalogue for reference index: {e}")))?;
             let index_key = ri.resolved_key(&self.cfg.catalog);
             let catalog_url = format!("{}{}", self.cfg.public_base, self.cfg.catalog);
             let opts = crate::lake::reference_index::BuildOptions {
                 catalog: catalog_url,
-                local_catalog_copy: Some(local_copy),
+                local_catalog_copy: None,
                 policy,
                 bypass_edge: !ri.no_bypass_edge,
                 generated_at: None,
                 verbose: false,
             };
-            let outcome = crate::lake::reference_index::publish_index(
+            let outcome = crate::lake::reference_index::publish_index_for_catalog(
                 &opts,
-                Some(store.as_ref()),
+                store.as_ref(),
+                &lake.catalog_key,
                 &index_key,
-                None,
-                false,
                 ri.force,
             )
             .map_err(failed)?;

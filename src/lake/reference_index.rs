@@ -31,7 +31,9 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use super::descriptor::{iso_second, read_lake_from_conn};
-use super::store::{ObjectStore, PutCondition, cache_bust_url, fetch_public_bytes};
+use super::store::{
+    ETag, ObjectStore, PutCondition, StoreError, cache_bust_url, fetch_public_bytes,
+};
 use crate::error::{Error, Result};
 use crate::operator::sql_string_literal;
 
@@ -345,8 +347,8 @@ pub struct ExtraKeyPolicy {
     /// Optional full-string regex a trimmed raw value must match to be indexed.
     #[serde(default)]
     pub value_pattern: Option<String>,
-    #[serde(default = "default_normalisation")]
-    pub normalisation: NormalisationRule,
+    #[serde(default)]
+    pub normalisation: Option<NormalisationRule>,
     #[serde(default)]
     pub prefix_rule: Option<PrefixRule>,
     #[serde(default)]
@@ -357,10 +359,6 @@ pub struct ExtraKeyPolicy {
 
 fn default_string_type() -> String {
     "string".to_string()
-}
-
-fn default_normalisation() -> NormalisationRule {
-    NormalisationRule::UpperTrim
 }
 
 impl ReferenceIndexPolicy {
@@ -425,7 +423,87 @@ impl ReferenceIndexPolicy {
                 }
             }
         }
+        // Check that members sharing a filter_id do not declare conflicting explicit
+        // normalisation or prefix_rule settings.
+        let mut by_filter: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+        for (filter_id, sf) in &self.shared_filters {
+            let entry = by_filter.entry(filter_id.clone()).or_default();
+            if let Some(c) = &sf.canonical {
+                entry.push((c.table.clone(), c.column.clone()));
+            }
+            for m in &sf.members {
+                entry.push((m.table.clone(), m.column.clone()));
+            }
+        }
+        for (table, tp) in &self.tables {
+            for (col, ov) in &tp.keys {
+                if let Some(fid) = &ov.filter_id {
+                    by_filter
+                        .entry(fid.clone())
+                        .or_default()
+                        .push((table.clone(), col.clone()));
+                }
+            }
+            for ek in &tp.extra_keys {
+                if let Some(fid) = &ek.filter_id {
+                    by_filter
+                        .entry(fid.clone())
+                        .or_default()
+                        .push((table.clone(), ek.column.clone()));
+                }
+            }
+        }
+        for (filter_id, pairs) in &by_filter {
+            let mut seen_norm: Option<(NormalisationRule, &str, &str)> = None;
+            let mut seen_prefix: Option<(PrefixRule, &str, &str)> = None;
+            for (t, c) in pairs {
+                let (norm, prefix, _) = self.column_policy(t, c);
+                if let Some(n) = norm {
+                    if let Some((prev, pt, pc)) = seen_norm
+                        && prev != n
+                    {
+                        return Err(fault(format!(
+                            "config filter {filter_id:?} has conflicting normalisation between {pt}.{pc} ({prev:?}) and {t}.{c} ({n:?})"
+                        )));
+                    }
+                    seen_norm = Some((n, t.as_str(), c.as_str()));
+                }
+                if let Some(p) = prefix {
+                    if let Some((prev, pt, pc)) = seen_prefix
+                        && prev != p
+                    {
+                        return Err(fault(format!(
+                            "config filter {filter_id:?} has conflicting prefix_rule between {pt}.{pc} ({prev:?}) and {t}.{c} ({p:?})"
+                        )));
+                    }
+                    seen_prefix = Some((p, t.as_str(), c.as_str()));
+                }
+            }
+        }
         Ok(())
+    }
+
+    /// Explicit `(normalisation, prefix_rule, value_pattern)` configured for `(table, column)`
+    /// across both `tables.<t>.keys.<col>` and `tables.<t>.extra_keys`.
+    fn column_policy(
+        &self,
+        table: &str,
+        column: &str,
+    ) -> (Option<NormalisationRule>, Option<PrefixRule>, Option<&str>) {
+        let Some(tp) = self.tables.get(table) else {
+            return (None, None, None);
+        };
+        if let Some(ov) = tp.keys.get(column) {
+            return (ov.normalisation, ov.prefix_rule, None);
+        }
+        if let Some(ek) = tp.extra_keys.iter().find(|ek| ek.column == column) {
+            return (
+                ek.normalisation,
+                ek.prefix_rule,
+                ek.value_pattern.as_deref(),
+            );
+        }
+        (None, None, None)
     }
 
     fn shared_filter_id(&self, table: &str, column: &str) -> Option<&str> {
@@ -446,6 +524,28 @@ impl ReferenceIndexPolicy {
             .get(filter_id)
             .and_then(|sf| sf.canonical.as_ref())
             .map(|c| (c.table.as_str(), c.column.as_str()))
+    }
+
+    fn filter_members(&self, filter_id: &str) -> Vec<(String, String)> {
+        let mut set: BTreeSet<(String, String)> = BTreeSet::new();
+        if let Some(sf) = self.shared_filters.get(filter_id) {
+            for m in &sf.members {
+                set.insert((m.table.clone(), m.column.clone()));
+            }
+        }
+        for (table, tp) in &self.tables {
+            for (col, ov) in &tp.keys {
+                if ov.filter_id.as_deref() == Some(filter_id) {
+                    set.insert((table.clone(), col.clone()));
+                }
+            }
+            for ek in &tp.extra_keys {
+                if ek.filter_id.as_deref() == Some(filter_id) {
+                    set.insert((table.clone(), ek.column.clone()));
+                }
+            }
+        }
+        set.into_iter().collect()
     }
 }
 
@@ -921,8 +1021,9 @@ pub fn build_index(opts: &BuildOptions) -> Result<ReferenceIndex> {
     };
 
     let (lake, fields_by_table, latest_snapshot_time) = {
-        let need_httpfs = is_http_url(&canonical_catalog_url);
-        let conn = open_duckdb(true, need_httpfs)?;
+        // Load httpfs unconditionally when attaching DuckLake so a local copy of a
+        // live catalogue whose persisted data_path is https:// still reads cleanly.
+        let conn = open_duckdb(true, true)?;
         conn.execute_batch(&format!(
             "ATTACH {} AS lake (READ_ONLY);",
             sql_string_literal(&format!("ducklake:{attach_target}"))
@@ -939,10 +1040,26 @@ pub fn build_index(opts: &BuildOptions) -> Result<ReferenceIndex> {
     };
 
     // First pass: collect eligible tables and resolve their published URLs, sizes,
-    // digests, and fields so shared filters can pick their canonical superset table.
+    // digests, and fields so shared filters can pick their canonical superset table
+    // or union across members.
     let mut eligible: BTreeMap<String, TableInfo> = BTreeMap::new();
     for (table_name, desc) in lake.stored() {
         if opts.policy.excluded_tables.contains(table_name) {
+            continue;
+        }
+        let fields = fields_by_table.get(table_name).cloned().unwrap_or_default();
+        if fields.is_empty() {
+            return Err(fault(format!(
+                "{table_name}: catalogue meta.fields has no rows for this table"
+            )));
+        }
+        let key_fields: Vec<FieldMeta> = fields.iter().filter(|f| f.is_key).cloned().collect();
+        let has_matching_extra_key = opts.policy.tables.get(table_name).is_some_and(|tp| {
+            tp.extra_keys
+                .iter()
+                .any(|ek| fields.iter().any(|f| f.column_name == ek.column))
+        });
+        if key_fields.is_empty() && !has_matching_extra_key {
             continue;
         }
         let url = desc
@@ -958,18 +1075,6 @@ pub fn build_index(opts: &BuildOptions) -> Result<ReferenceIndex> {
                 ))
             })?
             .to_string();
-        let fields = fields_by_table.get(table_name).cloned().unwrap_or_default();
-        if fields.is_empty() {
-            return Err(fault(format!(
-                "{table_name}: catalogue meta.fields has no rows for this table"
-            )));
-        }
-        let key_fields: Vec<FieldMeta> = fields.iter().filter(|f| f.is_key).cloned().collect();
-        if key_fields.is_empty() {
-            return Err(fault(format!(
-                "{table_name}: catalogue meta.fields marks no column with is_key = true"
-            )));
-        }
         let pub_info = match lake.publication(table_name, &url).map_err(fault)? {
             Ok(p) => p,
             Err(why) => return Err(fault(why)),
@@ -997,38 +1102,91 @@ pub fn build_index(opts: &BuildOptions) -> Result<ReferenceIndex> {
     let mut filters: BTreeMap<String, KeyFilter> = BTreeMap::new();
     let mut datasets: Vec<ReferenceDataset> = Vec::with_capacity(eligible.len());
 
+    // Resolve the effective (normalisation, prefix_rule) for a filter_id across its
+    // canonical source (preferred) and all configured members.
+    let resolve_filter_rules = |filter_id: &str,
+                                fallback_table: &str,
+                                fallback_col: &str|
+     -> (NormalisationRule, Option<PrefixRule>) {
+        let mut norm: Option<NormalisationRule> = None;
+        let mut prefix: Option<PrefixRule> = None;
+        if let Some((ct, cc)) = opts.policy.shared_filter_canonical(filter_id) {
+            let (cn, cp, _) = opts.policy.column_policy(ct, cc);
+            norm = norm.or(cn);
+            prefix = prefix.or(cp);
+        }
+        for (mt, mc) in opts.policy.filter_members(filter_id) {
+            let (mn, mp, _) = opts.policy.column_policy(&mt, &mc);
+            norm = norm.or(mn);
+            prefix = prefix.or(mp);
+        }
+        let (fn_, fp, _) = opts.policy.column_policy(fallback_table, fallback_col);
+        (
+            norm.or(fn_).unwrap_or(NormalisationRule::UpperTrim),
+            prefix.or(fp),
+        )
+    };
+
     let ensure_filter = |filters: &mut BTreeMap<String, KeyFilter>,
                          filter_id: &str,
                          table_info: &TableInfo,
-                         column: &str,
-                         norm: NormalisationRule,
-                         prefix_rule: Option<PrefixRule>,
-                         value_pattern: Option<&str>|
-     -> Result<()> {
+                         column: &str|
+     -> Result<NormalisationRule> {
+        let (norm, prefix_rule) = resolve_filter_rules(filter_id, &table_info.table_name, column);
         if filters.contains_key(filter_id) {
-            return Ok(());
+            return Ok(norm);
         }
-        let (src_info, src_col) = match opts.policy.shared_filter_canonical(filter_id) {
-            Some((canon_table, canon_col)) if eligible.contains_key(canon_table) => {
-                (&eligible[canon_table], canon_col)
+
+        // Pick canonical superset table if configured and present in eligible; otherwise
+        // union across every eligible member sharing `filter_id` (falling back to the
+        // single requesting table/column when not shared).
+        let sources: Vec<(&TableInfo, String)> = match opts
+            .policy
+            .shared_filter_canonical(filter_id)
+            .and_then(|(ct, cc)| {
+                eligible
+                    .get(ct)
+                    .filter(|info| info.fields.iter().any(|f| f.column_name == cc))
+                    .map(|info| (info, cc.to_string()))
+            }) {
+            Some(canon) => vec![canon],
+            None => {
+                let mut pairs: BTreeSet<(String, String)> = BTreeSet::new();
+                for (mt, mc) in opts.policy.filter_members(filter_id) {
+                    if let Some(info) = eligible.get(&mt)
+                        && info.fields.iter().any(|f| f.column_name == mc)
+                    {
+                        pairs.insert((mt, mc));
+                    }
+                }
+                pairs.insert((table_info.table_name.clone(), column.to_string()));
+                pairs.into_iter().map(|(t, c)| (&eligible[&t], c)).collect()
             }
-            _ => (table_info, column),
         };
-        if opts.verbose {
-            eprintln!(
-                "  indexing {}.{} -> {filter_id}...",
-                src_info.table_name, src_col
-            );
-        }
-        let raw_keys = read_distinct_keys(&conn, &src_info.read_url, src_col, prefix_rule)?;
+
         if let Some(rule) = prefix_rule {
-            let keys_to_hash: BTreeSet<String> = match rule {
-                PrefixRule::LeiLouMod97 => raw_keys
-                    .into_iter()
-                    .filter(|k| k.len() == 4 && k.bytes().all(|b| b.is_ascii_alphanumeric()))
-                    .collect(),
-                PrefixRule::GbSector | PrefixRule::NdcLabeler => raw_keys,
-            };
+            let mut keys_to_hash: BTreeSet<String> = BTreeSet::new();
+            for (src_info, src_col) in &sources {
+                if opts.verbose {
+                    eprintln!(
+                        "  indexing {}.{} -> {filter_id}...",
+                        src_info.table_name, src_col
+                    );
+                }
+                let raw_keys = read_distinct_keys(&conn, &src_info.read_url, src_col, Some(rule))?;
+                match rule {
+                    PrefixRule::LeiLouMod97 => {
+                        for k in raw_keys {
+                            if k.len() == 4 && k.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                                keys_to_hash.insert(k);
+                            }
+                        }
+                    }
+                    PrefixRule::GbSector | PrefixRule::NdcLabeler => {
+                        keys_to_hash.extend(raw_keys);
+                    }
+                }
+            }
             let (num_bits, num_hashes, bits_b64) = build_bloom(
                 keys_to_hash.iter().map(String::as_str),
                 BLOOM_BITS_PER_KEY,
@@ -1044,27 +1202,44 @@ pub fn build_index(opts: &BuildOptions) -> Result<ReferenceIndex> {
                 },
             );
         } else {
-            let val_re = match value_pattern {
-                Some(pat) => Some(Regex::new(&format!("^(?:{pat})$")).map_err(|e| {
-                    fault(format!(
-                        "{}.{}: invalid value_pattern {pat:?}: {e}",
+            let mut canon_keys: BTreeSet<String> = BTreeSet::new();
+            for (src_info, src_col) in &sources {
+                if opts.verbose {
+                    eprintln!(
+                        "  indexing {}.{} -> {filter_id}...",
                         src_info.table_name, src_col
-                    ))
-                })?),
-                None => None,
-            };
-            let canon_keys: BTreeSet<String> = raw_keys
-                .iter()
-                .filter(|k| val_re.as_ref().is_none_or(|re| re.is_match(k.trim())))
-                .map(|k| canonicalise_key(norm, k))
-                .filter(|k| !k.is_empty())
-                .collect();
+                    );
+                }
+                let (_, _, value_pattern) =
+                    opts.policy.column_policy(&src_info.table_name, src_col);
+                let val_re = match value_pattern {
+                    Some(pat) => Some(Regex::new(&format!("^(?:{pat})$")).map_err(|e| {
+                        fault(format!(
+                            "{}.{}: invalid value_pattern {pat:?}: {e}",
+                            src_info.table_name, src_col
+                        ))
+                    })?),
+                    None => None,
+                };
+                let raw_keys = read_distinct_keys(&conn, &src_info.read_url, src_col, None)?;
+                for k in raw_keys {
+                    if val_re.as_ref().is_none_or(|re| re.is_match(k.trim())) {
+                        let c = canonicalise_key(norm, &k);
+                        if !c.is_empty() {
+                            canon_keys.insert(c);
+                        }
+                    }
+                }
+            }
             if canon_keys.len() > opts.policy.exact_bloom_max_keys {
+                let label = if sources.len() == 1 {
+                    format!("{}.{}", sources[0].0.table_name, sources[0].1)
+                } else {
+                    format!("filter {filter_id}")
+                };
                 return Err(validation_err(format!(
-                    "{}.{} has {} distinct keys, exceeding the ExactBloom cap of {}; \
+                    "{label} has {} distinct keys, exceeding the ExactBloom cap of {}; \
                      configure a PrefixBloom rule before publishing",
-                    src_info.table_name,
-                    src_col,
                     canon_keys.len(),
                     opts.policy.exact_bloom_max_keys
                 )));
@@ -1083,7 +1258,7 @@ pub fn build_index(opts: &BuildOptions) -> Result<ReferenceIndex> {
                 },
             );
         }
-        Ok(())
+        Ok(norm)
     };
 
     for (table_name, info) in &eligible {
@@ -1129,10 +1304,6 @@ pub fn build_index(opts: &BuildOptions) -> Result<ReferenceIndex> {
                 Some(labels) => labels,
                 None => kf.finetype_label.clone().into_iter().collect(),
             };
-            let norm = key_override
-                .and_then(|o| o.normalisation)
-                .unwrap_or(NormalisationRule::UpperTrim);
-            let prefix_rule = key_override.and_then(|o| o.prefix_rule);
             let filter_id = key_override
                 .and_then(|o| o.filter_id.clone())
                 .or_else(|| {
@@ -1145,7 +1316,7 @@ pub fn build_index(opts: &BuildOptions) -> Result<ReferenceIndex> {
                 .and_then(|o| o.name_hints.clone())
                 .unwrap_or_else(|| vec![col.clone()]);
 
-            ensure_filter(&mut filters, &filter_id, info, col, norm, prefix_rule, None)?;
+            let norm = ensure_filter(&mut filters, &filter_id, info, col)?;
             ref_keys.push(ReferenceKey {
                 column: col.clone(),
                 data_type: kf.data_type.clone(),
@@ -1175,15 +1346,7 @@ pub fn build_index(opts: &BuildOptions) -> Result<ReferenceIndex> {
                             .map(str::to_string)
                     })
                     .unwrap_or_else(|| format!("{}__{}", table_name.replace('.', "_"), ek.column));
-                ensure_filter(
-                    &mut filters,
-                    &filter_id,
-                    info,
-                    &ek.column,
-                    ek.normalisation,
-                    ek.prefix_rule,
-                    ek.value_pattern.as_deref(),
-                )?;
+                let norm = ensure_filter(&mut filters, &filter_id, info, &ek.column)?;
                 let name_hints = if ek.name_hints.is_empty() {
                     vec![ek.column.clone()]
                 } else {
@@ -1194,7 +1357,7 @@ pub fn build_index(opts: &BuildOptions) -> Result<ReferenceIndex> {
                     data_type: ek.data_type.clone(),
                     finetype_labels: ek.finetype_labels.clone(),
                     pattern: ek.pattern.clone(),
-                    normalisation: ek.normalisation,
+                    normalisation: norm,
                     name_hints,
                     filter_id,
                 });
@@ -1457,10 +1620,12 @@ pub(crate) fn cache_control_ok(value: Option<&str>) -> bool {
     false
 }
 
-/// Outcome of [`publish_index`].
+const MAX_UPLOAD_ATTEMPTS: u32 = 5;
+
+/// Outcome of [`publish_index`] / [`publish_index_for_catalog`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PublishOutcome {
-    /// `"dry_run"`, `"unchanged"`, or `"uploaded"`.
+    /// `"dry_run"`, `"unchanged"`, `"uploaded"`, or `"superseded"`.
     pub status: &'static str,
     pub key: String,
     pub datasets: usize,
@@ -1472,8 +1637,9 @@ pub struct PublishOutcome {
 
 /// Build, validate, optionally save locally, and upload `key` to `store` with
 /// `Content-Type: application/gzip`, `Cache-Control: public, max-age=60`, and
-/// signed `x-amz-meta-sha256`. Skips the upload when `!force` and HEAD already
-/// reports matching SHA-256 and `max-age <= 60`.
+/// signed `x-amz-meta-sha256`. Uses conditional `IfMatch` / `IfAbsent` writes
+/// re-reading `HEAD` on each attempt, and skips the upload when `!force` and
+/// `HEAD` already reports matching SHA-256 and `max-age <= 60`.
 pub fn publish_index(
     build_opts: &BuildOptions,
     store: Option<&dyn ObjectStore>,
@@ -1520,11 +1686,12 @@ pub fn publish_index(
     }
 
     let store = store.expect("checked above when !dry_run");
-    if !force {
+    for attempt in 0..MAX_UPLOAD_ATTEMPTS {
         let existing = store
             .head(key)
             .map_err(|e| fault(format!("HEAD `{key}` failed: {e}")))?;
-        if let Some(head) = existing
+        if !force
+            && let Some(head) = &existing
             && head.sha256.as_deref() == Some(sha256.as_str())
             && cache_control_ok(head.cache_control.as_deref())
         {
@@ -1535,30 +1702,192 @@ pub fn publish_index(
                 filters,
                 bytes,
                 sha256,
-                etag: Some(head.etag.0),
+                etag: Some(head.etag.0.clone()),
             });
+        }
+        let cond = match &existing {
+            Some(head) => PutCondition::IfMatch(head.etag.clone()),
+            None => PutCondition::IfAbsent,
+        };
+        match store.put_typed(
+            key,
+            &gz_bytes,
+            cond,
+            Some(CACHE_CONTROL),
+            Some(CONTENT_TYPE),
+        ) {
+            Ok(etag) => {
+                return Ok(PublishOutcome {
+                    status: "uploaded",
+                    key: key.to_string(),
+                    datasets,
+                    filters,
+                    bytes,
+                    sha256,
+                    etag: Some(etag.0),
+                });
+            }
+            Err(StoreError::PreconditionFailed) if attempt + 1 < MAX_UPLOAD_ATTEMPTS => continue,
+            Err(StoreError::Throttled) if attempt + 1 < MAX_UPLOAD_ATTEMPTS => {
+                std::thread::sleep(std::time::Duration::from_millis(
+                    50 * u64::from(attempt + 1),
+                ));
+                continue;
+            }
+            Err(e) => return Err(fault(format!("PUT `{key}` failed: {e}"))),
+        }
+    }
+    Err(fault(format!(
+        "PUT `{key}` failed after {MAX_UPLOAD_ATTEMPTS} attempts"
+    )))
+}
+
+/// Build and conditionally upload `key` from `catalog_key` in `store`, guarding
+/// against concurrent publishes advancing the catalogue between read and write.
+///
+/// Inside each attempt, checks whether `catalog_key`'s ETag has moved; if so,
+/// fetches the newer catalogue and rebuilds before writing. Uses conditional
+/// `IfMatch` / `IfAbsent` puts re-reading `HEAD(key)` on each attempt. If a
+/// concurrent newer publish keeps advancing the catalogue past
+/// [`MAX_UPLOAD_ATTEMPTS`], returns `status: "superseded"` rather than
+/// overwriting a newer snapshot's index with stale bytes.
+pub fn publish_index_for_catalog(
+    build_opts: &BuildOptions,
+    store: &dyn ObjectStore,
+    catalog_key: &str,
+    key: &str,
+    force: bool,
+) -> Result<PublishOutcome> {
+    validate_object_key("key", key)?;
+
+    struct Built {
+        cat_etag: ETag,
+        gz_bytes: Vec<u8>,
+        sha256: String,
+        datasets: usize,
+        filters: usize,
+    }
+
+    let mut built: Option<Built> = None;
+    let mut last_superseded = false;
+
+    for attempt in 0..MAX_UPLOAD_ATTEMPTS {
+        let current_cat_etag = store
+            .etag(catalog_key)
+            .map_err(|e| fault(format!("read version of `{catalog_key}`: {e}")))?
+            .ok_or_else(|| {
+                fault(format!(
+                    "`{catalog_key}` was not found after publish for reference index"
+                ))
+            })?;
+
+        if built
+            .as_ref()
+            .is_none_or(|b| b.cat_etag != current_cat_etag)
+        {
+            let (cat_bytes, cat_etag) = store
+                .get(catalog_key)
+                .map_err(|e| fault(format!("read `{catalog_key}` for reference index: {e}")))?
+                .ok_or_else(|| {
+                    fault(format!(
+                        "`{catalog_key}` was not found after publish for reference index"
+                    ))
+                })?;
+            let staged = StagedDir::new()?;
+            let local_copy = staged.0.join("reference-index-catalog.ducklake");
+            fs::write(&local_copy, &cat_bytes)
+                .map_err(|e| fault(format!("stage catalogue for reference index: {e}")))?;
+            let mut opts = build_opts.clone();
+            opts.local_catalog_copy = Some(local_copy);
+            let index = build_index(&opts)?;
+            let gz_bytes = encode_index_gz(&index, opts.policy.max_index_gz_bytes)?;
+            let sha256 = sha256_hex(&gz_bytes);
+            built = Some(Built {
+                cat_etag,
+                gz_bytes,
+                sha256,
+                datasets: index.datasets.len(),
+                filters: index.filters.len(),
+            });
+        }
+        let b = built.as_ref().expect("built above");
+
+        // Re-check catalogue freshness after building (building reads Parquet copies over HTTP).
+        let fresh_etag = store
+            .etag(catalog_key)
+            .map_err(|e| fault(format!("re-check version of `{catalog_key}`: {e}")))?;
+        if fresh_etag.as_ref() != Some(&b.cat_etag) {
+            last_superseded = true;
+            continue;
+        }
+        last_superseded = false;
+
+        let existing = store
+            .head(key)
+            .map_err(|e| fault(format!("HEAD `{key}` failed: {e}")))?;
+        if !force
+            && let Some(head) = &existing
+            && head.sha256.as_deref() == Some(b.sha256.as_str())
+            && cache_control_ok(head.cache_control.as_deref())
+        {
+            return Ok(PublishOutcome {
+                status: "unchanged",
+                key: key.to_string(),
+                datasets: b.datasets,
+                filters: b.filters,
+                bytes: b.gz_bytes.len() as u64,
+                sha256: b.sha256.clone(),
+                etag: Some(head.etag.0.clone()),
+            });
+        }
+
+        let cond = match &existing {
+            Some(head) => PutCondition::IfMatch(head.etag.clone()),
+            None => PutCondition::IfAbsent,
+        };
+        match store.put_typed(
+            key,
+            &b.gz_bytes,
+            cond,
+            Some(CACHE_CONTROL),
+            Some(CONTENT_TYPE),
+        ) {
+            Ok(etag) => {
+                return Ok(PublishOutcome {
+                    status: "uploaded",
+                    key: key.to_string(),
+                    datasets: b.datasets,
+                    filters: b.filters,
+                    bytes: b.gz_bytes.len() as u64,
+                    sha256: b.sha256.clone(),
+                    etag: Some(etag.0),
+                });
+            }
+            Err(StoreError::PreconditionFailed) if attempt + 1 < MAX_UPLOAD_ATTEMPTS => continue,
+            Err(StoreError::Throttled) if attempt + 1 < MAX_UPLOAD_ATTEMPTS => {
+                std::thread::sleep(std::time::Duration::from_millis(
+                    50 * u64::from(attempt + 1),
+                ));
+                continue;
+            }
+            Err(e) => return Err(fault(format!("PUT `{key}` failed: {e}"))),
         }
     }
 
-    let etag = store
-        .put_typed(
-            key,
-            &gz_bytes,
-            PutCondition::Any,
-            Some(CACHE_CONTROL),
-            Some(CONTENT_TYPE),
-        )
-        .map_err(|e| fault(format!("PUT `{key}` failed: {e}")))?;
-
-    Ok(PublishOutcome {
-        status: "uploaded",
-        key: key.to_string(),
-        datasets,
-        filters,
-        bytes,
-        sha256,
-        etag: Some(etag.0),
-    })
+    if last_superseded && let Some(b) = built {
+        return Ok(PublishOutcome {
+            status: "superseded",
+            key: key.to_string(),
+            datasets: b.datasets,
+            filters: b.filters,
+            bytes: b.gz_bytes.len() as u64,
+            sha256: b.sha256,
+            etag: None,
+        });
+    }
+    Err(fault(format!(
+        "PUT `{key}` failed after {MAX_UPLOAD_ATTEMPTS} attempts"
+    )))
 }
 
 // --------------------------------------------------------------------- Verification
@@ -2549,5 +2878,496 @@ tables:
                 "expected refusal for {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn shared_filter_non_canonical_before_canonical_uses_canonical_policy() {
+        let lake = ScratchLake::new();
+        // `aaa.secondary` sorts alphabetically BEFORE `zzz.primary`.
+        lake.publish_table(
+            "aaa.secondary",
+            "aaa/secondary.parquet",
+            "SELECT * FROM (VALUES ('SW1A 1AA', 'AU', 1)) t(postcode, iso2, v)",
+            json!({
+                "name": "secondary",
+                "title": "Secondary",
+                "licenses": [{"name": "CC0-1.0"}],
+                "resources": [{
+                    "name": "secondary",
+                    "format": "parquet",
+                    "schema": {
+                        "primaryKey": ["postcode"],
+                        "fields": [
+                            {"name": "postcode", "type": "string"},
+                            {"name": "iso2", "type": "string"},
+                            {"name": "v", "type": "integer"}
+                        ]
+                    }
+                }]
+            }),
+            "run-sec",
+        );
+        lake.publish_table(
+            "zzz.primary",
+            "zzz/primary.parquet",
+            "SELECT * FROM (VALUES ('SW1A 1AA', 'AU', 'A'), ('EC1A 1BB', 'GB', 'B'), ('M1 1AA', '-99', 'C')) t(postcode, iso2, label)",
+            json!({
+                "name": "primary",
+                "title": "Primary",
+                "licenses": [{"name": "CC0-1.0"}],
+                "resources": [{
+                    "name": "primary",
+                    "format": "parquet",
+                    "schema": {
+                        "primaryKey": ["postcode"],
+                        "fields": [
+                            {"name": "postcode", "type": "string"},
+                            {"name": "iso2", "type": "string"},
+                            {"name": "label", "type": "string"}
+                        ]
+                    }
+                }]
+            }),
+            "run-pri",
+        );
+
+        let policy: ReferenceIndexPolicy = serde_yaml::from_str(
+            r#"
+shared_filters:
+  gb_postcodes:
+    canonical: { table: zzz.primary, column: postcode }
+    members:
+      - { table: aaa.secondary, column: postcode }
+      - { table: zzz.primary, column: postcode }
+  iso2_codes:
+    canonical: { table: zzz.primary, column: iso2 }
+    members:
+      - { table: aaa.secondary, column: iso2 }
+      - { table: zzz.primary, column: iso2 }
+tables:
+  aaa.secondary:
+    extra_keys:
+      - column: iso2
+  zzz.primary:
+    keys:
+      postcode:
+        normalisation: gb_postcode
+        prefix_rule: gb_sector
+    extra_keys:
+      - column: iso2
+        value_pattern: "^[A-Za-z]{2}$"
+"#,
+        )
+        .unwrap();
+
+        let idx = build_index(&BuildOptions {
+            catalog: lake.catalog_url(),
+            local_catalog_copy: None,
+            policy,
+            bypass_edge: false,
+            generated_at: Some("2027-01-02T00:00:00Z".to_string()),
+            verbose: false,
+        })
+        .unwrap();
+
+        // Prefix rule and normalisation from `zzz.primary` must win even though `aaa.secondary` was visited first.
+        let gb_flt = &idx.filters["gb_postcodes"];
+        assert!(matches!(
+            gb_flt,
+            KeyFilter::PrefixBloom {
+                prefix_rule: PrefixRule::GbSector,
+                ..
+            }
+        ));
+        assert!(bloom_contains(gb_flt, "SW1A 1").unwrap());
+        assert!(bloom_contains(gb_flt, "EC1A 1").unwrap());
+        let sec = idx
+            .datasets
+            .iter()
+            .find(|d| d.id == "aaa/secondary")
+            .unwrap();
+        assert_eq!(sec.keys[0].normalisation, NormalisationRule::GbPostcode);
+
+        // `value_pattern` on `zzz.primary.iso2` filters out `-99`.
+        let iso_flt = &idx.filters["iso2_codes"];
+        assert!(bloom_contains(iso_flt, "AU").unwrap());
+        assert!(bloom_contains(iso_flt, "GB").unwrap());
+        assert!(!bloom_contains(iso_flt, "-99").unwrap());
+    }
+
+    #[test]
+    fn shared_filter_without_canonical_unions_all_members_and_refuses_conflicts() {
+        let lake = ScratchLake::new();
+        lake.publish_table(
+            "alpha.left",
+            "alpha/left.parquet",
+            "SELECT * FROM (VALUES ('06001', 'Alameda')) t(code, name)",
+            json!({
+                "name": "left",
+                "title": "Left",
+                "licenses": [{"name": "CC0-1.0"}],
+                "resources": [{
+                    "name": "left",
+                    "format": "parquet",
+                    "schema": {
+                        "primaryKey": ["code"],
+                        "fields": [
+                            {"name": "code", "type": "string"},
+                            {"name": "name", "type": "string"}
+                        ]
+                    }
+                }]
+            }),
+            "run-left",
+        );
+        lake.publish_table(
+            "beta.right",
+            "beta/right.parquet",
+            "SELECT * FROM (VALUES ('36061', 'New York')) t(code, name)",
+            json!({
+                "name": "right",
+                "title": "Right",
+                "licenses": [{"name": "CC0-1.0"}],
+                "resources": [{
+                    "name": "right",
+                    "format": "parquet",
+                    "schema": {
+                        "primaryKey": ["code"],
+                        "fields": [
+                            {"name": "code", "type": "string"},
+                            {"name": "name", "type": "string"}
+                        ]
+                    }
+                }]
+            }),
+            "run-right",
+        );
+
+        let policy: ReferenceIndexPolicy = serde_yaml::from_str(
+            r#"
+shared_filters:
+  shared_fips:
+    members:
+      - { table: alpha.left, column: code }
+      - { table: beta.right, column: code }
+"#,
+        )
+        .unwrap();
+
+        let idx = build_index(&BuildOptions {
+            catalog: lake.catalog_url(),
+            local_catalog_copy: None,
+            policy,
+            bypass_edge: false,
+            generated_at: Some("2027-01-02T00:00:00Z".to_string()),
+            verbose: false,
+        })
+        .unwrap();
+
+        let flt = &idx.filters["shared_fips"];
+        assert!(bloom_contains(flt, "06001").unwrap());
+        assert!(bloom_contains(flt, "36061").unwrap());
+        assert!(!bloom_contains(flt, "99999").unwrap());
+
+        // Conflicting normalisation across members of the same shared filter is refused.
+        let bad_norm: ReferenceIndexPolicy = serde_yaml::from_str(
+            r#"
+shared_filters:
+  shared_fips:
+    members:
+      - { table: alpha.left, column: code }
+      - { table: beta.right, column: code }
+tables:
+  alpha.left:
+    keys: { code: { normalisation: fips_code } }
+  beta.right:
+    keys: { code: { normalisation: us_zip5 } }
+"#,
+        )
+        .unwrap();
+        assert!(
+            bad_norm
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("conflicting normalisation")
+        );
+
+        // Conflicting prefix_rule across members of the same shared filter is refused.
+        let bad_prefix: ReferenceIndexPolicy = serde_yaml::from_str(
+            r#"
+shared_filters:
+  shared_fips:
+    members:
+      - { table: alpha.left, column: code }
+      - { table: beta.right, column: code }
+tables:
+  alpha.left:
+    keys: { code: { prefix_rule: gb_sector } }
+  beta.right:
+    keys: { code: { prefix_rule: ndc_labeler } }
+"#,
+        )
+        .unwrap();
+        assert!(
+            bad_prefix
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("conflicting prefix_rule")
+        );
+    }
+
+    #[test]
+    fn keyless_tables_are_skipped_by_default_and_indexed_via_extra_keys() {
+        let lake = ScratchLake::new();
+        lake.publish_table(
+            "census.fips",
+            "census/fips.parquet",
+            "SELECT * FROM (VALUES ('06001', 'Alameda')) t(code, name)",
+            json!({
+                "name": "fips",
+                "title": "FIPS",
+                "licenses": [{"name": "CC0-1.0"}],
+                "resources": [{
+                    "name": "fips",
+                    "format": "parquet",
+                    "schema": {
+                        "primaryKey": ["code"],
+                        "fields": [
+                            {"name": "code", "type": "string"},
+                            {"name": "name", "type": "string"}
+                        ]
+                    }
+                }]
+            }),
+            "run-fips",
+        );
+        lake.publish_table(
+            "aux.keyless",
+            "aux/keyless.parquet",
+            "SELECT * FROM (VALUES ('AU', 'Australia')) t(code, label)",
+            json!({
+                "name": "keyless",
+                "title": "Keyless Table",
+                "licenses": [{"name": "CC0-1.0"}],
+                "resources": [{
+                    "name": "keyless",
+                    "format": "parquet",
+                    "schema": {
+                        "fields": [
+                            {"name": "code", "type": "string"},
+                            {"name": "label", "type": "string"}
+                        ]
+                    }
+                }]
+            }),
+            "run-keyless",
+        );
+
+        // Default config skips the keyless table cleanly and indexes `census.fips`.
+        let idx_default = build_index(&BuildOptions {
+            catalog: lake.catalog_url(),
+            local_catalog_copy: None,
+            policy: ReferenceIndexPolicy::default(),
+            bypass_edge: false,
+            generated_at: Some("2027-01-02T00:00:00Z".to_string()),
+            verbose: false,
+        })
+        .unwrap();
+        let ids: Vec<&str> = idx_default.datasets.iter().map(|d| d.id.as_str()).collect();
+        assert_eq!(ids, vec!["census/fips"]);
+
+        // Opting the keyless table in via `extra_keys` indexes it.
+        let policy: ReferenceIndexPolicy = serde_yaml::from_str(
+            r#"
+tables:
+  aux.keyless:
+    extra_keys:
+      - column: code
+        normalisation: upper_trim
+"#,
+        )
+        .unwrap();
+        let idx_extra = build_index(&BuildOptions {
+            catalog: lake.catalog_url(),
+            local_catalog_copy: None,
+            policy,
+            bypass_edge: false,
+            generated_at: Some("2027-01-02T00:00:00Z".to_string()),
+            verbose: false,
+        })
+        .unwrap();
+        let ids_extra: Vec<&str> = idx_extra.datasets.iter().map(|d| d.id.as_str()).collect();
+        assert_eq!(ids_extra, vec!["aux/keyless", "census/fips"]);
+        assert!(bloom_contains(&idx_extra.filters["aux_keyless__code"], "AU").unwrap());
+    }
+
+    #[test]
+    fn publish_for_catalog_retries_precondition_and_rebuilds_when_catalog_moves() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let lake = ScratchLake::new();
+        lake.publish_table(
+            "census.fips",
+            "census/fips.parquet",
+            "SELECT * FROM (VALUES ('06001', 'Alameda')) t(code, name)",
+            json!({
+                "name": "fips",
+                "title": "FIPS",
+                "licenses": [{"name": "CC0-1.0"}],
+                "resources": [{
+                    "name": "fips",
+                    "format": "parquet",
+                    "schema": {
+                        "primaryKey": ["code"],
+                        "fields": [
+                            {"name": "code", "type": "string"},
+                            {"name": "name", "type": "string"}
+                        ]
+                    }
+                }]
+            }),
+            "run-1",
+        );
+
+        let store_dir = TempDir::new().unwrap();
+        let inner = DirStore::new(store_dir.path());
+        let cat_v1 = fs::read(lake.catalog_path()).unwrap();
+        inner
+            .put("catalog/open.ducklake", &cat_v1, PutCondition::Any, None)
+            .unwrap();
+
+        // Publish a second table into the scratch lake to obtain a distinct newer catalogue v2.
+        lake.publish_table(
+            "census.extra",
+            "census/extra.parquet",
+            "SELECT * FROM (VALUES ('99001', 'Extra')) t(code, name)",
+            json!({
+                "name": "extra",
+                "title": "Extra",
+                "licenses": [{"name": "CC0-1.0"}],
+                "resources": [{
+                    "name": "extra",
+                    "format": "parquet",
+                    "schema": {
+                        "primaryKey": ["code"],
+                        "fields": [
+                            {"name": "code", "type": "string"},
+                            {"name": "name", "type": "string"}
+                        ]
+                    }
+                }]
+            }),
+            "run-2",
+        );
+        let cat_v2 = fs::read(lake.catalog_path()).unwrap();
+
+        // Wrapper store:
+        // - After the 1st `get("catalog/open.ducklake")`, swaps the catalogue in `inner` to v2,
+        //   so the post-build freshness check detects that the catalogue moved and rebuilds!
+        // - On the 1st `put_typed` of the reference index, simulates a racing writer (writes
+        //   an older dummy object and returns PreconditionFailed), so the retry re-reads HEAD
+        //   with IfMatch(new_etag) and succeeds.
+        struct RacingStore {
+            inner: DirStore,
+            cat_v2: Vec<u8>,
+            cat_gets: AtomicUsize,
+            index_puts: AtomicUsize,
+        }
+
+        impl ObjectStore for RacingStore {
+            fn get(&self, key: &str) -> std::result::Result<Option<(Vec<u8>, ETag)>, StoreError> {
+                let res = self.inner.get(key)?;
+                if key == "catalog/open.ducklake"
+                    && self.cat_gets.fetch_add(1, Ordering::SeqCst) == 0
+                {
+                    self.inner.put(
+                        "catalog/open.ducklake",
+                        &self.cat_v2,
+                        PutCondition::Any,
+                        None,
+                    )?;
+                }
+                Ok(res)
+            }
+
+            fn head(
+                &self,
+                key: &str,
+            ) -> std::result::Result<Option<super::super::store::ObjectHead>, StoreError>
+            {
+                self.inner.head(key)
+            }
+
+            fn put(
+                &self,
+                key: &str,
+                bytes: &[u8],
+                cond: PutCondition,
+                cache_control: Option<&str>,
+            ) -> std::result::Result<ETag, StoreError> {
+                self.inner.put(key, bytes, cond, cache_control)
+            }
+
+            fn put_typed(
+                &self,
+                key: &str,
+                bytes: &[u8],
+                cond: PutCondition,
+                cache_control: Option<&str>,
+                content_type: Option<&str>,
+            ) -> std::result::Result<ETag, StoreError> {
+                if key == "catalog/reference-index.json.gz"
+                    && self.index_puts.fetch_add(1, Ordering::SeqCst) == 0
+                {
+                    self.inner
+                        .put(key, b"stale-racer", PutCondition::Any, None)?;
+                    return Err(StoreError::PreconditionFailed);
+                }
+                self.inner
+                    .put_typed(key, bytes, cond, cache_control, content_type)
+            }
+
+            fn put_file(
+                &self,
+                key: &str,
+                path: &Path,
+                cond: PutCondition,
+                cache_control: Option<&str>,
+            ) -> std::result::Result<ETag, StoreError> {
+                self.inner.put_file(key, path, cond, cache_control)
+            }
+        }
+
+        let racing = RacingStore {
+            inner,
+            cat_v2,
+            cat_gets: AtomicUsize::new(0),
+            index_puts: AtomicUsize::new(0),
+        };
+        let opts = BuildOptions {
+            catalog: lake.catalog_url(),
+            local_catalog_copy: None,
+            policy: ReferenceIndexPolicy::default(),
+            bypass_edge: false,
+            generated_at: Some("2027-01-02T00:00:00Z".to_string()),
+            verbose: false,
+        };
+        let outcome = publish_index_for_catalog(
+            &opts,
+            &racing,
+            "catalog/open.ducklake",
+            "catalog/reference-index.json.gz",
+            false,
+        )
+        .unwrap();
+        assert_eq!(outcome.status, "uploaded");
+        assert_eq!(
+            outcome.datasets, 2,
+            "must rebuild from v2 catalogue instead of uploading stale v1 index"
+        );
+        assert_eq!(racing.cat_gets.load(Ordering::SeqCst), 2);
+        assert_eq!(racing.index_puts.load(Ordering::SeqCst), 2);
     }
 }

@@ -36,7 +36,9 @@ use std::rc::Rc;
 
 use serde_json::{Map, Value};
 
-use super::store::{ObjectStore, PublicHttpStore, public_length_with_bypass};
+use super::store::{
+    ObjectStore, PublicHttpStore, StoreError, fetch_public_bytes, public_length_with_bypass,
+};
 use crate::error::{Error, Result};
 use crate::operator::sql_string_literal;
 
@@ -238,18 +240,36 @@ pub(crate) fn read_lake_from_conn(
     ))
 }
 
+/// Maximum run log size read when fetching with cache bypass (64 MiB).
+const MAX_RECORD_BYTES: usize = 64 * 1024 * 1024;
+
 /// The JSON document at `url`, read over http(s) with no credential, or `None` when
-/// there is none.
-fn fetch_json(url: &str) -> Result<Option<Value>> {
-    let (base, key) = url
-        .rsplit_once('/')
-        .filter(|(_, key)| !key.is_empty())
-        .ok_or_else(|| failed(format!("{url} does not name a file")))?;
-    let Some((bytes, _)) = PublicHttpStore::new(base)
-        .get(key)
-        .map_err(|e| failed(format!("download {url}: {e}")))?
-    else {
-        return Ok(None);
+/// there is none. When `bypass_edge` is true, appends a cache-busting parameter and
+/// refuses redirects so reads reach origin and never poison an edge cache with a 404.
+fn fetch_json(url: &str, bypass_edge: bool) -> Result<Option<Value>> {
+    let bytes = if bypass_edge {
+        match fetch_public_bytes(url, true, MAX_RECORD_BYTES) {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(at_least)) => {
+                return Err(failed(format!(
+                    "download {url}: response exceeds {MAX_RECORD_BYTES} bytes ({at_least})"
+                )));
+            }
+            Err(StoreError::NotFound) => return Ok(None),
+            Err(e) => return Err(failed(format!("download {url}: {e}"))),
+        }
+    } else {
+        let (base, key) = url
+            .rsplit_once('/')
+            .filter(|(_, key)| !key.is_empty())
+            .ok_or_else(|| failed(format!("{url} does not name a file")))?;
+        let Some((bytes, _)) = PublicHttpStore::new(base)
+            .get(key)
+            .map_err(|e| failed(format!("download {url}: {e}")))?
+        else {
+            return Ok(None);
+        };
+        bytes
     };
     serde_json::from_slice(&bytes)
         .map(Some)
@@ -385,7 +405,7 @@ impl Lake {
                 "the run log {url} is not an http(s) address"
             )));
         }
-        let record = fetch_json(url)?.map(Rc::new);
+        let record = fetch_json(url, self.bypass_edge)?.map(Rc::new);
         self.records
             .borrow_mut()
             .insert(url.to_string(), record.clone());
@@ -1280,6 +1300,71 @@ mod tests {
         assert_eq!(
             text,
             "{\n  \"a\": {\n    \"y\": [],\n    \"z\": \"Côte\"\n  },\n  \"b\": 1\n}\n"
+        );
+    }
+
+    #[test]
+    fn fetch_json_with_bypass_edge_busts_cache_maps_404_and_refuses_redirects() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen_targets: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_bg = Arc::clone(&seen_targets);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let seen = Arc::clone(&seen_bg);
+                std::thread::spawn(move || {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut out = stream;
+                    let mut req_line = String::new();
+                    if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let target = req_line
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or_default()
+                        .to_string();
+                    seen.lock().unwrap().push(target.clone());
+                    let path = target.split('?').next().unwrap_or_default();
+                    let resp = match path {
+                        "/runs/ok.json" => {
+                            let body = r#"{"ok":true}"#;
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                        }
+                        "/runs/redirect.json" => {
+                            "HTTP/1.1 302 Found\r\nLocation: /runs/ok.json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                .to_string()
+                        }
+                        _ => {
+                            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                .to_string()
+                        }
+                    };
+                    let _ = out.write_all(resp.as_bytes());
+                });
+            }
+        });
+
+        let ok_url = format!("http://127.0.0.1:{port}/runs/ok.json");
+        let doc = fetch_json(&ok_url, true).unwrap().unwrap();
+        assert_eq!(doc["ok"], true);
+        let missing_url = format!("http://127.0.0.1:{port}/runs/missing.json");
+        assert!(fetch_json(&missing_url, true).unwrap().is_none());
+        let redir_url = format!("http://127.0.0.1:{port}/runs/redirect.json");
+        let err = fetch_json(&redir_url, true).unwrap_err().to_string();
+        assert!(err.contains("302"), "{err}");
+
+        let targets = seen_targets.lock().unwrap();
+        assert!(
+            targets.iter().all(|t| t.contains("?v=")),
+            "bypass_edge must append ?v= to every run-log request: {targets:?}"
         );
     }
 }

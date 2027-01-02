@@ -31,7 +31,7 @@ Each eligible table's metadata comes from the DuckLake catalogue (`meta.descript
 
 ## Policy configuration (`--config`)
 
-With no `--config`, every table in `meta.descriptors` that marks at least one key in `meta.fields` is indexed with `upper_trim` normalisation and an exact Bloom filter. An optional YAML or JSON policy file configures lake-specific rules without hardcoding table names in `arc`:
+With no `--config`, every table in `meta.descriptors` that marks at least one key in `meta.fields` is indexed with `upper_trim` normalisation and an exact Bloom filter (tables with no `is_key` column and no matching `extra_keys` entry are skipped). An optional YAML or JSON policy file configures lake-specific rules without hardcoding table names in `arc`:
 
 - `homepage_base`: default URL prefix when a descriptor omits `homepage` (`<homepage_base>/<id>`).
 - `exact_bloom_max_keys` / `max_index_gz_bytes`: budget caps.
