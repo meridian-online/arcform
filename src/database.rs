@@ -813,8 +813,8 @@ impl Clock {
     }
 }
 
-/// How often the interrupt watcher checks `clock.cancelled` (when cancellation is enabled)
-/// or re-sends `handle.interrupt()` after cancellation or timeout has triggered.
+/// How often the interrupt watcher checks `clock.cancelled` or re-sends `handle.interrupt()`
+/// after cancellation or timeout has triggered.
 ///
 /// DuckDB clears a connection's interrupt flag at the start of each statement, so a single
 /// `interrupt()` that lands just before statement execution starts (or between statements
@@ -829,7 +829,6 @@ pub(super) enum GuardedErr {
     DuckDb {
         error: duckdb::Error,
         timed_out: bool,
-        elapsed: Duration,
     },
 }
 
@@ -876,9 +875,7 @@ pub(super) fn run_with_duckdb_guard<T>(
         })
     };
     // DuckDB plans a nested query by recursion, on the stack it is called on.
-    let started = Instant::now();
     let result = crate::sql_tree::on_deep_stack(|| work(conn));
-    let elapsed = started.elapsed();
     // Dropping the sender wakes the watcher, which is joined so that no interrupt
     // can land on the statement after this one.
     drop(done);
@@ -889,7 +886,6 @@ pub(super) fn run_with_duckdb_guard<T>(
     result.map_err(|error| GuardedErr::DuckDb {
         error,
         timed_out: fired.load(Ordering::SeqCst),
-        elapsed,
     })
 }
 
@@ -1083,12 +1079,12 @@ impl Attached {
             return Err(time_limit());
         };
         let left = Self::patience(self.kind, left);
+        let started = Instant::now();
         let result = run_with_duckdb_guard(&self.conn, clock, left, work);
         result.map_err(|err| {
             let GuardedErr::DuckDb {
                 error: e,
                 timed_out,
-                elapsed,
             } = err
             else {
                 return cancelled_error();
@@ -1103,7 +1099,7 @@ impl Attached {
                 && message
                     .to_ascii_lowercase()
                     .contains("connection closed while waiting")
-                && elapsed + Duration::from_millis(250)
+                && started.elapsed() + Duration::from_millis(250)
                     >= Duration::from_millis(self.statement_timeout_ms.get());
             if timed_out || says_timed_out(&message) || mssql_timeout_closed {
                 time_limit()
@@ -1636,6 +1632,7 @@ pub(super) fn query_duckdb_many(
     } else {
         left
     };
+    let started = Instant::now();
     let written = run_with_duckdb_guard(&conn, &clock, left, |conn| {
         conn.execute_batch(&format!("COPY ({select}) TO {file} (FORMAT parquet)"))?;
         conn.query_row(
@@ -1663,7 +1660,6 @@ pub(super) fn query_duckdb_many(
             let GuardedErr::DuckDb {
                 error: e,
                 timed_out,
-                elapsed,
             } = err
             else {
                 return Err(cancelled_error());
@@ -1673,7 +1669,8 @@ pub(super) fn query_duckdb_many(
                 && message
                     .to_ascii_lowercase()
                     .contains("connection closed while waiting")
-                && elapsed + Duration::from_millis(250) >= Duration::from_millis(mssql_timeout_ms);
+                && started.elapsed() + Duration::from_millis(250)
+                    >= Duration::from_millis(mssql_timeout_ms);
             if timed_out || says_timed_out(&message) || mssql_timeout_closed {
                 Ok(Sample {
                     files: Vec::new(),
@@ -2571,13 +2568,13 @@ mod tests {
         let conn = crate::scratch_duckdb::open_in_memory().unwrap();
         let clock = Clock::with_cancel(30, None);
 
+        let started = Instant::now();
         let outcome = run_with_duckdb_guard(&conn, &clock, Duration::ZERO, |c| {
             c.execute_batch("SELECT sum(i) FROM range(100000000000) t(i)")
         });
+        let elapsed = started.elapsed();
         match outcome {
-            Err(GuardedErr::DuckDb {
-                timed_out, elapsed, ..
-            }) => {
+            Err(GuardedErr::DuckDb { timed_out, .. }) => {
                 assert!(timed_out, "expected timed_out == true");
                 assert!(
                     elapsed < Duration::from_secs(2),

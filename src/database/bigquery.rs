@@ -273,7 +273,6 @@ pub(super) fn bq_dry_run_on(
         let super::GuardedErr::DuckDb {
             error: e,
             timed_out,
-            ..
         } = err
         else {
             return cancelled_error();
@@ -360,7 +359,6 @@ fn bq_table_types_on(
         let super::GuardedErr::DuckDb {
             error: e,
             timed_out,
-            ..
         } = err
         else {
             return cancelled_error();
@@ -616,7 +614,6 @@ fn check_protocol_objects_over_bigquery(
         let super::GuardedErr::DuckDb {
             error: e,
             timed_out,
-            ..
         } = err
         else {
             return cancelled_error();
