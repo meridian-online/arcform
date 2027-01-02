@@ -34,7 +34,7 @@ Downloads the file at one HTTP or HTTPS address, or sends a request with a body 
 | `headers` | mapping | no | none | Extra non-secret request headers (a default User-Agent is set unless overridden). Literal Authorization and Cookie headers are refused; use `headers_env` instead. |
 | `headers_env` | mapping | no | none | Secret-backed request headers. Each value is an environment-variable name (`[A-Za-z_][A-Za-z0-9_]*`) or `{ env, prefix?, suffix? }`. Resolved values bypass the shared fetch cache and are stripped on HTTP redirects. |
 | `method` | one of `GET`, `POST`, `PUT`, `PATCH` | no | `GET` | The request method. Any but `GET` sends the body, keeps the reply in `out` without the shared fetch cache, and fails if it is redirected. |
-| `sha256` | string | no | none | Pin the artifact's SHA-256. Pinned bytes are taken from the shared fetch cache without asking the origin, and a transfer that does not match is refused. The reply to any other method is checked against it too, but the request is always sent. |
+| `sha256` | string | no | none | Pin the artefact's SHA-256. Pinned bytes are taken from the shared fetch cache without asking the origin, and a transfer that does not match is refused. The reply to any other method is checked against it too, but the request is always sent. |
 | `url` | string | yes | none | Source URL (http/https). |
 
 ### Example step

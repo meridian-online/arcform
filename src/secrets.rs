@@ -1693,6 +1693,23 @@ pub(crate) struct SecretScrubber {
     /// multiline secrets and their `path_safe` forms, sorted longest-first and
     /// deduplicated.
     forms: Vec<String>,
+    /// Non-blank sensitive values shorter than [`MIN_SECRET_LEN`] and their derived forms,
+    /// kept outside free-text [`Self::scrub`] and `public_record` and applied only by
+    /// [`Self::scrub_all`] (boxed so `SecretScrubber` stays compact inside error tuples).
+    short: Box<ShortSecrets>,
+}
+
+#[derive(Clone, Default)]
+struct ShortSecrets {
+    /// Original non-blank sensitive values shorter than [`MIN_SECRET_LEN`], kept separate
+    /// from derived encodings so [`SecretScrubber::merged_with`] preserves them without
+    /// double-encoding `%` sequences.
+    raw_values: Vec<String>,
+    /// Patterns for [`SecretScrubber::scrub_all`] beyond `forms`: short values, their
+    /// `path_safe` forms, trimmed non-empty lines of short multiline values, and trimmed
+    /// whole `raw_values` (so a short secret with surrounding whitespace or a trailing
+    /// newline is still matched after trimming).
+    forms: Vec<String>,
 }
 
 impl std::fmt::Debug for SecretScrubber {
@@ -1714,16 +1731,28 @@ fn push_path_safe_variants(out: &mut Vec<String>, s: &str) {
 
 impl SecretScrubber {
     /// Build a scrubber from sensitive values. Values shorter than [`MIN_SECRET_LEN`] or
-    /// blank are excluded from substring scrubbing; remaining values and their
+    /// blank are excluded from free-text substring scrubbing and `public_record`; non-blank
+    /// short values are retained separately for [`Self::scrub_all`] so captured-value hashes
+    /// never store a plain hash of a short secret. Remaining values and their
     /// [`crate::block::path_safe`] forms are sorted longest-first and deduplicated so
     /// overlapping secrets are replaced whole.
     pub(crate) fn new(sensitive_values: Vec<String>) -> Self {
-        let mut raw_values: Vec<String> = sensitive_values
-            .into_iter()
-            .filter(|v| !v.trim().is_empty() && v.len() >= MIN_SECRET_LEN)
-            .collect();
+        let mut raw_values: Vec<String> = Vec::new();
+        let mut short_raw_values: Vec<String> = Vec::new();
+        for value in sensitive_values {
+            if value.trim().is_empty() {
+                continue;
+            }
+            if value.len() >= MIN_SECRET_LEN {
+                raw_values.push(value);
+            } else {
+                short_raw_values.push(value);
+            }
+        }
         raw_values.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
         raw_values.dedup();
+        short_raw_values.sort();
+        short_raw_values.dedup();
 
         let mut values = raw_values.clone();
         for value in &raw_values {
@@ -1733,7 +1762,21 @@ impl SecretScrubber {
         values.dedup();
 
         let mut forms = values.clone();
+        let mut short_forms = short_raw_values.clone();
+        for value in &short_raw_values {
+            push_path_safe_variants(&mut short_forms, value);
+            for line in value.lines() {
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    short_forms.push(trimmed.to_string());
+                    push_path_safe_variants(&mut short_forms, trimmed);
+                }
+            }
+        }
         for value in &raw_values {
+            let trimmed = value.trim();
+            short_forms.push(trimmed.to_string());
+            push_path_safe_variants(&mut short_forms, trimmed);
             if value.contains('\n') {
                 for line in value.lines() {
                     let trimmed = line.trim();
@@ -1746,11 +1789,17 @@ impl SecretScrubber {
         }
         forms.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
         forms.dedup();
+        short_forms.sort();
+        short_forms.dedup();
 
         Self {
             raw_values,
             values,
             forms,
+            short: Box::new(ShortSecrets {
+                raw_values: short_raw_values,
+                forms: short_forms,
+            }),
         }
     }
 
@@ -1766,9 +1815,12 @@ impl SecretScrubber {
     ///   `ducklake_write`/`ducklake_publish`, `connections:`, and `notify:`)
     /// - derived sensitive strings from top-level `manifest.secrets` (such as Base64-encoded
     ///   HTTP Basic credentials and synthesised Azure connection strings)
-    /// - connection prelude and ambient connection secrets (such as `PGPASSWORD`)
-    /// - any `dotenv:` entry whose key matches `contract::is_secret_key` (excluding variables
-    ///   explicitly declared as `sensitive: false`).
+    /// - connection prelude secrets (at any non-blank length for declared credentials) and
+    ///   undeclared ambient connection secrets (such as `PGPASSWORD`, enforcing the
+    ///   [`MIN_SECRET_LEN`] heuristic floor)
+    /// - any `dotenv:` entry whose key matches `contract::is_secret_key` and whose value is
+    ///   at least [`MIN_SECRET_LEN`] bytes (excluding variables explicitly declared as
+    ///   `sensitive: false`).
     ///
     /// Propagates errors from secret discovery so publishing and execution fail closed rather
     /// than continuing with a partial scrub list.
@@ -1830,6 +1882,7 @@ impl SecretScrubber {
         let superseded_ambient = superseded_ambient_connection_vars(manifest);
         for (name, val) in dotenv {
             if is_secret_key(name)
+                && val.len() >= MIN_SECRET_LEN
                 && !non_sensitive_declared.contains(name.as_str())
                 && !superseded_ambient.contains(name.as_str())
             {
@@ -1856,6 +1909,7 @@ impl SecretScrubber {
     /// Build a new scrubber combining this scrubber's values with additional sensitive values.
     pub(crate) fn merged_with(&self, extra: &[String]) -> Self {
         let mut combined = self.raw_values.clone();
+        combined.extend(self.short.raw_values.iter().cloned());
         combined.extend(extra.iter().cloned());
         Self::new(combined)
     }
@@ -1887,6 +1941,44 @@ impl SecretScrubber {
                 out = out.replace(form.as_str(), REDACTED);
             }
         }
+        out
+    }
+
+    /// Replace every sensitive value in `text` (including values shorter than
+    /// [`MIN_SECRET_LEN`]) with [`REDACTED`], without re-scanning previously inserted
+    /// redaction markers.
+    ///
+    /// Used before hashing captured command output into `_arcform_state`, where storing an
+    /// unsalted SHA-256 of a short secret (such as a PIN) would allow offline guessing.
+    /// Free-text log and error scrubbing continues to use [`Self::scrub`] with the
+    /// [`MIN_SECRET_LEN`] floor.
+    pub(crate) fn scrub_all(&self, text: &str) -> String {
+        let mut spans: Vec<(usize, usize)> = Vec::new();
+        for pat in self.forms.iter().chain(self.short.forms.iter()) {
+            let mut search_from = 0;
+            while let Some(rel) = text[search_from..].find(pat.as_str()) {
+                let start = search_from + rel;
+                spans.push((start, start + pat.len()));
+                let step = text[start..].chars().next().map_or(1, char::len_utf8);
+                search_from = start + step;
+            }
+        }
+        spans.sort_unstable();
+        let mut out = String::new();
+        let mut cursor = 0;
+        let mut idx = 0;
+        while idx < spans.len() {
+            let (start, mut end) = spans[idx];
+            idx += 1;
+            while idx < spans.len() && spans[idx].0 <= end {
+                end = end.max(spans[idx].1);
+                idx += 1;
+            }
+            out.push_str(&text[cursor..start]);
+            out.push_str(REDACTED);
+            cursor = end;
+        }
+        out.push_str(&text[cursor..]);
         out
     }
 
@@ -4096,6 +4188,77 @@ secrets:
         );
         let debug = format!("{scrubber:?}");
         assert!(!debug.contains("abc12345"), "Debug leaked secret: {debug}");
+        assert!(
+            !debug.contains("short"),
+            "Debug leaked short secret: {debug}"
+        );
+    }
+
+    #[test]
+    fn secret_scrubber_scrub_all_redacts_short_secrets_without_weakening_free_text_floor() {
+        let scrubber = SecretScrubber::new(vec![
+            "pin4299".to_string(),
+            "abc12345".to_string(),
+            "xab".to_string(),
+            "RED".to_string(),
+            "*".to_string(),
+            "aba".to_string(),
+            "1234".to_string(),
+            "5678".to_string(),
+            "s3cr3t!\n".to_string(),
+            "café".to_string(),
+            "a/b".to_string(),
+            "pq\n\nrs".to_string(),
+            "   ".to_string(),
+            "".to_string(),
+        ]);
+
+        // Free-text scrubbing and public_record values keep the MIN_SECRET_LEN floor.
+        assert_eq!(scrubber.scrub("pin=pin4299"), "pin=pin4299");
+        assert!(scrubber.values().iter().all(|v| v.len() >= MIN_SECRET_LEN));
+
+        // Short secrets (including 7-byte, trailing-newline, short multiline with a blank
+        // line, UTF-8, and path_safe forms) are replaced by scrub_all, while blank inputs
+        // never become empty or whitespace patterns.
+        assert_eq!(scrubber.scrub_all("pin4299"), REDACTED);
+        assert_eq!(
+            scrubber.scrub_all("prefix-pin4299-suffix"),
+            format!("prefix-{REDACTED}-suffix")
+        );
+        assert_eq!(scrubber.scrub_all("s3cr3t!"), REDACTED);
+        assert_eq!(scrubber.scrub_all("café"), REDACTED);
+        assert_eq!(scrubber.scrub_all("a%2Fb"), REDACTED);
+        assert_eq!(scrubber.scrub_all("pq"), REDACTED);
+        assert_eq!(scrubber.scrub_all("rs"), REDACTED);
+        assert_eq!(scrubber.scrub_all("uv   wx"), "uv   wx");
+
+        // Secrets that are substrings of REDACTED ("RED", "*") never mangle a replacement.
+        assert_eq!(scrubber.scrub_all("abc12345"), REDACTED);
+        assert_eq!(scrubber.scrub_all("RED"), REDACTED);
+        assert_eq!(scrubber.scrub_all("*"), REDACTED);
+
+        // Overlapping short + long, self-overlapping, and adjacent secrets collapse cleanly.
+        assert_eq!(scrubber.scrub_all("xabc12345"), REDACTED);
+        assert_eq!(scrubber.scrub_all("ababa"), REDACTED);
+        assert_eq!(scrubber.scrub_all("12345678"), REDACTED);
+
+        // A scrubber holding only a short secret still reports empty for free-text streaming,
+        // preserves the short secret across merged_with, and never leaks it in Debug.
+        let only_short = SecretScrubber::new(vec!["pin4299".to_string(), "a/b".to_string()]);
+        assert!(only_short.is_empty());
+        assert_eq!(only_short.scrub("pin4299"), "pin4299");
+        assert_eq!(only_short.scrub_all("pin4299"), REDACTED);
+        let merged =
+            only_short.merged_with(&["extra-long-secret-99".to_string(), "9999".to_string()]);
+        assert_eq!(merged.scrub_all("pin4299"), REDACTED);
+        assert_eq!(merged.scrub_all("9999"), REDACTED);
+        assert_eq!(merged.scrub_all("a%2Fb"), REDACTED);
+        assert!(!merged.scrub_all("a%252Fb").contains(REDACTED));
+        let debug = format!("{only_short:?}");
+        assert!(
+            !debug.contains("pin4299"),
+            "Debug leaked short secret: {debug}"
+        );
     }
 
     #[test]

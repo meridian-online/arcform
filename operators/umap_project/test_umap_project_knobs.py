@@ -29,7 +29,7 @@ against the unmutated script and against a copy with the knob misrouted, on 2026
   read 1.0.
 
 `neighbors` has no test here, on purpose: no property tried separated a correct route
-from a wrong one. See "What each knob is proven to do" in README.md.
+from a wrong one. See docs/ARCHITECTURE.md ("umap_project@1", knob verification).
 
 ONE PROCESS. `main()` is called with a patched `sys.argv`, as in
 `test_umap_project_fit.py`, so numba compiles UMAP once for all six fits.

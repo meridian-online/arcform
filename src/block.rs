@@ -503,6 +503,12 @@ fn json_item_to_row(
     }
 }
 
+/// Whether `text` contains at least one `{{column}}` placeholder.
+#[cfg(feature = "cli")]
+pub(crate) fn has_placeholder(text: &str) -> bool {
+    !placeholders(text).is_empty()
+}
+
 /// Read the items of a `for_each` block from its `values:`, `table:`, or `file:` source.
 /// Typed values and files preserve the order written; table rows run in key order.
 /// Refuses an empty list, a missing key column, a reserved column name, an empty key, or

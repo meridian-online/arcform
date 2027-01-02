@@ -856,10 +856,11 @@ const CAPTURED_KEY: &str = "output:captured";
 /// What the key for a captured value a step read starts with; the upper-cased name follows.
 const CAPTURE_READ_KEY: &str = "output:read:";
 
-/// The hash the state keeps of a captured value. Every declared secret in it is replaced
-/// first, because the state never holds a hash of one.
+/// The hash the state keeps of a captured value. Every declared sensitive value in it is
+/// replaced first (whatever its length, including values shorter than
+/// [`crate::secrets::MIN_SECRET_LEN`]), because the state never holds a plain hash of one.
 pub(super) fn captured_hash(value: &str, scrubber: &crate::secrets::SecretScrubber) -> String {
-    state::content_hash(scrubber.scrub(value).as_bytes())
+    state::content_hash(scrubber.scrub_all(value).as_bytes())
 }
 
 /// The captured values `step` names through `ARC_PARAM_<NAME>`, found as

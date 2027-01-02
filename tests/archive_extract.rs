@@ -630,4 +630,21 @@ fn a_tar_that_cannot_be_extracted_as_asked_writes_nothing() {
         assert!(!dir.path().join("out").exists(), "{case}");
         assert!(!dir.path().join("evil.csv").exists(), "{case}");
     }
+
+    // Gzip magic bytes (`1f 8b`) followed by a damaged header must be refused while
+    // inspecting how the archive is packed (`archive_extract: read <path>: ...`),
+    // rather than falling through to the zip reader.
+    let dir = make_stream_protocol("s.tar", b"\x1f\x8bnot a gzip header", "pattern: csv");
+    let said = run_refused(dir.path());
+    let detail = said
+        .split_once("archive_extract: read ")
+        .and_then(|(_, rest)| rest.lines().next())
+        .and_then(|line| line.split_once(": "));
+    assert!(
+        detail.is_some_and(|(path, reason)| {
+            Path::new(path).ends_with(Path::new("raw").join("s.tar")) && !reason.trim().is_empty()
+        }),
+        "a damaged gzip header: {said}"
+    );
+    assert!(!dir.path().join("out").exists(), "a damaged gzip header");
 }

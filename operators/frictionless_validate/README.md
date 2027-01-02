@@ -2,10 +2,6 @@
 
 Validates a Frictionless Data Package descriptor (`datapackage.json`) through the [Frictionless](https://framework.frictionlessdata.io/) reference implementation, rather than arc's own reading of it. A descriptor can satisfy every other check in a Protocol and still be refused by a consumer's toolchain - for example, Data Package v2's Table Schema field schema is a per-type `oneOf`, so placing a `pattern` constraint on a `date` or `integer` field causes a whole-package refusal.
 
-## Why this is a Python operator
-
-arcform puts a capability in a DuckDB extension first, then in Rust, and reaches a managed Python environment (`uv`) only when the tiers above cannot carry the work. The Frictionless reference implementation (`frictionless`) is a Python library. Reimplementing its descriptor check in Rust or DuckDB would validate against arc's reading of the standard rather than the standard's own implementation, defeating the reason the check exists. Its script is `frictionless_validate.py` beside this README, frozen into the `arc` binary and run with `uv` pinning `frictionless==5.19.0`.
-
 ## Field attribution and expected rejections
 
 `frictionless` often reports field-level refusals (such as `constraint "pattern" is not supported by type "date"`) without naming the field that caused them. When the whole descriptor is refused, `frictionless_validate@1` re-offers each uniquely named field in a minimal skeleton package and attributes the notes it draws to `resources[name=<resource>].schema.fields[name=<field>]` (JSON-quoting any name that contains `.`, `[`, `]`, `"`, `\` or whitespace as `[name="..."]`). Any refusal note not accounted for by a single field stays on the package itself (`(package)`), so nothing is dropped.
@@ -60,3 +56,7 @@ Checks a Data Package descriptor with the Frictionless reference implementation,
 ```
 
 <!-- arc:reference:end -->
+
+## Why this is a Python operator
+
+arcform puts a capability in a DuckDB extension first, then in Rust, and reaches a managed Python environment (`uv`) only when the tiers above cannot carry the work. The Frictionless reference implementation (`frictionless`) is a Python library. Reimplementing its descriptor check in Rust or DuckDB would validate against arc's reading of the standard rather than the standard's own implementation, defeating the reason the check exists. Its script is `frictionless_validate.py` beside this README, frozen into the `arc` binary and run with `uv` pinning `frictionless==5.19.0`.

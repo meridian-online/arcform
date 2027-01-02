@@ -49,7 +49,7 @@ use std::path::{Path, PathBuf};
 
 /// Every type, constant and function `arcform::spec` re-exports, and the module that
 /// owns it. An `impl` on any of these names may only appear in its owning file.
-const EXPORTED: [(&str, &str); 183] = [
+const EXPORTED: [(&str, &str); 185] = [
     ("Answer", "error.rs"),
     ("Manifest", "manifest.rs"),
     ("Step", "manifest.rs"),
@@ -261,6 +261,9 @@ const EXPORTED: [(&str, &str); 183] = [
     ("SecretPrelude", "secrets.rs"),
     ("required_secrets", "secrets.rs"),
     ("build_secret_prelude", "secrets.rs"),
+    // Checking a step's shell command lines (parse and allowed-programs rules).
+    ("CommandFault", "shell.rs"),
+    ("check_step_commands", "shell.rs"),
     ("Error", "error.rs"),
     ("Result", "error.rs"),
 ];
@@ -281,7 +284,7 @@ const WORDS_EXPORTED: [(&str, &str); 8] = [
 
 /// Every module file in the crate. Frozen so a new one cannot be added without
 /// passing under the checks below.
-const MODULE_FILES: [&str; 246] = [
+const MODULE_FILES: [&str; 247] = [
     "asset.rs",
     "asset_kind.rs",
     // Who made a version, and the configuration file that names the explorer.
@@ -373,6 +376,7 @@ const MODULE_FILES: [&str; 246] = [
     "lake/check.rs",
     "lake/commit.rs",
     "lake/descriptor.rs",
+    "lake/edge_check.rs",
     "lake/meta.rs",
     "lake/mod.rs",
     "lake/publish.rs",
@@ -741,7 +745,7 @@ const MODULE_FILES: [&str; 246] = [
 /// `src/spec.rs`: editing an existing spec goes through the write path, which splices
 /// original bytes and never re-serialises. This freeze keeps any change to that
 /// arrangement a deliberate, version-visible act instead of a silent drift.
-const FROZEN_DERIVES: [(&str, &str, &[&str]); 130] = [
+const FROZEN_DERIVES: [(&str, &str, &[&str]); 131] = [
     (
         "block.rs",
         "ForEach",
@@ -1631,6 +1635,11 @@ const FROZEN_DERIVES: [(&str, &str, &[&str]); 130] = [
         "secrets.rs",
         "SecretPrelude",
         &["Debug", "Clone", "Default", "PartialEq", "Eq"],
+    ),
+    (
+        "shell.rs",
+        "CommandFault",
+        &["Debug", "Clone", "PartialEq", "Eq", "Serialize"],
     ),
     (
         "error.rs",
@@ -2877,6 +2886,13 @@ fn exported_modules_declare_only_contracted_items() {
         "a `pub` item in `secrets.rs` is public API once its types are re-exported; \
          use `pub(crate)` unless you mean to promise it"
     );
+
+    assert_eq!(
+        pub_items(&src("shell.rs")),
+        frozen(&["CommandFault", "check_step_commands"]),
+        "a `pub` item in `shell.rs` is public API once its types are re-exported; \
+         use `pub(crate)` unless you mean to promise it"
+    );
 }
 
 /// A derive on an exported type is part of the surface. Freeze the lists so neither
@@ -2901,6 +2917,7 @@ fn the_schema_types_derive_exactly_what_is_recorded() {
         "report_parse.rs",
         "report_resolve.rs",
         "secrets.rs",
+        "shell.rs",
         "error.rs",
         "extension_meta.rs",
         "words.rs",
@@ -2935,9 +2952,9 @@ fn the_error_type_stays_non_exhaustive() {
     );
 }
 
-/// The library snippet in the README and the crate docs pins this crate's version
-/// exactly, so one a release forgets to bump tells every reader of the published docs
-/// to stay on the previous release.
+/// The library snippet in `docs/ARCHITECTURE.md` and the crate docs pins this crate's
+/// version exactly, so one a release forgets to bump tells every reader of the published
+/// docs to stay on the previous release.
 #[test]
 fn the_library_snippets_pin_this_version() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -2945,7 +2962,7 @@ fn the_library_snippets_pin_this_version() {
         "arcform = {{ version = \"={}\", default-features = false }}",
         env!("CARGO_PKG_VERSION")
     );
-    for file in ["README.md", "src/lib.rs", "src/spec.rs"] {
+    for file in ["docs/ARCHITECTURE.md", "src/lib.rs", "src/spec.rs"] {
         let text =
             std::fs::read_to_string(root.join(file)).unwrap_or_else(|e| panic!("read {file}: {e}"));
         let snippets: Vec<&str> = text.lines().filter(|l| l.contains("arcform = {")).collect();

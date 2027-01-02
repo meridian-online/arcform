@@ -124,10 +124,10 @@ class EveryStatementIsCheckedTest(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         root = Path(self._tmp.name)
-        (root / "operators" / "umap_project").mkdir(parents=True)
-        self.readme = root / "operators" / "umap_project" / "README.md"
+        (root / "eval" / "map-refit-stability").mkdir(parents=True)
+        self.readme = root / "eval" / "map-refit-stability" / "README.md"
         self.changelog = root / "CHANGELOG.md"
-        shutil.copy(HERE.parent.parent / "operators" / "umap_project" / "README.md", self.readme)
+        shutil.copy(HERE / "README.md", self.readme)
         shutil.copy(HERE.parent.parent / "CHANGELOG.md", self.changelog)
         self._saved = (check_findings.README, check_findings.CHANGELOG)
         check_findings.README, check_findings.CHANGELOG = self.readme, self.changelog

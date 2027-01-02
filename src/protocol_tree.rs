@@ -1,8 +1,9 @@
 //! Tree-wide Protocol checks and README step-block generation:
 //!
 //! - `arc protocol check`: load every `arcform.yaml` under one or more directories
-//!   through `Manifest::load`, reporting each loaded manifest and every refusal
-//!   with the loader's own error message.
+//!   through `Manifest::load`, verify every carried-script step (`uv@1`, `bun@1`,
+//!   `uvr@1`) against its script file and pinned `sha256`, and report each loaded
+//!   manifest and every refusal.
 //! - `arc protocol readme`: render each Protocol's step-list block (the shell-step
 //!   summary sentence and step table with SHA-256 fingerprints for `command:` steps)
 //!   and compare it byte for byte with the generated block in `README.md`, or rewrite
@@ -216,8 +217,159 @@ fn collect_with_floors(
     Ok(CollectedTree { manifests, census })
 }
 
+/// Counts, refusals and deferred notes from verifying every carried-script step
+/// (`uv@1`, `bun@1`, `uvr@1`) declared by one loaded manifest (top-level steps and steps
+/// inside blocks).
+#[derive(Default)]
+struct ScriptCheck {
+    checked: usize,
+    verified: usize,
+    refusals: Vec<String>,
+    /// Steps whose `script:` or `sha256:` depends on a runtime `table:` or `file:` list,
+    /// formatted as `(step_name, list_source)`.
+    deferred: Vec<(String, String)>,
+}
+
+/// Refuse any templated `script:` path filled from a `for_each` item that escapes `dir`
+/// lexically or through a symbolic link, matching block preflight in `runner/block_run.rs`.
+fn check_filled_script_containment(
+    template: &Step,
+    filled: &Step,
+    dir: &Path,
+) -> std::result::Result<(), String> {
+    for (path, _) in crate::block::filled_non_asset_local_paths(template, filled) {
+        if crate::block::leaves_the_folder(&path)
+            || !resolves_inside(dir, &dir.join(&path)).unwrap_or(false)
+        {
+            return Err(format!(
+                "filled script path '{path}' resolves outside the Protocol folder {}",
+                dir.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn verify_manifest_carried_scripts(manifest: &Manifest, dir: &Path) -> ScriptCheck {
+    let mut out = ScriptCheck::default();
+    for step in manifest.leaves() {
+        let Some(op_ref) = step.op.as_deref() else {
+            continue;
+        };
+        let Ok(op) = crate::operator::resolve(op_ref) else {
+            continue;
+        };
+        if !crate::operator::pinned_script::runs_a_carried_script(op.name()) {
+            continue;
+        }
+        let step_name = step.name.trim();
+        let with_map = step.with.as_ref().and_then(serde_yaml::Value::as_mapping);
+        let raw_script = with_map
+            .and_then(|m| m.get("script"))
+            .and_then(serde_yaml::Value::as_str);
+        let raw_sha = with_map
+            .and_then(|m| m.get("sha256"))
+            .and_then(serde_yaml::Value::as_str);
+        let script_templated = raw_script.is_some_and(crate::block::has_placeholder);
+        let sha_templated = raw_sha.is_some_and(crate::block::has_placeholder);
+
+        let templated_list = if script_templated || sha_templated {
+            manifest
+                .block_of(&step.name)
+                .and_then(|b| b.for_each.as_ref().map(|list| (b, list)))
+        } else {
+            None
+        };
+
+        let Some((block, list)) = templated_list else {
+            // Static script and pin (top-level, `only_if:`, `retry:`, or `for_each:` with
+            // static `script:` and `sha256:`): `stand_in` is a no-op outside a list and
+            // stands in for `{{column}}` in other fields inside one while keeping
+            // `script:` and `sha256:` verbatim.
+            out.checked += 1;
+            let stood = crate::block::stand_in(step).expect("validated on load");
+            match crate::operator::pinned_script::verify_carried_script(
+                op.name(),
+                stood.with.as_ref(),
+                dir,
+            ) {
+                Ok(()) => out.verified += 1,
+                Err(why) => out.refusals.push(format!(
+                    "step '{step_name}': {}",
+                    crate::block::restore(&why)
+                )),
+            }
+            continue;
+        };
+
+        if list.values.is_some() {
+            match crate::block::read_list(block, dir, Path::new(""), &manifest.inputs) {
+                Ok(items) => {
+                    for item in &items {
+                        out.checked += 1;
+                        match crate::block::fill(step, item) {
+                            Ok(filled) => {
+                                if let Err(why) =
+                                    check_filled_script_containment(step, &filled, dir)
+                                {
+                                    out.refusals.push(format!(
+                                        "step '{step_name}' (item '{}'): {why}",
+                                        item.key
+                                    ));
+                                    continue;
+                                }
+                                match crate::operator::pinned_script::verify_carried_script(
+                                    op.name(),
+                                    filled.with.as_ref(),
+                                    dir,
+                                ) {
+                                    Ok(()) => out.verified += 1,
+                                    Err(why) => out.refusals.push(format!(
+                                        "step '{step_name}' (item '{}'): {why}",
+                                        item.key
+                                    )),
+                                }
+                            }
+                            Err(error) => out
+                                .refusals
+                                .push(format!("step '{step_name}' (item '{}'): {error}", item.key)),
+                        }
+                    }
+                }
+                Err(error) => {
+                    out.refusals.push(format!("step '{step_name}': {error}"));
+                }
+            }
+        } else {
+            // List is read from a `table:` or `file:` at run time: check a static
+            // `script:` exists as a regular file now, and report the step as not
+            // verifiable until run time so it is never passed over silently.
+            if !script_templated
+                && let Some(script) = raw_script
+                && let Err(why) = crate::operator::pinned_script::verify_script_file_present(
+                    op.name(),
+                    script,
+                    dir,
+                )
+            {
+                out.refusals.push(format!("step '{step_name}': {why}"));
+                continue;
+            }
+            let source = list
+                .table
+                .as_deref()
+                .map(|t| format!("table '{t}'"))
+                .or_else(|| list.file.as_deref().map(|f| format!("file '{f}'")))
+                .unwrap_or_else(|| "runtime list".to_string());
+            out.deferred.push((step_name.to_string(), source));
+        }
+    }
+    out
+}
+
 /// Run `arc protocol check`: load every manifest found under `dirs` and `floors`
-/// through `Manifest::load`, printing each verdict and a summary census.
+/// through `Manifest::load`, verify every carried-script step's `sha256` pin against its
+/// script file on disk, and print each verdict and a summary census.
 pub(crate) fn run_protocol_check(
     dirs: &[PathBuf],
     floors: &[String],
@@ -232,25 +384,50 @@ pub(crate) fn run_protocol_check(
     let collected = collect_with_floors(dirs, &parsed_floors, min)?;
 
     let mut refused = 0usize;
+    let mut checked_scripts = 0usize;
+    let mut verified_scripts = 0usize;
+    let mut deferred_scripts = 0usize;
     for path in &collected.manifests {
         let dir = path
             .parent()
             .expect("a manifest path always has a parent directory");
         match Manifest::load(dir) {
             Ok(manifest) => {
-                // The steps that run something, those inside a block among them.
-                writeln!(
-                    out,
-                    "loaded  {} ({} step(s))",
-                    path.display(),
-                    manifest.leaves().len()
-                )?;
-                for block in manifest.blocks() {
+                let scripts = verify_manifest_carried_scripts(&manifest, dir);
+                checked_scripts += scripts.checked;
+                verified_scripts += scripts.verified;
+                deferred_scripts += scripts.deferred.len();
+                if !scripts.refusals.is_empty() {
+                    refused += 1;
+                    for refusal in &scripts.refusals {
+                        writeln!(err_out, "REFUSED {}: {refusal}", path.display())?;
+                    }
+                } else {
+                    // The steps that run something, those inside a block among them.
                     writeln!(
                         out,
-                        "        block '{}': {}",
-                        block.name.trim(),
-                        block_sentence(block)
+                        "loaded  {} ({} step(s))",
+                        path.display(),
+                        manifest.leaves().len()
+                    )?;
+                    for block in manifest.blocks() {
+                        writeln!(
+                            out,
+                            "        block '{}': {}",
+                            block.name.trim(),
+                            block_sentence(block)
+                        )?;
+                    }
+                }
+                for (step_name, source) in &scripts.deferred {
+                    let prefix = if scripts.refusals.is_empty() {
+                        "       ".to_string()
+                    } else {
+                        format!("deferred {}:", path.display())
+                    };
+                    writeln!(
+                        out,
+                        "{prefix} step '{step_name}': pinned script not verifiable until run time (depends on {source})"
                     )?;
                 }
             }
@@ -278,6 +455,16 @@ pub(crate) fn run_protocol_check(
     }
     if let Some(min) = min {
         summary.push_str(&format!("; min {min}"));
+    }
+    if checked_scripts > 0 {
+        summary.push_str(&format!(
+            "; {verified_scripts} of {checked_scripts} pinned script(s) verified"
+        ));
+    }
+    if deferred_scripts > 0 {
+        summary.push_str(&format!(
+            "; {deferred_scripts} not verifiable until run time"
+        ));
     }
     writeln!(out, "{summary}")?;
 
@@ -1140,5 +1327,160 @@ hooks:
 
         let trailing_removed = line_diff(Path::new("README.md"), "a\nb\n", "a\n");
         assert!(trailing_removed.iter().any(|l| l == "  -b"));
+    }
+
+    #[test]
+    fn run_protocol_check_propagates_io_errors_on_refusal_and_deferred_notes() {
+        struct FailAfter {
+            allow_writes: usize,
+        }
+        impl Write for FailAfter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if self.allow_writes == 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "write failed",
+                    ));
+                }
+                self.allow_writes -= 1;
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        // Refused carried-script step: failing err_out must return Err(Error::Io).
+        let refused_dir = tmp.path().join("refused");
+        fs::create_dir_all(&refused_dir).unwrap();
+        fs::write(
+            refused_dir.join("arcform.yaml"),
+            format!(
+                "name: r\nsteps:\n  - name: s\n    op: uv@1\n    with:\n      script: missing.py\n      sha256: \"{}\"\n      reads: [in.csv]\n      produces: [out.csv]\n",
+                "0".repeat(64)
+            ),
+        )
+        .unwrap();
+        let mut out = Vec::new();
+        let mut err_out = FailAfter { allow_writes: 0 };
+        let err = run_protocol_check(&[refused_dir], &[], None, &mut out, &mut err_out)
+            .expect_err("failing err_out must propagate Io error");
+        assert!(matches!(err, Error::Io(_)), "expected Error::Io, got {err}");
+
+        // Deferred runtime-list step: failing out on the deferred line must return Err(Error::Io).
+        let deferred_dir = tmp.path().join("deferred");
+        fs::create_dir_all(&deferred_dir).unwrap();
+        fs::write(
+            deferred_dir.join("arcform.yaml"),
+            format!(
+                "name: d\nsteps:\n  - name: listed\n    sql: listed.sql\n  - name: b\n    for_each: {{ table: listed, key: id }}\n    steps:\n      - name: s\n        op: uv@1\n        with:\n          script: \"scripts/{{{{f}}}}\"\n          sha256: \"{}\"\n          reads: [\"in/{{{{id}}}}.csv\"]\n          produces: [\"out/{{{{id}}}}.csv\"]\n",
+                "0".repeat(64)
+            ),
+        )
+        .unwrap();
+        // First measure how many write() calls precede the deferred line by running once
+        // against a counting sink, then fail specifically on the deferred line's write.
+        let mut full_out = Vec::new();
+        let mut full_err = Vec::new();
+        run_protocol_check(
+            std::slice::from_ref(&deferred_dir),
+            &[],
+            None,
+            &mut full_out,
+            &mut full_err,
+        )
+        .unwrap();
+        let text = String::from_utf8(full_out).unwrap();
+        assert!(text.contains("step 's': pinned script not verifiable until run time"));
+        assert!(text.contains("1 not verifiable until run time"));
+        // Fail on the write immediately after `loaded` + `block` lines (each writeln! does
+        // one or more write calls; failing when `allow_writes` drops to 0 right after the
+        // `block` line hits the deferred writeln!).
+        struct FailOnDeferred;
+        impl Write for FailOnDeferred {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if std::str::from_utf8(buf)
+                    .is_ok_and(|s| s.contains("not verifiable until run time"))
+                {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "deferred write failed",
+                    ));
+                }
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut err_buf = Vec::new();
+        let err = run_protocol_check(
+            &[deferred_dir],
+            &[],
+            None,
+            &mut FailOnDeferred,
+            &mut err_buf,
+        )
+        .expect_err("failing out on deferred line must propagate Io error");
+        assert!(matches!(err, Error::Io(_)), "expected Error::Io, got {err}");
+
+        // Failing `loaded` and `block` writes must also propagate Io errors.
+        struct FailOnContains(&'static str);
+        impl Write for FailOnContains {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if std::str::from_utf8(buf).is_ok_and(|s| s.contains(self.0)) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "write failed",
+                    ));
+                }
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        for marker in ["loaded", "block", "not verifiable until run time"] {
+            let err = run_protocol_check(
+                &[tmp.path().join("deferred")],
+                &[],
+                None,
+                &mut FailOnContains(marker),
+                &mut Vec::new(),
+            )
+            .expect_err("failing out must propagate Io error");
+            assert!(
+                matches!(err, Error::Io(_)),
+                "marker {marker}: expected Error::Io, got {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn check_filled_script_containment_fails_closed_when_root_missing() {
+        let template_manifest = Manifest::from_yaml_str(&format!(
+            "name: p\nsteps:\n  - name: b\n    for_each: {{ key: id, values: [{{ id: a, f: a.py }}] }}\n    steps:\n      - name: s\n        op: uv@1\n        with:\n          script: \"scripts/{{{{f}}}}\"\n          sha256: \"{}\"\n          reads: [\"in/{{{{id}}}}.csv\"]\n          produces: [\"out/{{{{id}}}}.csv\"]\n",
+            "0".repeat(64)
+        ))
+        .unwrap();
+        let step = template_manifest.leaves()[0];
+        let block = template_manifest.block_of("s").unwrap();
+        let items = crate::block::read_list(
+            block,
+            Path::new("."),
+            Path::new(""),
+            &template_manifest.inputs,
+        )
+        .unwrap();
+        let filled = crate::block::fill(step, &items[0]).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let missing_dir = tmp.path().join("does_not_exist");
+        let err = check_filled_script_containment(step, &filled, &missing_dir)
+            .expect_err("missing root dir must fail closed");
+        assert!(
+            err.contains("resolves outside the Protocol folder"),
+            "{err}"
+        );
     }
 }

@@ -198,6 +198,11 @@ fn protocol_check_defaults_to_current_directory() {
         "{}",
         run.stdout
     );
+    assert!(
+        !run.stdout.contains("pinned script") && !run.stdout.contains("not verifiable"),
+        "plain manifest with no carried scripts must not print script counts:\n{}",
+        run.stdout
+    );
 }
 
 #[test]
@@ -985,4 +990,948 @@ hooks:
         "{}",
         drift.stderr
     );
+}
+
+// -------------------------------------------------- carried-script sha256 verification
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn write_file(root: &Path, rel: &str, bytes: &[u8]) {
+    let path = root.join(rel);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(path, bytes).unwrap();
+}
+
+fn uv_manifest(name: &str, script: &str, sha256: &str) -> String {
+    format!(
+        "\
+name: {name}
+steps:
+  - name: extract
+    op: uv@1
+    with:
+      script: {script}
+      sha256: \"{sha256}\"
+      reads: [in.csv]
+      produces: [build/out.csv]
+"
+    )
+}
+
+#[test]
+fn protocol_check_verifies_uv_script_pins_and_catches_one_byte_edit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let script = b"\"\"\"Lay a PDF out as CSV.\"\"\"\nprint('hello')\n";
+    let digest = sha256_hex(script);
+
+    write_file(tmp.path(), "datasets/alpha/scripts/extract.py", script);
+    write_manifest(
+        tmp.path(),
+        "datasets/alpha",
+        &uv_manifest("alpha", "scripts/extract.py", &digest),
+    );
+    write_file(tmp.path(), "datasets/beta/scripts/extract.py", script);
+    write_manifest(
+        tmp.path(),
+        "datasets/beta",
+        &uv_manifest("beta", "scripts/extract.py", &digest),
+    );
+    // A uv@1 step inside a YAML comment declares nothing and must not be checked.
+    write_manifest(
+        tmp.path(),
+        "examples/plain",
+        "name: plain\n# - name: ghost\n#   op: uv@1\n#   with: {script: gone.py, sha256: 00}\nsteps:\n  - name: load\n    sql: models/load.sql\n",
+    );
+
+    let pass = run_arc(&["protocol", "check", "datasets", "examples"], tmp.path());
+    assert_eq!(
+        pass.code, 0,
+        "stdout:\n{}\nstderr:\n{}",
+        pass.stdout, pass.stderr
+    );
+    assert!(
+        pass.stdout.contains(
+            "protocol check: 3 of 3 manifest(s) loaded, 0 refused; \
+             datasets 2 (floor 1), examples 1 (floor 1); 2 of 2 pinned script(s) verified"
+        ),
+        "{}",
+        pass.stdout
+    );
+    assert!(pass.stderr.is_empty(), "{}", pass.stderr);
+
+    // One-byte edit to datasets/alpha's script breaks only datasets/alpha.
+    let edited = b"\"\"\"Lay a PDF out as CSV!\"\"\"\nprint('hello')\n";
+    let actual = sha256_hex(edited);
+    write_file(tmp.path(), "datasets/alpha/scripts/extract.py", edited);
+
+    let fail = run_arc(&["protocol", "check", "datasets", "examples"], tmp.path());
+    assert_eq!(
+        fail.code, 1,
+        "stdout:\n{}\nstderr:\n{}",
+        fail.stdout, fail.stderr
+    );
+    assert!(
+        fail.stderr
+            .contains("REFUSED datasets/alpha/arcform.yaml: step 'extract': the script ")
+            && !fail.stderr.contains("step 'uv' failed"),
+        "{}",
+        fail.stderr
+    );
+    assert!(
+        fail.stderr.contains("does not match the digest")
+            && fail.stderr.contains(&digest)
+            && fail.stderr.contains(&actual),
+        "{}",
+        fail.stderr
+    );
+    assert!(
+        !fail.stderr.contains("datasets/beta"),
+        "passing manifest must not appear in stderr:\n{}",
+        fail.stderr
+    );
+    assert!(
+        !fail.stdout.contains("loaded  datasets/alpha/arcform.yaml"),
+        "refused manifest must not be printed as loaded:\n{}",
+        fail.stdout
+    );
+    assert!(
+        fail.stdout.contains(
+            "protocol check: 2 of 3 manifest(s) loaded, 1 refused; \
+             datasets 2 (floor 1), examples 1 (floor 1); 1 of 2 pinned script(s) verified"
+        ),
+        "{}",
+        fail.stdout
+    );
+}
+
+#[test]
+fn protocol_check_refuses_missing_script_missing_pin_and_multiple_broken_steps() {
+    let tmp = tempfile::tempdir().unwrap();
+    let script = b"print('ok')\n";
+    let digest = sha256_hex(script);
+
+    // Missing script on disk.
+    write_manifest(
+        tmp.path(),
+        "missing_file",
+        &uv_manifest("missing_file", "scripts/extract.py", &digest),
+    );
+    let missing = run_arc(&["protocol", "check", "missing_file"], tmp.path());
+    assert_eq!(missing.code, 1, "{}", missing.stderr);
+    assert!(
+        missing
+            .stderr
+            .contains("REFUSED missing_file/arcform.yaml: step 'extract':")
+            && missing.stderr.contains("is not readable")
+            && !missing.stderr.contains("does not match the digest"),
+        "{}",
+        missing.stderr
+    );
+
+    // Missing sha256 pin.
+    write_file(tmp.path(), "no_pin/scripts/extract.py", script);
+    write_manifest(
+        tmp.path(),
+        "no_pin",
+        "\
+name: no_pin
+steps:
+  - name: extract
+    op: uv@1
+    with:
+      script: scripts/extract.py
+      reads: [in.csv]
+      produces: [build/out.csv]
+",
+    );
+    let no_pin = run_arc(&["protocol", "check", "no_pin"], tmp.path());
+    assert_eq!(no_pin.code, 1, "{}", no_pin.stderr);
+    assert!(
+        no_pin.stderr.contains("REFUSED no_pin/arcform.yaml:") && no_pin.stderr.contains("sha256"),
+        "{}",
+        no_pin.stderr
+    );
+
+    // Uppercase sha256 pin.
+    write_file(tmp.path(), "upper_pin/scripts/extract.py", script);
+    write_manifest(
+        tmp.path(),
+        "upper_pin",
+        &uv_manifest("upper_pin", "scripts/extract.py", &digest.to_uppercase()),
+    );
+    let upper = run_arc(&["protocol", "check", "upper_pin"], tmp.path());
+    assert_eq!(upper.code, 1, "{}", upper.stderr);
+    assert!(
+        upper.stderr.contains("REFUSED upper_pin/arcform.yaml:")
+            && upper.stderr.contains("lowercase"),
+        "{}",
+        upper.stderr
+    );
+
+    // Missing script field.
+    write_manifest(
+        tmp.path(),
+        "no_script",
+        &format!(
+            "\
+name: no_script
+steps:
+  - name: extract
+    op: uv@1
+    with:
+      sha256: \"{digest}\"
+      reads: [in.csv]
+      produces: [build/out.csv]
+"
+        ),
+    );
+    let no_script = run_arc(&["protocol", "check", "no_script"], tmp.path());
+    assert_eq!(no_script.code, 1, "{}", no_script.stderr);
+    assert!(
+        no_script.stderr.contains("REFUSED no_script/arcform.yaml:")
+            && no_script.stderr.contains("script"),
+        "{}",
+        no_script.stderr
+    );
+
+    // Multiple broken steps in one manifest: both reported, manifest counted once.
+    write_file(tmp.path(), "two_bad/scripts/a.py", b"print('changed')\n");
+    write_manifest(
+        tmp.path(),
+        "two_bad",
+        &format!(
+            "\
+name: two_bad
+steps:
+  - name: first
+    op: uv@1
+    with:
+      script: scripts/a.py
+      sha256: \"{digest}\"
+      reads: [in.csv]
+      produces: [build/a.csv]
+  - name: second
+    op: uv@1
+    with:
+      script: scripts/b.py
+      sha256: \"{digest}\"
+      reads: [in.csv]
+      produces: [build/b.csv]
+"
+        ),
+    );
+    let two_bad = run_arc(&["protocol", "check", "two_bad"], tmp.path());
+    assert_eq!(two_bad.code, 1, "{}", two_bad.stderr);
+    assert!(
+        two_bad
+            .stderr
+            .contains("REFUSED two_bad/arcform.yaml: step 'first':")
+            && two_bad.stderr.contains("does not match the digest"),
+        "{}",
+        two_bad.stderr
+    );
+    assert!(
+        two_bad
+            .stderr
+            .contains("REFUSED two_bad/arcform.yaml: step 'second':")
+            && two_bad.stderr.contains("is not readable"),
+        "{}",
+        two_bad.stderr
+    );
+    assert!(
+        two_bad.stdout.contains(
+            "protocol check: 0 of 1 manifest(s) loaded, 1 refused; 0 of 2 pinned script(s) verified"
+        ),
+        "{}",
+        two_bad.stdout
+    );
+}
+
+#[test]
+fn protocol_check_verifies_uv_steps_inside_blocks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let script_a = b"print('a')\n";
+    let script_b = b"print('b')\n";
+    let digest_a = sha256_hex(script_a);
+    let digest_b = sha256_hex(script_b);
+
+    // 1. only_if block
+    write_file(tmp.path(), "cond/scripts/run.py", script_a);
+    write_manifest(
+        tmp.path(),
+        "cond",
+        &format!(
+            "\
+name: cond
+steps:
+  - name: maybe
+    only_if: \"SELECT true\"
+    steps:
+      - name: inner_uv
+        op: uv@1
+        with:
+          script: scripts/run.py
+          sha256: \"{digest_a}\"
+          reads: [in.csv]
+          produces: [build/out.csv]
+"
+        ),
+    );
+    let ok = run_arc(&["protocol", "check", "cond"], tmp.path());
+    assert_eq!(ok.code, 0, "{}", ok.stderr);
+    assert!(
+        ok.stdout.contains("1 of 1 pinned script(s) verified"),
+        "{}",
+        ok.stdout
+    );
+    write_file(tmp.path(), "cond/scripts/run.py", b"print('A')\n");
+    let broken = run_arc(&["protocol", "check", "cond"], tmp.path());
+    assert_eq!(broken.code, 1, "{}", broken.stderr);
+    assert!(
+        broken
+            .stderr
+            .contains("REFUSED cond/arcform.yaml: step 'inner_uv':")
+            && broken.stderr.contains("does not match the digest"),
+        "{}",
+        broken.stderr
+    );
+
+    // 2. retry block
+    write_file(tmp.path(), "retried/scripts/run.py", script_a);
+    write_manifest(
+        tmp.path(),
+        "retried",
+        &format!(
+            "\
+name: retried
+steps:
+  - name: again
+    retry:
+      max_attempts: 2
+    steps:
+      - name: retry_uv
+        op: uv@1
+        with:
+          script: scripts/run.py
+          sha256: \"{digest_a}\"
+          reads: [in.csv]
+          produces: [build/out.csv]
+"
+        ),
+    );
+    assert_eq!(
+        run_arc(&["protocol", "check", "retried"], tmp.path()).code,
+        0
+    );
+    fs::remove_file(tmp.path().join("retried/scripts/run.py")).unwrap();
+    let missing_retry = run_arc(&["protocol", "check", "retried"], tmp.path());
+    assert_eq!(missing_retry.code, 1, "{}", missing_retry.stderr);
+    assert!(
+        missing_retry
+            .stderr
+            .contains("REFUSED retried/arcform.yaml: step 'retry_uv':")
+            && missing_retry.stderr.contains("is not readable"),
+        "{}",
+        missing_retry.stderr
+    );
+
+    // 3. for_each (table source) with static script and sha256, templated reads/produces.
+    write_file(tmp.path(), "list_static/scripts/run.py", script_a);
+    write_manifest(
+        tmp.path(),
+        "list_static",
+        &format!(
+            "\
+name: list_static
+steps:
+  - name: listed
+    sql: listed.sql
+  - name: per_item
+    for_each: {{ table: listed, key: ticker }}
+    steps:
+      - name: extract_item
+        op: uv@1
+        with:
+          script: scripts/run.py
+          sha256: \"{digest_a}\"
+          args: [\"{{{{ticker}}}}\"]
+          reads: [\"data/{{{{ticker}}}}.csv\"]
+          produces: [\"build/{{{{ticker}}}}/\"]
+"
+        ),
+    );
+    let list_ok = run_arc(&["protocol", "check", "list_static"], tmp.path());
+    assert_eq!(list_ok.code, 0, "{}", list_ok.stderr);
+    assert!(
+        list_ok.stdout.contains("1 of 1 pinned script(s) verified"),
+        "{}",
+        list_ok.stdout
+    );
+    write_file(tmp.path(), "list_static/scripts/run.py", b"print('a!')\n");
+    let list_broken = run_arc(&["protocol", "check", "list_static"], tmp.path());
+    assert_eq!(list_broken.code, 1, "{}", list_broken.stderr);
+    assert!(
+        list_broken
+            .stderr
+            .contains("REFUSED list_static/arcform.yaml: step 'extract_item':")
+            && list_broken.stderr.contains("does not match the digest"),
+        "{}",
+        list_broken.stderr
+    );
+
+    // 4. for_each (inline values) with templated script and sha256.
+    write_file(tmp.path(), "list_values/scripts/a.py", script_a);
+    write_file(tmp.path(), "list_values/scripts/b.py", script_b);
+    write_manifest(
+        tmp.path(),
+        "list_values",
+        &format!(
+            "\
+name: list_values
+steps:
+  - name: per_script
+    for_each:
+      key: id
+      values:
+        - {{ id: a, file: a.py, sha: \"{digest_a}\" }}
+        - {{ id: b, file: b.py, sha: \"{digest_b}\" }}
+    steps:
+      - name: run_script
+        op: uv@1
+        with:
+          script: \"scripts/{{{{file}}}}\"
+          sha256: \"{{{{sha}}}}\"
+          reads: [\"in/{{{{id}}}}.csv\"]
+          produces: [\"build/{{{{id}}}}.csv\"]
+"
+        ),
+    );
+    let values_ok = run_arc(&["protocol", "check", "list_values"], tmp.path());
+    assert_eq!(values_ok.code, 0, "{}", values_ok.stderr);
+    assert!(
+        values_ok
+            .stdout
+            .contains("2 of 2 pinned script(s) verified"),
+        "{}",
+        values_ok.stdout
+    );
+    write_file(tmp.path(), "list_values/scripts/b.py", b"print('B')\n");
+    let values_broken = run_arc(&["protocol", "check", "list_values"], tmp.path());
+    assert_eq!(values_broken.code, 1, "{}", values_broken.stderr);
+    assert!(
+        values_broken
+            .stderr
+            .contains("REFUSED list_values/arcform.yaml: step 'run_script' (item 'b'):")
+            && values_broken.stderr.contains("does not match the digest"),
+        "{}",
+        values_broken.stderr
+    );
+    assert!(
+        values_broken
+            .stdout
+            .contains("1 of 2 pinned script(s) verified"),
+        "{}",
+        values_broken.stdout
+    );
+
+    // 5. for_each (table source) with static script and templated sha256 reports the
+    //    deferred step in stdout and census, and still refuses a missing static script.
+    write_file(tmp.path(), "list_dyn_sha/scripts/run.py", script_a);
+    write_manifest(
+        tmp.path(),
+        "list_dyn_sha",
+        "\
+name: list_dyn_sha
+steps:
+  - name: listed
+    sql: listed.sql
+  - name: per_item
+    for_each: { table: listed, key: id }
+    steps:
+      - name: run_dyn
+        op: uv@1
+        with:
+          script: scripts/run.py
+          sha256: \"{{sha}}\"
+          reads: [\"in/{{id}}.csv\"]
+          produces: [\"build/{{id}}.csv\"]
+",
+    );
+    let dyn_ok = run_arc(&["protocol", "check", "list_dyn_sha"], tmp.path());
+    assert_eq!(dyn_ok.code, 0, "{}", dyn_ok.stderr);
+    assert!(
+        dyn_ok.stdout.contains(
+            "        step 'run_dyn': pinned script not verifiable until run time (depends on table 'listed')"
+        ) && !dyn_ok.stdout.contains("deferred ")
+            && dyn_ok
+                .stdout
+                .contains("1 not verifiable until run time"),
+        "{}",
+        dyn_ok.stdout
+    );
+    fs::remove_file(tmp.path().join("list_dyn_sha/scripts/run.py")).unwrap();
+    let dyn_missing = run_arc(&["protocol", "check", "list_dyn_sha"], tmp.path());
+    assert_eq!(dyn_missing.code, 1, "{}", dyn_missing.stderr);
+    assert!(
+        dyn_missing
+            .stderr
+            .contains("REFUSED list_dyn_sha/arcform.yaml: step 'run_dyn':")
+            && dyn_missing.stderr.contains("is not readable"),
+        "{}",
+        dyn_missing.stderr
+    );
+
+    // 6. for_each (table source) with templated script reports the deferred step instead
+    //    of passing over it silently.
+    write_manifest(
+        tmp.path(),
+        "list_dyn_script",
+        &format!(
+            "\
+name: list_dyn_script
+steps:
+  - name: listed
+    sql: listed.sql
+  - name: per_item
+    for_each: {{ table: listed, key: id }}
+    steps:
+      - name: run_dyn_script
+        op: uv@1
+        with:
+          script: \"scripts/{{{{file}}}}\"
+          sha256: \"{digest_a}\"
+          reads: [\"in/{{{{id}}}}.csv\"]
+          produces: [\"build/{{{{id}}}}.csv\"]
+"
+        ),
+    );
+    let dyn_script = run_arc(&["protocol", "check", "list_dyn_script"], tmp.path());
+    assert_eq!(dyn_script.code, 0, "{}", dyn_script.stderr);
+    assert!(
+        dyn_script.stdout.contains(
+            "step 'run_dyn_script': pinned script not verifiable until run time (depends on table 'listed')"
+        ) && dyn_script
+            .stdout
+            .contains("1 not verifiable until run time"),
+        "{}",
+        dyn_script.stdout
+    );
+
+    // 7. for_each with empty inline `values: []` is refused rather than silently verifying
+    //    zero items.
+    write_manifest(
+        tmp.path(),
+        "list_empty_values",
+        "\
+name: list_empty_values
+steps:
+  - name: empty_list
+    for_each:
+      key: id
+      values: []
+    steps:
+      - name: run_empty
+        op: uv@1
+        with:
+          script: scripts/missing.py
+          sha256: \"{{sha}}\"
+          reads: [\"in/{{id}}.csv\"]
+          produces: [\"build/{{id}}.csv\"]
+",
+    );
+    let empty_vals = run_arc(&["protocol", "check", "list_empty_values"], tmp.path());
+    assert_eq!(empty_vals.code, 1, "{}", empty_vals.stderr);
+    assert!(
+        empty_vals
+            .stderr
+            .contains("REFUSED list_empty_values/arcform.yaml: step 'run_empty':")
+            && empty_vals.stderr.contains("the list is empty"),
+        "{}",
+        empty_vals.stderr
+    );
+
+    // 8. for_each with inline `values:` missing a referenced column fails fill cleanly.
+    write_file(tmp.path(), "list_missing_col/scripts/a.py", script_a);
+    write_manifest(
+        tmp.path(),
+        "list_missing_col",
+        "\
+name: list_missing_col
+steps:
+  - name: per_script
+    for_each:
+      key: id
+      values:
+        - { id: a, file: a.py }
+    steps:
+      - name: run_missing_col
+        op: uv@1
+        with:
+          script: \"scripts/{{file}}\"
+          sha256: \"{{sha}}\"
+          reads: [\"in/{{id}}.csv\"]
+          produces: [\"build/{{id}}.csv\"]
+",
+    );
+    let missing_col = run_arc(&["protocol", "check", "list_missing_col"], tmp.path());
+    assert_eq!(missing_col.code, 1, "{}", missing_col.stderr);
+    assert!(
+        missing_col
+            .stderr
+            .contains("REFUSED list_missing_col/arcform.yaml: step 'run_missing_col' (item 'a'):")
+            && missing_col.stderr.contains("sha"),
+        "{}",
+        missing_col.stderr
+    );
+
+    // 9. Manifest with both a refused static pin and a deferred runtime pin prints both
+    //    the refusal on stderr and the deferred step line on stdout.
+    write_file(
+        tmp.path(),
+        "mixed_refuse_defer/scripts/a.py",
+        b"print('X')\n",
+    );
+    write_manifest(
+        tmp.path(),
+        "mixed_refuse_defer",
+        &format!(
+            "\
+name: mixed_refuse_defer
+steps:
+  - name: listed
+    sql: listed.sql
+  - name: bad_static
+    op: uv@1
+    with:
+      script: scripts/a.py
+      sha256: \"{digest_a}\"
+      reads: [in.csv]
+      produces: [build/static.csv]
+  - name: per_item
+    for_each: {{ table: listed, key: id }}
+    steps:
+      - name: deferred_uv
+        op: uv@1
+        with:
+          script: \"scripts/{{{{file}}}}\"
+          sha256: \"{digest_a}\"
+          reads: [\"in/{{{{id}}}}.csv\"]
+          produces: [\"build/{{{{id}}}}.csv\"]
+"
+        ),
+    );
+    let mixed = run_arc(&["protocol", "check", "mixed_refuse_defer"], tmp.path());
+    assert_eq!(mixed.code, 1, "{}", mixed.stderr);
+    assert!(
+        mixed
+            .stderr
+            .contains("REFUSED mixed_refuse_defer/arcform.yaml: step 'bad_static':"),
+        "{}",
+        mixed.stderr
+    );
+    assert!(
+        mixed.stdout.contains(
+            "deferred mixed_refuse_defer/arcform.yaml: step 'deferred_uv': pinned script not verifiable until run time (depends on table 'listed')"
+        ) && mixed.stdout.contains("1 not verifiable until run time"),
+        "{}",
+        mixed.stdout
+    );
+}
+
+#[test]
+fn protocol_check_verifies_bun_uvr_and_script_header_rules() {
+    let tmp = tempfile::tempdir().unwrap();
+    let js = b"console.log('hi');\n";
+    let r = b"cat('hi\\n')\n";
+    let js_digest = sha256_hex(js);
+    let r_digest = sha256_hex(r);
+
+    write_file(tmp.path(), "siblings/scripts/run.ts", js);
+    write_file(tmp.path(), "siblings/scripts/run.R", r);
+    write_manifest(
+        tmp.path(),
+        "siblings",
+        &format!(
+            "\
+name: siblings
+steps:
+  - name: js_step
+    op: bun@1
+    with:
+      script: scripts/run.ts
+      sha256: \"{js_digest}\"
+      reads: [in.csv]
+      produces: [build/js.csv]
+  - name: r_step
+    op: uvr@1
+    with:
+      script: scripts/run.R
+      sha256: \"{r_digest}\"
+      r: \"4.5.1\"
+      reads: [in.csv]
+      produces: [build/r.csv]
+"
+        ),
+    );
+    let ok = run_arc(&["protocol", "check", "siblings"], tmp.path());
+    assert_eq!(ok.code, 0, "{}", ok.stderr);
+    assert!(
+        ok.stdout.contains("2 of 2 pinned script(s) verified"),
+        "{}",
+        ok.stdout
+    );
+
+    // One-byte edit to bun@1 script is caught.
+    write_file(
+        tmp.path(),
+        "siblings/scripts/run.ts",
+        b"console.log('HI');\n",
+    );
+    let bad_js = run_arc(&["protocol", "check", "siblings"], tmp.path());
+    assert_eq!(bad_js.code, 1, "{}", bad_js.stderr);
+    assert!(
+        bad_js
+            .stderr
+            .contains("REFUSED siblings/arcform.yaml: step 'js_step':")
+            && bad_js.stderr.contains("does not match the digest"),
+        "{}",
+        bad_js.stderr
+    );
+    write_file(tmp.path(), "siblings/scripts/run.ts", js);
+
+    // One-byte edit to uvr@1 script is caught.
+    write_file(tmp.path(), "siblings/scripts/run.R", b"cat('HI\\n')\n");
+    let bad_r = run_arc(&["protocol", "check", "siblings"], tmp.path());
+    assert_eq!(bad_r.code, 1, "{}", bad_r.stderr);
+    assert!(
+        bad_r
+            .stderr
+            .contains("REFUSED siblings/arcform.yaml: step 'r_step':")
+            && bad_r.stderr.contains("does not match the digest"),
+        "{}",
+        bad_r.stderr
+    );
+
+    // uvr@1 script carrying its own `# /// script` header is refused even when sha256 matches.
+    let r_header = b"# /// script\n# r = \"==4.5.1\"\n# ///\ncat('hi\\n')\n";
+    let r_header_digest = sha256_hex(r_header);
+    write_file(tmp.path(), "uvr_header/scripts/run.R", r_header);
+    write_manifest(
+        tmp.path(),
+        "uvr_header",
+        &format!(
+            "\
+name: uvr_header
+steps:
+  - name: r_step
+    op: uvr@1
+    with:
+      script: scripts/run.R
+      sha256: \"{r_header_digest}\"
+      r: \"4.5.1\"
+      reads: [in.csv]
+      produces: [build/r.csv]
+"
+        ),
+    );
+    let uvr_hdr = run_arc(&["protocol", "check", "uvr_header"], tmp.path());
+    assert_eq!(uvr_hdr.code, 1, "{}", uvr_hdr.stderr);
+    assert!(
+        uvr_hdr.stderr.contains("# /// script"),
+        "{}",
+        uvr_hdr.stderr
+    );
+
+    // uv@1 script with an unpinned PEP 723 dependency is refused even when sha256 matches.
+    let unpinned_pep723 = b"# /// script\n# dependencies = [\"requests\"]\n# ///\nprint('hi')\n";
+    let pep_digest = sha256_hex(unpinned_pep723);
+    write_file(tmp.path(), "pep723/scripts/run.py", unpinned_pep723);
+    write_manifest(
+        tmp.path(),
+        "pep723",
+        &uv_manifest("pep723", "scripts/run.py", &pep_digest),
+    );
+    let pep = run_arc(&["protocol", "check", "pep723"], tmp.path());
+    assert_eq!(pep.code, 1, "{}", pep.stderr);
+    assert!(
+        pep.stderr.contains("PEP 723") && pep.stderr.contains("not pinned"),
+        "{}",
+        pep.stderr
+    );
+}
+
+#[test]
+fn protocol_check_verifies_shared_parent_scripts_and_refuses_directories() {
+    let tmp = tempfile::tempdir().unwrap();
+    let script = b"print('shared')\n";
+    let digest = sha256_hex(script);
+    write_file(tmp.path(), "scripts/shared.py", script);
+
+    // Author-written shared script outside the Protocol folder (`../../scripts/shared.py`)
+    // passes when its bytes match the pinned sha256, and fails on a one-byte edit.
+    write_manifest(
+        tmp.path(),
+        "datasets/shared_user",
+        &uv_manifest("shared_user", "../../scripts/shared.py", &digest),
+    );
+    let ok = run_arc(&["protocol", "check", "datasets"], tmp.path());
+    assert_eq!(ok.code, 0, "{}", ok.stderr);
+    assert!(
+        ok.stdout.contains("1 of 1 pinned script(s) verified"),
+        "{}",
+        ok.stdout
+    );
+
+    write_file(tmp.path(), "scripts/shared.py", b"print('SHARED')\n");
+    let edited = run_arc(&["protocol", "check", "datasets"], tmp.path());
+    assert_eq!(edited.code, 1, "{}", edited.stderr);
+    assert!(
+        edited
+            .stderr
+            .contains("REFUSED datasets/shared_user/arcform.yaml: step 'extract':")
+            && edited.stderr.contains("does not match the digest"),
+        "{}",
+        edited.stderr
+    );
+
+    // Directory at `script:` refused as not a regular file.
+    fs::create_dir_all(tmp.path().join("dir_script/scripts/subdir")).unwrap();
+    write_manifest(
+        tmp.path(),
+        "dir_script",
+        &uv_manifest("dir_script", "scripts/subdir", &digest),
+    );
+    let dir_run = run_arc(&["protocol", "check", "dir_script"], tmp.path());
+    assert_eq!(dir_run.code, 1, "{}", dir_run.stderr);
+    assert!(
+        dir_run.stderr.contains("not a regular file"),
+        "{}",
+        dir_run.stderr
+    );
+}
+
+#[test]
+fn protocol_check_contains_templated_script_paths_inside_protocol_folder() {
+    let tmp = tempfile::tempdir().unwrap();
+    let script = b"print('outside')\n";
+    let digest = sha256_hex(script);
+    write_file(tmp.path(), "outside.py", script);
+
+    // A templated `script:` path whose filled path leaves the Protocol folder lexically
+    // (`../{{file}}`) is refused, matching block preflight.
+    write_manifest(
+        tmp.path(),
+        "templated_parent",
+        &format!(
+            "\
+name: templated_parent
+steps:
+  - name: per_script
+    for_each:
+      key: id
+      values:
+        - {{ id: a, file: outside.py, sha: \"{digest}\" }}
+    steps:
+      - name: run_script
+        op: uv@1
+        with:
+          script: \"../{{{{file}}}}\"
+          sha256: \"{{{{sha}}}}\"
+          reads: [\"in/{{{{id}}}}.csv\"]
+          produces: [\"build/{{{{id}}}}.csv\"]
+"
+        ),
+    );
+    let parent = run_arc(&["protocol", "check", "templated_parent"], tmp.path());
+    assert_eq!(parent.code, 1, "{}", parent.stderr);
+    assert!(
+        parent
+            .stderr
+            .contains("resolves outside the Protocol folder"),
+        "{}",
+        parent.stderr
+    );
+
+    // A templated `script:` path containing a lexical `..` component (`scripts/../scripts/{{file}}`)
+    // is refused by `leaves_the_folder` even though it resolves back inside the folder.
+    write_file(tmp.path(), "templated_dotdot/scripts/a.py", script);
+    write_manifest(
+        tmp.path(),
+        "templated_dotdot",
+        &format!(
+            "\
+name: templated_dotdot
+steps:
+  - name: per_script
+    for_each:
+      key: id
+      values:
+        - {{ id: a, file: a.py, sha: \"{digest}\" }}
+    steps:
+      - name: run_script
+        op: uv@1
+        with:
+          script: \"scripts/../scripts/{{{{file}}}}\"
+          sha256: \"{{{{sha}}}}\"
+          reads: [\"in/{{{{id}}}}.csv\"]
+          produces: [\"build/{{{{id}}}}.csv\"]
+"
+        ),
+    );
+    let dotdot = run_arc(&["protocol", "check", "templated_dotdot"], tmp.path());
+    assert_eq!(dotdot.code, 1, "{}", dotdot.stderr);
+    assert!(
+        dotdot
+            .stderr
+            .contains("resolves outside the Protocol folder"),
+        "{}",
+        dotdot.stderr
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        // A templated `script:` path that escapes via a symbolic link is refused.
+        fs::create_dir_all(tmp.path().join("templated_link/scripts")).unwrap();
+        symlink(
+            tmp.path().join("outside.py"),
+            tmp.path().join("templated_link/scripts/escape.py"),
+        )
+        .unwrap();
+        write_manifest(
+            tmp.path(),
+            "templated_link",
+            &format!(
+                "\
+name: templated_link
+steps:
+  - name: per_script
+    for_each:
+      key: id
+      values:
+        - {{ id: a, file: escape.py, sha: \"{digest}\" }}
+    steps:
+      - name: run_script
+        op: uv@1
+        with:
+          script: \"scripts/{{{{file}}}}\"
+          sha256: \"{{{{sha}}}}\"
+          reads: [\"in/{{{{id}}}}.csv\"]
+          produces: [\"build/{{{{id}}}}.csv\"]
+"
+            ),
+        );
+        let esc = run_arc(&["protocol", "check", "templated_link"], tmp.path());
+        assert_eq!(esc.code, 1, "{}", esc.stderr);
+        assert!(
+            esc.stderr.contains("resolves outside the Protocol folder"),
+            "{}",
+            esc.stderr
+        );
+    }
 }

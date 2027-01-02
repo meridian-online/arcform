@@ -36,7 +36,7 @@ arc mcp --help
 
 Release builds of arc include the MCP server. A development build made without the `mcp` feature does not, and `arc mcp` is then refused as an unrecognised subcommand. That matters only when the user wants to connect a chat app or another agent to arc. Tell them: "This arc was built without its MCP server; install a release build, or rebuild with `--features mcp`." With a shell you can still follow every skill through the CLI column of the verb map.
 
-When an agent started from a desktop app reports that `duckdb`, `finetype` or `uv` cannot be found although they work in the user's terminal, the app did not inherit the shell's `PATH`. Tell the user to give the MCP server an absolute path to `arc` and a `PATH` in its configuration, as the arcform README's "Using arc from an agent" section shows.
+When an agent started from a desktop app reports that `duckdb`, `finetype` or `uv` cannot be found although they work in the user's terminal, the app did not inherit the shell's `PATH`. Tell the user to give the MCP server an absolute path to `arc` and a `PATH` in its configuration, as `references/agents/desktop-chat-tools.md` and [Connect an agent to arc](https://meridian.online/docs/arcform/guides/connect-an-agent) show.
 
 ## 3. finetype's floor
 

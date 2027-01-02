@@ -24,8 +24,8 @@ to PATH the first time and READ back on every later run: rows the fit already ho
 their exact coordinates, and rows it has never seen are placed into that same layout
 with `UMAP.transform`. `projection_fit_id` then comes from the persisted fit rather than
 from the current input, so two files that share an id share a LAYOUT and their positions
-may be compared row for row even though one has more rows in it. See README.md,
-"Appending rows moves the whole map".
+may be compared row for row even though one has more rows in it. See
+eval/map-refit-stability/README.md, "Appending rows moves the whole map".
 
 NO TEXT COLUMN AND NO MODEL. `--column` names columns that are already numbers, and
 a column is numeric in either of two shapes:
@@ -45,13 +45,13 @@ work. This is the third tier and the reason is UMAP itself: `umap-learn` is the
 reference implementation, there is no DuckDB extension for it and no Rust one in this
 stack, and a reimplementation would emit different coordinates from every published
 UMAP map anyone might compare this one against. The capability is absent above, not
-merely inconvenient. See README.md.
+merely inconvenient. See docs/ARCHITECTURE.md ("umap_project@1").
 
 NOTHING HERE SCALES YOUR COLUMNS, and that is deliberate rather than an omission.
 Under `euclidean` a column with a wider spread dominates the layout, which is a
 decision about what the map should mean; it belongs in the SQL step that selects the
 columns, where it is visible and arguable, not fused into the projection. One line of
-DuckDB does it — see README.md.
+DuckDB does it; see operators/umap_project/README.md.
 
 DETERMINISM — the reason this operator can sit in a Protocol at all. Three things are
 pinned, and the third is the one a seed alone does not cover:
@@ -71,7 +71,7 @@ What is NOT pinned is the dependency set: the PEP-723 header above bounds every
 direct dependency at both ends, but a resolve inside those bounds can still pick a
 newer umap-learn, numba or DuckDB, and any of the three can move the output.
 Byte-identity is a property of a pinned environment, not of this script. See
-README.md.
+docs/ARCHITECTURE.md ("umap_project@1") and operators/umap_project/README.md.
 
 Run standalone:
     uv run operators/umap_project/umap_project.py \
@@ -130,8 +130,8 @@ Y_COL = "projection_y"
 # file may be compared position-for-position against an older one — that direction is
 # the whole guarantee. The converse does NOT hold: a MATCHING id means the same
 # question was asked, not that the same answer came back. This operator's dependency
-# resolve is not pinned (see README.md, "Does byte-identity survive a dependency
-# upgrade?"), so two machines — or the same machine after `uv` re-resolves umap-learn,
+# resolve is not pinned (see operators/umap_project/README.md, "Limits and
+# reproducibility"), so two machines — or the same machine after `uv` re-resolves umap-learn,
 # numba or DuckDB — can share a fit_id and still emit different coordinates. Only on
 # one pinned environment does a matching id also mean byte-identical output, and that
 # is the existing determinism claim, not a new one this column makes. It answers "did

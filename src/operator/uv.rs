@@ -275,7 +275,7 @@ impl UvConfig {
         }
     }
 
-    fn validate(&self) -> Result<()> {
+    pub(super) fn validate(&self) -> Result<()> {
         self.declared().validate()?;
         for dep in &self.deps {
             if let Some(why) = unpinned_dependency(dep) {

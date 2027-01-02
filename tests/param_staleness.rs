@@ -241,3 +241,95 @@ fn an_always_running_step_runs_the_skipped_command_whose_captured_value_it_names
     assert_eq!(std::fs::read_to_string(&seen).unwrap(), "50");
     assert_eq!(ranked_names(dir.path()), vec!["c"]);
 }
+
+/// A precondition-gated capture feeding an ungated command that captures its own value for a
+/// SQL step must still run on an unchanged re-run: otherwise the ungated command runs with
+/// `ARC_PARAM_A` unset, captures a broken `b`, and the SQL step overwrites its table.
+#[test]
+fn an_ungated_capturing_command_preserves_an_upstream_capture_for_sql() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("models")).unwrap();
+    std::fs::write(
+        dir.path().join("arcform.yaml"),
+        r#"name: capture_chain
+engine: duckdb
+db: build/capture_chain.db
+steps:
+  - name: get_a
+    command: "touch fresh.txt && cat a.txt"
+    output: a
+    preconditions:
+      - modified_after:
+          path: fresh.txt
+          period: 24h
+  - name: get_b
+    command: "printf 'derived-%s' \"$ARC_PARAM_A\""
+    output: b
+  - name: label
+    sql: models/label.sql
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("models/label.sql"),
+        "CREATE OR REPLACE TABLE labels AS SELECT getenv('ARC_PARAM_B') AS val;\n",
+    )
+    .unwrap();
+
+    let read_labels = || -> Vec<String> {
+        let out = Command::new("duckdb")
+            .env("DUCKDB_AGENT_MODE", "0")
+            .arg(dir.path().join("build/capture_chain.db"))
+            .args([
+                "-noheader",
+                "-list",
+                "-readonly",
+                "-c",
+                "SELECT val FROM labels",
+            ])
+            .output()
+            .expect("spawn duckdb");
+        assert!(out.status.success(), "duckdb: {:?}", out);
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect()
+    };
+
+    let a_path = dir.path().join("a.txt");
+    std::fs::write(&a_path, "alpha").unwrap();
+
+    // Run 1: fresh.txt is absent, so get_a creates it and captures "alpha"; get_b derives
+    // "derived-alpha" and label writes it to DuckDB.
+    let r1 = arc_run_with(dir.path(), &[]);
+    assert_eq!(step_outcome(&r1, "get_a"), "ran");
+    assert_eq!(step_outcome(&r1, "get_b"), "ran");
+    assert_eq!(step_outcome(&r1, "label"), "ran");
+    assert_eq!(read_labels(), vec!["derived-alpha"]);
+
+    // Run 2 (unchanged, fresh.txt is fresh): get_a still runs for get_b, get_b derives the
+    // same "derived-alpha", and label stays skipped without overwriting its table.
+    let r2 = arc_run_with(dir.path(), &[]);
+    assert_eq!(step_outcome(&r2, "get_a"), "ran");
+    assert_eq!(step_outcome(&r2, "get_b"), "ran");
+    assert_eq!(step_outcome(&r2, "label"), "skip: hash_clean");
+    assert_eq!(read_labels(), vec!["derived-alpha"]);
+
+    // Run 3 (a.txt changes while fresh.txt is still fresh): get_a captures "beta", get_b
+    // derives "derived-beta", and label reruns to update its table.
+    std::fs::write(&a_path, "beta").unwrap();
+    let r3 = arc_run_with(dir.path(), &[]);
+    assert_eq!(step_outcome(&r3, "get_a"), "ran");
+    assert_eq!(step_outcome(&r3, "get_b"), "ran");
+    assert_eq!(step_outcome(&r3, "label"), "ran");
+    assert_eq!(read_labels(), vec!["derived-beta"]);
+
+    // Run 4 (unchanged again): label returns to skipped and keeps "derived-beta".
+    let r4 = arc_run_with(dir.path(), &[]);
+    assert_eq!(step_outcome(&r4, "get_a"), "ran");
+    assert_eq!(step_outcome(&r4, "get_b"), "ran");
+    assert_eq!(step_outcome(&r4, "label"), "skip: hash_clean");
+    assert_eq!(read_labels(), vec!["derived-beta"]);
+}

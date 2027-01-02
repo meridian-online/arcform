@@ -936,6 +936,11 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
         "description": "Extra non-secret request headers (a default User-Agent is set unless overridden). Literal Authorization and Cookie headers are refused; use `headers_env` instead.",
         "additionalProperties": { "type": "string" }
     });
+    let str_headers_opendal = json!({
+        "type": "object",
+        "description": "Extra non-secret request headers (http/https only). Literal Authorization and Cookie headers are refused; use `headers_env` instead.",
+        "additionalProperties": { "type": "string" }
+    });
     let header_env_secrets_http_fetch = json!({
         "type": "object",
         "description": "Secret-backed request headers. Each value is an environment-variable name (`[A-Za-z_][A-Za-z0-9_]*`) or `{ env, prefix?, suffix? }`. Resolved values bypass the shared fetch cache and are stripped on HTTP redirects.",
@@ -992,7 +997,7 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
                     "out": { "type": "string", "description": "Destination path, relative to the protocol directory. Written atomically." },
                     "headers": str_headers,
                     "headers_env": header_env_secrets_http_fetch,
-                    "sha256": { "type": "string", "pattern": "^[0-9a-fA-F]{64}$", "description": "Pin the artifact's SHA-256. Pinned bytes are taken from the shared fetch cache without asking the origin, and a transfer that does not match is refused. The reply to any other method is checked against it too, but the request is always sent." },
+                    "sha256": { "type": "string", "pattern": "^[0-9a-fA-F]{64}$", "description": "Pin the artefact's SHA-256. Pinned bytes are taken from the shared fetch cache without asking the origin, and a transfer that does not match is refused. The reply to any other method is checked against it too, but the request is always sent." },
                     "method": { "type": "string", "enum": ["GET", "POST", "PUT", "PATCH"], "default": "GET", "description": "The request method. Any but `GET` sends the body, keeps the reply in `out` without the shared fetch cache, and fails if it is redirected." },
                     "body": { "type": "string", "description": "The request body, sent as written: a JSON document, a form, or a SOAP or XML-RPC envelope. Say what it is with a `Content-Type` in `headers`. It is part of the Protocol, so keep secrets out of it; send them with `headers_env`. Not with `GET` or `body_file`." },
                     "body_file": { "type": "string", "description": "A file whose bytes are the request body, relative to the protocol directory. Not with `GET` or `body`." }
@@ -1006,7 +1011,7 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
             json!({
                 "from": { "type": "string", "description": "Scheme-dispatched source: https://host/key, s3://bucket/key, r2://bucket/key, gcs://bucket/key, azblob://container/key, ftp://host/path, sftp://host/path, webhdfs://host/path (HDFS over HTTP) or swebhdfs://host/path (over HTTPS). A host may give a port. The path on a file server or HDFS is from its root folder, not the folder the user signs in to." },
                 "to": { "type": "string", "description": "Destination path, relative to the protocol directory. Written atomically." },
-                "headers": str_headers,
+                "headers": str_headers_opendal,
                 "headers_env": header_env_secrets_opendal,
                 "credential": store_credential_schema(true),
             }),
@@ -1392,12 +1397,12 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
         "umap_project" => object(
             json!({
                 "input": { "type": "string", "description": "Parquet holding the columns to project." },
-                "columns": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "The numeric columns to reduce, in order. A numeric scalar contributes one feature; a list/array of numerics — a vector column — contributes one per element. There is no text column and no model: to map text, write a vector column from it first (the `embed-text` operation, or `image_embed` for images)." },
-                "out": { "type": "string", "description": "Parquet to write — every input column plus projection_x and projection_y as DOUBLE, and projection_fit_id (VARCHAR, same value on every row) fingerprinting the exact numbers and knobs this fit consumed." },
+                "columns": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "The numeric columns to reduce, in order. A numeric scalar contributes one feature; a list/array of numerics (a vector column) contributes one per element. There is no text column and no model: to map text, write a vector column from it first (the `embed-text` operation, or `image_embed` for images)." },
+                "out": { "type": "string", "description": "Parquet to write: every input column plus projection_x and projection_y as DOUBLE, and projection_fit_id (VARCHAR, same value on every row) fingerprinting the exact numbers and knobs this fit consumed." },
                 "fit": { "type": "string", "description": "Where the fitted projection is kept between runs, and the field that makes the map hold still when rows are appended. Declared as an asset this step both READS and PRODUCES: the first run writes it, every later run reads it back, and rows the fit already holds come back with the same coordinates while appended rows are placed into that layout instead of starting a new one. Omit it and every run refits the whole input, so appending one row moves every point. Two consequences worth knowing before you set it: deleting the file marks the step stale and refits, which is how you ask for a new layout on purpose; and moving neighbors, min_dist or metric while a fit exists is REFUSED naming the mismatch, because those knobs are part of what the fit is." },
                 "neighbors": { "type": "integer", "minimum": 2, "default": 15, "x-at-most": { "rows_of": "input", "minus": 1, "bounds_default": true }, "x-ends": ["local", "global"], "description": "UMAP n_neighbors: low reads local structure, high reads global. At most one below the input's row count: arc run counts the rows of the Parquet `input` names when the step runs, and refuses a value above that bound before the script starts, naming the value and the row count. An unset value takes 15 or that bound, whichever is smaller. x-at-most states the bound for a program: rows_of names the with: key whose Parquet is counted, minus what is taken off its row count, and bounds_default that the bound applies to the default as well. The bound is arcform's, not umap-learn's, so umap-learn's documentation for n_neighbors does not describe it." },
                 "min_dist": { "type": "number", "minimum": 0, "exclusiveMaximum": 1, "default": 0.1, "x-ends": ["packed", "spread"], "description": "UMAP min_dist: how tightly points may pack." },
-                "metric": { "type": "string", "enum": UMAP_METRICS, "default": "euclidean", "description": "How the distance between two rows is measured. The default is the reading an arbitrary feature matrix wants; cosine is the reading an L2-normalised vector column wants. Nothing here scales your columns — under euclidean a wider-spread column dominates the layout, which is a decision for the SQL step that selects them." }
+                "metric": { "type": "string", "enum": UMAP_METRICS, "default": "euclidean", "description": "How the distance between two rows is measured. The default is the reading an arbitrary feature matrix wants; cosine is the reading an L2-normalised vector column wants. Nothing here scales your columns: under euclidean a wider-spread column dominates the layout, which is a decision for the SQL step that selects them." }
             }),
             &["input", "columns", "out"],
         ),
@@ -1424,7 +1429,7 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
                 "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$", "description": "The script's SHA-256, lowercase hex. Checked against the bytes on disk before uv is spawned, so `op: uv@1` addresses exact bytes the way a frozen-script operator does. Editing the script is therefore a manifest edit too; the refusal prints the digest it found." },
                 "deps": { "type": "array", "items": { "type": "string", "pattern": "^[A-Za-z0-9._-]+(\\[[A-Za-z0-9._,-]+\\])?==[A-Za-z0-9._+-]+$" }, "description": "Third-party requirements, each pinned `package==version`, passed to uv as --with. A range, a wildcard, an environment marker or a direct reference is refused at manifest load: any of them lets two Runs a month apart install different code while the manifest reads as unchanged." },
                 "args": { "type": "array", "items": { "type": "string" }, "description": "Arguments appended after the script path, verbatim and in order." },
-                "reads": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "What the step consumes. Required and non-empty — this is what puts the step in the asset graph, so a changed input marks it stale instead of being silently skipped. Names follow the same rule as a manifest `depends_on:`: a trailing separator is a directory, a glob metacharacter is a pattern." },
+                "reads": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "What the step consumes. Required and non-empty: this is what puts the step in the asset graph, so a changed input marks it stale instead of being silently skipped. Names follow the same rule as a manifest `depends_on:`: a trailing separator is a directory, a glob metacharacter is a pattern." },
                 "produces": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "What the step writes. Required and non-empty, so a step downstream of this one can go stale in turn." }
             }),
             &["script", "sha256", "reads", "produces"],
@@ -1435,7 +1440,7 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
                 "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$", "description": "The script's SHA-256, lowercase hex. Checked against the bytes on disk before Bun is started. Editing the script is therefore a manifest edit too; the refusal prints the digest it found." },
                 "deps": { "type": "array", "items": { "type": "string", "pattern": "^(@[A-Za-z0-9][A-Za-z0-9._-]*/)?[A-Za-z0-9][A-Za-z0-9._-]*@[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?$" }, "description": "npm packages, each pinned `name@version`. A range, a tag or an address is refused at manifest load, since any of them can install different code later. The packages these need in turn are not pinned: list one here to fix the version the script imports. A package the script imports and this leaves out is not installed." },
                 "args": { "type": "array", "items": { "type": "string" }, "description": "Arguments passed to the script, verbatim and in order." },
-                "reads": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "What the step consumes. Required and non-empty — this is what puts the step in the asset graph, so a changed input marks it stale instead of being silently skipped. Names follow the same rule as a manifest `depends_on:`: a trailing separator is a directory, a glob metacharacter is a pattern." },
+                "reads": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "What the step consumes. Required and non-empty: this is what puts the step in the asset graph, so a changed input marks it stale instead of being silently skipped. Names follow the same rule as a manifest `depends_on:`: a trailing separator is a directory, a glob metacharacter is a pattern." },
                 "produces": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "What the step writes. Required and non-empty, so a step downstream of this one can go stale in turn." }
             }),
             &["script", "sha256", "reads", "produces"],
@@ -1447,7 +1452,7 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
                 "r": { "type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$", "description": "The exact R version to run, such as `4.5.1`. uvr downloads it the first time, unless UVR_R_DOWNLOADS is `never`." },
                 "deps": { "type": "array", "items": { "type": "string", "pattern": "^[A-Za-z][A-Za-z0-9.]*[A-Za-z0-9]==[0-9]+([.-][0-9]+)+$" }, "description": "CRAN packages, each pinned `package==version`. A range, a Bioconductor package or a git address is refused at manifest load. The packages these need in turn are not pinned: list one here to pin it. A package the script loads and this leaves out is not found, even when the machine has it. An older version may have to be compiled, which needs the machine's build tools." },
                 "args": { "type": "array", "items": { "type": "string" }, "description": "Arguments passed to the script, verbatim and in order; `commandArgs(trailingOnly = TRUE)` reads them." },
-                "reads": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "What the step consumes. Required and non-empty — this is what puts the step in the asset graph, so a changed input marks it stale instead of being silently skipped. Names follow the same rule as a manifest `depends_on:`: a trailing separator is a directory, a glob metacharacter is a pattern." },
+                "reads": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "What the step consumes. Required and non-empty: this is what puts the step in the asset graph, so a changed input marks it stale instead of being silently skipped. Names follow the same rule as a manifest `depends_on:`: a trailing separator is a directory, a glob metacharacter is a pattern." },
                 "produces": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "What the step writes. Required and non-empty, so a step downstream of this one can go stale in turn." }
             }),
             &["script", "sha256", "r", "reads", "produces"],
@@ -1455,8 +1460,8 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
         "ducklake_publish" => object(
             json!({
                 "file": { "type": "string", "description": "The built Parquet to publish, relative to the protocol directory. Declared as a read, so the step runs after whatever produces it and re-runs only when it was rebuilt. A byte-for-byte copy is registered, never the file itself: a build rewrites its output in place, and a registered file must never change." },
-                "catalog": { "type": "string", "description": "The DuckLake catalog: a local catalog file, relative to the protocol directory, or a DuckLake connection string such as `postgres:dbname=lake`. A leading `ducklake:` is accepted." },
-                "data_path": { "type": "string", "description": "Optional DATA_PATH for the attach. Omitted, DuckLake uses the path the catalog records, or `<catalog>.files/` for a new file catalog. Must be local in this version." },
+                "catalog": { "type": "string", "description": "The DuckLake catalogue: a local catalogue file, relative to the protocol directory, or a DuckLake connection string such as `postgres:dbname=lake`. A leading `ducklake:` is accepted." },
+                "data_path": { "type": "string", "description": "Optional DATA_PATH for the attach. Omitted, DuckLake uses the path the catalogue records, or `<catalog>.files/` for a new file catalogue. Must be local in this version." },
                 "table": { "type": "string", "description": "`table` (schema main) or `schema.table`. Created from the file's schema if it does not exist. Each publish replaces the table's rows with the file's, as one snapshot; an unchanged file is a no-op that reports the snapshot already holding it." },
                 "credential": {
                     "type": "object",
@@ -1582,7 +1587,7 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
                 "allow_publish": {
                     "type": "boolean",
                     "default": false,
-                    "description": "Allow publish steps inside the child Protocol when the parent runs with `--publish`. When false, the child runs with `--no-publish`. Setting true makes the step run every time."
+                    "description": "Allow publish steps inside the child Protocol unless the parent runs with `--no-publish` (forwarding `--publish` when the parent runs with it). When false, the child runs with `--no-publish`. Setting true makes the step run every time."
                 }
             }),
             &["protocol"],
@@ -3768,7 +3773,7 @@ const DESCRIBED: &[Described] = &[
         name: "ducklake_publish",
         stage: crate::words::Stage::Publish,
         explorer_facing: true,
-        summary: "Publishes a Parquet file as the rows of a table in a DuckLake catalog, as one snapshot.",
+        summary: "Publishes a Parquet file as the rows of a table in a DuckLake catalogue, as one snapshot.",
         wraps: &[
             Wraps {
                 id: "ducklake",
@@ -3780,7 +3785,7 @@ const DESCRIBED: &[Described] = &[
                 id: "duckdb",
                 name: "DuckDB",
                 url: "https://duckdb.org",
-                use_: "Attaches the DuckLake catalog through its `ducklake` extension.",
+                use_: "Attaches the DuckLake catalogue through its `ducklake` extension.",
             },
         ],
         example: r#"- name: publish

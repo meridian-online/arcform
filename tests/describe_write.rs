@@ -232,14 +232,34 @@ fn lineage_matches_protocol_read_and_follows_the_protocol() {
         "COPY contacts TO 'contacts.csv';",
     )
     .unwrap();
-    let longer =
-        manifest("{lineage: docs/lineage.json}") + "  - name: export\n    sql: export.sql\n";
+    std::fs::write(
+        dir.path().join("init.sql"),
+        "CREATE OR REPLACE TABLE seed AS SELECT 1 AS n;",
+    )
+    .unwrap();
+    let longer = manifest("{lineage: docs/lineage.json}")
+        + "  - name: export\n    sql: export.sql\n\
+           hooks:\n  on_init:\n    name: setup\n    sql: init.sql\n";
     std::fs::write(dir.path().join("arcform.yaml"), longer).unwrap();
     let (third, _) = ok(arc(dir.path(), &["run"], NONE));
     assert_eq!(common::step_outcome(&third, "describe"), "ran");
     let second = matches();
-    assert_eq!(second["steps"][2]["reads"][0], "contacts");
-    assert_eq!(second["steps"][2]["creates"][0], "contacts.csv");
+    assert_eq!(second["steps"][0]["creates"][0], "seed");
+    assert_eq!(second["steps"][3]["reads"][0], "contacts");
+    assert_eq!(second["steps"][3]["creates"][0], "contacts.csv");
+
+    // Editing a SQL hook's file makes `describe` stale so lineage.json stays in step.
+    let (fourth, _) = ok(arc(dir.path(), &["run"], NONE));
+    assert_ne!(common::step_outcome(&fourth, "describe"), "ran");
+    std::fs::write(
+        dir.path().join("init.sql"),
+        "CREATE OR REPLACE TABLE renamed_seed AS SELECT 1 AS n;",
+    )
+    .unwrap();
+    let (fifth, _) = ok(arc(dir.path(), &["run"], NONE));
+    assert_eq!(common::step_outcome(&fifth, "describe"), "ran");
+    let third_lineage = matches();
+    assert_eq!(third_lineage["steps"][0]["creates"][0], "renamed_seed");
 }
 
 #[cfg(unix)]

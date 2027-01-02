@@ -11,7 +11,7 @@
 //!   3. **no contents** — no line holds a byte of a file, and a line is as long
 //!      for a large file as for a small one;
 //!   4. **one JSON object** — every line reads back through a JSON reader with
-//!      the keys the README names and no others, a path or step that is not
+//!      the keys `docs/ARCHITECTURE.md` names and no others, a path or step that is not
 //!      plain reads back as written, and a folder arc cannot write to costs the
 //!      line and not the version;
 //!   5. **git** — `git add --all` in a fresh Protocol stages the log beside
@@ -24,8 +24,8 @@
 //!      store held before it, and names the file alone when no step changed, when
 //!      the file has no steps or when the store holds no state to compare with.
 //!
-//! The README is read for the keys rather than the keys being copied here, so
-//! a README that drifts from what arc writes fails these tests.
+//! `docs/ARCHITECTURE.md` is read for the keys rather than the keys being copied here, so
+//! documentation that drifts from what arc writes fails these tests.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -154,7 +154,7 @@ struct Line {
 }
 
 impl Line {
-    /// Read `line` as one JSON object, refusing a key the README does not name
+    /// Read `line` as one JSON object, refusing a key `docs/ARCHITECTURE.md` does not name
     /// and a value that is not a string.
     fn read(line: &str) -> Line {
         let value: serde_json::Value = serde_json::from_str(line)
@@ -162,11 +162,11 @@ impl Line {
         let object = value
             .as_object()
             .unwrap_or_else(|| panic!("{line:?} is not a JSON object"));
-        let named = readme_keys();
+        let named = documented_keys();
         for key in object.keys() {
             assert!(
                 named.contains(key),
-                "{line:?} holds the key {key:?}, which the README does not name"
+                "{line:?} holds the key {key:?}, which docs/ARCHITECTURE.md does not name"
             );
         }
         let text = |key: &str| {
@@ -238,12 +238,16 @@ impl Line {
     }
 }
 
-/// Each line of the log the README's `json` blocks show, as written there.
-fn readme_objects() -> Vec<String> {
-    let readme = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("README.md"))
-        .expect("read the README");
+/// Each line of the log `docs/ARCHITECTURE.md`'s `json` blocks show, as written there.
+fn documented_objects() -> Vec<String> {
+    let arch = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("docs")
+            .join("ARCHITECTURE.md"),
+    )
+    .expect("read docs/ARCHITECTURE.md");
     let mut shown = Vec::new();
-    let mut rest = readme.as_str();
+    let mut rest = arch.as_str();
     while let Some((_, after)) = rest.split_once("```json\n{\"at\"") {
         let (block, tail) = after.split_once("\n```").expect("the block closes");
         shown.push(format!("{{\"at\"{block}"));
@@ -251,20 +255,24 @@ fn readme_objects() -> Vec<String> {
     }
     assert!(
         !shown.is_empty(),
-        "the README shows a line of the log in a json block"
+        "docs/ARCHITECTURE.md shows a line of the log in a json block"
     );
     shown
 }
 
-/// The keys the README names: those of the lines its `json` blocks show, each
+/// The keys `docs/ARCHITECTURE.md` names: those of the lines its `json` blocks show, each
 /// of which its list of keys names in backticks.
-fn readme_keys() -> Vec<String> {
-    let readme = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("README.md"))
-        .expect("read the README");
+fn documented_keys() -> Vec<String> {
+    let arch = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("docs")
+            .join("ARCHITECTURE.md"),
+    )
+    .expect("read docs/ARCHITECTURE.md");
     let mut keys: Vec<String> = Vec::new();
-    for shown in readme_objects() {
+    for shown in documented_objects() {
         let object: serde_json::Map<String, serde_json::Value> =
-            serde_json::from_str(&shown).expect("the README's line is a JSON object");
+            serde_json::from_str(&shown).expect("docs/ARCHITECTURE.md's line is a JSON object");
         for key in object.keys() {
             if !keys.contains(key) {
                 keys.push(key.clone());
@@ -273,8 +281,8 @@ fn readme_keys() -> Vec<String> {
     }
     for key in &keys {
         assert!(
-            readme.contains(&format!("- `{key}`")) || readme.contains(&format!(" and `{key}`:")),
-            "the README's list of keys does not name {key:?}"
+            arch.contains(&format!("- `{key}`")) || arch.contains(&format!(" and `{key}`:")),
+            "docs/ARCHITECTURE.md's list of keys does not name {key:?}"
         );
     }
     keys
@@ -643,8 +651,8 @@ fn a_restore_writes_the_line_of_the_checkpoint_it_takes() {
 
 #[test]
 fn every_line_is_one_json_object_with_the_readme_keys_and_odd_names_read_back_as_written() {
-    // The README shows lines holding every key between them, and names each of them.
-    let mut keys = readme_keys();
+    // docs/ARCHITECTURE.md shows lines holding every key between them, and names each of them.
+    let mut keys = documented_keys();
     keys.sort_unstable();
     assert_eq!(
         keys,
@@ -661,7 +669,7 @@ fn every_line_is_one_json_object_with_the_readme_keys_and_odd_names_read_back_as
             "version"
         ]
     );
-    for shown in readme_objects() {
+    for shown in documented_objects() {
         Line::read(&shown);
     }
 

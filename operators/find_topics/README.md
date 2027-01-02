@@ -11,10 +11,6 @@ Discovers topics across a Parquet file's text column using scikit-learn's latent
 
 The frozen script pins its Python packages, runs single-threaded (`n_jobs=1` and single-thread BLAS environment pins), uses batch variational inference (`learning_method="batch"`), and seeds scikit-learn with `seed` (default `123456`). When `id` is set, rows are sorted by `id` before fitting so two runs on the same documents write byte-identical Parquet files regardless of input row order.
 
-## Why `uv`
-
-arc builds capabilities as DuckDB extensions first, then in Rust, and reaches a managed Python environment (`uv`) only when the tiers above cannot carry the work. Neither the vetted DuckDB extensions nor crates.io holds a maintained latent Dirichlet allocation implementation, so `find_topics@1` runs scikit-learn under `uv`.
-
 <!-- arc:reference:start -->
 
 ## Reference
@@ -72,3 +68,7 @@ Discovers topics across a Parquet file's text column with latent Dirichlet alloc
 ```
 
 <!-- arc:reference:end -->
+
+## Why `uv`
+
+arc builds capabilities as DuckDB extensions first, then in Rust, and reaches a managed Python environment (`uv`) only when the tiers above cannot carry the work. Neither the vetted DuckDB extensions nor crates.io holds a maintained latent Dirichlet allocation implementation, so `find_topics@1` runs scikit-learn under `uv`.
