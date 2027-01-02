@@ -509,72 +509,6 @@ pub(crate) fn has_placeholder(text: &str) -> bool {
     !placeholders(text).is_empty()
 }
 
-/// Convert inline `for_each.values:` entries into [`Item`]s without opening a database
-/// or reading external files.
-fn items_from_values(
-    block_name: &str,
-    key: &str,
-    values: &[serde_yaml::Value],
-) -> Result<Vec<Item>> {
-    let fail = |msg: String| Error::BlockFailed {
-        step: block_name.to_string(),
-        reason: format!("block '{block_name}': {msg}"),
-    };
-    let mut rows = Vec::with_capacity(values.len());
-    for (at, yaml_val) in values.iter().enumerate() {
-        let row = if let serde_yaml::Value::Mapping(map) = yaml_val {
-            let mut row = IndexMap::with_capacity(map.len());
-            for (k, v) in map {
-                let key_str = k.as_str().ok_or_else(|| {
-                    fail(format!(
-                        "item {} of the list has a non-text field name",
-                        at + 1
-                    ))
-                })?;
-                let json_v = serde_json::to_value(v).map_err(|e| {
-                    fail(format!(
-                        "item {} of the list could not be read: {e}",
-                        at + 1
-                    ))
-                })?;
-                row.insert(key_str.to_string(), json_v);
-            }
-            row
-        } else {
-            let json_val: serde_json::Value = serde_json::to_value(yaml_val).map_err(|e| {
-                fail(format!(
-                    "item {} of the list could not be read: {e}",
-                    at + 1
-                ))
-            })?;
-            json_item_to_row(block_name, at + 1, key, json_val)?
-        };
-        rows.push(row);
-    }
-    items_from_rows(block_name, key, rows)
-}
-
-/// Read the items of a `for_each` block whose list is typed inline under `values:`, or
-/// `Ok(None)` when the block has no `for_each` or reads its list from a `table:` or `file:`.
-/// Refuses an empty `values: []` list, matching [`read_list`].
-#[cfg(feature = "cli")]
-pub(crate) fn read_values_list(block: &Step) -> Result<Option<Vec<Item>>> {
-    let Some(list) = &block.for_each else {
-        return Ok(None);
-    };
-    let Some(values) = &list.values else {
-        return Ok(None);
-    };
-    let items = items_from_values(&block.name, &list.key, values)?;
-    if items.is_empty() {
-        return Err(Error::BlockFailed {
-            step: block.name.clone(),
-            reason: format!("block '{}': the list is empty", block.name),
-        });
-    }
-    Ok(Some(items))
-}
-
 /// Read the items of a `for_each` block from its `values:`, `table:`, or `file:` source.
 /// Typed values and files preserve the order written; table rows run in key order.
 /// Refuses an empty list, a missing key column, a reserved column name, an empty key, or
@@ -597,7 +531,38 @@ pub(crate) fn read_list(
     };
 
     let (items, empty_label) = if let Some(values) = &list.values {
-        (items_from_values(&block.name, &list.key, values)?, None)
+        let mut rows = Vec::with_capacity(values.len());
+        for (at, yaml_val) in values.iter().enumerate() {
+            let row = if let serde_yaml::Value::Mapping(map) = yaml_val {
+                let mut row = IndexMap::with_capacity(map.len());
+                for (k, v) in map {
+                    let key_str = k.as_str().ok_or_else(|| {
+                        fail(format!(
+                            "item {} of the list has a non-text field name",
+                            at + 1
+                        ))
+                    })?;
+                    let json_v = serde_json::to_value(v).map_err(|e| {
+                        fail(format!(
+                            "item {} of the list could not be read: {e}",
+                            at + 1
+                        ))
+                    })?;
+                    row.insert(key_str.to_string(), json_v);
+                }
+                row
+            } else {
+                let json_val: serde_json::Value = serde_json::to_value(yaml_val).map_err(|e| {
+                    fail(format!(
+                        "item {} of the list could not be read: {e}",
+                        at + 1
+                    ))
+                })?;
+                json_item_to_row(&block.name, at + 1, &list.key, json_val)?
+            };
+            rows.push(row);
+        }
+        (items_from_rows(&block.name, &list.key, rows)?, None)
     } else if let Some(table) = &list.table {
         let items = crate::block_tables::read_table_items(block, db, table, &list.key)?;
         (items, Some(table.as_str()))

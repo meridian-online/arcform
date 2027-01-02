@@ -238,26 +238,13 @@ fn check_filled_script_containment(
     dir: &Path,
 ) -> std::result::Result<(), String> {
     for (path, _) in crate::block::filled_non_asset_local_paths(template, filled) {
-        if crate::block::leaves_the_folder(&path) {
+        if crate::block::leaves_the_folder(&path)
+            || !resolves_inside(dir, &dir.join(&path)).unwrap_or(false)
+        {
             return Err(format!(
                 "filled script path '{path}' resolves outside the Protocol folder {}",
                 dir.display()
             ));
-        }
-        match resolves_inside(dir, &dir.join(&path)) {
-            Ok(true) => {}
-            Ok(false) => {
-                return Err(format!(
-                    "filled script path '{path}' resolves outside the Protocol folder {}",
-                    dir.display()
-                ));
-            }
-            Err(error) => {
-                return Err(format!(
-                    "filled script path '{path}' could not be verified inside {}: {error}",
-                    dir.display()
-                ));
-            }
         }
     }
     Ok(())
@@ -276,23 +263,6 @@ fn verify_manifest_carried_scripts(manifest: &Manifest, dir: &Path) -> ScriptChe
             continue;
         }
         let step_name = step.name.trim();
-        let block = manifest.block_of(&step.name);
-        let in_list = block.is_some_and(|b| b.for_each.is_some());
-        if !in_list {
-            out.checked += 1;
-            match crate::operator::pinned_script::verify_carried_script(
-                op_ref,
-                step.with.as_ref(),
-                dir,
-            ) {
-                Ok(true) => out.verified += 1,
-                Ok(false) => {}
-                Err(why) => out.refusals.push(format!("step '{step_name}': {why}")),
-            }
-            continue;
-        }
-
-        // Inside a `for_each` block.
         let with_map = step.with.as_ref().and_then(serde_yaml::Value::as_mapping);
         let raw_script = with_map
             .and_then(|m| m.get("script"))
@@ -303,92 +273,95 @@ fn verify_manifest_carried_scripts(manifest: &Manifest, dir: &Path) -> ScriptChe
         let script_templated = raw_script.is_some_and(crate::block::has_placeholder);
         let sha_templated = raw_sha.is_some_and(crate::block::has_placeholder);
 
-        if !script_templated && !sha_templated {
-            // Static script and pin: stand in for any `{{column}}` in other fields
-            // (reads/produces/args/deps/r) while keeping `script:` and `sha256:` verbatim.
+        let templated_list = if script_templated || sha_templated {
+            manifest
+                .block_of(&step.name)
+                .and_then(|b| b.for_each.as_ref().map(|list| (b, list)))
+        } else {
+            None
+        };
+
+        let Some((block, list)) = templated_list else {
+            // Static script and pin (top-level, `only_if:`, `retry:`, or `for_each:` with
+            // static `script:` and `sha256:`): `stand_in` is a no-op outside a list and
+            // stands in for `{{column}}` in other fields inside one while keeping
+            // `script:` and `sha256:` verbatim.
             out.checked += 1;
-            match crate::block::stand_in(step) {
-                Ok(stood) => match crate::operator::pinned_script::verify_carried_script(
-                    op_ref,
-                    stood.with.as_ref(),
-                    dir,
-                ) {
-                    Ok(true) => out.verified += 1,
-                    Ok(false) => {}
-                    Err(why) => out.refusals.push(format!(
-                        "step '{step_name}': {}",
-                        crate::block::restore(&why)
-                    )),
-                },
-                Err(error) => out.refusals.push(format!("step '{step_name}': {error}")),
+            let stood = crate::block::stand_in(step).expect("validated on load");
+            match crate::operator::pinned_script::verify_carried_script(
+                op.name(),
+                stood.with.as_ref(),
+                dir,
+            ) {
+                Ok(()) => out.verified += 1,
+                Err(why) => out.refusals.push(format!(
+                    "step '{step_name}': {}",
+                    crate::block::restore(&why)
+                )),
             }
             continue;
-        }
+        };
 
-        // `script:` or `sha256:` holds a `{{column}}` placeholder.
-        let block = block.expect("in_list is true only when block_of returned Some");
-        match crate::block::read_values_list(block) {
-            Ok(Some(items)) => {
-                for item in &items {
-                    out.checked += 1;
-                    match crate::block::fill(step, item) {
-                        Ok(filled) => {
-                            if let Err(why) = check_filled_script_containment(step, &filled, dir) {
-                                out.refusals.push(format!(
-                                    "step '{step_name}' (item '{}'): {why}",
-                                    item.key
-                                ));
-                                continue;
+        if list.values.is_some() {
+            match crate::block::read_list(block, dir, Path::new(""), &manifest.inputs) {
+                Ok(items) => {
+                    for item in &items {
+                        out.checked += 1;
+                        match crate::block::fill(step, item) {
+                            Ok(filled) => {
+                                if let Err(why) =
+                                    check_filled_script_containment(step, &filled, dir)
+                                {
+                                    out.refusals.push(format!(
+                                        "step '{step_name}' (item '{}'): {why}",
+                                        item.key
+                                    ));
+                                    continue;
+                                }
+                                match crate::operator::pinned_script::verify_carried_script(
+                                    op.name(),
+                                    filled.with.as_ref(),
+                                    dir,
+                                ) {
+                                    Ok(()) => out.verified += 1,
+                                    Err(why) => out.refusals.push(format!(
+                                        "step '{step_name}' (item '{}'): {why}",
+                                        item.key
+                                    )),
+                                }
                             }
-                            match crate::operator::pinned_script::verify_carried_script(
-                                op_ref,
-                                filled.with.as_ref(),
-                                dir,
-                            ) {
-                                Ok(true) => out.verified += 1,
-                                Ok(false) => {}
-                                Err(why) => out.refusals.push(format!(
-                                    "step '{step_name}' (item '{}'): {why}",
-                                    item.key
-                                )),
-                            }
+                            Err(error) => out
+                                .refusals
+                                .push(format!("step '{step_name}' (item '{}'): {error}", item.key)),
                         }
-                        Err(error) => out
-                            .refusals
-                            .push(format!("step '{step_name}' (item '{}'): {error}", item.key)),
                     }
                 }
-            }
-            Ok(None) => {
-                // List is read from a `table:` or `file:` at run time: check a static
-                // `script:` exists as a regular file now, and report the step as not
-                // verifiable until run time so it is never passed over silently.
-                if !script_templated
-                    && let Some(script) = raw_script
-                    && let Err(why) = crate::operator::pinned_script::verify_script_file_present(
-                        op.name(),
-                        script,
-                        dir,
-                    )
-                {
-                    out.refusals.push(format!("step '{step_name}': {why}"));
-                    continue;
+                Err(error) => {
+                    out.refusals.push(format!("step '{step_name}': {error}"));
                 }
-                let source = block
-                    .for_each
-                    .as_ref()
-                    .and_then(|list| {
-                        list.table
-                            .as_deref()
-                            .map(|t| format!("table '{t}'"))
-                            .or_else(|| list.file.as_deref().map(|f| format!("file '{f}'")))
-                    })
-                    .unwrap_or_else(|| "runtime list".to_string());
-                out.deferred.push((step_name.to_string(), source));
             }
-            Err(error) => {
-                out.refusals.push(format!("step '{step_name}': {error}"));
+        } else {
+            // List is read from a `table:` or `file:` at run time: check a static
+            // `script:` exists as a regular file now, and report the step as not
+            // verifiable until run time so it is never passed over silently.
+            if !script_templated
+                && let Some(script) = raw_script
+                && let Err(why) = crate::operator::pinned_script::verify_script_file_present(
+                    op.name(),
+                    script,
+                    dir,
+                )
+            {
+                out.refusals.push(format!("step '{step_name}': {why}"));
+                continue;
             }
+            let source = list
+                .table
+                .as_deref()
+                .map(|t| format!("table '{t}'"))
+                .or_else(|| list.file.as_deref().map(|f| format!("file '{f}'")))
+                .unwrap_or_else(|| "runtime list".to_string());
+            out.deferred.push((step_name.to_string(), source));
         }
     }
     out
@@ -429,22 +402,22 @@ pub(crate) fn run_protocol_check(
                     for refusal in &scripts.refusals {
                         writeln!(err_out, "REFUSED {}: {refusal}", path.display())?;
                     }
-                    continue;
-                }
-                // The steps that run something, those inside a block among them.
-                writeln!(
-                    out,
-                    "loaded  {} ({} step(s))",
-                    path.display(),
-                    manifest.leaves().len()
-                )?;
-                for block in manifest.blocks() {
+                } else {
+                    // The steps that run something, those inside a block among them.
                     writeln!(
                         out,
-                        "        block '{}': {}",
-                        block.name.trim(),
-                        block_sentence(block)
+                        "loaded  {} ({} step(s))",
+                        path.display(),
+                        manifest.leaves().len()
                     )?;
+                    for block in manifest.blocks() {
+                        writeln!(
+                            out,
+                            "        block '{}': {}",
+                            block.name.trim(),
+                            block_sentence(block)
+                        )?;
+                    }
                 }
                 for (step_name, source) in &scripts.deferred {
                     writeln!(
@@ -1349,5 +1322,160 @@ hooks:
 
         let trailing_removed = line_diff(Path::new("README.md"), "a\nb\n", "a\n");
         assert!(trailing_removed.iter().any(|l| l == "  -b"));
+    }
+
+    #[test]
+    fn run_protocol_check_propagates_io_errors_on_refusal_and_deferred_notes() {
+        struct FailAfter {
+            allow_writes: usize,
+        }
+        impl Write for FailAfter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if self.allow_writes == 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "write failed",
+                    ));
+                }
+                self.allow_writes -= 1;
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        // Refused carried-script step: failing err_out must return Err(Error::Io).
+        let refused_dir = tmp.path().join("refused");
+        fs::create_dir_all(&refused_dir).unwrap();
+        fs::write(
+            refused_dir.join("arcform.yaml"),
+            format!(
+                "name: r\nsteps:\n  - name: s\n    op: uv@1\n    with:\n      script: missing.py\n      sha256: \"{}\"\n      reads: [in.csv]\n      produces: [out.csv]\n",
+                "0".repeat(64)
+            ),
+        )
+        .unwrap();
+        let mut out = Vec::new();
+        let mut err_out = FailAfter { allow_writes: 0 };
+        let err = run_protocol_check(&[refused_dir], &[], None, &mut out, &mut err_out)
+            .expect_err("failing err_out must propagate Io error");
+        assert!(matches!(err, Error::Io(_)), "expected Error::Io, got {err}");
+
+        // Deferred runtime-list step: failing out on the deferred line must return Err(Error::Io).
+        let deferred_dir = tmp.path().join("deferred");
+        fs::create_dir_all(&deferred_dir).unwrap();
+        fs::write(
+            deferred_dir.join("arcform.yaml"),
+            format!(
+                "name: d\nsteps:\n  - name: listed\n    sql: listed.sql\n  - name: b\n    for_each: {{ table: listed, key: id }}\n    steps:\n      - name: s\n        op: uv@1\n        with:\n          script: \"scripts/{{{{f}}}}\"\n          sha256: \"{}\"\n          reads: [\"in/{{{{id}}}}.csv\"]\n          produces: [\"out/{{{{id}}}}.csv\"]\n",
+                "0".repeat(64)
+            ),
+        )
+        .unwrap();
+        // First measure how many write() calls precede the deferred line by running once
+        // against a counting sink, then fail specifically on the deferred line's write.
+        let mut full_out = Vec::new();
+        let mut full_err = Vec::new();
+        run_protocol_check(
+            std::slice::from_ref(&deferred_dir),
+            &[],
+            None,
+            &mut full_out,
+            &mut full_err,
+        )
+        .unwrap();
+        let text = String::from_utf8(full_out).unwrap();
+        assert!(text.contains("step 's': pinned script not verifiable until run time"));
+        assert!(text.contains("1 not verifiable until run time"));
+        // Fail on the write immediately after `loaded` + `block` lines (each writeln! does
+        // one or more write calls; failing when `allow_writes` drops to 0 right after the
+        // `block` line hits the deferred writeln!).
+        struct FailOnDeferred;
+        impl Write for FailOnDeferred {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if std::str::from_utf8(buf)
+                    .is_ok_and(|s| s.contains("not verifiable until run time"))
+                {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "deferred write failed",
+                    ));
+                }
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut err_buf = Vec::new();
+        let err = run_protocol_check(
+            &[deferred_dir],
+            &[],
+            None,
+            &mut FailOnDeferred,
+            &mut err_buf,
+        )
+        .expect_err("failing out on deferred line must propagate Io error");
+        assert!(matches!(err, Error::Io(_)), "expected Error::Io, got {err}");
+
+        // Failing `loaded` and `block` writes must also propagate Io errors.
+        struct FailOnContains(&'static str);
+        impl Write for FailOnContains {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if std::str::from_utf8(buf).is_ok_and(|s| s.contains(self.0)) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "write failed",
+                    ));
+                }
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        for marker in ["loaded", "block", "not verifiable until run time"] {
+            let err = run_protocol_check(
+                &[tmp.path().join("deferred")],
+                &[],
+                None,
+                &mut FailOnContains(marker),
+                &mut Vec::new(),
+            )
+            .expect_err("failing out must propagate Io error");
+            assert!(
+                matches!(err, Error::Io(_)),
+                "marker {marker}: expected Error::Io, got {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn check_filled_script_containment_fails_closed_when_root_missing() {
+        let template_manifest = Manifest::from_yaml_str(&format!(
+            "name: p\nsteps:\n  - name: b\n    for_each: {{ key: id, values: [{{ id: a, f: a.py }}] }}\n    steps:\n      - name: s\n        op: uv@1\n        with:\n          script: \"scripts/{{{{f}}}}\"\n          sha256: \"{}\"\n          reads: [\"in/{{{{id}}}}.csv\"]\n          produces: [\"out/{{{{id}}}}.csv\"]\n",
+            "0".repeat(64)
+        ))
+        .unwrap();
+        let step = template_manifest.leaves()[0];
+        let block = template_manifest.block_of("s").unwrap();
+        let items = crate::block::read_list(
+            block,
+            Path::new("."),
+            Path::new(""),
+            &template_manifest.inputs,
+        )
+        .unwrap();
+        let filled = crate::block::fill(step, &items[0]).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let missing_dir = tmp.path().join("does_not_exist");
+        let err = check_filled_script_containment(step, &filled, &missing_dir)
+            .expect_err("missing root dir must fail closed");
+        assert!(
+            err.contains("resolves outside the Protocol folder"),
+            "{err}"
+        );
     }
 }

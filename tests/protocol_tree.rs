@@ -198,6 +198,11 @@ fn protocol_check_defaults_to_current_directory() {
         "{}",
         run.stdout
     );
+    assert!(
+        !run.stdout.contains("pinned script") && !run.stdout.contains("not verifiable"),
+        "plain manifest with no carried scripts must not print script counts:\n{}",
+        run.stdout
+    );
 }
 
 #[test]
@@ -1071,7 +1076,8 @@ fn protocol_check_verifies_uv_script_pins_and_catches_one_byte_edit() {
     );
     assert!(
         fail.stderr
-            .contains("REFUSED datasets/alpha/arcform.yaml: step 'extract':"),
+            .contains("REFUSED datasets/alpha/arcform.yaml: step 'extract': the script ")
+            && !fail.stderr.contains("step 'uv' failed"),
         "{}",
         fail.stderr
     );
@@ -1546,6 +1552,93 @@ steps:
         "{}",
         empty_vals.stderr
     );
+
+    // 8. for_each with inline `values:` missing a referenced column fails fill cleanly.
+    write_file(tmp.path(), "list_missing_col/scripts/a.py", script_a);
+    write_manifest(
+        tmp.path(),
+        "list_missing_col",
+        "\
+name: list_missing_col
+steps:
+  - name: per_script
+    for_each:
+      key: id
+      values:
+        - { id: a, file: a.py }
+    steps:
+      - name: run_missing_col
+        op: uv@1
+        with:
+          script: \"scripts/{{file}}\"
+          sha256: \"{{sha}}\"
+          reads: [\"in/{{id}}.csv\"]
+          produces: [\"build/{{id}}.csv\"]
+",
+    );
+    let missing_col = run_arc(&["protocol", "check", "list_missing_col"], tmp.path());
+    assert_eq!(missing_col.code, 1, "{}", missing_col.stderr);
+    assert!(
+        missing_col
+            .stderr
+            .contains("REFUSED list_missing_col/arcform.yaml: step 'run_missing_col' (item 'a'):")
+            && missing_col.stderr.contains("sha"),
+        "{}",
+        missing_col.stderr
+    );
+
+    // 9. Manifest with both a refused static pin and a deferred runtime pin prints both
+    //    the refusal on stderr and the deferred step line on stdout.
+    write_file(
+        tmp.path(),
+        "mixed_refuse_defer/scripts/a.py",
+        b"print('X')\n",
+    );
+    write_manifest(
+        tmp.path(),
+        "mixed_refuse_defer",
+        &format!(
+            "\
+name: mixed_refuse_defer
+steps:
+  - name: listed
+    sql: listed.sql
+  - name: bad_static
+    op: uv@1
+    with:
+      script: scripts/a.py
+      sha256: \"{digest_a}\"
+      reads: [in.csv]
+      produces: [build/static.csv]
+  - name: per_item
+    for_each: {{ table: listed, key: id }}
+    steps:
+      - name: deferred_uv
+        op: uv@1
+        with:
+          script: \"scripts/{{{{file}}}}\"
+          sha256: \"{digest_a}\"
+          reads: [\"in/{{{{id}}}}.csv\"]
+          produces: [\"build/{{{{id}}}}.csv\"]
+"
+        ),
+    );
+    let mixed = run_arc(&["protocol", "check", "mixed_refuse_defer"], tmp.path());
+    assert_eq!(mixed.code, 1, "{}", mixed.stderr);
+    assert!(
+        mixed
+            .stderr
+            .contains("REFUSED mixed_refuse_defer/arcform.yaml: step 'bad_static':"),
+        "{}",
+        mixed.stderr
+    );
+    assert!(
+        mixed.stdout.contains(
+            "step 'deferred_uv': pinned script not verifiable until run time (depends on table 'listed')"
+        ) && mixed.stdout.contains("1 not verifiable until run time"),
+        "{}",
+        mixed.stdout
+    );
 }
 
 #[test]
@@ -1760,6 +1853,42 @@ steps:
             .contains("resolves outside the Protocol folder"),
         "{}",
         parent.stderr
+    );
+
+    // A templated `script:` path containing a lexical `..` component (`scripts/../scripts/{{file}}`)
+    // is refused by `leaves_the_folder` even though it resolves back inside the folder.
+    write_file(tmp.path(), "templated_dotdot/scripts/a.py", script);
+    write_manifest(
+        tmp.path(),
+        "templated_dotdot",
+        &format!(
+            "\
+name: templated_dotdot
+steps:
+  - name: per_script
+    for_each:
+      key: id
+      values:
+        - {{ id: a, file: a.py, sha: \"{digest}\" }}
+    steps:
+      - name: run_script
+        op: uv@1
+        with:
+          script: \"scripts/../scripts/{{{{file}}}}\"
+          sha256: \"{{{{sha}}}}\"
+          reads: [\"in/{{{{id}}}}.csv\"]
+          produces: [\"build/{{{{id}}}}.csv\"]
+"
+        ),
+    );
+    let dotdot = run_arc(&["protocol", "check", "templated_dotdot"], tmp.path());
+    assert_eq!(dotdot.code, 1, "{}", dotdot.stderr);
+    assert!(
+        dotdot
+            .stderr
+            .contains("resolves outside the Protocol folder"),
+        "{}",
+        dotdot.stderr
     );
 
     #[cfg(unix)]

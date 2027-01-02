@@ -198,43 +198,39 @@ fn plain_reason(err: Error) -> String {
     }
 }
 
-/// Verify a carried-script operator step (`uv@1`, `bun@1`, `uvr@1`) against its script
-/// file resolved from `dir`: validates the config, ensures the script is a readable
-/// regular file, hashes its bytes against `sha256`, and runs the operator's pre-spawn
-/// script header checks (PEP 723 dependency pins on `uv@1`; UTF-8 and absence of an
-/// inline `# /// script` header on `uvr@1`).
-///
-/// Returns `Ok(false)` when `op_ref` is not a carried-script operator, `Ok(true)` when
-/// it is and its pin agrees, and `Err(reason)` when the step is refused.
+/// Verify a carried-script operator step (`uv`, `bun`, `uvr`) against its script file
+/// resolved from `dir`: validates the config, ensures the script is a readable regular
+/// file, hashes its bytes against `sha256`, and runs the operator's pre-spawn script
+/// header checks (PEP 723 dependency pins on `uv@1`; UTF-8 and absence of an inline
+/// `# /// script` header on `uvr@1`).
 #[cfg(feature = "cli")]
 pub(crate) fn verify_carried_script(
-    op_ref: &str,
+    op_name: &str,
     with: Option<&Value>,
     dir: &Path,
-) -> std::result::Result<bool, String> {
-    let op = crate::operator::resolve(op_ref).map_err(plain_reason)?;
+) -> std::result::Result<(), String> {
     let with = with.unwrap_or(&Value::Null);
-    match op.name() {
+    match op_name {
         "uv" => {
             let cfg = super::uv::UvConfig::parse(with).map_err(plain_reason)?;
             cfg.validate().map_err(plain_reason)?;
             super::uv::uv_invocation(&cfg, dir).map_err(plain_reason)?;
-            Ok(true)
+            Ok(())
         }
         "bun" => {
             let cfg = BunConfig::parse(with).map_err(plain_reason)?;
             cfg.validate().map_err(plain_reason)?;
             cfg.declared().pinned_bytes(dir).map_err(plain_reason)?;
-            Ok(true)
+            Ok(())
         }
         "uvr" => {
             let cfg = UvrConfig::parse(with).map_err(plain_reason)?;
             cfg.validate().map_err(plain_reason)?;
             let bytes = cfg.declared().pinned_bytes(dir).map_err(plain_reason)?;
             cfg.with_header(bytes).map_err(plain_reason)?;
-            Ok(true)
+            Ok(())
         }
-        _ => Ok(false),
+        other => unreachable!("verify_carried_script called for non-script operator '{other}'"),
     }
 }
 
@@ -808,6 +804,78 @@ mod tests {
             assert!(runs_a_carried_script(op), "{op}");
         }
         assert!(!runs_a_carried_script("splink"));
+    }
+
+    #[cfg(feature = "cli")]
+    #[test]
+    fn verify_carried_script_checks_validation_digest_and_headers_for_all_three_operators() {
+        let dir = tempfile::tempdir().unwrap();
+        let py = b"print('py')\n";
+        let js = b"console.log('js');\n";
+        let r = b"cat('r\\n')\n";
+        std::fs::write(dir.path().join("s.py"), py).unwrap();
+        std::fs::write(dir.path().join("s.ts"), js).unwrap();
+        std::fs::write(dir.path().join("s.R"), r).unwrap();
+
+        let py_sha = crate::state::content_hash(py);
+        let js_sha = crate::state::content_hash(js);
+        let r_sha = crate::state::content_hash(r);
+
+        let uv_good: Value = serde_yaml::from_str(&format!(
+            "script: s.py\nsha256: \"{py_sha}\"\nreads: [in.csv]\nproduces: [out.csv]\n"
+        ))
+        .unwrap();
+        let bun_good: Value = serde_yaml::from_str(&format!(
+            "script: s.ts\nsha256: \"{js_sha}\"\nreads: [in.csv]\nproduces: [out.csv]\n"
+        ))
+        .unwrap();
+        let uvr_good: Value = serde_yaml::from_str(&format!(
+            "script: s.R\nsha256: \"{r_sha}\"\nr: \"4.5.1\"\nreads: [in.csv]\nproduces: [out.csv]\n"
+        ))
+        .unwrap();
+
+        verify_carried_script("uv", Some(&uv_good), dir.path()).unwrap();
+        verify_carried_script("bun", Some(&bun_good), dir.path()).unwrap();
+        verify_carried_script("uvr", Some(&uvr_good), dir.path()).unwrap();
+        verify_script_file_present("uv", "s.py", dir.path()).unwrap();
+        assert!(verify_script_file_present("uv", "missing.py", dir.path()).is_err());
+
+        // Validation errors are refused for each operator (not just parse/digest errors).
+        let uv_bad_dep: Value = serde_yaml::from_str(&format!(
+            "script: s.py\nsha256: \"{py_sha}\"\ndeps: [requests]\nreads: [in.csv]\nproduces: [out.csv]\n"
+        ))
+        .unwrap();
+        assert!(
+            verify_carried_script("uv", Some(&uv_bad_dep), dir.path())
+                .unwrap_err()
+                .contains("not pinned")
+        );
+
+        let bun_bad_ext: Value = serde_yaml::from_str(&format!(
+            "script: s.py\nsha256: \"{py_sha}\"\nreads: [in.csv]\nproduces: [out.csv]\n"
+        ))
+        .unwrap();
+        assert!(
+            verify_carried_script("bun", Some(&bun_bad_ext), dir.path())
+                .unwrap_err()
+                .contains("JavaScript or TypeScript")
+        );
+
+        let uvr_bad_r: Value = serde_yaml::from_str(&format!(
+            "script: s.R\nsha256: \"{r_sha}\"\nr: \"4.5\"\nreads: [in.csv]\nproduces: [out.csv]\n"
+        ))
+        .unwrap();
+        assert!(
+            verify_carried_script("uvr", Some(&uvr_bad_r), dir.path())
+                .unwrap_err()
+                .contains("one exact R version")
+        );
+
+        // plain_reason strips the StepExecution wrapper and keeps ManifestValidation text.
+        let step_err = refused("uv", std::io::ErrorKind::InvalidData, "inner msg".into());
+        assert_eq!(plain_reason(step_err), "inner msg");
+        let val_err = Error::ManifestValidation("bad cfg".into());
+        assert!(plain_reason(val_err).contains("bad cfg"));
     }
 
     #[test]
