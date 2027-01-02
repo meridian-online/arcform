@@ -5374,14 +5374,15 @@ pub(crate) fn refuse_list_block_sql_rules(
                     .is_some_and(|slice| {
                         classify_unwrapped_lifetime(&unwrap_stmt_prefixes(slice)).is_temp_create
                     });
-                if is_temp {
-                    continue;
-                }
                 for created in &stmt.creates {
                     if stmt.kinds.get(created).copied().unwrap_or(AssetKind::Table)
                         == AssetKind::Table
                     {
-                        block_sql_tables.insert(created.to_lowercase());
+                        let norm = created.to_lowercase();
+                        if is_temp && outside_tables.contains(&norm) {
+                            continue;
+                        }
+                        block_sql_tables.insert(norm);
                     }
                 }
             }

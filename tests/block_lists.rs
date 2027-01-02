@@ -16545,3 +16545,117 @@ steps:
         [["ACME", "ACME", "999"]]
     );
 }
+
+#[test]
+fn list_sql_view_failure_in_keep_item_attributes_outcome_consistently_to_producer() {
+    let dir = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each: { values: [ACME], key: ticker }
+    steps:
+      - name: make_bad_view
+        sql: make_bad_view.sql
+      - name: make_ok_table
+        sql: make_ok_table.sql
+"#,
+        ),
+        (
+            "make_bad_view.sql",
+            "CREATE OR REPLACE VIEW bad_v AS SELECT CAST('nope' AS INT) AS n;",
+        ),
+        (
+            "make_ok_table.sql",
+            "CREATE OR REPLACE TABLE ok_t AS SELECT 1 AS v;",
+        ),
+    ]);
+    let (code, stdout, stderr) = run(dir.path());
+    assert_ne!(
+        code,
+        Some(0),
+        "bad view evaluation in keep_item must fail the run:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+
+    let run_log = log(dir.path());
+    assert_eq!(
+        entry(&run_log, "make_bad_view")["status"]["state"],
+        "failed",
+        "steps[] must mark producer step failed: {run_log}"
+    );
+    let block_entry = entry(&run_log, "items");
+    let item_steps = block_entry["block_info"]["items"][0]["steps"]
+        .as_array()
+        .expect("item steps");
+    let bad_view_item_step = item_steps
+        .iter()
+        .find(|s| s["step"] == "make_bad_view")
+        .expect("make_bad_view in item steps");
+    assert_eq!(
+        bad_view_item_step["state"], "failed",
+        "items[].steps[] must mark producer step failed: {block_entry}"
+    );
+    assert_eq!(
+        rows(
+            dir.path(),
+            "SELECT ticker, outcome, failed_step FROM items_items"
+        ),
+        [["ACME", "failed", "make_bad_view"]],
+        "<block>_items.failed_step must name producer step"
+    );
+
+    let stream = stream_lines(dir.path());
+    let bad_view_stream_end = stream
+        .iter()
+        .rfind(|ev| ev["step"] == "make_bad_view" && ev["state"].is_string())
+        .expect("step summary event for make_bad_view");
+    assert_eq!(
+        bad_view_stream_end["state"], "failed",
+        "status stream must mark producer step failed: {bad_view_stream_end}"
+    );
+
+    // Also confirm switching a previously-published table to `CREATE TEMP TABLE` still
+    // refuses a later step reading it instead of silently reading last run's `main.staging`.
+    let temp_stale_dir = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each: { values: [ACME], key: ticker }
+    steps:
+      - name: s1
+        sql: s1.sql
+      - name: s2
+        sql: s2.sql
+"#,
+        ),
+        (
+            "s1.sql",
+            "CREATE OR REPLACE TABLE staging AS SELECT 1 AS v;",
+        ),
+        (
+            "s2.sql",
+            "CREATE OR REPLACE TABLE out_t AS SELECT v FROM staging;",
+        ),
+    ]);
+    run_ok(temp_stale_dir.path());
+    std::fs::write(
+        temp_stale_dir.path().join("s1.sql"),
+        "CREATE TEMP TABLE staging AS SELECT 2 AS v;",
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run(temp_stale_dir.path());
+    assert_ne!(
+        code,
+        Some(0),
+        "reading expired TEMP-only table must be refused:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("reads 'staging' before the item has made it"),
+        "expected read-before-create refusal, got:\n{stderr}"
+    );
+}

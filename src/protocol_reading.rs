@@ -1903,6 +1903,26 @@ steps:
         read_protocol(drop_temp_shadow_ok_dir.path(), &ReadOptions::default())
             .expect("dropping a TEMP-shadowed table via unqualified or TEMP DROP is allowed");
 
+        // A TEMP-only table with no outside producer stays in `block_sql_tables` so a later
+        // step reading the expired TEMP table is still refused (preventing stale reads from
+        // last run's published table).
+        let expired_temp_dir = tempfile::tempdir().unwrap();
+        write(
+            expired_temp_dir.path(),
+            two_step_yaml,
+            &[
+                ("s1.sql", "CREATE TEMP TABLE staging AS SELECT 1 AS v;"),
+                ("s2.sql", "CREATE TABLE out_t AS SELECT v FROM staging;"),
+            ],
+        );
+        let err = read_protocol(expired_temp_dir.path(), &ReadOptions::default())
+            .expect_err("later step reading an expired TEMP-only table must be refused")
+            .to_string();
+        assert!(
+            err.contains("reads 'staging' before the item has made it"),
+            "{err}"
+        );
+
         // DuckDB-less `read_protocol` callers still refuse unquoted placeholders via fallback.
         let no_duckdb_dir = tempfile::tempdir().unwrap();
         write(

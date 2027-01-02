@@ -142,30 +142,42 @@ fn describe_relation(
     table: &str,
     block_name: &str,
 ) -> Result<Vec<(String, String)>> {
+    describe_relation_for(conn, schema, table, block_name, block_name)
+}
+
+/// Return `(column_name, column_type)` in ordinal order for `schema.table`, attributing
+/// any `BlockFailed` error to `step_name` while naming `block_name` in the reason text.
+fn describe_relation_for(
+    conn: &duckdb::Connection,
+    schema: &str,
+    table: &str,
+    block_name: &str,
+    step_name: &str,
+) -> Result<Vec<(String, String)>> {
     let sql = format!(
         "SELECT column_name, column_type FROM (DESCRIBE {}.{})",
         quote_ident(schema),
         quote_ident(table)
     );
     let mut stmt = conn.prepare(&sql).map_err(|e| Error::BlockFailed {
-        step: block_name.to_string(),
+        step: step_name.to_string(),
         reason: format!("block '{block_name}': could not describe '{schema}.{table}': {e}"),
     })?;
     let mut rows = stmt.query([]).map_err(|e| Error::BlockFailed {
-        step: block_name.to_string(),
+        step: step_name.to_string(),
         reason: format!("block '{block_name}': could not describe '{schema}.{table}': {e}"),
     })?;
     let mut cols = Vec::new();
     while let Some(row) = rows.next().map_err(|e| Error::BlockFailed {
-        step: block_name.to_string(),
+        step: step_name.to_string(),
         reason: format!("block '{block_name}': could not read schema of '{schema}.{table}': {e}"),
     })? {
         let name: String = row.get(0).map_err(|e| Error::BlockFailed {
-            step: block_name.to_string(),
+            step: step_name.to_string(),
             reason: format!("block '{block_name}': could not read column name of '{table}': {e}"),
         })?;
         let ty: String = row.get(1).map_err(|e| Error::BlockFailed {
-            step: block_name.to_string(),
+            step: step_name.to_string(),
             reason: format!("block '{block_name}': could not read column type of '{table}': {e}"),
         })?;
         cols.push((name, ty));
@@ -398,7 +410,7 @@ pub(crate) fn keep_item(
             };
         }
         Error::BlockFailed {
-            step: block.name.clone(),
+            step: producer.to_string(),
             reason: format!("{fallback_msg}: {e}"),
         }
     };
@@ -424,7 +436,7 @@ pub(crate) fn keep_item(
                 ),
             });
         }
-        let cols = describe_relation(&conn, "_arcform_item", tbl, &block.name)?;
+        let cols = describe_relation_for(&conn, "_arcform_item", tbl, &block.name, producer)?;
         let mut existing_key_col: Option<String> = None;
         let mut non_key_with_types: Vec<(String, String)> = Vec::with_capacity(cols.len());
         let mut non_key_cols: Vec<String> = Vec::with_capacity(cols.len());
@@ -520,13 +532,14 @@ pub(crate) fn keep_item(
         return Ok(false);
     }
 
-    let map_err = |action: &str, e: duckdb::Error| Error::BlockFailed {
-        step: block.name.clone(),
+    let map_err_step = |step: &str, action: &str, e: duckdb::Error| Error::BlockFailed {
+        step: step.to_string(),
         reason: format!(
             "block '{}': failed to {action} for item '{}': {e}",
             block.name, item.key
         ),
     };
+    let map_err = |action: &str, e: duckdb::Error| map_err_step(&block.name, action, e);
 
     conn.execute_batch("BEGIN TRANSACTION;")
         .map_err(|e| map_err("start transaction", e))?;
@@ -629,6 +642,10 @@ pub(crate) fn keep_item(
                 )
             };
 
+            let producer = table_producers
+                .get(&tbl.table_key)
+                .map(String::as_str)
+                .unwrap_or(&block.name);
             let storage = if let Some(existing) =
                 block_shapes.get(&(tbl.table_key.clone(), tbl.shape.clone()))
             {
@@ -652,7 +669,7 @@ pub(crate) fn keep_item(
                     quote_ident(&tbl.table_name),
                 );
                 conn.execute(&create_sql, [])
-                    .map_err(|e| map_err("create staging shape table", e))?;
+                    .map_err(|e| map_err_step(producer, "create staging shape table", e))?;
                 conn.execute(
                     "INSERT INTO _arcform_blocks._arcform_block_tables \
                      (block, table_key, table_name, shape, storage_name) \
@@ -677,10 +694,6 @@ pub(crate) fn keep_item(
                 candidate
             };
 
-            let producer = table_producers
-                .get(&tbl.table_key)
-                .map(String::as_str)
-                .unwrap_or(&block.name);
             let insert_sql = format!(
                 "INSERT INTO _arcform_blocks.{} BY NAME \
                  SELECT CAST(?1 AS VARCHAR) AS {list_key_q}{non_key_select} \
@@ -2279,5 +2292,100 @@ steps:
             leftover, 0,
             "stale non-done forbidden table should be pruned"
         );
+    }
+
+    #[test]
+    fn keep_item_attributes_view_evaluation_and_describe_errors_to_producer_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("p.duckdb");
+        let block = crate::manifest::Manifest::from_yaml_str(
+            "name: p\nsteps:\n  - name: items\n    for_each: { values: [ACME], key: ticker }\n    steps:\n      - name: s1\n        sql: s1.sql\n",
+        )
+        .unwrap()
+        .top_level_steps()[0]
+            .clone();
+        let acme = Item {
+            key: "ACME".to_string(),
+            values: IndexMap::from([("ticker".to_string(), serde_json::json!("ACME"))]),
+        };
+
+        // 1. View fails at evaluation time during staging INSERT -> attributed to producer `s1`.
+        let conn = duckdb::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE SCHEMA _arcform_item;
+             CREATE VIEW _arcform_item.bad_eval AS SELECT CAST('nope' AS INT) AS n;",
+        )
+        .unwrap();
+        drop(conn);
+        let producers = HashMap::from([("bad_eval".to_string(), "s1".to_string())]);
+        let err = keep_item(&db, &block, &acme, &producers, &HashSet::new(), None)
+            .expect_err("bad cast view must fail in keep_item");
+        match err {
+            Error::BlockFailed { step, reason } => {
+                assert_eq!(step, "s1", "error must be attributed to producer step");
+                assert!(reason.contains("block 'items'"), "{reason}");
+            }
+            other => panic!("expected BlockFailed, got {other:?}"),
+        }
+
+        // 2. View fails at DESCRIBE time (underlying table dropped) -> attributed to producer `s1`,
+        //    and falls back to block name when no producer entry exists.
+        let conn = duckdb::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "DROP SCHEMA _arcform_item CASCADE;
+             CREATE SCHEMA _arcform_item;
+             CREATE TABLE _arcform_item.gone AS SELECT 1 AS v;
+             CREATE VIEW _arcform_item.dangling AS SELECT v FROM _arcform_item.gone;
+             DROP TABLE _arcform_item.gone;",
+        )
+        .unwrap();
+        drop(conn);
+        let producers = HashMap::from([("dangling".to_string(), "s1".to_string())]);
+        let err = keep_item(&db, &block, &acme, &producers, &HashSet::new(), None)
+            .expect_err("dangling view must fail DESCRIBE in keep_item");
+        match err {
+            Error::BlockFailed { step, reason } => {
+                assert_eq!(step, "s1", "describe error must be attributed to producer");
+                assert!(reason.contains("block 'items'"), "{reason}");
+            }
+            other => panic!("expected BlockFailed, got {other:?}"),
+        }
+        let err_fallback = keep_item(&db, &block, &acme, &HashMap::new(), &HashSet::new(), None)
+            .expect_err("dangling view without producer must still fail");
+        match err_fallback {
+            Error::BlockFailed { step, .. } => assert_eq!(step, "items"),
+            other => panic!("expected BlockFailed, got {other:?}"),
+        }
+
+        // 3. Staging shape `CREATE TABLE` failure -> attributed to producer `s1`.
+        let conn = duckdb::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "DROP SCHEMA _arcform_item CASCADE;
+             CREATE SCHEMA _arcform_item;
+             CREATE TABLE _arcform_item.dup AS SELECT 1 AS v;",
+        )
+        .unwrap();
+        drop(conn);
+        // First keep succeeds and reveals the exact staging storage table name; then
+        // delete only its metadata row so a subsequent `create_sql` collides with the
+        // existing `_arcform_blocks` storage table.
+        assert!(keep_item(&db, &block, &acme, &HashMap::new(), &HashSet::new(), None).unwrap());
+        let conn = duckdb::Connection::open(&db).unwrap();
+        conn.execute_batch("DELETE FROM _arcform_blocks._arcform_block_tables;")
+            .unwrap();
+        drop(conn);
+        let producers = HashMap::from([("dup".to_string(), "s1".to_string())]);
+        let err_create = keep_item(&db, &block, &acme, &producers, &HashSet::new(), None)
+            .expect_err("colliding staging table create must fail");
+        match err_create {
+            Error::BlockFailed { step, reason } => {
+                assert_eq!(
+                    step, "s1",
+                    "create_sql error must be attributed to producer"
+                );
+                assert!(reason.contains("create staging shape table"), "{reason}");
+            }
+            other => panic!("expected BlockFailed, got {other:?}"),
+        }
     }
 }
