@@ -92,7 +92,7 @@ A Protocol's `connections:` (see `docs/ARCHITECTURE.md`, "Connections to other d
 A `community` connection extension joins the list as any other does (below). Once it is on the list, a pin under `extensions:` is checked as for any vetted extension, and a missing pin only warns. While it is not on the list, the run is refused naming it:
 
 ```
-connection 'wh' needs the snowflake extension from community, and snowflake is not on the vetted list as a community extension
+connection 'wh' needs the mlpack extension from community, and mlpack is not on the vetted list as a community extension
 ```
 
 `athena` and `redshift` come from AWS's own signed repository, which needs DuckDB 2.0.1 or later and an entry in the pinned repository table. arc has pinned no key for it yet, so a connection of either type is refused on every DuckDB version. On DuckDB 2.0.0 the refusal names the version:

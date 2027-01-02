@@ -202,7 +202,10 @@ fn is_sf_missing_or_denied(error: &DatabaseError) -> bool {
         return false;
     }
     let lower = error.message.to_ascii_lowercase();
-    lower.contains("does not exist or not authorized") || lower.contains("insufficient privileges")
+    lower.contains("does not exist or not authorized")
+        || lower.contains("object does not exist, or operation cannot be performed")
+        || lower.contains("002043")
+        || lower.contains("insufficient privileges")
 }
 
 /// Whether a failed `SAMPLE (N ROWS)` query should retry with `LIMIT N` rather than fail
@@ -955,6 +958,10 @@ mod tests {
         )));
         assert!(is_sf_missing_or_denied(&DatabaseError::new(
             DatabaseErrorCode::Failed,
+            "IO Error: [snowflake] 002043 (02000): SQL compilation error: Object does not exist, or operation cannot be performed."
+        )));
+        assert!(is_sf_missing_or_denied(&DatabaseError::new(
+            DatabaseErrorCode::Failed,
             "Insufficient privileges to operate on table 'ORDERS'"
         )));
         assert!(is_sf_missing_or_denied(&DatabaseError::new(
@@ -1066,7 +1073,7 @@ mod tests {
         assert_eq!(got, "MyMixedDb");
         assert_eq!(calls, vec!["MyMixedDb"]);
 
-        // Missing exact lowercase falls back to uppercase on Snowflake missing/denied error.
+        // Missing exact lowercase falls back to uppercase on Snowflake SHOW 002043 error.
         let mut calls = Vec::new();
         let got = resolve_sf_casing("tpch_sf1", |c| {
             calls.push(c.to_string());
@@ -1075,7 +1082,7 @@ mod tests {
             } else {
                 Err(DatabaseError::new(
                     DatabaseErrorCode::Failed,
-                    "SQL compilation error: Schema 'tpch_sf1' does not exist or not authorized.",
+                    "IO Error: [snowflake] 002043 (02000): SQL compilation error: Object does not exist, or operation cannot be performed.",
                 ))
             }
         })
