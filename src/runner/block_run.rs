@@ -2326,35 +2326,41 @@ fn run_list_block(
     }
 
     // Crash-recovery marker for an item whose SQL ran before the process was stopped: if
-    // a previous run died mid-item before `keep_item` committed, force that item's SQL
-    // steps to run again and clear any leftover scratch tables before item 1 starts.
+    // a previous run died mid-item before `keep_item` committed, clear that interrupted
+    // item's SQL/check per-item state rows up front before clearing the marker (failing
+    // closed on any state error) and clear any leftover scratch tables before item 1 starts.
+    // Clearing the per-item state rows at block start ensures the recovery obligation cannot
+    // be lost even if that item later fails before SQL runs while another item runs SQL.
     let inflight_state_key = item_sql_inflight_key(&block.name);
     let pub_state_key = list_tables_published_key(&block.name);
-    let prev_inflight_key: Option<String> = if has_any_sql_inner {
-        match run.state.get_step_state(&inflight_state_key) {
-            Ok(Some(st)) if !st.artifact_hash.is_empty() => Some(st.artifact_hash),
-            Ok(_) => None,
-            Err(err) => {
-                return Err(fail_early(
-                    run,
-                    progress,
-                    err,
-                    Some(list_info),
-                    condition_info,
-                ));
+    if has_any_sql_inner {
+        let recover_res: Result<()> = (|| {
+            if let Some(st) = run.state.get_step_state(&inflight_state_key)?
+                && !st.artifact_hash.is_empty()
+            {
+                let keys_to_clear: Vec<String> =
+                    serde_json::from_str(&st.artifact_hash).map_err(|e| {
+                        Error::StateBackend(format!(
+                            "block '{}': could not parse in-flight SQL recovery keys: {e}",
+                            block.name
+                        ))
+                    })?;
+                for sk in &keys_to_clear {
+                    run.state.clear_step_state(sk)?;
+                }
+                run.state.clear_step_state(&inflight_state_key)?;
             }
+            crate::block_tables::clear_item(run.db_path)
+        })();
+        if let Err(err) = recover_res {
+            return Err(fail_early(
+                run,
+                progress,
+                err,
+                Some(list_info),
+                condition_info,
+            ));
         }
-    } else {
-        None
-    };
-    if has_any_sql_inner && let Err(err) = crate::block_tables::clear_item(run.db_path) {
-        return Err(fail_early(
-            run,
-            progress,
-            err,
-            Some(list_info),
-            condition_info,
-        ));
     }
     let mut any_item_kept_tables = false;
 
@@ -2783,7 +2789,7 @@ fn run_list_block(
         let mut answers = ItemAnswers::default();
         let mut earlier_steps: Vec<(String, String)> = Vec::with_capacity(filled_steps.len());
         let mut earlier_for_question: Vec<(String, String)> = Vec::new();
-        let mut item_sql_due = prev_inflight_key.as_deref() == Some(rec_key.as_str());
+        let mut item_sql_due = false;
         let mut item_sql_started = false;
         let mut item_sql_step_indices: Vec<usize> = Vec::new();
 
@@ -2815,17 +2821,31 @@ fn run_list_block(
                     }
                     if item_sql_due {
                         item_sql_started = true;
-                        let prep_err =
-                            crate::block_tables::clear_item(run.db_path).and_then(|()| {
-                                run.state.record_step(
-                                    &inflight_state_key,
-                                    RanWith {
-                                        sql_hash: "list:inflight",
-                                        artifact_hash: &rec_key,
-                                        ..RanWith::default()
-                                    },
-                                    StepStatus::Success,
-                                )
+                        let item_sql_keys: Vec<String> = filled_steps
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, s)| s.sql_file().is_some())
+                            .map(|(si, _)| item_step_keys[si].clone())
+                            .collect();
+                        let prep_err = serde_json::to_string(&item_sql_keys)
+                            .map_err(|e| {
+                                Error::StateBackend(format!(
+                                    "block '{}': could not serialize in-flight SQL keys: {e}",
+                                    block.name
+                                ))
+                            })
+                            .and_then(|inflight_json| {
+                                crate::block_tables::clear_item(run.db_path).and_then(|()| {
+                                    run.state.record_step(
+                                        &inflight_state_key,
+                                        RanWith {
+                                            sql_hash: "list:inflight",
+                                            artifact_hash: &inflight_json,
+                                            ..RanWith::default()
+                                        },
+                                        StepStatus::Success,
+                                    )
+                                })
                             });
                         if let Err(err) = prep_err {
                             let err = run.scrubber.scrub_error(err);
@@ -3175,23 +3195,30 @@ fn run_list_block(
             }
         }
 
-        progress.env_map = saved_env;
-        progress.captured_hashes = saved_captured;
-
-        // If SQL ran for this item, either commit its `_arcform_item` tables into
-        // `_arcform_blocks` (when every step of the item succeeded) or discard them and
-        // invalidate its SQL per-item state rows (so a failed or timed-out item rebuilds
-        // `_arcform_item` on the next run).
+        // If SQL ran for this item, either materialise any views under the item's live SQL
+        // session (with `ARC_ITEM_*`/`ARC_PARAM_*`, attached connections, and extensions)
+        // and commit its `_arcform_item` tables into `_arcform_blocks` (when every step of
+        // the item succeeded) or discard them and invalidate its SQL per-item state rows
+        // (so a failed or timed-out item rebuilds `_arcform_item` on the next run).
         if item_sql_started {
             let item_ok =
                 pipeline_timed_out.is_none() && item_failed_step.is_none() && !item_not_found;
             if item_ok {
-                // Invalidate the published marker before `keep_item` writes to
-                // `_arcform_blocks`, so if a later item fails before `publish_tables`
-                // runs, the next recovery run still republishes this item's new rows.
-                let keep_res = run.state.clear_step_state(&pub_state_key).and_then(|_| {
-                    crate::block_tables::keep_item(run.db_path, block, item, &sql_table_producers)
-                });
+                // Materialise any `_arcform_item` views under the producing steps' sessions,
+                // then invalidate the published marker before `keep_item` writes to
+                // `_arcform_blocks` so if a later item fails before `publish_tables` runs,
+                // the next recovery run still republishes this item's new rows.
+                let keep_res = run
+                    .materialize_item_views(block, inner_steps, &sql_table_producers, progress)
+                    .and_then(|()| run.state.clear_step_state(&pub_state_key))
+                    .and_then(|_| {
+                        crate::block_tables::keep_item(
+                            run.db_path,
+                            block,
+                            item,
+                            &sql_table_producers,
+                        )
+                    });
                 match keep_res {
                     Ok(kept) => {
                         any_item_kept_tables |= kept;
@@ -3233,6 +3260,9 @@ fn run_list_block(
             let _ = run.state.clear_step_state(&inflight_state_key);
             let _ = crate::block_tables::clear_item(run.db_path);
         }
+
+        progress.env_map = saved_env;
+        progress.captured_hashes = saved_captured;
 
         // Re-hash every owned directory and regular file now that all inner steps of this
         // item have finished, so modifications by a later step of the same item are covered

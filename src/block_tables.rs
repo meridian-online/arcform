@@ -145,6 +145,49 @@ fn shape_hash(list_key: &str, non_key_cols: &[(String, String)]) -> String {
     crate::state::content_hash(buf.as_bytes())[..16].to_string()
 }
 
+/// Return the non-scratch views currently present in `_arcform_item`, in sorted order.
+pub(crate) fn item_views(db: &Path, block_name: &str) -> Result<Vec<String>> {
+    if !db.exists() {
+        return Ok(Vec::new());
+    }
+    let conn = crate::scratch_duckdb::open(db).map_err(|e| Error::BlockFailed {
+        step: block_name.to_string(),
+        reason: format!(
+            "block '{block_name}': could not open database {} to inspect item views: {e}",
+            db.display()
+        ),
+    })?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT view_name FROM duckdb_views() \
+             WHERE database_name = current_database() AND schema_name = '_arcform_item' \
+               AND NOT internal AND NOT temporary \
+             ORDER BY 1",
+        )
+        .map_err(|e| Error::BlockFailed {
+            step: block_name.to_string(),
+            reason: format!("block '{block_name}': could not list item views: {e}"),
+        })?;
+    let mut rows = stmt.query([]).map_err(|e| Error::BlockFailed {
+        step: block_name.to_string(),
+        reason: format!("block '{block_name}': could not list item views: {e}"),
+    })?;
+    let mut views = Vec::new();
+    while let Some(row) = rows.next().map_err(|e| Error::BlockFailed {
+        step: block_name.to_string(),
+        reason: format!("block '{block_name}': could not read item view name: {e}"),
+    })? {
+        let name: String = row.get(0).map_err(|e| Error::BlockFailed {
+            step: block_name.to_string(),
+            reason: format!("block '{block_name}': could not read item view name: {e}"),
+        })?;
+        if !name.starts_with(crate::introspect::SCRATCH_PREFIX) {
+            views.push(name);
+        }
+    }
+    Ok(views)
+}
+
 /// Copy every non-scratch table and view that `item` created in `_arcform_item` into keyed
 /// shape tables under `_arcform_blocks`, replacing any rows `item` left from an earlier run
 /// in one transaction.

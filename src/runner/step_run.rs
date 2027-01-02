@@ -2034,6 +2034,103 @@ impl StepRun<'_> {
         )
     }
 
+    /// Materialise any non-scratch views currently in `_arcform_item` into tables inside
+    /// `_arcform_item` under each producing step's full SQL session (attached connections,
+    /// secrets, step extensions, `ARC_ITEM_*`/`ARC_PARAM_*` env, and
+    /// `search_path='_arcform_item,main'`) so `keep_item` can read them without re-binding
+    /// external connections, extensions, or `getenv(...)` on a bare connection.
+    pub(super) fn materialize_item_views(
+        &mut self,
+        block: &crate::manifest::Step,
+        inner_steps: &[crate::manifest::Step],
+        sql_table_producers: &HashMap<String, String>,
+        progress: &Progress,
+    ) -> Result<()> {
+        let views = crate::block_tables::item_views(self.db_path, &block.name)?;
+        if views.is_empty() {
+            return Ok(());
+        }
+        let mut by_step: HashMap<String, Vec<String>> = HashMap::new();
+        let fallback_step = inner_steps
+            .iter()
+            .rev()
+            .find(|s| s.sql.is_some())
+            .map(|s| s.name.clone());
+        for view in views {
+            let producer = sql_table_producers
+                .get(&view.to_lowercase())
+                .cloned()
+                .or_else(|| fallback_step.clone());
+            if let Some(step_name) = producer {
+                by_step.entry(step_name).or_default().push(view);
+            }
+        }
+        let context = StepContext {
+            manifest: self.manifest,
+            engine: self.engine,
+            resolver: self.secret_resolver,
+            strip_env: self.all_declared_secret_vars,
+            scrubber: self.scrubber,
+        };
+        let quote_ident = |ident: &str| format!("\"{}\"", ident.replace('"', "\"\""));
+        for step in inner_steps {
+            let Some(step_views) = by_step.remove(&step.name) else {
+                continue;
+            };
+            let Some(source) = ProtocolSql::step(step, self.dir) else {
+                continue;
+            };
+            let step_session = StepSqlSession::for_step(
+                step,
+                &source.path,
+                &context,
+                self.session,
+                self.extensions,
+            )?
+            .with_item_prelude();
+            let mut sql = String::new();
+            for (idx, view) in step_views.iter().enumerate() {
+                let tmp = format!("__arc_mat_{idx}");
+                sql.push_str(&format!(
+                    "CREATE OR REPLACE TABLE _arcform_item.{} AS SELECT * FROM _arcform_item.{};\n",
+                    quote_ident(&tmp),
+                    quote_ident(view),
+                ));
+            }
+            for (idx, view) in step_views.iter().enumerate() {
+                let tmp = format!("__arc_mat_{idx}");
+                sql.push_str(&format!(
+                    "DROP VIEW _arcform_item.{};\nALTER TABLE _arcform_item.{} RENAME TO {};\n",
+                    quote_ident(view),
+                    quote_ident(&tmp),
+                    quote_ident(view),
+                ));
+            }
+            let prepared = PreparedSql::copy(&source.path, sql.as_bytes())?;
+            let timeout = self
+                .pipeline_timeout
+                .map(|pt| pt.saturating_sub(self.pipeline_start.elapsed()));
+            let sql_run = SqlRun {
+                engine: self.engine,
+                db_path: self.db_path,
+                source: &source,
+                env: &progress.env_map,
+                timeout,
+                extra: step_session.extra(),
+            };
+            execute_prepared_sql(&sql_run, &prepared, self.extensions).map_err(|e| {
+                Error::BlockFailed {
+                    step: step.name.clone(),
+                    reason: format!(
+                        "block '{}': could not materialise item views for step '{}': {e}",
+                        block.name, step.name
+                    ),
+                }
+            })?;
+        }
+        Ok(())
+    }
+
     /// Whether any SQL or check step in `remaining` (or any non-SQL step before the last
     /// SQL or check step in `remaining`) is due for `item`. When true, every SQL and check
     /// step of `item` runs so `_arcform_item` holds every table a later SQL step or check

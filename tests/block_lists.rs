@@ -13835,3 +13835,124 @@ steps:
         "expected runtime refusal naming 'cond_t':\n{stderr}"
     );
 }
+
+#[test]
+fn interrupted_item_recovery_survives_fetch_failure_while_later_item_runs_sql() {
+    let site = Site::start();
+    site.page("/ACME.csv", 200, "price\n10\n");
+    site.page("/APEX.csv", 200, "price\n20\n");
+    site.page("/ZETA.csv", 200, "price\n30\n");
+
+    let gate = r#"      - name: signal_apex
+        command: 'if [ "$ARC_ITEM_TICKER" = "APEX" ] && [ -f kill_apex ]; then echo 1 > at_apex; fi'
+      - name: hold_apex
+        wait:
+          for: { file: "go_{{ticker}}" }
+          every_sec: 0.05
+          at_most_sec: 30
+"#;
+    let manifest = stacked_companies_manifest(&site, "[ACME, APEX, ZETA]", gate, "");
+    let dir = folder(&[
+        ("arcform.yaml", &manifest),
+        ("read_company.sql", READ_COMPANY_SQL),
+        ("go_ACME", "1"),
+        ("go_APEX", "1"),
+        ("go_ZETA", "1"),
+    ]);
+
+    // Run 1: baseline values.
+    run_ok(dir.path());
+    assert_eq!(
+        rows(dir.path(), "SELECT ticker, price FROM prices ORDER BY 1"),
+        [["ACME", "10"], ["APEX", "20"], ["ZETA", "30"]]
+    );
+
+    // Run 2: update all three and kill during APEX after read_company succeeded but before
+    // keep_item committed APEX into `_arcform_blocks`.
+    site.page("/ACME.csv", 200, "price\n100\n");
+    site.page("/APEX.csv", 200, "price\n200\n");
+    site.page("/ZETA.csv", 200, "price\n300\n");
+    std::fs::remove_file(dir.path().join("go_APEX")).unwrap();
+    std::fs::write(dir.path().join("kill_apex"), "1").unwrap();
+
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_arc"))
+        .arg("run")
+        .current_dir(dir.path())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn arc run");
+
+    let marker = dir.path().join("at_apex");
+    let deadline = Instant::now() + std::time::Duration::from_secs(30);
+    while !marker.exists() && Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(marker.exists(), "child never reached APEX's post-SQL step");
+    child.kill().expect("kill child arc run");
+    let _ = child.wait();
+
+    // Run 3: APEX fails its fetch (500) before SQL runs, while ZETA runs its SQL and commits.
+    // The recovery obligation for APEX must survive ZETA overwriting/clearing the inflight marker.
+    std::fs::remove_file(dir.path().join("kill_apex")).unwrap();
+    std::fs::write(dir.path().join("go_APEX"), "1").unwrap();
+    site.page("/APEX.csv", 500, "transient error");
+    let (code, stdout, stderr) = run(dir.path());
+    assert_ne!(code, Some(0), "run 3: stdout:\n{stdout}\nstderr:\n{stderr}");
+
+    // Run 4: APEX recovers returning the same bytes Run 2 already fetched (`200`).
+    // APEX's SQL must still re-run and publish `200`, not silently keep Run 1's `20`.
+    site.page("/APEX.csv", 200, "price\n200\n");
+    run_ok(dir.path());
+    assert_eq!(
+        rows(dir.path(), "SELECT ticker, price FROM prices ORDER BY 1"),
+        [["ACME", "100"], ["APEX", "200"], ["ZETA", "300"]]
+    );
+}
+
+#[test]
+fn an_items_view_over_a_declared_connection_and_getenv_stacks_into_main() {
+    let dir = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+connections:
+  ext:
+    type: duckdb
+    path: data/ext.duckdb
+steps:
+  - name: companies
+    for_each: { values: [ACME, APEX], key: ticker }
+    steps:
+      - name: view_one
+        sql: view_one.sql
+"#,
+        ),
+        (
+            "view_one.sql",
+            "CREATE OR REPLACE VIEW ext_prices AS \
+             SELECT price, getenv('ARC_ITEM_TICKER') AS env_ticker \
+             FROM ext.source_prices \
+             WHERE ticker = '{{ticker}}'",
+        ),
+    ]);
+
+    std::fs::create_dir_all(dir.path().join("data")).unwrap();
+    let ext = duckdb::Connection::open(dir.path().join("data/ext.duckdb")).unwrap();
+    ext.execute_batch(
+        "CREATE TABLE source_prices (ticker VARCHAR, price BIGINT);
+         INSERT INTO source_prices VALUES ('ACME', 10), ('APEX', 25);",
+    )
+    .unwrap();
+    drop(ext);
+
+    run_ok(dir.path());
+    assert_eq!(
+        rows(
+            dir.path(),
+            "SELECT ticker, price, env_ticker FROM ext_prices ORDER BY 1"
+        ),
+        [["ACME", "10", "ACME"], ["APEX", "25", "APEX"]]
+    );
+}
