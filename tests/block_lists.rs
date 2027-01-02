@@ -14426,3 +14426,83 @@ steps:
         [["ACME", "10"], ["APEX", "10"]]
     );
 }
+
+#[test]
+fn an_items_view_calling_a_main_session_macro_materialises_while_pure_main_macro_stays_live() {
+    let dir = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: define_main_macros
+    sql: define_main_macros.sql
+  - name: companies
+    for_each: { values: [ACME, APEX], key: ticker }
+    steps:
+      - name: make_views
+        sql: make_views.sql
+      - name: mutate_raw
+        sql: mutate_raw.sql
+"#,
+        ),
+        (
+            "define_main_macros.sql",
+            "CREATE OR REPLACE MACRO main_pure(x) AS x * 2; \
+             CREATE OR REPLACE MACRO main_scaled(x) AS x * getvariable('factor');",
+        ),
+        (
+            "make_views.sql",
+            "SET VARIABLE factor = 10; \
+             CREATE OR REPLACE TABLE raw AS SELECT 2 AS price; \
+             CREATE OR REPLACE VIEW v_main_scaled AS SELECT main_scaled(price) AS p FROM raw; \
+             CREATE OR REPLACE VIEW v_main_pure AS SELECT sum(main_pure(price)) AS total FROM raw;",
+        ),
+        (
+            "mutate_raw.sql",
+            "INSERT INTO raw VALUES (3); \
+             CREATE OR REPLACE TABLE seen_live AS SELECT total FROM v_main_pure;",
+        ),
+    ]);
+
+    run_ok(dir.path());
+    assert_eq!(
+        rows(dir.path(), "SELECT ticker, p FROM v_main_scaled ORDER BY 1"),
+        [["ACME", "20"], ["APEX", "20"]]
+    );
+    assert_eq!(
+        rows(dir.path(), "SELECT ticker, total FROM seen_live ORDER BY 1"),
+        [["ACME", "10"], ["APEX", "10"]]
+    );
+    assert_eq!(
+        rows(
+            dir.path(),
+            "SELECT ticker, total FROM v_main_pure ORDER BY 1"
+        ),
+        [["ACME", "10"], ["APEX", "10"]]
+    );
+
+    // Edit only `make_views.sql` so `define_main_macros` is skipped on run 2 while the
+    // list still discovers `main_scaled` from the Protocol database.
+    std::fs::write(
+        dir.path().join("make_views.sql"),
+        "SET VARIABLE factor = 100; \
+         CREATE OR REPLACE TABLE raw AS SELECT 2 AS price; \
+         CREATE OR REPLACE VIEW v_main_scaled AS SELECT main_scaled(price) AS p FROM raw; \
+         CREATE OR REPLACE VIEW v_main_pure AS SELECT sum(main_pure(price)) AS total FROM raw;",
+    )
+    .unwrap();
+    run_ok(dir.path());
+    assert_eq!(state_of(dir.path(), "define_main_macros"), "skipped");
+    assert_eq!(
+        rows(dir.path(), "SELECT ticker, p FROM v_main_scaled ORDER BY 1"),
+        [["ACME", "200"], ["APEX", "200"]]
+    );
+    assert_eq!(
+        rows(
+            dir.path(),
+            "SELECT ticker, total FROM v_main_pure ORDER BY 1"
+        ),
+        [["ACME", "10"], ["APEX", "10"]]
+    );
+}

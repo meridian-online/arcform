@@ -821,6 +821,19 @@ impl ConnectionSession {
         self.definitions = defs;
     }
 
+    pub(super) fn database_session_macros(
+        &self,
+        db_path: &Path,
+        block_name: &str,
+    ) -> Result<std::collections::HashSet<String>> {
+        crate::connection::database_session_macros(
+            db_path,
+            block_name,
+            &self.names,
+            &self.definitions,
+        )
+    }
+
     pub(super) fn item_created_views(
         &self,
         sql: &str,

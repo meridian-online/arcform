@@ -2360,6 +2360,25 @@ fn run_list_block(
             ));
         }
     }
+    let base_session_macros = if has_any_sql_inner {
+        match run
+            .session
+            .database_session_macros(run.db_path, &block.name)
+        {
+            Ok(macros) => macros,
+            Err(err) => {
+                return Err(fail_early(
+                    run,
+                    progress,
+                    err,
+                    Some(list_info),
+                    condition_info,
+                ));
+            }
+        }
+    } else {
+        std::collections::HashSet::new()
+    };
     let mut any_item_kept_tables = false;
 
     for (idx, (((item, filled_steps), declared_writes), step_tables_for_item)) in items
@@ -2791,8 +2810,7 @@ fn run_list_block(
         let mut item_sql_due = false;
         let mut item_sql_started = false;
         let mut item_sql_step_indices: Vec<usize> = Vec::new();
-        let mut item_session_macros: std::collections::HashSet<String> =
-            std::collections::HashSet::new();
+        let mut item_session_macros = base_session_macros.clone();
 
         for (step_idx, filled) in filled_steps.iter().enumerate() {
             let owned = super::step_run::ItemOwned {

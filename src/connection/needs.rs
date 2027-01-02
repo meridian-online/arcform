@@ -1932,6 +1932,69 @@ pub(crate) fn item_created_views(
     }
 }
 
+/// Discover persistent macros already stored in `db_path` (for example created by an
+/// earlier step in `main` or preserved from a previous run) whose bodies depend on
+/// session-local state, resolving macro-to-macro chains to a fixed point.
+pub(crate) fn database_session_macros(
+    db_path: &Path,
+    block_name: &str,
+    conn_names: &BTreeSet<String>,
+    defs: &Definitions,
+) -> Result<std::collections::HashSet<String>> {
+    if !db_path.exists() {
+        return Ok(std::collections::HashSet::new());
+    }
+    let map_err = |action: &str, e: duckdb::Error| crate::error::Error::BlockFailed {
+        step: block_name.to_string(),
+        reason: format!("block '{block_name}': could not {action}: {e}"),
+    };
+    let config = Config::default()
+        .access_mode(AccessMode::ReadOnly)
+        .map_err(|e| map_err("configure read-only database access", e))?;
+    let conn = crate::scratch_duckdb::open_with_flags(db_path, config)
+        .map_err(|e| map_err("open database to inspect persistent macros", e))?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT function_name, macro_definition FROM duckdb_functions() \
+             WHERE NOT internal AND database_name != 'temp' AND macro_definition IS NOT NULL \
+               AND NOT starts_with(schema_name, '_arcform_')",
+        )
+        .map_err(|e| map_err("list persistent macros", e))?;
+    let mut rows = stmt
+        .query([])
+        .map_err(|e| map_err("query persistent macros", e))?;
+    let mut macros: Vec<(String, String)> = Vec::new();
+    while let Some(row) = rows
+        .next()
+        .map_err(|e| map_err("read persistent macro row", e))?
+    {
+        let name: String = row
+            .get(0)
+            .map_err(|e| map_err("read persistent macro name", e))?;
+        let body: String = row
+            .get(1)
+            .map_err(|e| map_err("read persistent macro definition", e))?;
+        macros.push((name.to_lowercase(), body));
+    }
+    let empty_temps = std::collections::HashSet::new();
+    let mut session_macros = std::collections::HashSet::new();
+    loop {
+        let mut changed = false;
+        for (name, body) in &macros {
+            if !session_macros.contains(name)
+                && macro_body_needs_session(body, &empty_temps, &session_macros, conn_names, defs)
+            {
+                session_macros.insert(name.clone());
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    Ok(session_macros)
+}
+
 fn body_tokens_need_session(
     tokens: &[SqlTok],
     temp_objects: &std::collections::HashSet<String>,
@@ -1942,7 +2005,7 @@ fn body_tokens_need_session(
         let SqlTok::Ident { text, quoted } = tok else {
             continue;
         };
-        if temp_objects.contains(text.as_str()) || session_macros.contains(text.as_str()) {
+        if temp_objects.contains(text.as_str()) {
             return true;
         }
         if text.as_str() == "temp" && matches!(tokens.get(idx + 1), Some(SqlTok::Punct(b'.'))) {
@@ -1950,7 +2013,8 @@ fn body_tokens_need_session(
         }
         let followed_by_paren = matches!(tokens.get(idx + 1), Some(SqlTok::Punct(b'(')));
         if followed_by_paren
-            && matches!(text.as_str(), "getenv" | "getvariable" | "current_setting")
+            && (session_macros.contains(text.as_str())
+                || matches!(text.as_str(), "getenv" | "getvariable" | "current_setting"))
         {
             return true;
         }
@@ -3650,6 +3714,7 @@ mod tests {
              CREATE VIEW v_pure_macro AS SELECT pure_double(x) FROM raw;\n\
              CREATE VIEW v_replaced_macro AS SELECT replaced_m(x) FROM raw;\n\
              CREATE VIEW v_dropped_macro AS SELECT dropped_m(x) FROM raw;\n\
+             CREATE VIEW v_same_name_table AS SELECT count(*) AS scaled FROM ext_prices;\n\
              CREATE VIEW v_plain AS SELECT sum(x) FROM raw;",
             &conns,
             &defs,
@@ -3663,6 +3728,7 @@ mod tests {
             "v_pure_macro",
             "v_replaced_macro",
             "v_dropped_macro",
+            "v_same_name_table",
         ];
         for v in &per_view_analysis.views {
             let expected = !plain_names.contains(&v.name.as_str());
@@ -3722,5 +3788,39 @@ mod tests {
         );
         assert!(ext_step.views[0].needs_session_materialization);
         assert!(ext_step.session_macros.contains("ext_m"));
+    }
+
+    #[test]
+    fn database_session_macros_loads_and_resolves_persistent_main_macros() {
+        let dir = tempfile::tempdir().unwrap();
+        let no_conns = BTreeSet::new();
+        let no_defs = Definitions::default();
+
+        // Missing DB yields an empty set; corrupt DB fails closed.
+        let absent = dir.path().join("absent.duckdb");
+        assert!(
+            database_session_macros(&absent, "items", &no_conns, &no_defs)
+                .unwrap()
+                .is_empty()
+        );
+        let corrupt = dir.path().join("corrupt.duckdb");
+        std::fs::write(&corrupt, b"not a duckdb database").unwrap();
+        assert!(database_session_macros(&corrupt, "items", &no_conns, &no_defs).is_err());
+
+        // Real DB with pure, session-dependent, and chained macros in `main`.
+        let db = dir.path().join("p.duckdb");
+        let conn = duckdb::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE MACRO pure_double(x) AS x * 2;
+             CREATE MACRO scaled(x) AS x * getvariable('factor');
+             CREATE MACRO wrapped_scaled(x) AS scaled(x) + 1;",
+        )
+        .unwrap();
+        drop(conn);
+
+        let found = database_session_macros(&db, "items", &no_conns, &no_defs).unwrap();
+        assert!(found.contains("scaled"));
+        assert!(found.contains("wrapped_scaled"));
+        assert!(!found.contains("pure_double"));
     }
 }
