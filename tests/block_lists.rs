@@ -13528,3 +13528,78 @@ steps:
     );
     assert!(dir.path().join("build/out/APEX").is_dir());
 }
+
+#[test]
+fn a_non_pause_wait_between_list_sql_steps_rebuilds_the_sql_chain() {
+    let manifest = r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each: { values: [ACME, APEX], key: ticker }
+    steps:
+      - name: make_a
+        sql: make_a.sql
+      - name: wait_ready
+        wait:
+          for: { file: "go_{{ticker}}" }
+          every_sec: 0.02
+          at_most_sec: 10
+      - name: make_b
+        sql: make_b.sql
+"#;
+    let dir = folder(&[
+        ("arcform.yaml", manifest),
+        ("data_ACME.csv", "val\n10\n"),
+        ("data_APEX.csv", "val\n20\n"),
+        ("mult_ACME.csv", "m\n2\n"),
+        ("mult_APEX.csv", "m\n3\n"),
+        ("go_ACME", "ready\n"),
+        ("go_APEX", "ready\n"),
+        (
+            "make_a.sql",
+            "CREATE OR REPLACE TABLE a AS SELECT val FROM read_csv('data_{{ticker}}.csv')",
+        ),
+        (
+            "make_b.sql",
+            "CREATE OR REPLACE TABLE b AS \
+             SELECT a.val * m.m AS scaled \
+             FROM a CROSS JOIN read_csv('mult_{{ticker}}.csv') m",
+        ),
+    ]);
+
+    // Run 1: both items build `a` and `b`.
+    run_ok(dir.path());
+    assert_eq!(
+        rows(dir.path(), "SELECT ticker, val FROM a ORDER BY 1"),
+        [["ACME", "10"], ["APEX", "20"]]
+    );
+    assert_eq!(
+        rows(dir.path(), "SELECT ticker, scaled FROM b ORDER BY 1"),
+        [["ACME", "20"], ["APEX", "60"]]
+    );
+
+    // Run 2: remove `go_ACME` so ACME pauses on `wait_ready`, then a background thread
+    // updates `mult_ACME.csv` and creates `go_ACME` while the wait is polling.
+    // `make_a` must have re-run into `_arcform_item` before `wait_ready` so `make_b` reads
+    // ACME's `_arcform_item.a` (1 row, not `main.a`'s 2 rows) and `main.a` retains ACME.
+    std::fs::remove_file(dir.path().join("go_ACME")).unwrap();
+    let root = dir.path().to_path_buf();
+    let feeder = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        std::fs::write(root.join("mult_ACME.csv"), "m\n5\n").unwrap();
+        std::fs::write(root.join("go_ACME"), "ready\n").unwrap();
+    });
+    run_ok(dir.path());
+    feeder.join().unwrap();
+
+    assert_eq!(
+        rows(dir.path(), "SELECT ticker, val FROM a ORDER BY 1"),
+        [["ACME", "10"], ["APEX", "20"]],
+        "main.a must retain both items' rows when make_b updates after a non-pause wait"
+    );
+    assert_eq!(
+        rows(dir.path(), "SELECT ticker, scaled FROM b ORDER BY 1"),
+        [["ACME", "50"], ["APEX", "60"]],
+        "make_b must read only this item's _arcform_item.a, not main.a's stacked rows"
+    );
+}

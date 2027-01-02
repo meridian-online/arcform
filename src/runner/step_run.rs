@@ -2062,7 +2062,15 @@ impl StepRun<'_> {
                 ..*question
             };
             let mut files = Vec::new();
-            if step.wait.is_none() {
+            if step.wait.is_some() {
+                // Any non-pause wait before a later SQL/check step asks an external source
+                // that may change before the wait finishes, so rebuild the item's SQL chain
+                // together rather than letting the later SQL step run alone with an empty
+                // `_arcform_item` schema.
+                if !is_pause(step) {
+                    return (true, first_freshness);
+                }
+            } else {
                 let hashes = self.item_step_hashes(step, item, progress);
                 match self.item_freshness(step, item, &hashes, &owned, progress) {
                     ItemFreshness::Fresh(made) => {
