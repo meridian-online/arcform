@@ -296,25 +296,23 @@ fn reference_index_url(catalog: &Url) -> Result<Url> {
 
 /// Scratch directory removed on drop, used to hold the origin catalogue copy while
 /// DuckDB reads `meta.descriptors`.
+#[derive(Debug)]
 struct Scratch(PathBuf);
 
 impl Scratch {
     fn make() -> Result<Self> {
-        for _ in 0..16 {
-            let dir = std::env::temp_dir().join(format!(
-                "arc-edge-check-{:x}-{}",
-                std::process::id(),
-                fresh_nonce()
-            ));
-            match std::fs::create_dir(&dir) {
-                Ok(()) => return Ok(Scratch(dir)),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(e) => return Err(fault(format!("a scratch folder could not be made: {e}"))),
-            }
-        }
-        Err(fault(
-            "a scratch folder could not be made: every name tried was taken",
-        ))
+        Self::make_in(&std::env::temp_dir())
+    }
+
+    fn make_in(parent: &Path) -> Result<Self> {
+        let dir = parent.join(format!(
+            "arc-edge-check-{:x}-{}",
+            std::process::id(),
+            fresh_nonce()
+        ));
+        std::fs::create_dir(&dir)
+            .map_err(|e| fault(format!("a scratch folder could not be made: {e}")))?;
+        Ok(Scratch(dir))
     }
 
     fn path(&self) -> &Path {
@@ -359,25 +357,13 @@ fn download_origin_catalogue(agent: &ureq::Agent, catalog: &Url, dest: &Path) ->
             )));
         }
     }
-    let announced: Option<u64> = resp
-        .header("content-length")
-        .and_then(|n| n.trim().parse().ok());
     let mut file = std::fs::File::create(dest)
         .map_err(|e| fault(format!("cannot write scratch catalogue for {catalog}: {e}")))?;
-    let written = std::io::copy(&mut resp.into_reader(), &mut file).map_err(|e| {
+    std::io::copy(&mut resp.into_reader(), &mut file).map_err(|e| {
         fault(format!(
             "cannot read catalogue {catalog}: download failed: {e}"
         ))
     })?;
-    file.flush()
-        .map_err(|e| fault(format!("cannot write scratch catalogue for {catalog}: {e}")))?;
-    if let Some(expected) = announced
-        && written != expected
-    {
-        return Err(fault(format!(
-            "cannot read catalogue {catalog}: download stopped at {written} of {expected} bytes"
-        )));
-    }
     Ok(())
 }
 
@@ -399,10 +385,6 @@ fn catalogue_dataset_urls(agent: &ureq::Agent, catalog: &Url) -> Result<Vec<Url>
     let conn = crate::scratch_duckdb::open_in_memory().map_err(db("open duckdb"))?;
     conn.execute_batch("INSTALL ducklake; LOAD ducklake; INSTALL httpfs; LOAD httpfs;")
         .map_err(db("load ducklake and httpfs"))?;
-    if let Ok(Some(caller)) = crate::user_agent::caller() {
-        conn.execute_batch(&crate::user_agent::duckdb_sql(&caller))
-            .map_err(db("configure httpfs user-agent"))?;
-    }
     let local_spec = format!("ducklake:{}", local_catalog.display());
     conn.execute_batch(&format!(
         "ATTACH {} AS lake (READ_ONLY);",
@@ -979,5 +961,68 @@ mod tests {
                 .exit_code(),
             2
         );
+    }
+
+    #[test]
+    fn scratch_directory_is_created_and_removed_on_drop() {
+        let parent = tempfile::tempdir().unwrap();
+        let created = {
+            let scratch = Scratch::make_in(parent.path()).unwrap();
+            let path = scratch.path().to_path_buf();
+            assert!(path.is_dir());
+            std::fs::write(path.join("open.ducklake"), b"data").unwrap();
+            path
+        };
+        assert!(
+            !created.exists(),
+            "scratch directory must be removed on drop"
+        );
+
+        let err = Scratch::make_in(&parent.path().join("missing")).unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+        assert!(err.to_string().contains("scratch folder"), "{err}");
+    }
+
+    fn serve_once(raw_response: &'static [u8]) -> Url {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(raw_response);
+                let _ = stream.flush();
+            }
+        });
+        Url::parse(&format!("http://127.0.0.1:{port}/catalog/open.ducklake")).unwrap()
+    }
+
+    #[test]
+    fn download_origin_catalogue_refuses_non_200_truncated_and_unreachable() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("open.ducklake");
+        let agent = build_agent(Duration::from_secs(5));
+
+        let non_200 = serve_once(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n");
+        let err = download_origin_catalogue(&agent, &non_200, &dest).unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+        assert!(err.to_string().contains("HTTP 204"), "{err}");
+
+        let truncated = serve_once(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nshort");
+        let err = download_origin_catalogue(&agent, &truncated, &dest).unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+        assert!(err.to_string().contains("download failed"), "{err}");
+
+        let closed_port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let unreachable = Url::parse(&format!(
+            "http://127.0.0.1:{closed_port}/catalog/open.ducklake"
+        ))
+        .unwrap();
+        let err = download_origin_catalogue(&agent, &unreachable, &dest).unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+        assert!(err.to_string().contains("cannot read catalogue"), "{err}");
     }
 }
