@@ -4560,6 +4560,10 @@ mod tests {
              CREATE VIEW caller_of_sess AS SELECT k FROM __arc_sess;\n\
              CREATE VIEW __arc_pure AS SELECT 1 AS x;\n\
              CREATE VIEW caller_of_pure AS SELECT x FROM __arc_pure;\n\
+             CREATE VIEW IF NOT EXISTS __arc_ine_sess AS SELECT getenv('ARC_ITEM_K') AS k;\n\
+             CREATE VIEW caller_of_ine_sess AS SELECT k FROM __arc_ine_sess;\n\
+             CREATE VIEW IF NOT EXISTS ine_pure AS SELECT 1 AS x;\n\
+             CREATE VIEW caller_of_ine_pure AS SELECT x FROM ine_pure;\n\
              CREATE VIEW v_swap AS SELECT getenv('ARC_ITEM_K') AS k;\n\
              ALTER VIEW v_swap RENAME TO __ARC_HOLD;\n\
              CREATE VIEW caller_of_hold AS SELECT k FROM __arc_hold;\n\
@@ -4594,6 +4598,10 @@ mod tests {
                 ("__arc_sess", true),
                 ("caller_of_sess", false),
                 ("caller_of_pure", false),
+                ("__arc_ine_sess", true),
+                ("caller_of_ine_sess", false),
+                ("ine_pure", false),
+                ("caller_of_ine_pure", false),
                 ("swapped_out", true),
                 ("caller_of_hold", false),
                 ("caller_of_hidden", false),
@@ -4621,6 +4629,9 @@ mod tests {
                 ("caller_of_out", false),
                 ("caller_of_sess", true),
                 ("caller_of_pure", false),
+                ("caller_of_ine_sess", true),
+                ("ine_pure", false),
+                ("caller_of_ine_pure", false),
                 ("swapped_out", true),
                 ("caller_of_hold", true),
                 ("caller_of_hidden", false),
