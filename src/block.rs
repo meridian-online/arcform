@@ -867,9 +867,10 @@ pub(crate) fn refuse_sql_placeholders_outside_quotes(
 }
 
 /// Fill `{{column}}` placeholders inside quoted string literals of `sql` for `item`,
-/// encoding values with [`path_safe`] when the literal names a local file, folder, or
-/// pattern asset in `assets`, doubling single quotes for SQL string safety, and refusing
-/// any `{{column}}` outside a quoted string.
+/// encoding values with [`path_safe`] when the literal matches a local file, folder, or
+/// pattern asset template of `assets`, escaping only the substituted values for the
+/// step's connection dialect while preserving the author's static text and literal form,
+/// and refusing any `{{column}}` outside a quoted string.
 #[allow(dead_code)]
 pub(crate) fn fill_sql(
     step_name: &str,
@@ -880,39 +881,272 @@ pub(crate) fn fill_sql(
     fill_sql_detailed(step_name, sql, item, assets, None, None).map(|f| f.sql)
 }
 
-/// Escape `value` as a single-quoted SQL string literal for `connection`'s dialect.
-///
-/// Local DuckDB SQL and standard-SQL connections use single-quote doubling (`'` -> `''`).
-/// Remote passthrough dialects that treat `\` as an escape character inside single-quoted
-/// strings escape backslashes first (`\` -> `\\`): BigQuery and Databricks use `\'` (and
-/// escape `\r`/`\n`) because `''` does not escape a quote there, while MySQL and Snowflake
-/// use `''` so `\\''` cannot break out of a string literal in either default mode or MySQL's
-/// `NO_BACKSLASH_ESCAPES` mode.
+/// Escape `value` as a whole single-quoted SQL string literal for `connection`'s dialect,
+/// delegating to the per-database literal helpers. Used as a fallback only when a
+/// placeholder spans across a continued string literal split over multiple tokens.
 fn quote_sql_string_literal(
     value: &str,
     connection: Option<crate::connection::ConnectionType>,
 ) -> String {
     use crate::connection::ConnectionType;
-    let escaped = match connection {
+    match connection {
+        Some(ConnectionType::Bigquery) => crate::database::bq_literal(value),
+        Some(ConnectionType::Databricks) => crate::database::dbx_literal(value),
+        Some(ConnectionType::Snowflake | ConnectionType::Mysql | ConnectionType::Redshift) => {
+            crate::database::my_literal(value)
+        }
+        Some(ConnectionType::Mssql) => crate::database::mssql_literal(value),
+        _ => format!("'{}'", value.replace('\'', "''")),
+    }
+}
+
+/// Escape a single substituted item value for insertion inside a normal single-quoted
+/// string literal in `connection`'s dialect, returning `(escaped, uses_backslash_escapes)`.
+fn escape_sql_value_for_dialect(
+    value: &str,
+    connection: Option<crate::connection::ConnectionType>,
+) -> (String, bool) {
+    use crate::connection::ConnectionType;
+    match connection {
         Some(ConnectionType::Bigquery | ConnectionType::Databricks) => {
-            let mut out = String::with_capacity(value.len());
-            for ch in value.chars() {
-                match ch {
-                    '\\' => out.push_str("\\\\"),
-                    '\'' => out.push_str("\\'"),
-                    '\r' => out.push_str("\\r"),
-                    '\n' => out.push_str("\\n"),
-                    other => out.push(other),
+            (crate::database::bq_escape(value), true)
+        }
+        Some(ConnectionType::Snowflake | ConnectionType::Mysql | ConnectionType::Redshift) => {
+            (crate::database::my_escape(value), true)
+        }
+        _ => (value.replace('\'', "''"), false),
+    }
+}
+
+/// Whether `prefix` ends with an odd number of consecutive backslashes.
+fn ends_with_odd_backslashes(prefix: &str) -> bool {
+    prefix.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 1
+}
+
+/// Whether `prev` is a BigQuery/Databricks raw-string prefix (`r`, `R`, `rb`, `br`, `RB`,
+/// `BR`) immediately abutting `tok_start` with no intervening whitespace.
+fn has_raw_string_prefix(
+    tokens: &[crate::duckdb_tokens::Token],
+    i: usize,
+    tok_start: usize,
+    connection: Option<crate::connection::ConnectionType>,
+) -> bool {
+    use crate::connection::ConnectionType;
+    if !matches!(
+        connection,
+        Some(ConnectionType::Bigquery | ConnectionType::Databricks)
+    ) || i == 0
+    {
+        return false;
+    }
+    let prev = &tokens[i - 1];
+    prev.start + prev.word.len() == tok_start
+        && matches!(
+            prev.word.as_str(),
+            "r" | "R" | "rb" | "rB" | "Rb" | "RB" | "br" | "bR" | "Br" | "BR"
+        )
+}
+
+/// Substitute only the `{{column}}` spans inside `body` using `escape_val`, copying all
+/// author-written static text in `body` verbatim. When `check_odd_backslash` is true,
+/// refuses a placeholder immediately preceded by an unescaped `\`.
+fn substitute_in_literal_body(
+    step_name: &str,
+    body: &str,
+    item: &Item,
+    safe_path: bool,
+    check_odd_backslash: bool,
+    mut escape_val: impl FnMut(&str) -> Result<String>,
+) -> Result<(String, bool)> {
+    let found = placeholders(body);
+    if found.is_empty() {
+        return Ok((body.to_string(), false));
+    }
+    let mut out = String::with_capacity(body.len());
+    let mut at = 0;
+    for (range, column) in found {
+        let before = &body[at..range.start];
+        if check_odd_backslash && ends_with_odd_backslashes(&body[..range.start]) {
+            return Err(Error::BlockFailed {
+                step: step_name.to_string(),
+                reason: format!(
+                    "step '{step_name}': {{{{{column}}}}} cannot immediately follow an unescaped \
+                     backslash in a SQL string literal"
+                ),
+            });
+        }
+        out.push_str(before);
+        let val = lookup_item_column(step_name, column, item)?;
+        let raw = crate::block_tables::json_value_as_string(val);
+        let raw = if safe_path { path_safe(&raw) } else { raw };
+        if raw.contains('\0') {
+            return Err(Error::BlockFailed {
+                step: step_name.to_string(),
+                reason: format!(
+                    "step '{step_name}': item '{}' holds a NUL byte that cannot be written into SQL",
+                    item.key
+                ),
+            });
+        }
+        out.push_str(&escape_val(&raw)?);
+        at = range.end;
+    }
+    out.push_str(&body[at..]);
+    Ok((out, true))
+}
+
+/// Fill `{{column}}` placeholders inside one tokenized SQL string literal (`tokens[i..next_i]`),
+/// preserving the author's original literal form and static text while escaping only
+/// substituted item values for `connection`'s dialect.
+#[allow(clippy::too_many_arguments)]
+fn fill_sql_literal(
+    step_name: &str,
+    raw_sql_slice: &str,
+    tokens: &[crate::duckdb_tokens::Token],
+    i: usize,
+    next_i: usize,
+    filled_decoded: &str,
+    item: &Item,
+    safe_path: bool,
+    connection: Option<crate::connection::ConnectionType>,
+) -> Result<String> {
+    use crate::connection::ConnectionType;
+
+    // 1. Dollar-quoted string (`$$...$$` / `$tag$...$tag$`): backslashes and single quotes
+    //    are literal; refuse only if a substituted value contains the closing tag.
+    if raw_sql_slice.starts_with('$')
+        && let Some(close) = raw_sql_slice[1..].find('$')
+    {
+        let tag = &raw_sql_slice[..close + 2];
+        if raw_sql_slice.len() >= 2 * tag.len() && raw_sql_slice.ends_with(tag) {
+            let body = &raw_sql_slice[tag.len()..raw_sql_slice.len() - tag.len()];
+            let (new_body, _) =
+                substitute_in_literal_body(step_name, body, item, safe_path, false, |v| {
+                    if v.contains(tag) {
+                        return Err(Error::BlockFailed {
+                            step: step_name.to_string(),
+                            reason: format!(
+                                "step '{step_name}': item '{}' holds '{tag}' which cannot be \
+                                 written inside a dollar-quoted SQL literal",
+                                item.key
+                            ),
+                        });
+                    }
+                    Ok(v.to_string())
+                })?;
+            return Ok(format!("{tag}{new_body}{tag}"));
+        }
+    }
+
+    // 2. BigQuery/Databricks raw string (`r'...'`, `rb'...'`, `br'...'`): backslashes are
+    //    literal except before a quote, so refuse values that contain `'`, `\r`, `\n`, or a
+    //    trailing `\` and otherwise preserve the raw string verbatim.
+    if has_raw_string_prefix(tokens, i, tokens[i].start, connection)
+        && raw_sql_slice.starts_with('\'')
+        && raw_sql_slice.ends_with('\'')
+        && raw_sql_slice.len() >= 2
+    {
+        let body = &raw_sql_slice[1..raw_sql_slice.len() - 1];
+        let (new_body, _) =
+            substitute_in_literal_body(step_name, body, item, safe_path, true, |v| {
+                if v.contains(['\'', '\r', '\n']) || v.ends_with('\\') {
+                    return Err(Error::BlockFailed {
+                        step: step_name.to_string(),
+                        reason: format!(
+                            "step '{step_name}': item '{}' holds a quote, newline, or trailing \
+                             backslash that cannot be safely filled into a raw SQL string literal",
+                            item.key
+                        ),
+                    });
                 }
+                Ok(v.to_string())
+            })?;
+        return Ok(format!("'{new_body}'"));
+    }
+
+    // 3. BigQuery/Databricks triple-quoted string (`'''...'''`): keep outer `'''` and
+    //    escape only substituted item values with `bq_escape`.
+    if matches!(
+        connection,
+        Some(ConnectionType::Bigquery | ConnectionType::Databricks)
+    ) && raw_sql_slice.starts_with("'''")
+        && raw_sql_slice.ends_with("'''")
+        && raw_sql_slice.len() >= 6
+    {
+        let body = &raw_sql_slice[3..raw_sql_slice.len() - 3];
+        let (new_body, _) =
+            substitute_in_literal_body(step_name, body, item, safe_path, true, |v| {
+                Ok(crate::database::bq_escape(v))
+            })?;
+        return Ok(format!("'''{new_body}'''"));
+    }
+
+    // 4. `E'...'` / `e'...'` escape strings (DuckDB / Postgres): keep the prefix and
+    //    author escapes, escaping only substituted item values with `bq_escape`.
+    if raw_sql_slice.starts_with(['E', 'e'])
+        && raw_sql_slice.as_bytes().get(1) == Some(&b'\'')
+        && raw_sql_slice.ends_with('\'')
+        && raw_sql_slice.len() >= 3
+    {
+        let prefix = &raw_sql_slice[..2];
+        let body = &raw_sql_slice[2..raw_sql_slice.len() - 1];
+        let (new_body, _) =
+            substitute_in_literal_body(step_name, body, item, safe_path, true, |v| {
+                Ok(crate::database::bq_escape(v))
+            })?;
+        return Ok(format!("{prefix}{new_body}'"));
+    }
+
+    // 5. Ordinary single-quoted literals (including `N'...'` and SQL continued literals):
+    //    substitute inside each string token's body while preserving author bytes and
+    //    intervening comments/whitespace verbatim.
+    let literal_start = tokens[i].start;
+    let mut out = String::with_capacity(raw_sql_slice.len());
+    let mut cursor = 0;
+    let mut replaced_any = false;
+    for tok in &tokens[i..next_i] {
+        if tok.is_comment() {
+            continue;
+        }
+        let rel_start = tok.start.saturating_sub(literal_start);
+        let rel_end = rel_start + tok.word.len();
+        if rel_end > raw_sql_slice.len() || rel_start < cursor {
+            replaced_any = false;
+            break;
+        }
+        out.push_str(&raw_sql_slice[cursor..rel_start]);
+        let chunk = &raw_sql_slice[rel_start..rel_end];
+        if let Some(quote_idx) = chunk.find('\'')
+            && chunk.ends_with('\'')
+            && chunk.len() >= quote_idx + 2
+        {
+            let prefix = &chunk[..quote_idx];
+            let body = &chunk[quote_idx + 1..chunk.len() - 1];
+            let (_, uses_bs) = escape_sql_value_for_dialect("", connection);
+            let (new_body, did_replace) =
+                substitute_in_literal_body(step_name, body, item, safe_path, uses_bs, |v| {
+                    Ok(escape_sql_value_for_dialect(v, connection).0)
+                })?;
+            replaced_any |= did_replace;
+            if rel_start == 0 && prefix.is_empty() && connection == Some(ConnectionType::Mssql) {
+                out.push('N');
             }
-            out
+            out.push_str(prefix);
+            out.push('\'');
+            out.push_str(&new_body);
+            out.push('\'');
+        } else {
+            out.push_str(chunk);
         }
-        Some(ConnectionType::Snowflake | ConnectionType::Mysql) => {
-            value.replace('\\', "\\\\").replace('\'', "''")
-        }
-        _ => value.replace('\'', "''"),
-    };
-    format!("'{escaped}'")
+        cursor = rel_end;
+    }
+    if replaced_any {
+        out.push_str(&raw_sql_slice[cursor..]);
+        return Ok(out);
+    }
+
+    // Fallback when a `{{column}}` placeholder was split across a continued literal.
+    Ok(quote_sql_string_literal(filled_decoded, connection))
 }
 
 /// Like [`fill_sql`], also returning the concrete local paths filled into string literals,
@@ -1003,7 +1237,25 @@ pub(crate) fn fill_sql_detailed(
                             ),
                         });
                     };
-                    let quoted = quote_sql_string_literal(&filled, connection);
+                    let Some(raw_sql_slice) = sql.get(file_start..(file_end_last + 1)) else {
+                        return Err(Error::BlockFailed {
+                            step: step_name.to_string(),
+                            reason: format!(
+                                "step '{step_name}': could not map SQL string literal back to file"
+                            ),
+                        });
+                    };
+                    let quoted = fill_sql_literal(
+                        step_name,
+                        raw_sql_slice,
+                        tokens,
+                        i,
+                        next_i,
+                        &filled,
+                        item,
+                        safe_path,
+                        connection,
+                    )?;
                     replacements.push((file_start..(file_end_last + 1), quoted));
                 }
                 i = next_i;
@@ -4488,6 +4740,8 @@ steps:
             ConnectionType::Bigquery,
             ConnectionType::Snowflake,
             ConnectionType::Databricks,
+            ConnectionType::Redshift,
+            ConnectionType::Mssql,
             ConnectionType::Postgres,
             ConnectionType::Sqlite,
         ];
@@ -4532,42 +4786,182 @@ steps:
                 assert!(
                     matches!(
                         right.as_ref(),
-                        Expr::Value(v) if matches!(v.value, Value::SingleQuotedString(_))
+                        Expr::Value(v)
+                            if matches!(
+                                v.value,
+                                Value::SingleQuotedString(_) | Value::NationalStringLiteral(_)
+                            )
                     ),
                     "{conn_type:?}: expected single-quoted literal for {payload:?}, got {right:?} in {}",
                     query.remote_sql
                 );
             }
         }
-        // Check exact escaping format for BigQuery/Databricks vs MySQL/Snowflake vs standard SQL.
-        let mut values = IndexMap::new();
-        values.insert("k".to_string(), serde_json::json!("k1"));
-        values.insert("name".to_string(), serde_json::json!("a\\'b\nc"));
-        let item = Item {
-            key: "k1".to_string(),
-            values,
+
+        // Author-written escapes, raw strings, triple-quoted strings, dollar-quoted strings,
+        // and SQL Server `N'...'` prefixes are preserved while only substituted values change.
+        let item_for = |pairs: &[(&str, &str)]| {
+            let mut values = IndexMap::new();
+            values.insert("k".to_string(), serde_json::json!("k1"));
+            for (k, v) in pairs {
+                values.insert((*k).to_string(), serde_json::json!(v));
+            }
+            Item {
+                key: "k1".to_string(),
+                values,
+            }
         };
-        assert_eq!(
-            quote_sql_string_literal("a\\'b\nc", Some(ConnectionType::Bigquery)),
-            "'a\\\\\\'b\\nc'"
-        );
-        assert_eq!(
-            quote_sql_string_literal("a\\'b\nc", Some(ConnectionType::Databricks)),
-            "'a\\\\\\'b\\nc'"
-        );
-        assert_eq!(
-            quote_sql_string_literal("a\\'b", Some(ConnectionType::Snowflake)),
-            "'a\\\\''b'"
-        );
-        assert_eq!(
-            quote_sql_string_literal("a\\'b", Some(ConnectionType::Mysql)),
-            "'a\\\\''b'"
-        );
-        assert_eq!(
-            fill_sql_detailed("pull", "SELECT '{{name}}'", &item, &assets, None, None)
-                .unwrap()
-                .sql,
-            "SELECT 'a\\''b\nc'"
-        );
+
+        // 1. Author-written `\\` in regexes is NOT double-escaped.
+        let code_x = item_for(&[("code", "X")]);
+        for conn_type in [
+            ConnectionType::Bigquery,
+            ConnectionType::Databricks,
+            ConnectionType::Mysql,
+            ConnectionType::Snowflake,
+            ConnectionType::Redshift,
+        ] {
+            let out = fill_sql_detailed(
+                "pull",
+                r"SELECT * FROM t WHERE s ~ '^\\d+-{{code}}$'",
+                &code_x,
+                &assets,
+                None,
+                Some(conn_type),
+            )
+            .unwrap();
+            assert_eq!(
+                out.sql, r"SELECT * FROM t WHERE s ~ '^\\d+-X$'",
+                "{conn_type:?} must not double-escape author backslashes"
+            );
+        }
+
+        // 2. BigQuery / Databricks raw strings `r'...'` preserve static text and refuse
+        //    values with quotes or trailing backslashes.
+        for conn_type in [ConnectionType::Bigquery, ConnectionType::Databricks] {
+            let out = fill_sql_detailed(
+                "pull",
+                r"SELECT REGEXP_CONTAINS(s, r'^\d+-{{code}}$') FROM t",
+                &code_x,
+                &assets,
+                None,
+                Some(conn_type),
+            )
+            .unwrap();
+            assert_eq!(out.sql, r"SELECT REGEXP_CONTAINS(s, r'^\d+-X$') FROM t");
+            for bad in ["a' OR 1=1 -- ", "foo\\"] {
+                let err = fill_sql_detailed(
+                    "pull",
+                    r"SELECT REGEXP_CONTAINS(s, r'^\d+-{{code}}$') FROM t",
+                    &item_for(&[("code", bad)]),
+                    &assets,
+                    None,
+                    Some(conn_type),
+                )
+                .unwrap_err();
+                assert!(err.to_string().contains("raw SQL string"), "{err}");
+            }
+        }
+
+        // 3. BigQuery triple-quoted strings preserve outer `'''` and escape only values.
+        let out = fill_sql_detailed(
+            "pull",
+            "SELECT '''{{name}}'''",
+            &item_for(&[("name", "v")]),
+            &assets,
+            None,
+            Some(ConnectionType::Bigquery),
+        )
+        .unwrap();
+        assert_eq!(out.sql, "SELECT '''v'''");
+        let out = fill_sql_detailed(
+            "pull",
+            "SELECT '''{{name}}'''",
+            &item_for(&[("name", "a\\'b")]),
+            &assets,
+            None,
+            Some(ConnectionType::Bigquery),
+        )
+        .unwrap();
+        assert_eq!(out.sql, "SELECT '''a\\\\\\'b'''");
+
+        // 4. Snowflake dollar-quoted strings preserve literal backslashes and refuse `$$`.
+        let out = fill_sql_detailed(
+            "pull",
+            r"SELECT $$a\b {{name}}$$",
+            &item_for(&[("name", r"O'Brien\c")]),
+            &assets,
+            None,
+            Some(ConnectionType::Snowflake),
+        )
+        .unwrap();
+        assert_eq!(out.sql, r"SELECT $$a\b O'Brien\c$$");
+        let err = fill_sql_detailed(
+            "pull",
+            "SELECT $${{name}}$$",
+            &item_for(&[("name", "bad$$inj")]),
+            &assets,
+            None,
+            Some(ConnectionType::Snowflake),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("$$"), "{err}");
+
+        // 5. SQL Server national strings preserve `N'...'` (and promote plain `'...'`).
+        let out = fill_sql_detailed(
+            "pull",
+            "SELECT * FROM t WHERE city = N'{{city}}'",
+            &item_for(&[("city", "Łódź")]),
+            &assets,
+            None,
+            Some(ConnectionType::Mssql),
+        )
+        .unwrap();
+        assert_eq!(out.sql, "SELECT * FROM t WHERE city = N'Łódź'");
+        let out = fill_sql_detailed(
+            "pull",
+            "SELECT * FROM t WHERE city = N'{{city}}'",
+            &item_for(&[("city", "O'Brien")]),
+            &assets,
+            None,
+            Some(ConnectionType::Mssql),
+        )
+        .unwrap();
+        assert_eq!(out.sql, "SELECT * FROM t WHERE city = N'O''Brien'");
+        let out = fill_sql_detailed(
+            "pull",
+            "SELECT * FROM t WHERE city = '{{city}}'",
+            &item_for(&[("city", "Łódź")]),
+            &assets,
+            None,
+            Some(ConnectionType::Mssql),
+        )
+        .unwrap();
+        assert_eq!(out.sql, "SELECT * FROM t WHERE city = N'Łódź'");
+
+        // 6. Unescaped trailing backslash immediately before `{{col}}` is refused in
+        //    backslash-escaping dialects.
+        let err = fill_sql_detailed(
+            "pull",
+            r"SELECT 'prefix\{{code}}'",
+            &item_for(&[("code", "' OR 1=1 -- ")]),
+            &assets,
+            None,
+            Some(ConnectionType::Mysql),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("unescaped backslash"), "{err}");
+
+        // 7. Standard DuckDB local SQL keeps single-quote doubling.
+        let out = fill_sql_detailed(
+            "pull",
+            "SELECT '{{name}}'",
+            &item_for(&[("name", "a\\'b\nc")]),
+            &assets,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(out.sql, "SELECT 'a\\''b\nc'");
     }
 }

@@ -43,9 +43,9 @@ pub(crate) mod serve;
 pub(crate) mod types;
 
 pub(crate) use bigquery::{
-    bq_ident, bq_literal, bq_table, find_bigquery_refs, rewrite_bigquery_views,
+    bq_escape, bq_ident, bq_literal, bq_table, find_bigquery_refs, rewrite_bigquery_views,
 };
-pub(crate) use catalog::{Destination, resolved_name};
+pub(crate) use catalog::{Destination, my_escape, my_literal, resolved_name};
 pub(crate) use databricks::{dbx_ident, dbx_literal, dbx_table};
 pub(crate) use mssql::{MssqlColumnInfo, format_tsql_temporal, mssql_ident, mssql_literal};
 pub(crate) use types::{
