@@ -2326,7 +2326,7 @@ impl StepRun<'_> {
             force_run_sql,
             preflight_freshness,
             has_later_table_mutator,
-            session_macros,
+            session_catalog,
         } = sql_mode;
         let preexisting_unowned_dirs = owned.preexisting_dirs;
         let same_list_table_producers = owned.table_producers;
@@ -2616,7 +2616,7 @@ impl StepRun<'_> {
                 .unwrap_or(&default_sa);
             let mut check_section: Option<contract::CheckSection> = None;
             let mut executed_filled_sql: Option<crate::block::FilledSql> = None;
-            let mut next_session_macros: Option<std::collections::HashSet<String>> = None;
+            let mut next_session_catalog: Option<crate::connection::SessionCatalog> = None;
             let result: Result<(StepOutput, bool)> = if step.is_check()
                 && let Some(source) = ProtocolSql::step(step, self.dir)
             {
@@ -2809,12 +2809,12 @@ impl StepRun<'_> {
                     let analysis = self.session.item_created_views(
                         &filled_sql_text,
                         &catalog,
-                        session_macros,
+                        session_catalog,
                         !step.extensions.is_empty(),
                         classify_session,
                     );
                     if classify_session {
-                        next_session_macros = Some(analysis.session_macros);
+                        next_session_catalog = Some(analysis.session);
                     }
                     let candidate_views: Vec<_> = analysis
                         .views
@@ -2905,8 +2905,8 @@ impl StepRun<'_> {
                     if let Some(ref filled) = executed_filled_sql {
                         self.session.record_sql(&filled.sql);
                     }
-                    if let Some(macros) = next_session_macros {
-                        *session_macros = macros;
+                    if let Some(next_session) = next_session_catalog {
+                        *session_catalog = next_session;
                     }
                     let effective_filled =
                         executed_filled_sql.as_ref().or(hashes.filled_sql.as_ref());
@@ -3604,7 +3604,7 @@ pub(super) struct ItemSqlMode<'a> {
     pub(super) force_run_sql: bool,
     pub(super) preflight_freshness: Option<ItemFreshness>,
     pub(super) has_later_table_mutator: bool,
-    pub(super) session_macros: &'a mut std::collections::HashSet<String>,
+    pub(super) session_catalog: &'a mut crate::connection::SessionCatalog,
 }
 
 pub(super) enum ItemFreshness {
@@ -4946,7 +4946,7 @@ mod tests {
             } else {
                 std::collections::HashSet::new()
             };
-        let mut session_macros = std::collections::HashSet::new();
+        let mut session_catalog = crate::connection::SessionCatalog::default();
         step_run.run_item_step(
             filled,
             item,
@@ -4961,7 +4961,7 @@ mod tests {
                 force_run_sql: false,
                 preflight_freshness: None,
                 has_later_table_mutator: false,
-                session_macros: &mut session_macros,
+                session_catalog: &mut session_catalog,
             },
             &mut progress,
         )

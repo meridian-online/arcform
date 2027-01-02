@@ -1688,13 +1688,34 @@ fn run_list_block(
                 step_local_paths.push((path, true, from_source, false));
             }
             for tbl_read in &step_table_reads {
-                if crate::block::normalize_local_table_ident(tbl_read) == own_items_table {
+                let norm_read = crate::block::normalize_local_table_ident(tbl_read);
+                if norm_read == own_items_table {
                     let err = Error::BlockFailed {
                         step: block.name.clone(),
                         reason: format!(
                             "block '{}': item '{}': step '{}' reads '{tbl_read}', which is \
                              this block's own items table '{}_items'",
                             block.name, item.key, filled.name, block.name
+                        ),
+                    };
+                    return Err(fail_early(
+                        run,
+                        progress,
+                        err,
+                        Some(list_info),
+                        condition_info,
+                    ));
+                }
+                if filled.op.is_some()
+                    && let Some(sql_step) = sql_table_producers.get(&norm_read)
+                {
+                    let err = Error::BlockFailed {
+                        step: block.name.clone(),
+                        reason: format!(
+                            "block '{}': item '{}': operator step '{}' reads '{tbl_read}', \
+                             which is made by SQL step '{sql_step}' inside the same list \
+                             (operators cannot read an item's private tables)",
+                            block.name, item.key, filled.name
                         ),
                     };
                     return Err(fail_early(
@@ -2377,12 +2398,12 @@ fn run_list_block(
             ));
         }
     }
-    let base_session_macros = if has_any_sql_inner {
+    let base_session_catalog = if has_any_sql_inner {
         match run
             .session
-            .database_session_macros(run.db_path, &block.name)
+            .database_session_objects(run.db_path, &block.name)
         {
-            Ok(macros) => macros,
+            Ok(session) => session,
             Err(err) => {
                 return Err(fail_early(
                     run,
@@ -2394,7 +2415,7 @@ fn run_list_block(
             }
         }
     } else {
-        std::collections::HashSet::new()
+        crate::connection::SessionCatalog::default()
     };
     let mut any_item_kept_tables = false;
 
@@ -2827,7 +2848,7 @@ fn run_list_block(
         let mut item_sql_due = false;
         let mut item_sql_started = false;
         let mut item_sql_step_indices: Vec<usize> = Vec::new();
-        let mut item_session_macros = base_session_macros.clone();
+        let mut item_session_catalog = base_session_catalog.clone();
 
         for (step_idx, filled) in filled_steps.iter().enumerate() {
             let owned = super::step_run::ItemOwned {
@@ -2955,7 +2976,7 @@ fn run_list_block(
                             force_run_sql: item_sql_due,
                             preflight_freshness,
                             has_later_table_mutator,
-                            session_macros: &mut item_session_macros,
+                            session_catalog: &mut item_session_catalog,
                         },
                         progress,
                     )

@@ -23,9 +23,9 @@ mod passthrough;
 mod prelude;
 
 pub(crate) use needs::{
-    Definitions, ItemViewAnalysis, Needs, all_connection_names, database_session_macros,
-    item_created_views, mongodb_connections_named, needed, prelude_for, step_needs,
-    step_reaches_via_definitions,
+    Definitions, ItemViewAnalysis, Needs, SessionCatalog, all_connection_names,
+    database_session_objects, item_created_views, mongodb_connections_named, needed, prelude_for,
+    step_needs, step_reaches_via_definitions,
 };
 pub(crate) use passthrough::{
     ByteOffsets, PassthroughRejection, databricks_write_refusal, extract_passthrough_query,

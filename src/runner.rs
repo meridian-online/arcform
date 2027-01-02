@@ -821,12 +821,12 @@ impl ConnectionSession {
         self.definitions = defs;
     }
 
-    pub(super) fn database_session_macros(
+    pub(super) fn database_session_objects(
         &self,
         db_path: &Path,
         block_name: &str,
-    ) -> Result<std::collections::HashSet<String>> {
-        crate::connection::database_session_macros(
+    ) -> Result<crate::connection::SessionCatalog> {
+        crate::connection::database_session_objects(
             db_path,
             block_name,
             &self.names,
@@ -838,7 +838,7 @@ impl ConnectionSession {
         &self,
         sql: &str,
         catalog: &crate::connection::ConnectionCatalog,
-        prior_session_macros: &std::collections::HashSet<String>,
+        prior_session: &crate::connection::SessionCatalog,
         has_step_extensions: bool,
         classify_session: bool,
     ) -> crate::connection::ItemViewAnalysis {
@@ -847,7 +847,7 @@ impl ConnectionSession {
             &self.names,
             &self.definitions,
             catalog,
-            prior_session_macros,
+            prior_session,
             has_step_extensions,
             classify_session,
         )

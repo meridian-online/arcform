@@ -1869,12 +1869,22 @@ pub(crate) struct ItemCreatedView {
     pub(crate) needs_session_materialization: bool,
 }
 
-/// Result of inspecting a list SQL step for views to materialise and persistent macros
+/// Persistent macros and views whose definitions depend on session-local state
+/// (such as declared connections, `getenv`/`getvariable`/`current_setting`, relative file
+/// reads, or dynamic SQL) and therefore require views that call or read them inside a list
+/// step to be materialised in-process.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct SessionCatalog {
+    pub(crate) macros: std::collections::HashSet<String>,
+    pub(crate) views: std::collections::HashSet<String>,
+}
+
+/// Result of inspecting a list SQL step for views to materialise and persistent macros/views
 /// whose bodies depend on session-local state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ItemViewAnalysis {
     pub(crate) views: Vec<ItemCreatedView>,
-    pub(crate) session_macros: std::collections::HashSet<String>,
+    pub(crate) session: SessionCatalog,
 }
 
 /// Extract the persistent non-scratch views left in `_arcform_item` at the end of a list
@@ -1882,16 +1892,16 @@ pub(crate) struct ItemViewAnalysis {
 ///
 /// When `classify_session` is `true`, also classifies per view whether its definition
 /// requires in-process materialisation (including transitively through persistent macros
-/// or functions created in this step or earlier steps of the same item) and returns the
-/// updated set of session-dependent persistent macro names. When `classify_session` is
-/// `false` (for example when no later step can mutate local tables), skips per-view SQL
-/// re-parsing and leaves `needs_session_materialization` as `true`.
+/// or views in the Protocol database or earlier steps of the same item) and returns the
+/// updated [`SessionCatalog`]. When `classify_session` is `false` (for example when no
+/// later step can mutate local tables), skips per-view SQL re-parsing and leaves
+/// `needs_session_materialization` as `true`.
 pub(crate) fn item_created_views(
     sql: &str,
     conn_names: &BTreeSet<String>,
     defs: &Definitions,
     catalog: &crate::connection::ConnectionCatalog,
-    prior_session_macros: &std::collections::HashSet<String>,
+    prior_session: &SessionCatalog,
     has_step_extensions: bool,
     classify_session: bool,
 ) -> ItemViewAnalysis {
@@ -1899,7 +1909,7 @@ pub(crate) fn item_created_views(
     let mut views: Vec<(String, ItemCreatedView)> = Vec::new();
     let mut local_tables: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut temp_objects: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut session_macros = prior_session_macros.clone();
+    let mut session = prior_session.clone();
     let mut local_defs = if classify_session {
         defs.clone()
     } else {
@@ -1919,7 +1929,7 @@ pub(crate) fn item_created_views(
                 &mut views,
                 &mut local_tables,
                 &mut temp_objects,
-                &mut session_macros,
+                &mut session,
                 &mut step_wide_session,
                 conn_names,
                 &mut local_defs,
@@ -1931,21 +1941,22 @@ pub(crate) fn item_created_views(
 
     ItemViewAnalysis {
         views: views.into_iter().map(|(_, v)| v).collect(),
-        session_macros,
+        session,
     }
 }
 
-/// Discover persistent macros already stored in `db_path` (for example created by an
-/// earlier step in `main` or preserved from a previous run) whose bodies depend on
-/// session-local state, resolving macro-to-macro chains to a fixed point.
-pub(crate) fn database_session_macros(
+/// Discover persistent macros and views already stored in `db_path` (for example created
+/// by an earlier step in `main` or preserved from a previous run) whose bodies depend on
+/// session-local state, resolving macro-to-macro, view-to-macro, and view-to-view chains
+/// to a fixed point.
+pub(crate) fn database_session_objects(
     db_path: &Path,
     block_name: &str,
     conn_names: &BTreeSet<String>,
     defs: &Definitions,
-) -> Result<std::collections::HashSet<String>> {
+) -> Result<SessionCatalog> {
     if !db_path.exists() {
-        return Ok(std::collections::HashSet::new());
+        return Ok(SessionCatalog::default());
     }
     let map_err = |action: &str, e: duckdb::Error| crate::error::Error::BlockFailed {
         step: block_name.to_string(),
@@ -1955,29 +1966,31 @@ pub(crate) fn database_session_macros(
         .access_mode(AccessMode::ReadOnly)
         .map_err(|e| map_err("configure read-only database access", e))?;
     let conn = crate::scratch_duckdb::open_with_flags(db_path, config)
-        .map_err(|e| map_err("open database to inspect persistent macros", e))?;
-    let mut stmt = conn
-        .prepare(
-            "SELECT function_name, macro_definition FROM duckdb_functions() \
-             WHERE NOT internal AND database_name != 'temp' AND macro_definition IS NOT NULL \
-               AND NOT starts_with(schema_name, '_arcform_')",
-        )
-        .map_err(|e| map_err("list persistent macros", e))?;
-    let mut rows = stmt
-        .query([])
-        .map_err(|e| map_err("query persistent macros", e))?;
+        .map_err(|e| map_err("open database to inspect persistent macros and views", e))?;
     let mut macros: Vec<(String, String)> = Vec::new();
-    while let Some(row) = rows
-        .next()
-        .map_err(|e| map_err("read persistent macro row", e))?
     {
-        let name: String = row
-            .get(0)
-            .map_err(|e| map_err("read persistent macro name", e))?;
-        let body: String = row
-            .get(1)
-            .map_err(|e| map_err("read persistent macro definition", e))?;
-        macros.push((name.to_lowercase(), body));
+        let mut stmt = conn
+            .prepare(
+                "SELECT function_name, macro_definition FROM duckdb_functions() \
+                 WHERE NOT internal AND database_name != 'temp' AND macro_definition IS NOT NULL \
+                   AND NOT starts_with(schema_name, '_arcform_')",
+            )
+            .map_err(|e| map_err("list persistent macros", e))?;
+        let mut rows = stmt
+            .query([])
+            .map_err(|e| map_err("query persistent macros", e))?;
+        while let Some(row) = rows
+            .next()
+            .map_err(|e| map_err("read persistent macro row", e))?
+        {
+            let name: String = row
+                .get(0)
+                .map_err(|e| map_err("read persistent macro name", e))?;
+            let body: String = row
+                .get(1)
+                .map_err(|e| map_err("read persistent macro definition", e))?;
+            macros.push((name.to_lowercase(), body));
+        }
     }
     let mut catalog_relations: std::collections::HashSet<String> = std::collections::HashSet::new();
     {
@@ -1985,42 +1998,88 @@ pub(crate) fn database_session_macros(
             .prepare(
                 "SELECT table_name FROM duckdb_tables() \
                  WHERE NOT internal AND NOT temporary \
-                   AND NOT starts_with(schema_name, '_arcform_') \
-                 UNION ALL \
-                 SELECT view_name FROM duckdb_views() \
-                 WHERE NOT internal AND NOT temporary \
                    AND NOT starts_with(schema_name, '_arcform_')",
             )
-            .map_err(|e| map_err("list persistent relations", e))?;
+            .map_err(|e| map_err("list persistent tables", e))?;
         let mut rows = stmt
             .query([])
-            .map_err(|e| map_err("query persistent relations", e))?;
+            .map_err(|e| map_err("query persistent tables", e))?;
         while let Some(row) = rows
             .next()
-            .map_err(|e| map_err("read persistent relation row", e))?
+            .map_err(|e| map_err("read persistent table row", e))?
         {
             let name: String = row
                 .get(0)
-                .map_err(|e| map_err("read persistent relation name", e))?;
+                .map_err(|e| map_err("read persistent table name", e))?;
             catalog_relations.insert(name.to_lowercase());
         }
     }
+    let mut stored_views: Vec<(String, String)> = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT view_name, sql FROM duckdb_views() \
+                 WHERE NOT internal AND NOT temporary \
+                   AND NOT starts_with(schema_name, '_arcform_')",
+            )
+            .map_err(|e| map_err("list persistent views", e))?;
+        let mut rows = stmt
+            .query([])
+            .map_err(|e| map_err("query persistent views", e))?;
+        while let Some(row) = rows
+            .next()
+            .map_err(|e| map_err("read persistent view row", e))?
+        {
+            let name: String = row
+                .get(0)
+                .map_err(|e| map_err("read persistent view name", e))?;
+            let lower = name.to_lowercase();
+            catalog_relations.insert(lower.clone());
+            let view_sql: Option<String> = row
+                .get(1)
+                .map_err(|e| map_err("read persistent view definition", e))?;
+            if let Some(sql_text) = view_sql {
+                let body = parse_definition_stmt(&sql_text, conn_names)
+                    .and_then(|s| match s {
+                        DefStmt::Create { body, .. } => Some(body.to_string()),
+                        DefStmt::Drop { .. } | DefStmt::Rename { .. } => None,
+                    })
+                    .unwrap_or(sql_text);
+                stored_views.push((lower, body));
+            }
+        }
+    }
     let empty_temps = std::collections::HashSet::new();
-    let mut session_macros = std::collections::HashSet::new();
+    let mut session = SessionCatalog::default();
     loop {
         let mut changed = false;
         for (name, body) in &macros {
-            if !session_macros.contains(name)
+            if !session.macros.contains(name)
                 && macro_body_needs_session(
                     body,
                     &empty_temps,
-                    &session_macros,
+                    &session,
                     conn_names,
                     defs,
                     Some(&catalog_relations),
                 )
             {
-                session_macros.insert(name.clone());
+                session.macros.insert(name.clone());
+                changed = true;
+            }
+        }
+        for (name, body) in &stored_views {
+            if !session.views.contains(name)
+                && macro_body_needs_session(
+                    body,
+                    &empty_temps,
+                    &session,
+                    conn_names,
+                    defs,
+                    Some(&catalog_relations),
+                )
+            {
+                session.views.insert(name.clone());
                 changed = true;
             }
         }
@@ -2028,7 +2087,7 @@ pub(crate) fn database_session_macros(
             break;
         }
     }
-    Ok(session_macros)
+    Ok(session)
 }
 
 /// Whether a lowercased quoted identifier rendered by DuckDB's `macro_definition` after
@@ -2068,7 +2127,7 @@ fn looks_like_rendered_file_target(name: &str) -> bool {
 fn body_tokens_need_session(
     tokens: &[SqlTok],
     temp_objects: &std::collections::HashSet<String>,
-    session_macros: &std::collections::HashSet<String>,
+    session: &SessionCatalog,
     check_file_readers: bool,
     catalog_relations: Option<&std::collections::HashSet<String>>,
 ) -> bool {
@@ -2078,16 +2137,37 @@ fn body_tokens_need_session(
     let mut expect_table = false;
 
     for (idx, tok) in tokens.iter().enumerate() {
-        if check_file_readers && expect_table {
+        if expect_table {
             match tok {
-                SqlTok::Str(_) => return true,
-                SqlTok::Ident {
-                    text: target,
-                    quoted: true,
-                } if catalog_relations.is_some_and(|rels| !rels.contains(target.as_str()))
-                    && looks_like_rendered_file_target(target) =>
-                {
-                    return true;
+                SqlTok::Str(_) if check_file_readers => return true,
+                SqlTok::Ident { text, quoted } => {
+                    // Check `<schema>.<view>` (advance across `main.v` as well as bare `v`).
+                    let is_schema_prefix = matches!(tokens.get(idx + 1), Some(SqlTok::Punct(b'.')));
+                    let target_name =
+                        if is_schema_prefix && matches!(text.as_str(), "main" | "_arcform_item") {
+                            match tokens.get(idx + 2) {
+                                Some(SqlTok::Ident { text: inner, .. }) => Some(inner.as_str()),
+                                _ => None,
+                            }
+                        } else if !is_schema_prefix {
+                            Some(text.as_str())
+                        } else {
+                            None
+                        };
+                    if let Some(rel) = target_name
+                        && !matches!(tokens.get(idx + 1), Some(SqlTok::Punct(b'(')))
+                        && session.views.contains(rel)
+                    {
+                        return true;
+                    }
+                    if check_file_readers
+                        && *quoted
+                        && !is_schema_prefix
+                        && catalog_relations.is_some_and(|rels| !rels.contains(text.as_str()))
+                        && looks_like_rendered_file_target(text)
+                    {
+                        return true;
+                    }
                 }
                 _ => {}
             }
@@ -2095,7 +2175,7 @@ fn body_tokens_need_session(
         match tok {
             SqlTok::Punct(b'(') => {
                 depth += 1;
-                if check_file_readers && expect_table {
+                if expect_table {
                     from_depths.push(depth);
                 } else {
                     expect_table = false;
@@ -2114,7 +2194,7 @@ fn body_tokens_need_session(
                 continue;
             }
             SqlTok::Punct(b',') => {
-                expect_table = check_file_readers && from_depths.last() == Some(&depth);
+                expect_table = from_depths.last() == Some(&depth);
                 continue;
             }
             SqlTok::Punct(_) | SqlTok::Str(_) => {
@@ -2132,62 +2212,61 @@ fn body_tokens_need_session(
                 }
                 let followed_by_paren = matches!(tokens.get(idx + 1), Some(SqlTok::Punct(b'(')));
                 if followed_by_paren
-                    && (session_macros.contains(text.as_str())
+                    && (session.macros.contains(text.as_str())
                         || is_dynamic_fn(text.as_str())
                         || matches!(text.as_str(), "getenv" | "getvariable" | "current_setting"))
                 {
                     return true;
                 }
-                if check_file_readers {
-                    if followed_by_paren {
-                        if text.starts_with("read_")
+                if followed_by_paren {
+                    if check_file_readers
+                        && (text.starts_with("read_")
                             || text.ends_with("_scan")
                             || text.ends_with("_query")
-                            || matches!(text.as_str(), "glob" | "st_read" | "ducklake_snapshots")
-                        {
-                            return true;
-                        }
-                        if is_expr_from_fn(text.as_str()) {
-                            expr_from_depths.push(depth + 1);
-                        }
-                    }
-                    let enters_from = !*quoted
-                        && (text.as_str() == "join"
-                            || (text.as_str() == "from"
-                                && !is_distinct_from(tokens, idx)
-                                && expr_from_depths.last() != Some(&depth)));
-                    if enters_from {
-                        if from_depths.last() != Some(&depth) {
-                            from_depths.push(depth);
-                        }
-                        expect_table = true;
-                    } else if !*quoted
-                        && matches!(
-                            text.as_str(),
-                            "where"
-                                | "group"
-                                | "having"
-                                | "order"
-                                | "limit"
-                                | "offset"
-                                | "qualify"
-                                | "window"
-                                | "union"
-                                | "intersect"
-                                | "except"
-                                | "select"
-                                | "values"
-                                | "returning"
-                                | "set"
-                        )
+                            || matches!(text.as_str(), "glob" | "st_read" | "ducklake_snapshots"))
                     {
-                        if from_depths.last() == Some(&depth) {
-                            from_depths.pop();
-                        }
-                        expect_table = false;
-                    } else if *quoted || !matches!(text.as_str(), "lateral" | "only") {
-                        expect_table = false;
+                        return true;
                     }
+                    if is_expr_from_fn(text.as_str()) {
+                        expr_from_depths.push(depth + 1);
+                    }
+                }
+                let enters_from = !*quoted
+                    && (text.as_str() == "join"
+                        || (text.as_str() == "from"
+                            && !is_distinct_from(tokens, idx)
+                            && expr_from_depths.last() != Some(&depth)));
+                if enters_from {
+                    if from_depths.last() != Some(&depth) {
+                        from_depths.push(depth);
+                    }
+                    expect_table = true;
+                } else if !*quoted
+                    && matches!(
+                        text.as_str(),
+                        "where"
+                            | "group"
+                            | "having"
+                            | "order"
+                            | "limit"
+                            | "offset"
+                            | "qualify"
+                            | "window"
+                            | "union"
+                            | "intersect"
+                            | "except"
+                            | "select"
+                            | "values"
+                            | "returning"
+                            | "set"
+                    )
+                {
+                    if from_depths.last() == Some(&depth) {
+                        from_depths.pop();
+                    }
+                    expect_table = false;
+                } else if *quoted || !matches!(text.as_str(), "lateral" | "only") {
+                    expect_table = false;
                 }
             }
         }
@@ -2199,13 +2278,13 @@ fn view_stmt_needs_session(
     stmt: &str,
     body: &str,
     temp_objects: &std::collections::HashSet<String>,
-    session_macros: &std::collections::HashSet<String>,
+    session: &SessionCatalog,
     conn_names: &BTreeSet<String>,
     defs: &Definitions,
     catalog: &crate::connection::ConnectionCatalog,
 ) -> bool {
     let tokens = tokenize_sql(body);
-    if body_tokens_need_session(&tokens, temp_objects, session_macros, false, None) {
+    if body_tokens_need_session(&tokens, temp_objects, session, false, None) {
         return true;
     }
     let parsed = crate::introspect::read_sql_with_connections(stmt, "duckdb", None, catalog);
@@ -2222,19 +2301,13 @@ fn view_stmt_needs_session(
 fn macro_body_needs_session(
     body: &str,
     temp_objects: &std::collections::HashSet<String>,
-    session_macros: &std::collections::HashSet<String>,
+    session: &SessionCatalog,
     conn_names: &BTreeSet<String>,
     defs: &Definitions,
     catalog_relations: Option<&std::collections::HashSet<String>>,
 ) -> bool {
     let tokens = tokenize_sql(body);
-    if body_tokens_need_session(
-        &tokens,
-        temp_objects,
-        session_macros,
-        true,
-        catalog_relations,
-    ) {
+    if body_tokens_need_session(&tokens, temp_objects, session, true, catalog_relations) {
         return true;
     }
     !needed(body, None, conn_names, defs).is_empty()
@@ -2246,7 +2319,7 @@ fn apply_item_view_stmt(
     views: &mut Vec<(String, ItemCreatedView)>,
     local_tables: &mut std::collections::HashSet<String>,
     temp_objects: &mut std::collections::HashSet<String>,
-    session_macros: &mut std::collections::HashSet<String>,
+    session: &mut SessionCatalog,
     step_wide_session: &mut bool,
     conn_names: &BTreeSet<String>,
     defs: &mut Definitions,
@@ -2400,15 +2473,15 @@ fn apply_item_view_stmt(
                 || macro_body_needs_session(
                     cur.rest(),
                     temp_objects,
-                    session_macros,
+                    session,
                     conn_names,
                     defs,
                     None,
                 );
             if needs_session {
-                session_macros.insert(lower);
+                session.macros.insert(lower);
             } else if !if_not_exists {
-                session_macros.remove(&lower);
+                session.macros.remove(&lower);
             }
             defs.record_sql(stmt, conn_names);
             return;
@@ -2422,7 +2495,7 @@ fn apply_item_view_stmt(
                         stmt,
                         cur.rest(),
                         temp_objects,
-                        session_macros,
+                        session,
                         conn_names,
                         defs,
                         catalog,
@@ -2459,6 +2532,7 @@ fn apply_item_view_stmt(
                 }
             }
         } else if !if_not_exists || !views.iter().any(|(k, _)| k == &lower) {
+            session.views.remove(&lower);
             local_tables.insert(lower);
         }
     } else if first.is_kw("drop") {
@@ -2495,7 +2569,7 @@ fn apply_item_view_stmt(
         } else if is_table {
             local_tables.remove(&lower);
         } else if classify_session {
-            session_macros.remove(&lower);
+            session.macros.remove(&lower);
             defs.record_sql(stmt, conn_names);
         }
     } else if first.is_kw("alter") {
@@ -3674,9 +3748,9 @@ mod tests {
         let no_conns = BTreeSet::new();
         let no_defs = Definitions::default();
         let no_cat = crate::connection::ConnectionCatalog::default();
-        let no_macros = std::collections::HashSet::new();
+        let no_session = SessionCatalog::default();
         let parse = |sql: &str| {
-            item_created_views(sql, &no_conns, &no_defs, &no_cat, &no_macros, false, true).views
+            item_created_views(sql, &no_conns, &no_defs, &no_cat, &no_session, false, true).views
         };
 
         let sql = "\
@@ -3773,7 +3847,7 @@ mod tests {
         let conns = set(&["ext"]);
         let defs = Definitions::default();
         let cat = crate::connection::ConnectionCatalog::default();
-        let no_macros = std::collections::HashSet::new();
+        let no_session = SessionCatalog::default();
 
         // A step that loads `raw` from a CSV and creates both a CSV view and a pure local
         // view over `raw` marks only the CSV view as needing session materialisation.
@@ -3786,7 +3860,7 @@ mod tests {
             &conns,
             &defs,
             &cat,
-            &no_macros,
+            &no_session,
             false,
             true,
         )
@@ -3826,7 +3900,7 @@ mod tests {
             &conns,
             &defs,
             &cat,
-            &no_macros,
+            &no_session,
             false,
             false,
         );
@@ -3892,7 +3966,7 @@ mod tests {
             &conns,
             &defs,
             &cat,
-            &no_macros,
+            &no_session,
             false,
             true,
         );
@@ -3914,18 +3988,18 @@ mod tests {
                 v.name
             );
         }
-        // Session macros survive in `session_macros` for a later step of the same item.
-        assert!(per_view_analysis.session_macros.contains("scaled"));
-        assert!(per_view_analysis.session_macros.contains("ext_prices"));
-        assert!(!per_view_analysis.session_macros.contains("pure_double"));
-        assert!(!per_view_analysis.session_macros.contains("replaced_m"));
-        assert!(!per_view_analysis.session_macros.contains("dropped_m"));
+        // Session macros survive in `session.macros` for a later step of the same item.
+        assert!(per_view_analysis.session.macros.contains("scaled"));
+        assert!(per_view_analysis.session.macros.contains("ext_prices"));
+        assert!(!per_view_analysis.session.macros.contains("pure_double"));
+        assert!(!per_view_analysis.session.macros.contains("replaced_m"));
+        assert!(!per_view_analysis.session.macros.contains("dropped_m"));
         let next_step = item_created_views(
             "CREATE VIEW from_prior_macro AS SELECT scaled(x) FROM raw;",
             &conns,
             &defs,
             &cat,
-            &per_view_analysis.session_macros,
+            &per_view_analysis.session,
             false,
             true,
         );
@@ -3946,7 +4020,7 @@ mod tests {
         ] {
             let sql = format!("{prefix}CREATE VIEW v AS SELECT * FROM raw;");
             let views =
-                item_created_views(&sql, &conns, &defs, &cat, &no_macros, false, true).views;
+                item_created_views(&sql, &conns, &defs, &cat, &no_session, false, true).views;
             assert_eq!(views.len(), 1, "{prefix}");
             assert!(
                 views[0].needs_session_materialization,
@@ -3958,40 +4032,38 @@ mod tests {
             &conns,
             &defs,
             &cat,
-            &no_macros,
+            &no_session,
             true,
             true,
         );
         assert!(ext_step.views[0].needs_session_materialization);
-        assert!(ext_step.session_macros.contains("ext_m"));
+        assert!(ext_step.session.macros.contains("ext_m"));
     }
 
     #[test]
-    fn database_session_macros_loads_and_resolves_persistent_main_macros() {
+    fn database_session_objects_loads_and_resolves_persistent_main_macros_and_views() {
         let dir = tempfile::tempdir().unwrap();
         let no_conns = BTreeSet::new();
         let no_defs = Definitions::default();
+        let no_cat = crate::connection::ConnectionCatalog::default();
 
-        // Missing DB yields an empty set; corrupt DB fails closed.
+        // Missing DB yields an empty catalog; corrupt DB fails closed.
         let absent = dir.path().join("absent.duckdb");
-        assert!(
-            database_session_macros(&absent, "items", &no_conns, &no_defs)
-                .unwrap()
-                .is_empty()
-        );
+        let empty = database_session_objects(&absent, "items", &no_conns, &no_defs).unwrap();
+        assert!(empty.macros.is_empty() && empty.views.is_empty());
         let corrupt = dir.path().join("corrupt.duckdb");
         std::fs::write(&corrupt, b"not a duckdb database").unwrap();
-        assert!(database_session_macros(&corrupt, "items", &no_conns, &no_defs).is_err());
+        assert!(database_session_objects(&corrupt, "items", &no_conns, &no_defs).is_err());
 
         // Real DB with pure, session-dependent, chained, bare-file, and quoted-table
-        // macros in `main`.
+        // macros and views in `main`.
         let csv_path = dir.path().join("prices.csv");
         std::fs::write(&csv_path, "price\n10\n").unwrap();
         let csv_sql = csv_path.to_string_lossy().replace('\'', "''");
         let db = dir.path().join("p.duckdb");
         let conn = duckdb::Connection::open(&db).unwrap();
         conn.execute_batch(&format!(
-            "CREATE TABLE \"MyTable\" AS SELECT 1 AS x, 2 AS \"a.csv\";
+            "CREATE TABLE \"MyTable\" AS SELECT 1 AS x, 2 AS \"a.csv\", 3 AS main_env_v;
              CREATE TABLE \"local.csv\" AS SELECT 2 AS x;
              CREATE MACRO pure_double(x) AS x * 2;
              CREATE MACRO scaled(x) AS x * getvariable('factor');
@@ -4002,22 +4074,59 @@ mod tests {
              CREATE MACRO subq_comma_file() AS TABLE SELECT * FROM (SELECT * FROM \"MyTable\") sub, '{csv_sql}';
              CREATE MACRO dyn_macro() AS TABLE SELECT * FROM query('SELECT 1');
              CREATE MACRO quoted_table() AS TABLE SELECT \"a.csv\" FROM \"MyTable\";
-             CREATE MACRO catalog_csv_table() AS TABLE SELECT * FROM \"local.csv\";"
+             CREATE MACRO catalog_csv_table() AS TABLE SELECT * FROM \"local.csv\";
+             CREATE VIEW main_env_v AS SELECT current_setting('threads') AS cur_threads;
+             CREATE VIEW main_chained_v AS SELECT * FROM main_env_v;
+             CREATE VIEW main_csv_v AS SELECT * FROM read_csv('{csv_sql}', header=true);
+             CREATE VIEW main_pure_v AS SELECT x FROM \"MyTable\";"
         ))
         .unwrap();
         drop(conn);
 
-        let found = database_session_macros(&db, "items", &no_conns, &no_defs).unwrap();
-        assert!(found.contains("scaled"));
-        assert!(found.contains("wrapped_scaled"));
-        assert!(found.contains("bare_file"));
-        assert!(found.contains("comma_file"));
-        assert!(found.contains("bracket_file"));
-        assert!(found.contains("subq_comma_file"));
-        assert!(found.contains("dyn_macro"));
-        assert!(!found.contains("pure_double"));
-        assert!(!found.contains("quoted_table"));
-        assert!(!found.contains("catalog_csv_table"));
+        let found = database_session_objects(&db, "items", &no_conns, &no_defs).unwrap();
+        assert!(found.macros.contains("scaled"));
+        assert!(found.macros.contains("wrapped_scaled"));
+        assert!(found.macros.contains("bare_file"));
+        assert!(found.macros.contains("comma_file"));
+        assert!(found.macros.contains("bracket_file"));
+        assert!(found.macros.contains("subq_comma_file"));
+        assert!(found.macros.contains("dyn_macro"));
+        assert!(!found.macros.contains("pure_double"));
+        assert!(!found.macros.contains("quoted_table"));
+        assert!(!found.macros.contains("catalog_csv_table"));
+        assert!(found.views.contains("main_env_v"));
+        assert!(found.views.contains("main_chained_v"));
+        assert!(found.views.contains("main_csv_v"));
+        assert!(!found.views.contains("main_pure_v"));
+
+        // Views reading a session-dependent `main` view (bare or `main.`-qualified) need
+        // materialisation, while selecting a column with the same name from a plain table
+        // does not.
+        let list_views = item_created_views(
+            "CREATE VIEW v_reads_env AS SELECT * FROM main_env_v;\n\
+             CREATE VIEW v_reads_qual_env AS SELECT * FROM main.main_chained_v;\n\
+             CREATE VIEW v_col_same_name AS SELECT main_env_v FROM \"MyTable\";\n\
+             CREATE VIEW v_reads_pure AS SELECT * FROM main_pure_v;",
+            &no_conns,
+            &no_defs,
+            &no_cat,
+            &found,
+            false,
+            true,
+        )
+        .views;
+        assert_eq!(
+            list_views
+                .iter()
+                .map(|v| (v.name.as_str(), v.needs_session_materialization))
+                .collect::<Vec<_>>(),
+            vec![
+                ("v_reads_env", true),
+                ("v_reads_qual_env", true),
+                ("v_col_same_name", false),
+                ("v_reads_pure", false),
+            ]
+        );
         // Also pin `looks_like_rendered_file_target` for relative filenames without `/`.
         assert!(looks_like_rendered_file_target("a.csv"));
         assert!(looks_like_rendered_file_target("s3://bucket/a"));

@@ -14557,3 +14557,89 @@ steps:
         [["0"]]
     );
 }
+
+#[test]
+fn an_operator_reading_a_same_list_sql_table_via_placeholder_is_refused_before_item_one() {
+    let dir = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each: { values: [a, b], key: id }
+    steps:
+      - name: make_sql
+        sql: make_sql.sql
+      - name: export_op
+        op: parquet_export@1
+        with:
+          input: "tbl_{{id}}"
+          dest: "build/{{id}}.parquet"
+"#,
+        ),
+        (
+            "make_sql.sql",
+            "CREATE OR REPLACE TABLE tbl_a AS SELECT '{{id}}' AS v;",
+        ),
+    ]);
+
+    let (code, stdout, stderr) = run(dir.path());
+    assert_ne!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        stderr.contains("export_op") && stderr.contains("make_sql") && stderr.contains("tbl_a"),
+        "expected refusal naming operator step, SQL step, and table, got:\n{stderr}"
+    );
+    assert!(!dir.path().join("build/a.parquet").exists());
+    assert!(!dir.path().join("build/b.parquet").exists());
+}
+
+#[test]
+fn an_items_view_reading_a_main_session_view_materialises_in_process() {
+    let dir = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: define_main_view
+    sql: define_main_view.sql
+  - name: companies
+    for_each: { values: [ACME, APEX], key: ticker }
+    steps:
+      - name: read_main_view
+        sql: read_main_view.sql
+      - name: mutate_raw
+        sql: mutate_raw.sql
+"#,
+        ),
+        (
+            "define_main_view.sql",
+            "CREATE OR REPLACE VIEW main_env AS \
+             SELECT getenv('ARC_ITEM_TICKER') AS env_ticker;",
+        ),
+        (
+            "read_main_view.sql",
+            "CREATE OR REPLACE TABLE raw AS SELECT 10 AS price; \
+             CREATE OR REPLACE VIEW captured_env AS SELECT env_ticker FROM main_env; \
+             CREATE OR REPLACE VIEW live_total AS SELECT sum(price) AS total FROM raw;",
+        ),
+        ("mutate_raw.sql", "INSERT INTO raw VALUES (5);"),
+    ]);
+
+    run_ok(dir.path());
+    assert_eq!(
+        rows(
+            dir.path(),
+            "SELECT ticker, env_ticker FROM captured_env ORDER BY 1"
+        ),
+        [["ACME", "ACME"], ["APEX", "APEX"]]
+    );
+    assert_eq!(
+        rows(
+            dir.path(),
+            "SELECT ticker, total FROM live_total ORDER BY 1"
+        ),
+        [["ACME", "15"], ["APEX", "15"]]
+    );
+}
