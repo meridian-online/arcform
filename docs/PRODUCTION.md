@@ -127,7 +127,7 @@ retry:
 | Key | Type | Default | Description |
 |---|---|---|---|
 | `max_attempts` | integer | none (required in `retry:`) | Total attempts including the first. |
-| `backoff_sec` | number | `0` | Base delay in seconds. Wait before attempt `n` (for `n >= 2`) is `backoff_sec * 2^(n - 1)` (with `backoff_sec: 2`, attempts 2, 3 and 4 wait 4, 8 and 16 seconds). |
+| `backoff_sec` | number | `1.0` | Base delay in seconds. Wait before attempt `n` (for `n >= 2`) is `backoff_sec * 2^(n - 1)` (with `backoff_sec: 2`, attempts 2, 3 and 4 wait 4, 8 and 16 seconds). |
 | `max_backoff_sec` | number | none (uncapped) | Maximum single wait in seconds after jitter. Also caps `Retry-After` waits (which default to a 60-second cap when unset). |
 | `jitter` | number (`0` to `1`) | `0` | Randomises each wait by up to that fraction either way, spreading out Protocols that failed on one source together. |
 | `on` | list | empty (every retryable failure) | Narrows which failures trigger another attempt (see below). |
