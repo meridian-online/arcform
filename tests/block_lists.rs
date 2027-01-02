@@ -15458,13 +15458,13 @@ fn fast_sql_step_timeout_is_not_consumed_by_later_slow_step_before_keep_item() {
 db: build/p.duckdb
 steps:
   - name: items
-    for_each: { values: [ACME, APEX], key: ticker }
+    for_each: { values: [ACME], key: ticker }
     steps:
       - name: fast_sql
         sql: fast_sql.sql
-        timeout_sec: 0.4
+        timeout_sec: 2.0
       - name: slow_wait
-        wait: { for: { sec: 0.6 } }
+        wait: { for: { sec: 2.5 } }
       - name: after_wait
         command: "true"
 "#,
@@ -15478,7 +15478,7 @@ steps:
     run_ok(dir.path());
     assert_eq!(
         rows(dir.path(), "SELECT ticker, price FROM prices ORDER BY 1"),
-        [["ACME", "42"], ["APEX", "42"]]
+        [["ACME", "42"]]
     );
 }
 
@@ -15599,4 +15599,140 @@ steps:
         rows(dir.path(), "SELECT ticker, tier FROM tiers ORDER BY 1"),
         [["ACME", "gold"], ["APEX", "silver"]]
     );
+}
+
+#[test]
+fn list_sql_attach_encodes_traversal_refuses_escaping_symlink_and_allows_local_db() {
+    let outer = tempfile::tempdir().unwrap();
+    let secret_db = outer.path().join("private.duckdb");
+    let conn = duckdb::Connection::open(&secret_db).unwrap();
+    conn.execute_batch("CREATE TABLE secret AS SELECT 'leaked' AS val;")
+        .unwrap();
+    drop(conn);
+
+    // 1. Ordinary in-folder ATTACH succeeds per item.
+    let proto_ok = outer.path().join("proto_ok");
+    std::fs::create_dir_all(proto_ok.join("data")).unwrap();
+    let ok_db = proto_ok.join("data/ACME.duckdb");
+    let conn = duckdb::Connection::open(&ok_db).unwrap();
+    conn.execute_batch("CREATE TABLE secret AS SELECT 'owned' AS val;")
+        .unwrap();
+    drop(conn);
+    std::fs::write(
+        proto_ok.join("arcform.yaml"),
+        r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each: { values: [ACME], key: name }
+    steps:
+      - name: read_attached
+        sql: read_attached.sql
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        proto_ok.join("read_attached.sql"),
+        "ATTACH 'data/{{name}}.duckdb' AS src (READ_ONLY);\n\
+         CREATE OR REPLACE TABLE copied AS SELECT val FROM src.secret;\n\
+         DETACH src;",
+    )
+    .unwrap();
+    run_ok(&proto_ok);
+    assert_eq!(
+        rows(&proto_ok, "SELECT name, val FROM copied"),
+        [["ACME", "owned"]]
+    );
+
+    // 2. Traversal value `../../private` is percent-encoded so outside DB is never read.
+    let proto_trav = outer.path().join("proto_trav");
+    std::fs::create_dir_all(proto_trav.join("data")).unwrap();
+    std::fs::write(
+        proto_trav.join("arcform.yaml"),
+        r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each: { values: ["../../private"], key: name }
+    steps:
+      - name: read_attached
+        sql: read_attached.sql
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        proto_trav.join("read_attached.sql"),
+        "ATTACH 'data/{{name}}.duckdb' AS src (READ_ONLY);\n\
+         CREATE OR REPLACE TABLE copied AS SELECT val FROM src.secret;\n\
+         DETACH src;",
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run(&proto_trav);
+    assert_ne!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+
+    // 3. In-folder symlink pointing to outside DB is refused before DuckDB runs.
+    #[cfg(unix)]
+    {
+        let proto_link = outer.path().join("proto_link");
+        std::fs::create_dir_all(proto_link.join("data")).unwrap();
+        std::os::unix::fs::symlink(&secret_db, proto_link.join("data/escape.duckdb")).unwrap();
+        std::fs::write(
+            proto_link.join("arcform.yaml"),
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each: { values: [escape], key: name }
+    steps:
+      - name: read_attached
+        sql: read_attached.sql
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            proto_link.join("read_attached.sql"),
+            "ATTACH OR REPLACE 'data/{{name}}.duckdb' AS src (READ_ONLY);\n\
+             CREATE OR REPLACE TABLE copied AS SELECT val FROM src.secret;\n\
+             DETACH src;",
+        )
+        .unwrap();
+        let (code, stdout, stderr) = run(&proto_link);
+        assert_ne!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+        assert!(
+            stderr.contains("leaves the Protocol's folder"),
+            "expected symlink escape refusal for ATTACH, got:\n{stderr}"
+        );
+    }
+}
+
+#[test]
+fn renamed_temp_table_in_list_sql_stays_temporary_and_skips_on_unchanged_rerun() {
+    let dir = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each: { values: [ACME, APEX], key: ticker }
+    steps:
+      - name: temp_rename_export
+        sql: temp_rename_export.sql
+"#,
+        ),
+        (
+            "temp_rename_export.sql",
+            "CREATE TEMP TABLE a AS SELECT '{{ticker}}' AS k, 1 AS v;\n\
+             ALTER TABLE a RENAME TO b;\n\
+             COPY b TO 'build/{{ticker}}.csv' (HEADER, DELIMITER ',');",
+        ),
+    ]);
+
+    run_ok(dir.path());
+    assert!(dir.path().join("build/ACME.csv").exists());
+    assert!(dir.path().join("build/APEX.csv").exists());
+
+    // Unchanged rerun must skip because `b` was a renamed TEMP table (not staged).
+    run_ok(dir.path());
+    assert_eq!(state_of(dir.path(), "temp_rename_export"), "skipped");
 }

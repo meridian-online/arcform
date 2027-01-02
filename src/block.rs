@@ -1663,11 +1663,79 @@ fn fill_sql_literal(
     Ok(quote_sql_string_literal(filled_decoded, connection))
 }
 
-/// Whether the DuckDB string literal at `lit_idx` appears in a file-path SQL position
-/// (inside a file reader call, after `COPY ... TO`/`FROM`, `EXPORT`/`IMPORT DATABASE`,
-/// `ATTACH`, or in a `FROM`/`JOIN` table reference) rather than an ordinary SQL data
-/// expression such as `SELECT '{{src_file}}' AS source_name`.
-fn duckdb_literal_is_path_position(tokens: &[crate::duckdb_tokens::Token], lit_idx: usize) -> bool {
+/// Classification of a DuckDB string literal's SQL position for list placeholder path
+/// safety and containment checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DuckDbPathPos {
+    /// Ordinary SQL data expression (for example `SELECT '{{src_file}}' AS source_name`).
+    None,
+    /// Table, copy, or export/import file position (`FROM`, `JOIN`, `USING`, `PIVOT`,
+    /// `UNPIVOT`, `COPY ... TO/FROM`, `EXPORT`/`IMPORT DATABASE`).
+    TableOrCopy,
+    /// `ATTACH [OR REPLACE] [DATABASE] [IF NOT EXISTS] '<path>'`.
+    Attach,
+    /// File-reading table/scalar function call (`read_*`, `*_scan`, `glob`, `st_read*`,
+    /// `sniff_*`, `parquet_*`, `iceberg_*`, `delta_*`, `excel_*`, `load_aws_credentials`).
+    FileCall,
+}
+
+/// If `raw` names a local database file target in a DuckDB `ATTACH` statement (not
+/// `:memory:`, not a remote URL, and not a remote/extension connection string such as
+/// `md:` or `ducklake:`), return the local filesystem path portion (stripping any
+/// `sqlite:` or `duckdb:` prefix).
+fn local_attach_target(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case(":memory:")
+        || crate::asset_kind::is_remote(trimmed)
+    {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    for local_prefix in ["sqlite:", "duckdb:"] {
+        if lower.starts_with(local_prefix) {
+            let rest = trimmed[local_prefix.len()..].trim();
+            if rest.is_empty()
+                || rest.eq_ignore_ascii_case(":memory:")
+                || crate::asset_kind::is_remote(rest)
+            {
+                return None;
+            }
+            return Some(rest);
+        }
+    }
+    for non_local_prefix in [
+        "md:",
+        "motherduck:",
+        "ducklake:",
+        "postgres:",
+        "postgresql:",
+        "mysql:",
+        "mssql:",
+        "bigquery:",
+        "snowflake:",
+        "redshift:",
+        "athena:",
+        "iceberg:",
+        "delta:",
+        "unity_catalog:",
+    ] {
+        if lower.starts_with(non_local_prefix) {
+            return None;
+        }
+    }
+    Some(trimmed)
+}
+
+/// Classify whether the DuckDB string literal at `lit_idx` appears in a file-path SQL
+/// position (`ATTACH`, a file-reading function call, `COPY ... TO`/`FROM`,
+/// `EXPORT`/`IMPORT DATABASE`, or a `FROM`/`JOIN`/`USING`/`PIVOT`/`UNPIVOT` file
+/// reference) rather than an ordinary SQL data expression such as
+/// `SELECT '{{src_file}}' AS source_name`.
+fn duckdb_literal_path_position(
+    tokens: &[crate::duckdb_tokens::Token],
+    lit_idx: usize,
+) -> DuckDbPathPos {
     let prev_non_comment = |mut idx: usize| -> Option<(usize, &str)> {
         while idx > 0 {
             idx -= 1;
@@ -1679,14 +1747,45 @@ fn duckdb_literal_is_path_position(tokens: &[crate::duckdb_tokens::Token], lit_i
     };
 
     let Some((prev_idx, prev_word)) = prev_non_comment(lit_idx) else {
-        return false;
+        return DuckDbPathPos::None;
     };
+
+    // Match all `ATTACH` target forms:
+    // `ATTACH [OR REPLACE] [DATABASE] [IF NOT EXISTS] '<path>'`.
+    {
+        let mut cursor = lit_idx;
+        if let Some((i1, w1)) = prev_non_comment(cursor)
+            && w1.eq_ignore_ascii_case("exists")
+            && let Some((i2, w2)) = prev_non_comment(i1)
+            && w2.eq_ignore_ascii_case("not")
+            && let Some((i3, w3)) = prev_non_comment(i2)
+            && w3.eq_ignore_ascii_case("if")
+        {
+            cursor = i3;
+        }
+        if let Some((i_db, w_db)) = prev_non_comment(cursor)
+            && w_db.eq_ignore_ascii_case("database")
+        {
+            cursor = i_db;
+        }
+        if let Some((i1, w1)) = prev_non_comment(cursor)
+            && w1.eq_ignore_ascii_case("replace")
+            && let Some((i2, w2)) = prev_non_comment(i1)
+            && w2.eq_ignore_ascii_case("or")
+        {
+            cursor = i2;
+        }
+        if prev_non_comment(cursor).is_some_and(|(_, w)| w.eq_ignore_ascii_case("attach")) {
+            return DuckDbPathPos::Attach;
+        }
+    }
+
     let prev_lc = prev_word.to_ascii_lowercase();
     if matches!(
         prev_lc.as_str(),
-        "to" | "join" | "attach" | "database" | "using" | "pivot" | "unpivot"
+        "to" | "join" | "database" | "using" | "pivot" | "unpivot"
     ) {
-        return true;
+        return DuckDbPathPos::TableOrCopy;
     }
     if prev_lc == "exists"
         && let Some((ni, nw)) = prev_non_comment(prev_idx)
@@ -1694,9 +1793,9 @@ fn duckdb_literal_is_path_position(tokens: &[crate::duckdb_tokens::Token], lit_i
         && let Some((ii, iw)) = prev_non_comment(ni)
         && iw.eq_ignore_ascii_case("if")
         && let Some((_, aw)) = prev_non_comment(ii)
-        && (aw.eq_ignore_ascii_case("attach") || aw.eq_ignore_ascii_case("database"))
+        && aw.eq_ignore_ascii_case("database")
     {
-        return true;
+        return DuckDbPathPos::TableOrCopy;
     }
     // `FROM '...'` is a table/file path unless it is `IS [NOT] DISTINCT FROM` or inside
     // `EXTRACT`/`TRIM`/`SUBSTRING`/`OVERLAY`.
@@ -1708,7 +1807,7 @@ fn duckdb_literal_is_path_position(tokens: &[crate::duckdb_tokens::Token], lit_i
                 || (bw.eq_ignore_ascii_case("not")
                     && prev_non_comment(bi).is_some_and(|(_, w)| w.eq_ignore_ascii_case("is"))))
         {
-            return false;
+            return DuckDbPathPos::None;
         }
         // Check whether immediately enclosed in `TRIM(...)`/`EXTRACT(...)`/`SUBSTRING(...)`/`OVERLAY(...)`.
         let mut pdepth = 0usize;
@@ -1731,7 +1830,7 @@ fn duckdb_literal_is_path_position(tokens: &[crate::duckdb_tokens::Token], lit_i
                                 | "substring"
                                 | "overlay"
                         ) {
-                            return false;
+                            return DuckDbPathPos::None;
                         }
                     }
                     break;
@@ -1741,19 +1840,20 @@ fn duckdb_literal_is_path_position(tokens: &[crate::duckdb_tokens::Token], lit_i
                 break;
             }
         }
-        return true;
+        return DuckDbPathPos::TableOrCopy;
     }
 
     // Walk backward across balanced brackets/parens to check enclosing file-reader calls
-    // (such as `read_csv('{{src}}')`, `read_csv(['{{src}}'])`, `read_csv(files='{{src}}')`)
-    // and `FROM t, '{{src}}'` / `FROM ('{{src}}' JOIN ...)` table lists.
+    // (such as `read_csv('{{src}}')`, `read_csv(['{{src}}'])`, `read_csv(files='{{src}}')`,
+    // `sniff_csv('{{src}}')`, `parquet_metadata('{{src}}')`) and `FROM t, '{{src}}'` /
+    // `FROM ('{{src}}' JOIN ...)` table lists.
     let named_arg_non_file = (prev_word == "=" || prev_word == ":=")
         && prev_non_comment(prev_idx).is_some_and(|(_, param)| {
             let p = param.to_ascii_lowercase();
             !matches!(p.as_str(), "files" | "file" | "path" | "paths" | "filename")
         });
     if named_arg_non_file {
-        return false;
+        return DuckDbPathPos::None;
     }
     let mut pdepth = 0usize;
     let mut bdepth = 0usize;
@@ -1772,32 +1872,38 @@ fn duckdb_literal_is_path_position(tokens: &[crate::duckdb_tokens::Token], lit_i
                     if let Some((_, fn_word)) = prev_non_comment(si) {
                         let fn_lc = fn_word.to_ascii_lowercase();
                         if fn_lc.starts_with("read_")
+                            || fn_lc.starts_with("sniff_")
+                            || fn_lc.starts_with("parquet_")
+                            || fn_lc.starts_with("iceberg_")
+                            || fn_lc.starts_with("delta_")
+                            || fn_lc.starts_with("excel_")
+                            || fn_lc.starts_with("st_read")
                             || fn_lc.ends_with("_scan")
-                            || matches!(fn_lc.as_str(), "glob" | "st_read" | "load_aws_credentials")
+                            || matches!(fn_lc.as_str(), "glob" | "load_aws_credentials")
                         {
-                            return true;
+                            return DuckDbPathPos::FileCall;
                         }
                         if matches!(
                             fn_lc.as_str(),
                             "from" | "join" | "using" | "pivot" | "unpivot" | ","
                         ) {
-                            return true;
+                            return DuckDbPathPos::TableOrCopy;
                         }
-                        return false;
+                        return DuckDbPathPos::None;
                     }
-                    return false;
+                    return DuckDbPathPos::None;
                 }
                 pdepth -= 1;
             }
             "," if pdepth == 0 && bdepth == 0 => {
                 saw_comma_at_top = true;
             }
-            ";" if pdepth == 0 => return false,
+            ";" if pdepth == 0 => return DuckDbPathPos::None,
             _ if pdepth == 0 && bdepth == 0 => {
                 let lc = sw.to_ascii_lowercase();
                 if saw_comma_at_top {
                     if matches!(lc.as_str(), "from" | "join" | "using") {
-                        return true;
+                        return DuckDbPathPos::TableOrCopy;
                     }
                     if matches!(
                         lc.as_str(),
@@ -1810,7 +1916,7 @@ fn duckdb_literal_is_path_position(tokens: &[crate::duckdb_tokens::Token], lit_i
                             | "values"
                             | "returning"
                     ) {
-                        return false;
+                        return DuckDbPathPos::None;
                     }
                 } else if matches!(
                     lc.as_str(),
@@ -1826,13 +1932,13 @@ fn duckdb_literal_is_path_position(tokens: &[crate::duckdb_tokens::Token], lit_i
                         | "="
                         | ":="
                 ) {
-                    return false;
+                    return DuckDbPathPos::None;
                 }
             }
             _ => {}
         }
     }
-    false
+    DuckDbPathPos::None
 }
 
 /// Like [`fill_sql`], also returning the concrete local paths filled into string literals,
@@ -1935,13 +2041,34 @@ pub(crate) fn fill_sql_detailed(
                     check_run(run_start, run_end)?;
                     run_start = None;
                     let decoded_placeholders = placeholders(&decoded);
-                    if !decoded_placeholders.is_empty() {
-                        let is_path_pos = duckdb_literal_is_path_position(tokens, i);
-                        let (read_kind, write_kind, matched_reads) = if is_path_pos {
-                            match_local_sql_asset(&decoded, assets)
-                        } else {
-                            (None, None, Vec::new())
+                    let path_pos = duckdb_literal_path_position(tokens, i);
+                    if decoded_placeholders.is_empty() {
+                        if path_pos == DuckDbPathPos::Attach
+                            && let Some(local_target) = local_attach_target(&decoded)
+                        {
+                            local_read_paths.push((local_target.to_string(), AssetKind::File));
+                        }
+                    } else {
+                        let (mut read_kind, write_kind, matched_reads) = match path_pos {
+                            DuckDbPathPos::None => (None, None, Vec::new()),
+                            _ => match_local_sql_asset(&decoded, assets),
                         };
+                        let attach_local = path_pos == DuckDbPathPos::Attach
+                            && local_attach_target(&decoded).is_some();
+                        if read_kind.is_none() && write_kind.is_none() {
+                            if attach_local {
+                                read_kind = Some(AssetKind::File);
+                            } else if path_pos == DuckDbPathPos::FileCall
+                                && !crate::asset_kind::is_remote(&decoded)
+                            {
+                                let kind = if decoded.contains(['*', '?', '[']) {
+                                    AssetKind::Pattern
+                                } else {
+                                    AssetKind::File
+                                };
+                                read_kind = Some(kind);
+                            }
+                        }
                         let safe_path = read_kind.is_some() || write_kind.is_some();
                         let filled = fill_string(step_name, &decoded, item, safe_path)?;
                         if filled.contains('\0') {
@@ -1955,7 +2082,13 @@ pub(crate) fn fill_sql_detailed(
                             });
                         }
                         if let Some(rk) = read_kind {
-                            local_read_paths.push((filled.clone(), rk));
+                            if attach_local {
+                                if let Some(local_target) = local_attach_target(&filled) {
+                                    local_read_paths.push((local_target.to_string(), rk));
+                                }
+                            } else {
+                                local_read_paths.push((filled.clone(), rk));
+                            }
                             replaced_graph_reads.extend(matched_reads);
                         }
                         if let Some(wk) = write_kind {
@@ -3777,18 +3910,23 @@ pub(crate) fn surviving_item_sql_tables(
                     surviving.remove(&norm);
                     step_temps.remove(&norm);
                 }
+                let mut renamed_target: Option<String> = None;
                 if let Some((old_norm, new_norm)) = rename_pair {
                     if surviving.remove(&old_norm).is_some() {
-                        surviving.insert(new_norm, inner.name.clone());
+                        surviving.insert(new_norm.clone(), inner.name.clone());
                     } else if step_temps.remove(&old_norm) {
-                        step_temps.insert(new_norm);
+                        step_temps.insert(new_norm.clone());
                     }
+                    renamed_target = Some(new_norm);
                 }
                 for created in &stmt.creates {
                     if stmt.kinds.get(created).copied().unwrap_or(AssetKind::Table)
                         == AssetKind::Table
                     {
                         let norm = normalize_local_table_ident(created);
+                        if renamed_target.as_deref() == Some(norm.as_str()) {
+                            continue;
+                        }
                         if is_temp_create {
                             step_temps.insert(norm);
                         } else {
@@ -4125,6 +4263,7 @@ pub(crate) fn refuse_list_block_sql_rules(
                 item_created_tables.remove(&norm);
                 step_temp_tables.remove(&norm);
             }
+            let mut renamed_target: Option<String> = None;
             if let Some((old_norm, new_norm)) = rename_pair {
                 if is_reserved_internal_table(&new_norm) {
                     return Err(make_err(
@@ -4135,7 +4274,9 @@ pub(crate) fn refuse_list_block_sql_rules(
                         ),
                     ));
                 }
-                if outside_create_tables.contains(&new_norm) {
+                let was_persistent = item_created_tables.remove(&old_norm);
+                let was_temp = step_temp_tables.remove(&old_norm);
+                if !was_temp && outside_create_tables.contains(&new_norm) {
                     return Err(make_err(
                         &inner.name,
                         format!(
@@ -4145,18 +4286,20 @@ pub(crate) fn refuse_list_block_sql_rules(
                         ),
                     ));
                 }
-                let was_persistent = item_created_tables.remove(&old_norm);
-                let was_temp = step_temp_tables.remove(&old_norm);
                 if was_persistent {
-                    item_created_tables.insert(new_norm);
+                    item_created_tables.insert(new_norm.clone());
                 } else if was_temp {
-                    step_temp_tables.insert(new_norm);
+                    step_temp_tables.insert(new_norm.clone());
                 }
+                renamed_target = Some(new_norm);
             }
             for created in &stmt.creates {
                 if stmt.kinds.get(created).copied().unwrap_or(AssetKind::Table) == AssetKind::Table
                 {
                     let norm = normalize_local_table_ident(created);
+                    if renamed_target.as_deref() == Some(norm.as_str()) {
+                        continue;
+                    }
                     if is_reserved_internal_table(&norm) {
                         return Err(make_err(
                             &inner.name,
@@ -6659,5 +6802,42 @@ steps:
                 "expected local_read_paths entry for `{sql}`"
             );
         }
+
+        // `ATTACH` (all forms) and unmodeled file-reader calls (`sniff_csv`, `parquet_metadata`)
+        // encode item values with `path_safe` and record local paths even when introspection
+        // produced no template, while keeping remote/extension attaches raw.
+        let empty_assets = crate::asset::StepAssets::default();
+        for sql in [
+            "ATTACH 'data/{{src}}.duckdb' AS ext (READ_ONLY)",
+            "ATTACH OR REPLACE DATABASE IF NOT EXISTS 'data/{{src}}.duckdb' AS ext (READ_ONLY)",
+            "SELECT * FROM sniff_csv('data/{{src}}.csv')",
+            "SELECT * FROM parquet_metadata('data/{{src}}.parquet')",
+        ] {
+            let f =
+                fill_sql_detailed("s", sql, &traversal_item, &empty_assets, None, None).unwrap();
+            assert!(
+                f.sql.contains("%2E.%2F..%2Fother%2Fsecret"),
+                "expected path_safe encoding for `{sql}`, got: {}",
+                f.sql
+            );
+            assert!(
+                !f.local_read_paths.is_empty(),
+                "expected local_read_paths entry for `{sql}`"
+            );
+        }
+        let md_attach = fill_sql_detailed(
+            "s",
+            "ATTACH 'md:{{src}}' AS remote_db",
+            &Item {
+                key: "k1".to_string(),
+                values: IndexMap::from([("src".to_string(), serde_json::json!("my_db/v1"))]),
+            },
+            &empty_assets,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(md_attach.sql.contains("'md:my_db/v1'"), "{}", md_attach.sql);
+        assert!(md_attach.local_read_paths.is_empty());
     }
 }

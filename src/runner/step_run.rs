@@ -4706,11 +4706,24 @@ fn collect_item_read_fingerprint_with_sql(
         }
     }
     let mut has_uncacheable_read = false;
+    let mut self_created_tables: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
     if step.sql_file().is_some()
         && let Some(sa) = step_assets_override.or_else(|| asset_graph.steps.get(&step.name))
     {
         if sa.reads_whole_database || sa.reads_measures {
             has_uncacheable_read = true;
+        }
+        for created in &sa.creates {
+            if sa
+                .declared_kind
+                .get(created)
+                .copied()
+                .unwrap_or(AssetKind::Table)
+                == AssetKind::Table
+            {
+                self_created_tables.insert(strip_main(created));
+            }
         }
         let replaced = filled_sql.map(|f| &f.replaced_graph_reads);
         if let Some(filled) = filled_sql {
@@ -4892,6 +4905,7 @@ fn collect_item_read_fingerprint_with_sql(
             }
             AssetKind::Table => match table_producer_stamps(&asset)? {
                 Some(stamps) => stamps,
+                None if self_created_tables.contains(&strip_main(&asset)) => "<self>".to_string(),
                 None => {
                     // An external or untracked table has no state stamp we can trust;
                     // mark uncacheable so precondition-gated steps do not skip over edits.
