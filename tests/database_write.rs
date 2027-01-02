@@ -657,6 +657,658 @@ fn read_only_on_the_command_line_refuses_the_write() {
     assert_eq!(shop.summary(), rows(&[("north", 10), ("south", 20)]));
 }
 
+#[cfg(unix)]
+#[test]
+fn snowflake_read_only_refuses_write_without_starting_python() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    let bin_dir = dir.join("trap_bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let marker = dir.join("uv_was_invoked");
+    let trap_uv = bin_dir.join("uv");
+    std::fs::write(
+        &trap_uv,
+        format!(
+            "#!/bin/sh\necho invoked > '{}'\nexit 99\n",
+            marker.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&trap_uv, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    std::fs::write(
+        dir.join("arcform.yaml"),
+        "name: sf_ro_test\n\
+         connections:\n\
+         \x20 wh:\n\
+         \x20   type: snowflake\n\
+         \x20   host: acme-test\n\
+         \x20   database: ANALYTICS\n\
+         \x20   schema: PUBLIC\n\
+         \x20   read_only: false\n\
+         \x20   credentials:\n\
+         \x20     token: SF_RO_TEST_TOKEN\n\
+         steps:\n\
+         \x20 - name: summary\n\
+         \x20   sql: summary.sql\n\
+         \x20 - name: send\n\
+         \x20   op: database_write@1\n\
+         \x20   with:\n\
+         \x20     table: summary\n\
+         \x20     connection: wh\n\
+         \x20     into: PUBLIC.out_tbl\n\
+         \x20     mode: replace\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("summary.sql"),
+        "CREATE OR REPLACE TABLE summary AS SELECT 1 AS id;\n",
+    )
+    .unwrap();
+
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    let path_with_trap = format!("{}:{orig_path}", bin_dir.display());
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_arc"))
+        .current_dir(dir)
+        .args(["run", "--read-only", "wh"])
+        .env("PATH", path_with_trap)
+        .env("SF_RO_TEST_TOKEN", "never-sent-secret-token")
+        .output()
+        .expect("run arc");
+    let said = common::strip_ansi(&String::from_utf8_lossy(&out.stdout))
+        + &common::strip_ansi(&String::from_utf8_lossy(&out.stderr));
+    assert!(!out.status.success(), "expected refusal, got:\n{said}");
+    assert!(
+        said.contains("connection 'wh' is read-only"),
+        "expected read-only refusal, got:\n{said}"
+    );
+    assert!(
+        !marker.exists(),
+        "--read-only must refuse the Snowflake write without starting uv/Python"
+    );
+    assert!(
+        !said.contains("never-sent-secret-token"),
+        "secret token leaked in output:\n{said}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn snowflake_subprocess_timeout_open_pipe_and_missing_auth_behave_safely() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // 1. Missing auth slot on a Snowflake write connection refuses before step 1.
+    let no_auth = tempfile::tempdir().unwrap();
+    let step1_ran = no_auth.path().join("step1_ran");
+    std::fs::write(
+        no_auth.path().join("arcform.yaml"),
+        format!(
+            "name: sf_no_auth\n\
+             connections:\n\
+             \x20 wh:\n\
+             \x20   type: snowflake\n\
+             \x20   host: acme-test\n\
+             \x20   database: ANALYTICS\n\
+             \x20   schema: PUBLIC\n\
+             \x20   read_only: false\n\
+             steps:\n\
+             \x20 - name: prepare\n\
+             \x20   command: \"echo ran > '{}'\"\n\
+             \x20   produces: [step1_ran]\n\
+             \x20 - name: send\n\
+             \x20   depends_on: [prepare]\n\
+             \x20   op: database_write@1\n\
+             \x20   with:\n\
+             \x20     table: summary\n\
+             \x20     connection: wh\n\
+             \x20     into: PUBLIC.out_tbl\n\
+             \x20     mode: replace\n",
+            step1_ran.display()
+        ),
+    )
+    .unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_arc"))
+        .current_dir(no_auth.path())
+        .args(["run"])
+        .output()
+        .expect("run arc");
+    let said = common::strip_ansi(&String::from_utf8_lossy(&out.stdout))
+        + &common::strip_ansi(&String::from_utf8_lossy(&out.stderr));
+    assert!(!out.status.success(), "{said}");
+    assert!(
+        said.contains("needs one of credentials.refresh_token"),
+        "expected missing auth refusal before step 1:\n{said}"
+    );
+    assert!(
+        !step1_ran.exists(),
+        "step 1 must not run when Snowflake write connection has no auth slot"
+    );
+
+    // 2. Fake `uv` emits `committing` milestone, spawns a sleeping descendant, and times out:
+    //    must kill the descendant, report non-retryable unsure, and never retry under `retry:`.
+    let td = tempfile::tempdir().unwrap();
+    let bin_dir = td.path().join("fake_bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let calls_file = td.path().join("uv_calls");
+    let child_pid_file = td.path().join("child_pid");
+    let fake_uv = bin_dir.join("uv");
+    std::fs::write(
+        &fake_uv,
+        format!(
+            "#!/bin/sh\n\
+             echo x >> '{}'\n\
+             sleep 30 &\n\
+             echo $! > '{}'\n\
+             echo '{{\"progress\":\"committing\"}}'\n\
+             wait\n",
+            calls_file.display(),
+            child_pid_file.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_uv, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        td.path().join("arcform.yaml"),
+        "name: sf_timeout_test\n\
+         connections:\n\
+         \x20 wh:\n\
+         \x20   type: snowflake\n\
+         \x20   host: acme-test\n\
+         \x20   database: ANALYTICS\n\
+         \x20   schema: PUBLIC\n\
+         \x20   read_only: false\n\
+         \x20   credentials:\n\
+         \x20     token: SF_TEST_TOK\n\
+         steps:\n\
+         \x20 - name: summary\n\
+         \x20   sql: summary.sql\n\
+         \x20 - name: send\n\
+         \x20   op: database_write@1\n\
+         \x20   timeout_sec: 1\n\
+         \x20   retry:\n\
+         \x20     max_attempts: 3\n\
+         \x20     backoff_sec: 0\n\
+         \x20   with:\n\
+         \x20     table: summary\n\
+         \x20     connection: wh\n\
+         \x20     into: PUBLIC.out_tbl\n\
+         \x20     mode: replace\n",
+    )
+    .unwrap();
+    std::fs::write(
+        td.path().join("summary.sql"),
+        "CREATE OR REPLACE TABLE summary AS SELECT 1 AS id;\n",
+    )
+    .unwrap();
+
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    let trapped_path = format!("{}:{orig_path}", bin_dir.display());
+    // Set the secret token to `"committing"` to verify SecretScrubber does NOT redact raw
+    // stdout before progress-milestone parsing (which would misclassify this as retryable!).
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_arc"))
+        .current_dir(td.path())
+        .args(["run"])
+        .env("PATH", &trapped_path)
+        .env("SF_TEST_TOK", "committing")
+        .output()
+        .expect("run arc");
+    let said = common::strip_ansi(&String::from_utf8_lossy(&out.stdout))
+        + &common::strip_ansi(&String::from_utf8_lossy(&out.stderr));
+    assert!(!out.status.success(), "{said}");
+    assert!(
+        said.contains("while Snowflake was"),
+        "expected committing-unsure error even when secret collides with milestone keyword:\n{said}"
+    );
+    assert!(
+        !said.contains("timed out"),
+        "committing timeout must be unsure, not retryable StepTimeout:\n{said}"
+    );
+    let calls = std::fs::read_to_string(&calls_file).unwrap_or_default();
+    assert_eq!(
+        calls.lines().count(),
+        1,
+        "unsure committing timeout must never be retried: {calls:?}"
+    );
+    let pid_str = std::fs::read_to_string(&child_pid_file)
+        .expect("fake uv must record its background descendant pid before emitting milestone");
+    let pid: i32 = pid_str
+        .trim()
+        .parse()
+        .expect("recorded descendant pid must be a valid integer");
+    // Give the OS a brief moment to reap the killed descendant.
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    let alive = unsafe { libc::kill(pid, 0) } == 0;
+    assert!(!alive, "descendant pid {pid} must be terminated on timeout");
+
+    // 3. Fake `uv` creates a step-made table on run 1, then on run 2 emits `alter_committed`
+    //    for a new column and exits 0 while a background process holds stderr open past timeout:
+    //    must report non-retryable unsure, never retry, AND record the committed added column
+    //    in `_arcform_state.made_table`.
+    let td2 = tempfile::tempdir().unwrap();
+    let bin2 = td2.path().join("fake_bin");
+    std::fs::create_dir_all(&bin2).unwrap();
+    let calls2 = td2.path().join("uv_calls");
+    let fake_uv2 = bin2.join("uv");
+    std::fs::write(
+        &fake_uv2,
+        format!(
+            "#!/bin/sh\n\
+             echo x >> '{}'\n\
+             echo '{{\"database\":\"ANALYTICS\",\"schema\":\"PUBLIC\",\"table\":\"out_tbl\",\"into\":\"PUBLIC.out_tbl\",\"created\":true,\"deleted\":0,\"inserted\":1,\"already_present\":0,\"added_columns\":[],\"made_here\":true}}'\n\
+             exit 0\n",
+            calls2.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_uv2, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        td2.path().join("arcform.yaml"),
+        format!(
+            "db: build/sf_open_pipe.duckdb\n{}",
+            std::fs::read_to_string(td.path().join("arcform.yaml")).unwrap()
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        td2.path().join("summary.sql"),
+        "CREATE OR REPLACE TABLE summary AS SELECT 1 AS id;\n",
+    )
+    .unwrap();
+    let trapped_path2 = format!("{}:{orig_path}", bin2.display());
+    let out2_create = std::process::Command::new(env!("CARGO_BIN_EXE_arc"))
+        .current_dir(td2.path())
+        .args(["run"])
+        .env("PATH", &trapped_path2)
+        .env("SF_TEST_TOK", "tok-test-value")
+        .output()
+        .expect("run arc create");
+    assert!(
+        out2_create.status.success(),
+        "run 1 create failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out2_create.stdout),
+        String::from_utf8_lossy(&out2_create.stderr)
+    );
+
+    // Run 2: emit `alter_committed` for `extra` and exit 0 with stderr held open past timeout.
+    std::fs::write(&calls2, "").unwrap();
+    std::fs::write(
+        &fake_uv2,
+        format!(
+            "#!/bin/sh\n\
+             echo x >> '{}'\n\
+             echo '{{\"progress\":\"alter_committed\",\"column\":\"extra\",\"duck_type\":\"BIGINT\"}}'\n\
+             sleep 3 >/dev/null &\n\
+             exit 0\n",
+            calls2.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_uv2, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        td2.path().join("summary.sql"),
+        "CREATE OR REPLACE TABLE summary AS SELECT 1 AS id, 2::BIGINT AS extra;\n",
+    )
+    .unwrap();
+    let out2 = std::process::Command::new(env!("CARGO_BIN_EXE_arc"))
+        .current_dir(td2.path())
+        .args(["run"])
+        .env("PATH", &trapped_path2)
+        .env("SF_TEST_TOK", "tok-test-value")
+        .output()
+        .expect("run arc");
+    let said2 = common::strip_ansi(&String::from_utf8_lossy(&out2.stdout))
+        + &common::strip_ansi(&String::from_utf8_lossy(&out2.stderr));
+    assert!(!out2.status.success(), "{said2}");
+    assert!(
+        said2.contains("output pipe remained open past the step's time limit"),
+        "expected ExitedWithOpenPipe unsure error:\n{said2}"
+    );
+    let calls2_text = std::fs::read_to_string(&calls2).unwrap_or_default();
+    assert_eq!(
+        calls2_text.lines().count(),
+        1,
+        "exit-0 open-pipe must never be retried: {calls2_text:?}"
+    );
+    let state_db = duckdb::Connection::open(td2.path().join("build/sf_open_pipe.duckdb")).unwrap();
+    let made_table_json: String = state_db
+        .query_row(
+            "SELECT made_table FROM _arcform_state WHERE step_name = 'send'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("made_table recorded for send");
+    assert!(
+        made_table_json.contains("\"extra\"") && made_table_json.contains("\"BIGINT\""),
+        "ExitedWithOpenPipe (stderr open) must still record alter_committed columns in made_table: {made_table_json}"
+    );
+    drop(state_db);
+
+    // 3b. Same open-pipe scenario with stdout ITSELF held open past timeout (no `>/dev/null`
+    //     redirect): exercises `CapturedPipe::finish_or_partial` returning `Err(partial)` and
+    //     must still record the committed added column in `_arcform_state.made_table`.
+    std::fs::write(&calls2, "").unwrap();
+    std::fs::write(
+        &fake_uv2,
+        format!(
+            "#!/bin/sh\n\
+             echo x >> '{}'\n\
+             echo '{{\"progress\":\"alter_committed\",\"column\":\"extra2\",\"duck_type\":\"VARCHAR\"}}'\n\
+             sleep 3 &\n\
+             exit 0\n",
+            calls2.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_uv2, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        td2.path().join("summary.sql"),
+        "CREATE OR REPLACE TABLE summary AS SELECT 1 AS id, 2::BIGINT AS extra, 'x' AS extra2;\n",
+    )
+    .unwrap();
+    let out2b = std::process::Command::new(env!("CARGO_BIN_EXE_arc"))
+        .current_dir(td2.path())
+        .args(["run"])
+        .env("PATH", &trapped_path2)
+        .env("SF_TEST_TOK", "tok-test-value")
+        .output()
+        .expect("run arc stdout-open");
+    let said2b = common::strip_ansi(&String::from_utf8_lossy(&out2b.stdout))
+        + &common::strip_ansi(&String::from_utf8_lossy(&out2b.stderr));
+    assert!(!out2b.status.success(), "{said2b}");
+    assert!(
+        said2b.contains("output pipe remained open past the step's time limit"),
+        "expected ExitedWithOpenPipe unsure error for stdout-open:\n{said2b}"
+    );
+    let calls2b_text = std::fs::read_to_string(&calls2).unwrap_or_default();
+    assert_eq!(
+        calls2b_text.lines().count(),
+        1,
+        "exit-0 stdout-open must never be retried: {calls2b_text:?}"
+    );
+    let state_db2 = duckdb::Connection::open(td2.path().join("build/sf_open_pipe.duckdb")).unwrap();
+    let made_table_json2: String = state_db2
+        .query_row(
+            "SELECT made_table FROM _arcform_state WHERE step_name = 'send'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("made_table recorded for send after stdout-open");
+    assert!(
+        made_table_json2.contains("\"extra2\"") && made_table_json2.contains("\"VARCHAR\""),
+        "ExitedWithOpenPipe (stdout open) must still record alter_committed columns in made_table: {made_table_json2}"
+    );
+
+    // 4. Fake `uv` emits a pre-DDL `timeout` trailer inside the step's wall-clock limit:
+    //    arc must map it to `Error::StepTimeout` so `retry: { on: [timeout] }` retries it.
+    let td3 = tempfile::tempdir().unwrap();
+    let bin3 = td3.path().join("fake_bin");
+    std::fs::create_dir_all(&bin3).unwrap();
+    let calls3 = td3.path().join("uv_calls");
+    let fake_uv3 = bin3.join("uv");
+    std::fs::write(
+        &fake_uv3,
+        format!(
+            "#!/bin/sh\n\
+             echo x >> '{}'\n\
+             echo 'the step time limit ran out' >&2\n\
+             echo 'arc-snowflake-error: {{\"kind\":\"timeout\",\"message\":\"the step time limit ran out\",\"added_columns\":[]}}' >&2\n\
+             exit 1\n",
+            calls3.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_uv3, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        td3.path().join("arcform.yaml"),
+        "name: sf_retry_timeout_test\n\
+         connections:\n\
+         \x20 wh:\n\
+         \x20   type: snowflake\n\
+         \x20   host: acme-test\n\
+         \x20   database: ANALYTICS\n\
+         \x20   schema: PUBLIC\n\
+         \x20   read_only: false\n\
+         \x20   credentials:\n\
+         \x20     token: SF_TEST_TOK\n\
+         steps:\n\
+         \x20 - name: summary\n\
+         \x20   sql: summary.sql\n\
+         \x20 - name: send\n\
+         \x20   op: database_write@1\n\
+         \x20   timeout_sec: 30\n\
+         \x20   retry:\n\
+         \x20     max_attempts: 2\n\
+         \x20     backoff_sec: 0\n\
+         \x20     on: [timeout]\n\
+         \x20   with:\n\
+         \x20     table: summary\n\
+         \x20     connection: wh\n\
+         \x20     into: PUBLIC.out_tbl\n\
+         \x20     mode: replace\n",
+    )
+    .unwrap();
+    std::fs::write(
+        td3.path().join("summary.sql"),
+        "CREATE OR REPLACE TABLE summary AS SELECT 1 AS id;\n",
+    )
+    .unwrap();
+    let trapped_path3 = format!("{}:{orig_path}", bin3.display());
+    let out3 = std::process::Command::new(env!("CARGO_BIN_EXE_arc"))
+        .current_dir(td3.path())
+        .args(["run"])
+        .env("PATH", &trapped_path3)
+        .env("SF_TEST_TOK", "tok-test-value")
+        .output()
+        .expect("run arc");
+    let said3 = common::strip_ansi(&String::from_utf8_lossy(&out3.stdout))
+        + &common::strip_ansi(&String::from_utf8_lossy(&out3.stderr));
+    assert!(!out3.status.success(), "{said3}");
+    assert!(
+        said3.contains("timed out"),
+        "expected StepTimeout message for kind=timeout trailer:\n{said3}"
+    );
+    let calls3_text = std::fs::read_to_string(&calls3).unwrap_or_default();
+    assert_eq!(
+        calls3_text.lines().count(),
+        2,
+        "kind=timeout trailer must be retried by retry.on: [timeout]: {calls3_text:?}"
+    );
+
+    // 5. Fake `uv` emits a `failed` trailer (e.g. an earlier Snowflake warehouse timeout):
+    //    arc must map it to `Stop::Failed` (not `Stop::TimedOut`), preserving the Snowflake
+    //    message and NOT retrying under `retry: { on: [timeout] }`.
+    let td4 = tempfile::tempdir().unwrap();
+    let bin4 = td4.path().join("fake_bin");
+    std::fs::create_dir_all(&bin4).unwrap();
+    let calls4 = td4.path().join("uv_calls");
+    let fake_uv4 = bin4.join("uv");
+    std::fs::write(
+        &fake_uv4,
+        format!(
+            "#!/bin/sh\n\
+             echo x >> '{}'\n\
+             echo 'warehouse timeout of 60 second(s)' >&2\n\
+             echo 'arc-snowflake-error: {{\"kind\":\"failed\",\"message\":\"warehouse timeout of 60 second(s)\",\"added_columns\":[]}}' >&2\n\
+             exit 1\n",
+            calls4.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_uv4, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        td4.path().join("arcform.yaml"),
+        std::fs::read_to_string(td3.path().join("arcform.yaml")).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        td4.path().join("summary.sql"),
+        "CREATE OR REPLACE TABLE summary AS SELECT 1 AS id;\n",
+    )
+    .unwrap();
+    let trapped_path4 = format!("{}:{orig_path}", bin4.display());
+    let out4 = std::process::Command::new(env!("CARGO_BIN_EXE_arc"))
+        .current_dir(td4.path())
+        .args(["run"])
+        .env("PATH", &trapped_path4)
+        .env("SF_TEST_TOK", "tok-test-value")
+        .output()
+        .expect("run arc");
+    let said4 = common::strip_ansi(&String::from_utf8_lossy(&out4.stdout))
+        + &common::strip_ansi(&String::from_utf8_lossy(&out4.stderr));
+    assert!(!out4.status.success(), "{said4}");
+    assert!(
+        said4.contains("warehouse timeout of 60 second(s)"),
+        "expected preserved Snowflake message for kind=failed trailer:\n{said4}"
+    );
+    let calls4_text = std::fs::read_to_string(&calls4).unwrap_or_default();
+    assert_eq!(
+        calls4_text.lines().count(),
+        1,
+        "kind=failed trailer must not be retried by retry.on: [timeout]: {calls4_text:?}"
+    );
+
+    // 6. Fake `uv` emits a mutating milestone (`creating`) before a `timeout` trailer:
+    //    once a mutating milestone has been emitted, arc must not map it to retryable
+    //    `Stop::TimedOut` under `retry: { on: [timeout] }`.
+    let td5 = tempfile::tempdir().unwrap();
+    let bin5 = td5.path().join("fake_bin");
+    std::fs::create_dir_all(&bin5).unwrap();
+    let calls5 = td5.path().join("uv_calls");
+    let fake_uv5 = bin5.join("uv");
+    std::fs::write(
+        &fake_uv5,
+        format!(
+            "#!/bin/sh\n\
+             echo x >> '{}'\n\
+             echo '{{\"progress\":\"creating\"}}'\n\
+             echo 'the step time limit ran out' >&2\n\
+             echo 'arc-snowflake-error: {{\"kind\":\"timeout\",\"message\":\"the step time limit ran out\",\"added_columns\":[]}}' >&2\n\
+             exit 1\n",
+            calls5.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_uv5, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        td5.path().join("arcform.yaml"),
+        std::fs::read_to_string(td3.path().join("arcform.yaml")).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        td5.path().join("summary.sql"),
+        "CREATE OR REPLACE TABLE summary AS SELECT 1 AS id;\n",
+    )
+    .unwrap();
+    let trapped_path5 = format!("{}:{orig_path}", bin5.display());
+    let out5 = std::process::Command::new(env!("CARGO_BIN_EXE_arc"))
+        .current_dir(td5.path())
+        .args(["run"])
+        .env("PATH", &trapped_path5)
+        .env("SF_TEST_TOK", "tok-test-value")
+        .output()
+        .expect("run arc");
+    let said5 = common::strip_ansi(&String::from_utf8_lossy(&out5.stdout))
+        + &common::strip_ansi(&String::from_utf8_lossy(&out5.stderr));
+    assert!(!out5.status.success(), "{said5}");
+    let calls5_text = std::fs::read_to_string(&calls5).unwrap_or_default();
+    assert_eq!(
+        calls5_text.lines().count(),
+        1,
+        "kind=timeout after a mutating milestone must not retry under retry.on: [timeout]: {calls5_text:?}"
+    );
+
+    // 7. `mode: add_new` with a NULL or duplicate key refuses locally in DuckDB before
+    //    starting `uv` (pins `check_snowflake_add_new_keys`).
+    let td6 = tempfile::tempdir().unwrap();
+    let bin6 = td6.path().join("fake_bin");
+    std::fs::create_dir_all(&bin6).unwrap();
+    let calls6 = td6.path().join("uv_calls");
+    let fake_uv6 = bin6.join("uv");
+    std::fs::write(
+        &fake_uv6,
+        format!("#!/bin/sh\necho x >> '{}'\nexit 99\n", calls6.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_uv6, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        td6.path().join("arcform.yaml"),
+        "name: sf_bad_keys\n\
+         connections:\n\
+         \x20 wh:\n\
+         \x20   type: snowflake\n\
+         \x20   host: acme-test\n\
+         \x20   database: ANALYTICS\n\
+         \x20   schema: PUBLIC\n\
+         \x20   read_only: false\n\
+         \x20   credentials:\n\
+         \x20     token: SF_TEST_TOK\n\
+         steps:\n\
+         \x20 - name: summary\n\
+         \x20   sql: summary.sql\n\
+         \x20 - name: send\n\
+         \x20   op: database_write@1\n\
+         \x20   with:\n\
+         \x20     table: summary\n\
+         \x20     connection: wh\n\
+         \x20     into: PUBLIC.out_tbl\n\
+         \x20     mode: add_new\n\
+         \x20     key: [id]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        td6.path().join("summary.sql"),
+        "CREATE OR REPLACE TABLE summary AS SELECT * FROM (VALUES (1), (1)) AS t(id);\n",
+    )
+    .unwrap();
+    let trapped_path6 = format!("{}:{orig_path}", bin6.display());
+    let out6 = std::process::Command::new(env!("CARGO_BIN_EXE_arc"))
+        .current_dir(td6.path())
+        .args(["run"])
+        .env("PATH", &trapped_path6)
+        .env("SF_TEST_TOK", "tok-test-value")
+        .output()
+        .expect("run arc duplicate key");
+    let said6 = common::strip_ansi(&String::from_utf8_lossy(&out6.stdout))
+        + &common::strip_ansi(&String::from_utf8_lossy(&out6.stderr));
+    assert!(!out6.status.success(), "{said6}");
+    assert!(
+        said6.contains("appear more than once in send"),
+        "expected local duplicate-key refusal:\n{said6}"
+    );
+    assert!(
+        !calls6.exists(),
+        "uv must not be started when DuckDB add_new duplicate-key validation fails"
+    );
+
+    // Same project with a single NULL key (no duplicate): must refuse locally via the
+    // `nulls > 0` branch of `check_snowflake_add_new_keys` before starting `uv`.
+    std::fs::write(
+        td6.path().join("summary.sql"),
+        "CREATE OR REPLACE TABLE summary AS SELECT * FROM (VALUES (1), (NULL)) AS t(id);\n",
+    )
+    .unwrap();
+    let out6_null = std::process::Command::new(env!("CARGO_BIN_EXE_arc"))
+        .current_dir(td6.path())
+        .args(["run"])
+        .env("PATH", &trapped_path6)
+        .env("SF_TEST_TOK", "tok-test-value")
+        .output()
+        .expect("run arc null key");
+    let said6_null = common::strip_ansi(&String::from_utf8_lossy(&out6_null.stdout))
+        + &common::strip_ansi(&String::from_utf8_lossy(&out6_null.stderr));
+    assert!(!out6_null.status.success(), "{said6_null}");
+    assert!(
+        said6_null.contains("1 rows of send have no id"),
+        "expected local NULL-key refusal:\n{said6_null}"
+    );
+    assert!(
+        !calls6.exists(),
+        "uv must not be started when DuckDB add_new NULL-key validation fails"
+    );
+}
+
 #[test]
 fn arc_test_and_no_publish_leave_the_database_alone() {
     let shop = Shop::new(Kind::Duckdb, REPLACE_EXISTING);

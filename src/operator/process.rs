@@ -71,6 +71,110 @@ where
     run_process_with(program, args, ctx, extra_env, ctx.timeout, mode, name)
 }
 
+/// Outcome of [`run_process_capture_preserving`], retaining whatever stdout/stderr the
+/// child already wrote before a non-zero exit or timeout so callers (such as
+/// `database_write@1` for Snowflake) can inspect progress milestones before deciding
+/// whether a write was undone or left ambiguous.
+pub(super) enum CapturedProcessError {
+    Spawn(std::io::Error),
+    Failed {
+        stdout: String,
+        stderr: String,
+    },
+    TimedOut {
+        stdout: String,
+    },
+    /// The child exited with status 0, but an output pipe stayed open past the step
+    /// deadline so the final report could not be read. Carries any raw stdout bytes
+    /// already captured so callers can still record committed DDL milestones before
+    /// treating the write as unconfirmed rather than a clean retryable timeout.
+    ExitedWithOpenPipe {
+        stdout: String,
+    },
+}
+
+/// Like [`run_process_within`] in [`OutputMode::Capture`], but sets `PYTHONUNBUFFERED=1`
+/// (unless overridden), terminates the full descendant tree on timeout via
+/// [`crate::engine::wait_with_timeout_on_all`], and returns any captured stdout/stderr on
+/// failure or timeout.
+pub(super) fn run_process_capture_preserving(
+    program: &str,
+    args: &[String],
+    ctx: &OpContext,
+    timeout: Option<Duration>,
+    name: &str,
+) -> std::result::Result<StepOutput, CapturedProcessError> {
+    use std::process::{Command, Stdio};
+
+    let mut cmd = Command::new(program);
+    crate::secrets::strip_secret_vars(&mut cmd, ctx.strip_env);
+    cmd.args(args).current_dir(ctx.dir).envs(ctx.env);
+    if !ctx.env.contains_key("PYTHONUNBUFFERED") && std::env::var_os("PYTHONUNBUFFERED").is_none() {
+        cmd.env("PYTHONUNBUFFERED", "1");
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(CapturedProcessError::Spawn)?;
+    let started = std::time::Instant::now();
+    let stdout = crate::engine::CapturedPipe::start(child.stdout.take());
+    let stderr = crate::engine::CapturedPipe::start(child.stderr.take());
+    let status = match crate::engine::wait_with_timeout_on_all(&mut child, timeout, name) {
+        Ok(status) => status,
+        Err(Error::StepTimeout { .. }) => {
+            let out_bytes = stdout.finish_failed();
+            let _ = stderr.finish_failed();
+            return Err(CapturedProcessError::TimedOut {
+                stdout: String::from_utf8_lossy(&out_bytes).into_owned(),
+            });
+        }
+        Err(other) => {
+            let out_bytes = stdout.finish_failed();
+            let err_bytes = stderr.finish_failed();
+            let err_text = String::from_utf8_lossy(&err_bytes);
+            let combined = if err_text.trim().is_empty() {
+                other.to_string()
+            } else {
+                err_text.into_owned()
+            };
+            return Err(CapturedProcessError::Failed {
+                stdout: String::from_utf8_lossy(&out_bytes).into_owned(),
+                stderr: ctx.scrubber.scrub(&combined),
+            });
+        }
+    };
+    if !status.success() {
+        let out_bytes = stdout.finish_failed();
+        let err_bytes = stderr.finish_failed();
+        return Err(CapturedProcessError::Failed {
+            stdout: String::from_utf8_lossy(&out_bytes).into_owned(),
+            stderr: ctx.scrubber.scrub(&String::from_utf8_lossy(&err_bytes)),
+        });
+    }
+    let left_out = timeout.map(|limit| limit.saturating_sub(started.elapsed()));
+    let out_bytes = match stdout.finish_or_partial(left_out) {
+        Ok(bytes) => bytes,
+        Err(partial) => {
+            let _ = stderr.finish_failed();
+            return Err(CapturedProcessError::ExitedWithOpenPipe {
+                stdout: String::from_utf8_lossy(&partial).into_owned(),
+            });
+        }
+    };
+    let left_err = timeout.map(|limit| limit.saturating_sub(started.elapsed()));
+    let Some(err_bytes) = stderr.finish(left_err) else {
+        return Err(CapturedProcessError::ExitedWithOpenPipe {
+            stdout: String::from_utf8_lossy(&out_bytes).into_owned(),
+        });
+    };
+    Ok(StepOutput {
+        stderr: ctx.scrubber.scrub(&String::from_utf8_lossy(&err_bytes)),
+        stdout: Some(String::from_utf8_lossy(&out_bytes).to_string()),
+        report: None,
+        child_run: None,
+    })
+}
+
 fn run_process_with<K, V>(
     program: &str,
     args: &[String],

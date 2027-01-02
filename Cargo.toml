@@ -22,6 +22,7 @@ include = [
     "/src/**",
     "/build.rs",
     "/skills/**",
+    "/operators/database_write/snowflake_write.py",
     "/operators/dlt/rest_fetch.py",
     "/operators/find_topics/find_topics.py",
     "/operators/frictionless_validate/frictionless_validate.py",
