@@ -3289,6 +3289,20 @@ tables:
         )
         .unwrap();
         assert!(ok_exact_vp.validate().is_ok());
+        let ok_prefix_no_vp: ReferenceIndexPolicy = serde_yaml::from_str(
+            r#"
+shared_filters:
+  shared_fips:
+    members:
+      - { table: alpha.left, column: code }
+      - { table: beta.right, column: code }
+tables:
+  alpha.left:
+    keys: { code: { prefix_rule: gb_sector } }
+"#,
+        )
+        .unwrap();
+        assert!(ok_prefix_no_vp.validate().is_ok());
     }
 
     #[test]
@@ -4289,6 +4303,148 @@ tables:
             fail_head: false,
             put_attempts: AtomicUsize::new(0),
         };
+        // `publish_index_for_catalog` must fail on `HEAD(key)` specifically (even when
+        // `catalog_key` itself is readable in the store) and propagate `PreconditionFailed`
+        // (not the post-loop fallback) after `MAX_UPLOAD_ATTEMPTS`.
+        struct CatOnlyHeadFails {
+            inner: DirStore,
+        }
+        impl ObjectStore for CatOnlyHeadFails {
+            fn get(&self, key: &str) -> std::result::Result<Option<(Vec<u8>, ETag)>, StoreError> {
+                self.inner.get(key)
+            }
+            fn head(
+                &self,
+                key: &str,
+            ) -> std::result::Result<Option<super::super::store::ObjectHead>, StoreError>
+            {
+                if key == "catalog/reference-index.json.gz" {
+                    Err(StoreError::Other("index head error".to_string()))
+                } else {
+                    self.inner.head(key)
+                }
+            }
+            fn put(
+                &self,
+                key: &str,
+                bytes: &[u8],
+                cond: PutCondition,
+                cache_control: Option<&str>,
+            ) -> std::result::Result<ETag, StoreError> {
+                self.inner.put(key, bytes, cond, cache_control)
+            }
+            fn put_file(
+                &self,
+                key: &str,
+                path: &Path,
+                cond: PutCondition,
+                cache_control: Option<&str>,
+            ) -> std::result::Result<ETag, StoreError> {
+                self.inner.put_file(key, path, cond, cache_control)
+            }
+        }
+        let cat_head_store = CatOnlyHeadFails {
+            inner: DirStore::new(dir.path().join("cat-head-fail")),
+        };
+        cat_head_store
+            .inner
+            .put(
+                "catalog/open.ducklake",
+                &fs::read(lake.catalog_path()).unwrap(),
+                PutCondition::Any,
+                None,
+            )
+            .unwrap();
+        let cat_head_err = publish_index_for_catalog(
+            &base_opts,
+            &cat_head_store,
+            "catalog/open.ducklake",
+            "catalog/reference-index.json.gz",
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            cat_head_err
+                .to_string()
+                .contains("HEAD `catalog/reference-index.json.gz` failed"),
+            "got: {cat_head_err}"
+        );
+
+        struct StoreAlways412 {
+            inner: DirStore,
+            put_attempts: AtomicUsize,
+        }
+        impl ObjectStore for StoreAlways412 {
+            fn get(&self, key: &str) -> std::result::Result<Option<(Vec<u8>, ETag)>, StoreError> {
+                self.inner.get(key)
+            }
+            fn head(
+                &self,
+                key: &str,
+            ) -> std::result::Result<Option<super::super::store::ObjectHead>, StoreError>
+            {
+                self.inner.head(key)
+            }
+            fn put(
+                &self,
+                _: &str,
+                _: &[u8],
+                _: PutCondition,
+                _: Option<&str>,
+            ) -> std::result::Result<ETag, StoreError> {
+                Err(StoreError::PreconditionFailed)
+            }
+            fn put_typed(
+                &self,
+                _: &str,
+                _: &[u8],
+                _: PutCondition,
+                _: Option<&str>,
+                _: Option<&str>,
+            ) -> std::result::Result<ETag, StoreError> {
+                self.put_attempts.fetch_add(1, Ordering::SeqCst);
+                Err(StoreError::PreconditionFailed)
+            }
+            fn put_file(
+                &self,
+                _: &str,
+                _: &Path,
+                _: PutCondition,
+                _: Option<&str>,
+            ) -> std::result::Result<ETag, StoreError> {
+                Err(StoreError::PreconditionFailed)
+            }
+        }
+        let store_412 = StoreAlways412 {
+            inner: DirStore::new(dir.path().join("store-412")),
+            put_attempts: AtomicUsize::new(0),
+        };
+        store_412
+            .inner
+            .put(
+                "catalog/open.ducklake",
+                &fs::read(lake.catalog_path()).unwrap(),
+                PutCondition::Any,
+                None,
+            )
+            .unwrap();
+        let store_err_412 = publish_index_for_catalog(
+            &base_opts,
+            &store_412,
+            "catalog/open.ducklake",
+            "catalog/reference-index.json.gz",
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            store_err_412.to_string().contains("precondition failed"),
+            "got: {store_err_412}"
+        );
+        assert_eq!(
+            store_412.put_attempts.load(Ordering::SeqCst),
+            MAX_UPLOAD_ATTEMPTS as usize
+        );
+
         let err_412 = publish_index(
             &base_opts,
             Some(&always_412),
