@@ -3532,8 +3532,34 @@ tables:
         .unwrap();
         assert_eq!(cli_outcome.status, "uploaded");
         assert_eq!(cli_outcome.datasets, 2);
+        assert_eq!(racing_cli.cat_gets.load(Ordering::SeqCst), 2);
+        assert_eq!(racing_cli.index_puts.load(Ordering::SeqCst), 2);
         let written_out = fs::read(&out_file).unwrap();
         assert_eq!(sha256_hex(&written_out), cli_outcome.sha256);
+
+        // Local catalogue file (not in store) publishes and writes --out cleanly.
+        let local_store = DirStore::new(store_dir.path().join("local-cat-store"));
+        let local_out = store_dir.path().join("nested/dir/local.json.gz");
+        let local_opts = BuildOptions {
+            catalog: lake.catalog_path().display().to_string(),
+            local_catalog_copy: None,
+            policy: ReferenceIndexPolicy::default(),
+            bypass_edge: false,
+            generated_at: Some("2027-01-02T00:00:00Z".to_string()),
+            verbose: false,
+        };
+        let local_res = publish_index(
+            &local_opts,
+            Some(&local_store),
+            "catalog/reference-index.json.gz",
+            Some(&local_out),
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(local_res.status, "uploaded");
+        assert_eq!(local_res.datasets, 2);
+        assert_eq!(sha256_hex(&fs::read(&local_out).unwrap()), local_res.sha256);
     }
 
     #[test]
@@ -3604,5 +3630,54 @@ tables:
         let flt = &idx.filters["demo_ndc__code"];
         assert!(bloom_contains(flt, "AB12").unwrap());
         assert!(!bloom_contains(flt, "ab12").unwrap());
+
+        // CountryNameFold lowercases before NdcLabeler prefix extraction; PlainTrim preserves case.
+        for (rule, expected, absent) in [
+            ("country_name_fold", "ab12", "AB12"),
+            ("plain_trim", "ab12", "AB12"),
+        ] {
+            let pol: ReferenceIndexPolicy = serde_yaml::from_str(&format!(
+                "tables:\n  demo.ndc:\n    keys:\n      code:\n        normalisation: {rule}\n        prefix_rule: ndc_labeler\n"
+            ))
+            .unwrap();
+            let built = build_index(&BuildOptions {
+                catalog: lake.catalog_url(),
+                local_catalog_copy: None,
+                policy: pol,
+                bypass_edge: false,
+                generated_at: Some("2027-01-02T00:00:00Z".to_string()),
+                verbose: false,
+            })
+            .unwrap();
+            let f = &built.filters["demo_ndc__code"];
+            assert!(bloom_contains(f, expected).unwrap(), "rule {rule}");
+            assert!(!bloom_contains(f, absent).unwrap(), "rule {rule}");
+        }
+    }
+
+    #[test]
+    fn catalog_key_from_url_and_write_out_file_cover_edge_cases() {
+        assert_eq!(
+            catalog_key_from_url("https://lake.example/catalog/open.ducklake").as_deref(),
+            Some("catalog/open.ducklake")
+        );
+        assert_eq!(
+            catalog_key_from_url("ducklake:http://127.0.0.1:8080/a/b.ducklake?v=1").as_deref(),
+            Some("a/b.ducklake")
+        );
+        assert_eq!(catalog_key_from_url("/tmp/open.ducklake"), None);
+        assert_eq!(catalog_key_from_url("catalog/open.ducklake"), None);
+        assert_eq!(catalog_key_from_url("https://lake.example/"), None);
+        assert_eq!(catalog_key_from_url("https://lake.example/catalog/"), None);
+        assert_eq!(
+            catalog_key_from_url("https://lake.example/catalog//open.ducklake"),
+            None
+        );
+
+        let dir = TempDir::new().unwrap();
+        write_out_file(None, b"ignored").unwrap();
+        let nested = dir.path().join("a/b/out.gz");
+        write_out_file(Some(&nested), b"payload").unwrap();
+        assert_eq!(fs::read(&nested).unwrap(), b"payload");
     }
 }
