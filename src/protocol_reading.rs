@@ -1551,6 +1551,69 @@ steps:
             .to_string();
         assert!(err.contains("changes '__arc_missing'"), "{err}");
 
+        // Created `__arc_*` scratch tables can be renamed (persistent or TEMP), while
+        // dropping a scratch table retires it before any later rename.
+        let scratch_created_rename_dir = tempfile::tempdir().unwrap();
+        write(
+            scratch_created_rename_dir.path(),
+            two_step_yaml,
+            &[
+                (
+                    "s1.sql",
+                    "CREATE TABLE __arc_work AS SELECT 1 AS v;\nALTER TABLE __arc_work RENAME TO prices;",
+                ),
+                ("s2.sql", "DELETE FROM prices;"),
+            ],
+        );
+        read_protocol(scratch_created_rename_dir.path(), &ReadOptions::default())
+            .expect("persistent __arc_* table renamed to prices must stay live in step 2");
+
+        let scratch_temp_rename_dir = tempfile::tempdir().unwrap();
+        write(
+            scratch_temp_rename_dir.path(),
+            yaml,
+            &[(
+                "s.sql",
+                "CREATE TEMP TABLE __arc_work AS SELECT 1 AS v;\nALTER TABLE __arc_work RENAME TO prices;\nDELETE FROM prices;",
+            )],
+        );
+        read_protocol(scratch_temp_rename_dir.path(), &ReadOptions::default())
+            .expect("TEMP __arc_* table renamed to prices must stay live within the same step");
+
+        let scratch_temp_rename_next_step_dir = tempfile::tempdir().unwrap();
+        write(
+            scratch_temp_rename_next_step_dir.path(),
+            two_step_yaml,
+            &[
+                (
+                    "s1.sql",
+                    "CREATE TEMP TABLE __arc_work AS SELECT 1 AS v;\nALTER TABLE __arc_work RENAME TO prices;",
+                ),
+                ("s2.sql", "DELETE FROM prices;"),
+            ],
+        );
+        let err = read_protocol(
+            scratch_temp_rename_next_step_dir.path(),
+            &ReadOptions::default(),
+        )
+        .expect_err("TEMP __arc_* table renamed to prices must expire before step 2")
+        .to_string();
+        assert!(err.contains("changes 'prices'"), "{err}");
+
+        let scratch_dropped_rename_dir = tempfile::tempdir().unwrap();
+        write(
+            scratch_dropped_rename_dir.path(),
+            yaml,
+            &[(
+                "s.sql",
+                "CREATE TABLE __arc_work AS SELECT 1 AS v;\nDROP TABLE __arc_work;\nALTER TABLE IF EXISTS __arc_work RENAME TO prices;",
+            )],
+        );
+        let err = read_protocol(scratch_dropped_rename_dir.path(), &ReadOptions::default())
+            .expect_err("renaming a dropped __arc_* scratch table must be refused")
+            .to_string();
+        assert!(err.contains("changes '__arc_work'"), "{err}");
+
         // DuckDB-less `read_protocol` callers still refuse unquoted placeholders via fallback.
         let no_duckdb_dir = tempfile::tempdir().unwrap();
         write(

@@ -4944,16 +4944,27 @@ fn unwrap_stmt_prefixes(stmt: &str) -> UnwrappedStmt {
     }
 }
 
+/// DDL lifetime effect of a single statement for `surviving_item_sql_tables` and
+/// `refuse_list_block_sql_rules`.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct StmtLifetime {
+    is_temp_create: bool,
+    rename_pair: Option<(String, String)>,
+    created_scratch: Option<String>,
+    dropped_scratch: Option<String>,
+}
+
 /// Classify an already-unwrapped statement's DDL lifetime effect for
-/// `refuse_list_block_sql_rules`: whether it creates a `TEMP`/`TEMPORARY` relation, or
-/// renames `old -> new`.
-fn classify_unwrapped_lifetime(unwrapped: &UnwrappedStmt) -> (bool, Option<(String, String)>) {
+/// `refuse_list_block_sql_rules` and `surviving_item_sql_tables`: whether it creates a
+/// `TEMP`/`TEMPORARY` relation, renames `old -> new`, or creates/drops an unqualified
+/// `__arc_*` scratch relation (which `introspect` routes into `stmt.internal`).
+fn classify_unwrapped_lifetime(unwrapped: &UnwrappedStmt) -> StmtLifetime {
     if unwrapped.is_plain_explain {
-        return (false, None);
+        return StmtLifetime::default();
     }
     let words = &unwrapped.words;
     let Some(first) = words.first().map(String::as_str) else {
-        return (false, None);
+        return StmtLifetime::default();
     };
     if first == "create" {
         let mut idx = 1;
@@ -4962,11 +4973,50 @@ fn classify_unwrapped_lifetime(unwrapped: &UnwrappedStmt) -> (bool, Option<(Stri
         {
             idx += 2;
         }
-        let is_temp = matches!(
+        let is_temp_create = matches!(
             words.get(idx).map(String::as_str),
             Some("temp" | "temporary")
         );
-        return (is_temp, None);
+        if is_temp_create || words.get(idx).map(String::as_str) == Some("persistent") {
+            idx += 1;
+        }
+        let mut created_scratch = None;
+        if matches!(words.get(idx).map(String::as_str), Some("table" | "view")) {
+            idx += 1;
+            if words.get(idx).map(String::as_str) == Some("if")
+                && words.get(idx + 1).map(String::as_str) == Some("not")
+                && words.get(idx + 2).map(String::as_str) == Some("exists")
+            {
+                idx += 3;
+            }
+            if let Some(name) = words.get(idx) {
+                let norm = normalize_local_table_ident(name);
+                if norm.starts_with(crate::introspect::SCRATCH_PREFIX) {
+                    created_scratch = Some(norm);
+                }
+            }
+        }
+        return StmtLifetime {
+            is_temp_create,
+            created_scratch,
+            ..StmtLifetime::default()
+        };
+    }
+    if first == "drop" && matches!(words.get(1).map(String::as_str), Some("table" | "view")) {
+        let mut idx = 2;
+        if words.get(idx).map(String::as_str) == Some("if")
+            && words.get(idx + 1).map(String::as_str) == Some("exists")
+        {
+            idx += 2;
+        }
+        let dropped_scratch = words
+            .get(idx)
+            .map(|name| normalize_local_table_ident(name))
+            .filter(|norm| norm.starts_with(crate::introspect::SCRATCH_PREFIX));
+        return StmtLifetime {
+            dropped_scratch,
+            ..StmtLifetime::default()
+        };
     }
     if first == "alter" && matches!(words.get(1).map(String::as_str), Some("table" | "view")) {
         let mut idx = 2;
@@ -4980,21 +5030,21 @@ fn classify_unwrapped_lifetime(unwrapped: &UnwrappedStmt) -> (bool, Option<(Stri
             && words.get(idx + 2).map(String::as_str) == Some("to")
             && let Some(new_name) = words.get(idx + 3)
         {
-            return (
-                false,
-                Some((
+            return StmtLifetime {
+                rename_pair: Some((
                     normalize_local_table_ident(old_name),
                     normalize_local_table_ident(new_name),
                 )),
-            );
+                ..StmtLifetime::default()
+            };
         }
     }
-    (false, None)
+    StmtLifetime::default()
 }
 
-/// Classify a statement's DDL lifetime effect for `refuse_list_block_sql_rules`:
-/// whether it creates a `TEMP`/`TEMPORARY` relation, or renames `old -> new`.
-fn classify_stmt_lifetime(stmt: &str) -> (bool, Option<(String, String)>) {
+/// Classify a statement's DDL lifetime effect for `refuse_list_block_sql_rules` and
+/// `surviving_item_sql_tables`.
+fn classify_stmt_lifetime(stmt: &str) -> StmtLifetime {
     classify_unwrapped_lifetime(&unwrap_stmt_prefixes(stmt))
 }
 
@@ -5024,22 +5074,31 @@ pub(crate) fn surviving_item_sql_tables(
                         .and_then(|r| *r)
                         .and_then(|(s, e)| src.get(s..e))
                 });
-                let (is_temp_create, rename_pair) = stmt_slice
-                    .map(classify_stmt_lifetime)
-                    .unwrap_or((false, None));
+                let lifetime = stmt_slice.map(classify_stmt_lifetime).unwrap_or_default();
                 for destroyed in &stmt.destroys {
                     let norm = normalize_local_table_ident(destroyed);
                     surviving.remove(&norm);
                     step_temps.remove(&norm);
                 }
+                if let Some(scratch) = lifetime.dropped_scratch {
+                    surviving.remove(&scratch);
+                    step_temps.remove(&scratch);
+                }
                 let mut renamed_target: Option<String> = None;
-                if let Some((old_norm, new_norm)) = rename_pair {
+                if let Some((old_norm, new_norm)) = lifetime.rename_pair {
                     if surviving.remove(&old_norm).is_some() {
                         surviving.insert(new_norm.clone(), inner.name.clone());
                     } else if step_temps.remove(&old_norm) {
                         step_temps.insert(new_norm.clone());
                     }
                     renamed_target = Some(new_norm);
+                }
+                if let Some(scratch) = lifetime.created_scratch {
+                    if lifetime.is_temp_create {
+                        step_temps.insert(scratch);
+                    } else {
+                        surviving.insert(scratch, inner.name.clone());
+                    }
                 }
                 for created in &stmt.creates {
                     if stmt.kinds.get(created).copied().unwrap_or(AssetKind::Table)
@@ -5049,7 +5108,7 @@ pub(crate) fn surviving_item_sql_tables(
                         if renamed_target.as_deref() == Some(norm.as_str()) {
                             continue;
                         }
-                        if is_temp_create {
+                        if lifetime.is_temp_create {
                             step_temps.insert(norm);
                         } else {
                             surviving.insert(norm, inner.name.clone());
@@ -5074,6 +5133,7 @@ pub(crate) fn surviving_item_sql_tables(
             }
         }
     }
+    surviving.retain(|name, _| !name.starts_with(crate::introspect::SCRATCH_PREFIX));
     surviving
 }
 
@@ -5316,10 +5376,10 @@ pub(crate) fn refuse_list_block_sql_rules(
                     .and_then(|(s, e)| src.get(s..e))
             });
             let unwrapped = stmt_slice.map(unwrap_stmt_prefixes);
-            let (is_temp_create, rename_pair) = unwrapped
+            let lifetime = unwrapped
                 .as_ref()
                 .map(classify_unwrapped_lifetime)
-                .unwrap_or((false, None));
+                .unwrap_or_default();
             if unwrapped.as_ref().is_some_and(|u| {
                 u.is_prepared
                     && !u.is_plain_explain
@@ -5431,8 +5491,12 @@ pub(crate) fn refuse_list_block_sql_rules(
                 item_created_tables.remove(&norm);
                 step_temp_tables.remove(&norm);
             }
+            if let Some(scratch) = lifetime.dropped_scratch {
+                item_created_tables.remove(&scratch);
+                step_temp_tables.remove(&scratch);
+            }
             let mut renamed_target: Option<String> = None;
-            if let Some((old_norm, new_norm)) = rename_pair {
+            if let Some((old_norm, new_norm)) = lifetime.rename_pair {
                 if is_reserved_internal_table(&new_norm) {
                     return Err(make_err(
                         &inner.name,
@@ -5470,6 +5534,13 @@ pub(crate) fn refuse_list_block_sql_rules(
                 }
                 renamed_target = Some(new_norm);
             }
+            if let Some(scratch) = lifetime.created_scratch {
+                if lifetime.is_temp_create {
+                    step_temp_tables.insert(scratch);
+                } else {
+                    item_created_tables.insert(scratch);
+                }
+            }
             for created in &stmt.creates {
                 if stmt.kinds.get(created).copied().unwrap_or(AssetKind::Table) == AssetKind::Table
                 {
@@ -5486,7 +5557,7 @@ pub(crate) fn refuse_list_block_sql_rules(
                             ),
                         ));
                     }
-                    if !is_temp_create && outside_create_tables.contains(&norm) {
+                    if !lifetime.is_temp_create && outside_create_tables.contains(&norm) {
                         return Err(make_err(
                             &inner.name,
                             format!(
@@ -5496,7 +5567,7 @@ pub(crate) fn refuse_list_block_sql_rules(
                             ),
                         ));
                     }
-                    if is_temp_create {
+                    if lifetime.is_temp_create {
                         step_temp_tables.insert(norm);
                     } else {
                         item_created_tables.insert(norm);
@@ -7892,45 +7963,129 @@ steps:
         assert!(is_reserved_internal_table("main._ARCFORM_RUNS"));
         assert!(!is_reserved_internal_table("prices"));
 
-        // Statement lifetime classification: TEMP vs persistent vs ALTER RENAME.
+        // Statement lifetime classification: TEMP vs persistent vs ALTER RENAME vs scratch.
         assert_eq!(
             classify_stmt_lifetime("CREATE OR REPLACE TEMP TABLE t AS SELECT 1"),
-            (true, None)
+            StmtLifetime {
+                is_temp_create: true,
+                ..StmtLifetime::default()
+            }
         );
         assert_eq!(
             classify_stmt_lifetime("CREATE TABLE t AS SELECT 1"),
-            (false, None)
+            StmtLifetime::default()
         );
         assert_eq!(
             classify_stmt_lifetime("ALTER VIEW IF EXISTS old_v RENAME TO new_v"),
-            (false, Some(("old_v".to_string(), "new_v".to_string())))
+            StmtLifetime {
+                rename_pair: Some(("old_v".to_string(), "new_v".to_string())),
+                ..StmtLifetime::default()
+            }
         );
         assert_eq!(
             classify_stmt_lifetime("PREPARE p AS CREATE OR REPLACE TEMP TABLE t AS SELECT 1"),
-            (true, None)
+            StmtLifetime {
+                is_temp_create: true,
+                ..StmtLifetime::default()
+            }
         );
         assert_eq!(
             classify_stmt_lifetime("PREPARE p (INT) AS ALTER TABLE old_t RENAME TO new_t"),
-            (false, Some(("old_t".to_string(), "new_t".to_string())))
+            StmtLifetime {
+                rename_pair: Some(("old_t".to_string(), "new_t".to_string())),
+                ..StmtLifetime::default()
+            }
         );
         assert_eq!(
             classify_stmt_lifetime("EXPLAIN ANALYZE CREATE TEMP TABLE tmp_t AS SELECT 1"),
-            (true, None)
+            StmtLifetime {
+                is_temp_create: true,
+                ..StmtLifetime::default()
+            }
         );
         assert_eq!(
             classify_stmt_lifetime(
                 "EXPLAIN (FORMAT JSON, ANALYZE) ALTER TABLE prices RENAME TO archived"
             ),
-            (false, Some(("prices".to_string(), "archived".to_string())))
+            StmtLifetime {
+                rename_pair: Some(("prices".to_string(), "archived".to_string())),
+                ..StmtLifetime::default()
+            }
         );
         assert_eq!(
             classify_stmt_lifetime("EXPLAIN CREATE TEMP TABLE tmp_t AS SELECT 1"),
-            (false, None)
+            StmtLifetime::default()
         );
         assert_eq!(
             classify_stmt_lifetime("EXPLAIN (ANALYZE FALSE) ALTER TABLE prices RENAME TO archived"),
-            (false, None)
+            StmtLifetime::default()
         );
+        assert_eq!(
+            classify_stmt_lifetime("CREATE PERSISTENT TABLE IF NOT EXISTS __arc_work AS SELECT 1"),
+            StmtLifetime {
+                created_scratch: Some("__arc_work".to_string()),
+                ..StmtLifetime::default()
+            }
+        );
+        assert_eq!(
+            classify_stmt_lifetime("CREATE TABLE __arc_work AS SELECT 1"),
+            StmtLifetime {
+                created_scratch: Some("__arc_work".to_string()),
+                ..StmtLifetime::default()
+            }
+        );
+        assert_eq!(
+            classify_stmt_lifetime("CREATE MACRO __arc_fn(x) AS x"),
+            StmtLifetime::default()
+        );
+        assert_eq!(
+            classify_stmt_lifetime("CREATE TEMP VIEW __arc_tmp AS SELECT 1"),
+            StmtLifetime {
+                is_temp_create: true,
+                created_scratch: Some("__arc_tmp".to_string()),
+                ..StmtLifetime::default()
+            }
+        );
+        assert_eq!(
+            classify_stmt_lifetime("DROP TABLE IF EXISTS __arc_work"),
+            StmtLifetime {
+                dropped_scratch: Some("__arc_work".to_string()),
+                ..StmtLifetime::default()
+            }
+        );
+        assert_eq!(
+            classify_stmt_lifetime("DROP VIEW __arc_tmp"),
+            StmtLifetime {
+                dropped_scratch: Some("__arc_tmp".to_string()),
+                ..StmtLifetime::default()
+            }
+        );
+
+        // `surviving_item_sql_tables` tracks `__arc_*` scratch creates/drops/renames,
+        // keeps persistent renamed targets, drops TEMP renames, and excludes un-renamed scratch.
+        {
+            let sql_text = "\
+CREATE TABLE __arc_work AS SELECT 1 AS v;\n\
+ALTER TABLE __arc_work RENAME TO kept;\n\
+CREATE TABLE __arc_leftover AS SELECT 1 AS v;\n\
+CREATE TEMP TABLE __arc_tmp AS SELECT 1 AS v;\n\
+ALTER TABLE __arc_tmp RENAME TO ephemeral;\n\
+CREATE TABLE __arc_drop AS SELECT 1 AS v;\n\
+DROP TABLE __arc_drop;\n\
+ALTER TABLE __arc_drop RENAME TO ghost;\n";
+            let mut step = Step::new("s1");
+            step.sql = Some("s1.sql".to_string());
+            let raw_files = HashMap::from([("s1".to_string(), sql_text.to_string())]);
+            let step_sql = crate::introspect::read_sql(sql_text);
+            let step_sqls = std::collections::BTreeMap::from([("s1".to_string(), step_sql)]);
+            let empty_manifest = Manifest::from_yaml_str("name: p\nsteps: []\n").unwrap();
+            let empty_graph = crate::asset::AssetGraph::build(&empty_manifest, Path::new("."));
+            let surv = surviving_item_sql_tables(&[step], &raw_files, &step_sqls, &empty_graph);
+            assert_eq!(surv.get("kept").map(String::as_str), Some("s1"));
+            assert!(!surv.contains_key("__arc_leftover"));
+            assert!(!surv.contains_key("ephemeral"));
+            assert!(!surv.contains_key("ghost"));
+        }
         assert!(
             refuse_list_sql_isolation_escape(
                 "s",
@@ -8026,11 +8181,17 @@ steps:
             )
             .is_ok()
         );
-        assert_eq!(classify_stmt_lifetime("EXPLAIN (ANALYZE"), (false, None));
-        assert_eq!(classify_stmt_lifetime("PREPARE"), (false, None));
+        assert_eq!(
+            classify_stmt_lifetime("EXPLAIN (ANALYZE"),
+            StmtLifetime::default()
+        );
+        assert_eq!(classify_stmt_lifetime("PREPARE"), StmtLifetime::default());
         assert_eq!(
             classify_stmt_lifetime("CREATE\u{00a0}TEMP TABLE t AS SELECT 1"),
-            (true, None)
+            StmtLifetime {
+                is_temp_create: true,
+                ..StmtLifetime::default()
+            }
         );
 
         // Path-position matching: static glob is not suppressed when coexisting with item read,

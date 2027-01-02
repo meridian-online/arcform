@@ -16128,6 +16128,9 @@ steps:
             "SET VARIABLE prefix TO '/api/v1';\n\
              PREPARE q AS SELECT 1 AS v;\n\
              EXECUTE q;\n\
+             CREATE TABLE __arc_work AS SELECT 1 AS v;\n\
+             ALTER TABLE __arc_work RENAME TO renamed_work;\n\
+             DELETE FROM renamed_work WHERE v = 0;\n\
              CREATE OR REPLACE TABLE labels (tag VARCHAR, n INT);\n\
              INSERT INTO labels VALUES ('a', 1), ('/b', 2), ('/{{ticker}}', 3);\n\
              CREATE OR REPLACE TABLE prices AS \
