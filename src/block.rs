@@ -556,6 +556,7 @@ fn items_from_values(
 
 /// Read the items of a `for_each` block whose list is typed inline under `values:`, or
 /// `Ok(None)` when the block has no `for_each` or reads its list from a `table:` or `file:`.
+/// Refuses an empty `values: []` list, matching [`read_list`].
 #[cfg(feature = "cli")]
 pub(crate) fn read_values_list(block: &Step) -> Result<Option<Vec<Item>>> {
     let Some(list) = &block.for_each else {
@@ -564,7 +565,14 @@ pub(crate) fn read_values_list(block: &Step) -> Result<Option<Vec<Item>>> {
     let Some(values) = &list.values else {
         return Ok(None);
     };
-    items_from_values(&block.name, &list.key, values).map(Some)
+    let items = items_from_values(&block.name, &list.key, values)?;
+    if items.is_empty() {
+        return Err(Error::BlockFailed {
+            step: block.name.clone(),
+            reason: format!("block '{}': the list is empty", block.name),
+        });
+    }
+    Ok(Some(items))
 }
 
 /// Read the items of a `for_each` block from its `values:`, `table:`, or `file:` source.

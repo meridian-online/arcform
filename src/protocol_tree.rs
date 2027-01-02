@@ -217,13 +217,50 @@ fn collect_with_floors(
     Ok(CollectedTree { manifests, census })
 }
 
-/// Counts and refusals from verifying every carried-script step (`uv@1`, `bun@1`, `uvr@1`)
-/// declared by one loaded manifest (top-level steps and steps inside blocks).
+/// Counts, refusals and deferred notes from verifying every carried-script step
+/// (`uv@1`, `bun@1`, `uvr@1`) declared by one loaded manifest (top-level steps and steps
+/// inside blocks).
 #[derive(Default)]
 struct ScriptCheck {
     checked: usize,
     verified: usize,
     refusals: Vec<String>,
+    /// Steps whose `script:` or `sha256:` depends on a runtime `table:` or `file:` list,
+    /// formatted as `(step_name, list_source)`.
+    deferred: Vec<(String, String)>,
+}
+
+/// Refuse any templated `script:` path filled from a `for_each` item that escapes `dir`
+/// lexically or through a symbolic link, matching block preflight in `runner/block_run.rs`.
+fn check_filled_script_containment(
+    template: &Step,
+    filled: &Step,
+    dir: &Path,
+) -> std::result::Result<(), String> {
+    for (path, _) in crate::block::filled_non_asset_local_paths(template, filled) {
+        if crate::block::leaves_the_folder(&path) {
+            return Err(format!(
+                "filled script path '{path}' resolves outside the Protocol folder {}",
+                dir.display()
+            ));
+        }
+        match resolves_inside(dir, &dir.join(&path)) {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(format!(
+                    "filled script path '{path}' resolves outside the Protocol folder {}",
+                    dir.display()
+                ));
+            }
+            Err(error) => {
+                return Err(format!(
+                    "filled script path '{path}' could not be verified inside {}: {error}",
+                    dir.display()
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn verify_manifest_carried_scripts(manifest: &Manifest, dir: &Path) -> ScriptCheck {
@@ -295,17 +332,27 @@ fn verify_manifest_carried_scripts(manifest: &Manifest, dir: &Path) -> ScriptChe
                 for item in &items {
                     out.checked += 1;
                     match crate::block::fill(step, item) {
-                        Ok(filled) => match crate::operator::pinned_script::verify_carried_script(
-                            op_ref,
-                            filled.with.as_ref(),
-                            dir,
-                        ) {
-                            Ok(true) => out.verified += 1,
-                            Ok(false) => {}
-                            Err(why) => out
-                                .refusals
-                                .push(format!("step '{step_name}' (item '{}'): {why}", item.key)),
-                        },
+                        Ok(filled) => {
+                            if let Err(why) = check_filled_script_containment(step, &filled, dir) {
+                                out.refusals.push(format!(
+                                    "step '{step_name}' (item '{}'): {why}",
+                                    item.key
+                                ));
+                                continue;
+                            }
+                            match crate::operator::pinned_script::verify_carried_script(
+                                op_ref,
+                                filled.with.as_ref(),
+                                dir,
+                            ) {
+                                Ok(true) => out.verified += 1,
+                                Ok(false) => {}
+                                Err(why) => out.refusals.push(format!(
+                                    "step '{step_name}' (item '{}'): {why}",
+                                    item.key
+                                )),
+                            }
+                        }
                         Err(error) => out
                             .refusals
                             .push(format!("step '{step_name}' (item '{}'): {error}", item.key)),
@@ -313,9 +360,9 @@ fn verify_manifest_carried_scripts(manifest: &Manifest, dir: &Path) -> ScriptChe
                 }
             }
             Ok(None) => {
-                // List is read from a `table:` or `file:` at run time; if `script:` is
-                // static while only `sha256:` is templated, still verify the script exists
-                // inside the Protocol folder.
+                // List is read from a `table:` or `file:` at run time: check a static
+                // `script:` exists as a regular file now, and report the step as not
+                // verifiable until run time so it is never passed over silently.
                 if !script_templated
                     && let Some(script) = raw_script
                     && let Err(why) = crate::operator::pinned_script::verify_script_file_present(
@@ -325,7 +372,19 @@ fn verify_manifest_carried_scripts(manifest: &Manifest, dir: &Path) -> ScriptChe
                     )
                 {
                     out.refusals.push(format!("step '{step_name}': {why}"));
+                    continue;
                 }
+                let source = block
+                    .for_each
+                    .as_ref()
+                    .and_then(|list| {
+                        list.table
+                            .as_deref()
+                            .map(|t| format!("table '{t}'"))
+                            .or_else(|| list.file.as_deref().map(|f| format!("file '{f}'")))
+                    })
+                    .unwrap_or_else(|| "runtime list".to_string());
+                out.deferred.push((step_name.to_string(), source));
             }
             Err(error) => {
                 out.refusals.push(format!("step '{step_name}': {error}"));
@@ -354,6 +413,7 @@ pub(crate) fn run_protocol_check(
     let mut refused = 0usize;
     let mut checked_scripts = 0usize;
     let mut verified_scripts = 0usize;
+    let mut deferred_scripts = 0usize;
     for path in &collected.manifests {
         let dir = path
             .parent()
@@ -363,6 +423,7 @@ pub(crate) fn run_protocol_check(
                 let scripts = verify_manifest_carried_scripts(&manifest, dir);
                 checked_scripts += scripts.checked;
                 verified_scripts += scripts.verified;
+                deferred_scripts += scripts.deferred.len();
                 if !scripts.refusals.is_empty() {
                     refused += 1;
                     for refusal in &scripts.refusals {
@@ -383,6 +444,12 @@ pub(crate) fn run_protocol_check(
                         "        block '{}': {}",
                         block.name.trim(),
                         block_sentence(block)
+                    )?;
+                }
+                for (step_name, source) in &scripts.deferred {
+                    writeln!(
+                        out,
+                        "        step '{step_name}': pinned script not verifiable until run time (depends on {source})"
                     )?;
                 }
             }
@@ -414,6 +481,11 @@ pub(crate) fn run_protocol_check(
     if checked_scripts > 0 {
         summary.push_str(&format!(
             "; {verified_scripts} of {checked_scripts} pinned script(s) verified"
+        ));
+    }
+    if deferred_scripts > 0 {
+        summary.push_str(&format!(
+            "; {deferred_scripts} not verifiable until run time"
         ));
     }
     writeln!(out, "{summary}")?;

@@ -502,40 +502,34 @@ produces: ["build/out.json"]
 }
 
 #[test]
-fn uv_refuses_script_paths_outside_the_protocol_folder() {
+fn uv_accepts_a_shared_parent_script_with_matching_digest_and_refuses_directories() {
     let root = tempfile::tempdir().unwrap();
-    let proto = root.path().join("proto");
-    std::fs::create_dir_all(proto.join("scripts")).unwrap();
-    let body = b"print('outside')\n";
-    let outside = root.path().join("outside.py");
-    std::fs::write(&outside, body).unwrap();
+    let proto = root.path().join("datasets/p");
+    std::fs::create_dir_all(proto.join("scripts/subdir")).unwrap();
+    let shared = root.path().join("scripts/shared.py");
+    std::fs::create_dir_all(shared.parent().unwrap()).unwrap();
+    let body = b"print('shared')\n";
+    std::fs::write(&shared, body).unwrap();
     let digest = crate::state::content_hash(body);
 
-    for bad_script in ["../outside.py".to_string(), outside.display().to_string()] {
-        let mut with = uv_ok();
-        let map = with.as_mapping_mut().unwrap();
-        map.insert(Value::from("script"), Value::from(bad_script.as_str()));
-        map.insert(Value::from("sha256"), Value::from(digest.as_str()));
-        let cfg = UvConfig::parse(&with).unwrap();
-        let err = uv_invocation(&cfg, &proto).unwrap_err().to_string();
-        assert!(
-            err.contains("resolves outside the Protocol folder"),
-            "`{bad_script}` must be refused as outside: {err}"
-        );
-    }
+    let mut with = uv_ok();
+    let map = with.as_mapping_mut().unwrap();
+    map.insert(
+        Value::from("script"),
+        Value::from("../../scripts/shared.py"),
+    );
+    map.insert(Value::from("sha256"), Value::from(digest.as_str()));
+    let cfg = UvConfig::parse(&with).unwrap();
+    uv_invocation(&cfg, &proto).expect("shared script with matching digest is accepted");
 
-    #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink(&outside, proto.join("scripts/escape.py")).unwrap();
-        let mut with = uv_ok();
-        let map = with.as_mapping_mut().unwrap();
-        map.insert(Value::from("script"), Value::from("scripts/escape.py"));
-        map.insert(Value::from("sha256"), Value::from(digest.as_str()));
-        let cfg = UvConfig::parse(&with).unwrap();
-        let err = uv_invocation(&cfg, &proto).unwrap_err().to_string();
-        assert!(
-            err.contains("cannot be resolved inside the Protocol folder"),
-            "escaping symlink must be refused: {err}"
-        );
-    }
+    let mut dir_with = uv_ok();
+    let map = dir_with.as_mapping_mut().unwrap();
+    map.insert(Value::from("script"), Value::from("scripts/subdir"));
+    map.insert(Value::from("sha256"), Value::from(digest.as_str()));
+    let cfg = UvConfig::parse(&dir_with).unwrap();
+    let err = uv_invocation(&cfg, &proto).unwrap_err().to_string();
+    assert!(
+        err.contains("not a regular file"),
+        "directory at script: must be refused: {err}"
+    );
 }

@@ -1432,7 +1432,8 @@ steps:
         values_broken.stdout
     );
 
-    // 5. for_each (table source) with static script and templated sha256 still refuses missing script.
+    // 5. for_each (table source) with static script and templated sha256 reports the
+    //    deferred step in stdout and census, and still refuses a missing static script.
     write_file(tmp.path(), "list_dyn_sha/scripts/run.py", script_a);
     write_manifest(
         tmp.path(),
@@ -1454,9 +1455,16 @@ steps:
           produces: [\"build/{{id}}.csv\"]
 ",
     );
-    assert_eq!(
-        run_arc(&["protocol", "check", "list_dyn_sha"], tmp.path()).code,
-        0
+    let dyn_ok = run_arc(&["protocol", "check", "list_dyn_sha"], tmp.path());
+    assert_eq!(dyn_ok.code, 0, "{}", dyn_ok.stderr);
+    assert!(
+        dyn_ok.stdout.contains(
+            "step 'run_dyn': pinned script not verifiable until run time (depends on table 'listed')"
+        ) && dyn_ok
+            .stdout
+            .contains("1 not verifiable until run time"),
+        "{}",
+        dyn_ok.stdout
     );
     fs::remove_file(tmp.path().join("list_dyn_sha/scripts/run.py")).unwrap();
     let dyn_missing = run_arc(&["protocol", "check", "list_dyn_sha"], tmp.path());
@@ -1468,6 +1476,75 @@ steps:
             && dyn_missing.stderr.contains("is not readable"),
         "{}",
         dyn_missing.stderr
+    );
+
+    // 6. for_each (table source) with templated script reports the deferred step instead
+    //    of passing over it silently.
+    write_manifest(
+        tmp.path(),
+        "list_dyn_script",
+        &format!(
+            "\
+name: list_dyn_script
+steps:
+  - name: listed
+    sql: listed.sql
+  - name: per_item
+    for_each: {{ table: listed, key: id }}
+    steps:
+      - name: run_dyn_script
+        op: uv@1
+        with:
+          script: \"scripts/{{{{file}}}}\"
+          sha256: \"{digest_a}\"
+          reads: [\"in/{{{{id}}}}.csv\"]
+          produces: [\"build/{{{{id}}}}.csv\"]
+"
+        ),
+    );
+    let dyn_script = run_arc(&["protocol", "check", "list_dyn_script"], tmp.path());
+    assert_eq!(dyn_script.code, 0, "{}", dyn_script.stderr);
+    assert!(
+        dyn_script.stdout.contains(
+            "step 'run_dyn_script': pinned script not verifiable until run time (depends on table 'listed')"
+        ) && dyn_script
+            .stdout
+            .contains("1 not verifiable until run time"),
+        "{}",
+        dyn_script.stdout
+    );
+
+    // 7. for_each with empty inline `values: []` is refused rather than silently verifying
+    //    zero items.
+    write_manifest(
+        tmp.path(),
+        "list_empty_values",
+        "\
+name: list_empty_values
+steps:
+  - name: empty_list
+    for_each:
+      key: id
+      values: []
+    steps:
+      - name: run_empty
+        op: uv@1
+        with:
+          script: scripts/missing.py
+          sha256: \"{{sha}}\"
+          reads: [\"in/{{id}}.csv\"]
+          produces: [\"build/{{id}}.csv\"]
+",
+    );
+    let empty_vals = run_arc(&["protocol", "check", "list_empty_values"], tmp.path());
+    assert_eq!(empty_vals.code, 1, "{}", empty_vals.stderr);
+    assert!(
+        empty_vals
+            .stderr
+            .contains("REFUSED list_empty_values/arcform.yaml: step 'run_empty':")
+            && empty_vals.stderr.contains("the list is empty"),
+        "{}",
+        empty_vals.stderr
     );
 }
 
@@ -1594,43 +1671,37 @@ steps:
 }
 
 #[test]
-fn protocol_check_refuses_script_paths_outside_protocol_folder_and_directories() {
+fn protocol_check_verifies_shared_parent_scripts_and_refuses_directories() {
     let tmp = tempfile::tempdir().unwrap();
-    let script = b"print('outside')\n";
+    let script = b"print('shared')\n";
     let digest = sha256_hex(script);
-    write_file(tmp.path(), "outside.py", script);
+    write_file(tmp.path(), "scripts/shared.py", script);
 
-    // Parent traversal `../outside.py` refused even when bytes match.
+    // Author-written shared script outside the Protocol folder (`../../scripts/shared.py`)
+    // passes when its bytes match the pinned sha256, and fails on a one-byte edit.
     write_manifest(
         tmp.path(),
-        "parent_escape",
-        &uv_manifest("parent_escape", "../outside.py", &digest),
+        "datasets/shared_user",
+        &uv_manifest("shared_user", "../../scripts/shared.py", &digest),
     );
-    let parent = run_arc(&["protocol", "check", "parent_escape"], tmp.path());
-    assert_eq!(parent.code, 1, "{}", parent.stderr);
+    let ok = run_arc(&["protocol", "check", "datasets"], tmp.path());
+    assert_eq!(ok.code, 0, "{}", ok.stderr);
     assert!(
-        parent
-            .stderr
-            .contains("resolves outside the Protocol folder"),
+        ok.stdout.contains("1 of 1 pinned script(s) verified"),
         "{}",
-        parent.stderr
+        ok.stdout
     );
 
-    // Absolute path refused even when bytes match.
-    let abs = tmp.path().join("outside.py");
-    write_manifest(
-        tmp.path(),
-        "abs_escape",
-        &uv_manifest("abs_escape", &abs.display().to_string(), &digest),
-    );
-    let abs_run = run_arc(&["protocol", "check", "abs_escape"], tmp.path());
-    assert_eq!(abs_run.code, 1, "{}", abs_run.stderr);
+    write_file(tmp.path(), "scripts/shared.py", b"print('SHARED')\n");
+    let edited = run_arc(&["protocol", "check", "datasets"], tmp.path());
+    assert_eq!(edited.code, 1, "{}", edited.stderr);
     assert!(
-        abs_run
+        edited
             .stderr
-            .contains("resolves outside the Protocol folder"),
+            .contains("REFUSED datasets/shared_user/arcform.yaml: step 'extract':")
+            && edited.stderr.contains("does not match the digest"),
         "{}",
-        abs_run.stderr
+        edited.stderr
     );
 
     // Directory at `script:` refused as not a regular file.
@@ -1649,84 +1720,88 @@ fn protocol_check_refuses_script_paths_outside_protocol_folder_and_directories()
     );
 }
 
-#[cfg(unix)]
 #[test]
-fn protocol_check_enforces_symlink_containment_for_carried_scripts() {
-    use std::os::unix::fs::symlink;
-
+fn protocol_check_contains_templated_script_paths_inside_protocol_folder() {
     let tmp = tempfile::tempdir().unwrap();
-    let script = b"print('ok')\n";
+    let script = b"print('outside')\n";
     let digest = sha256_hex(script);
     write_file(tmp.path(), "outside.py", script);
 
-    // Escaping symlink refused.
-    fs::create_dir_all(tmp.path().join("escape_link/scripts")).unwrap();
-    symlink(
-        tmp.path().join("outside.py"),
-        tmp.path().join("escape_link/scripts/run.py"),
-    )
-    .unwrap();
+    // A templated `script:` path whose filled path leaves the Protocol folder lexically
+    // (`../{{file}}`) is refused, matching block preflight.
     write_manifest(
         tmp.path(),
-        "escape_link",
-        &uv_manifest("escape_link", "scripts/run.py", &digest),
+        "templated_parent",
+        &format!(
+            "\
+name: templated_parent
+steps:
+  - name: per_script
+    for_each:
+      key: id
+      values:
+        - {{ id: a, file: outside.py, sha: \"{digest}\" }}
+    steps:
+      - name: run_script
+        op: uv@1
+        with:
+          script: \"../{{{{file}}}}\"
+          sha256: \"{{{{sha}}}}\"
+          reads: [\"in/{{{{id}}}}.csv\"]
+          produces: [\"build/{{{{id}}}}.csv\"]
+"
+        ),
     );
-    let esc = run_arc(&["protocol", "check", "escape_link"], tmp.path());
-    assert_eq!(esc.code, 1, "{}", esc.stderr);
+    let parent = run_arc(&["protocol", "check", "templated_parent"], tmp.path());
+    assert_eq!(parent.code, 1, "{}", parent.stderr);
     assert!(
-        esc.stderr
-            .contains("cannot be resolved inside the Protocol folder"),
+        parent
+            .stderr
+            .contains("resolves outside the Protocol folder"),
         "{}",
-        esc.stderr
+        parent.stderr
     );
 
-    // Dangling symlink refused.
-    fs::create_dir_all(tmp.path().join("dangling_link/scripts")).unwrap();
-    symlink(
-        "missing.py",
-        tmp.path().join("dangling_link/scripts/run.py"),
-    )
-    .unwrap();
-    write_manifest(
-        tmp.path(),
-        "dangling_link",
-        &uv_manifest("dangling_link", "scripts/run.py", &digest),
-    );
-    let dang = run_arc(&["protocol", "check", "dangling_link"], tmp.path());
-    assert_eq!(dang.code, 1, "{}", dang.stderr);
-    assert!(
-        dang.stderr
-            .contains("cannot be resolved inside the Protocol folder"),
-        "{}",
-        dang.stderr
-    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
 
-    // Internal symlink inside the Protocol folder passes and catches edits to its target.
-    write_file(tmp.path(), "internal_link/scripts/real.py", script);
-    symlink("real.py", tmp.path().join("internal_link/scripts/alias.py")).unwrap();
-    write_manifest(
-        tmp.path(),
-        "internal_link",
-        &uv_manifest("internal_link", "scripts/alias.py", &digest),
-    );
-    let ok = run_arc(&["protocol", "check", "internal_link"], tmp.path());
-    assert_eq!(ok.code, 0, "{}", ok.stderr);
-    assert!(
-        ok.stdout.contains("1 of 1 pinned script(s) verified"),
-        "{}",
-        ok.stdout
-    );
-
-    write_file(
-        tmp.path(),
-        "internal_link/scripts/real.py",
-        b"print('NO')\n",
-    );
-    let edited = run_arc(&["protocol", "check", "internal_link"], tmp.path());
-    assert_eq!(edited.code, 1, "{}", edited.stderr);
-    assert!(
-        edited.stderr.contains("does not match the digest"),
-        "{}",
-        edited.stderr
-    );
+        // A templated `script:` path that escapes via a symbolic link is refused.
+        fs::create_dir_all(tmp.path().join("templated_link/scripts")).unwrap();
+        symlink(
+            tmp.path().join("outside.py"),
+            tmp.path().join("templated_link/scripts/escape.py"),
+        )
+        .unwrap();
+        write_manifest(
+            tmp.path(),
+            "templated_link",
+            &format!(
+                "\
+name: templated_link
+steps:
+  - name: per_script
+    for_each:
+      key: id
+      values:
+        - {{ id: a, file: escape.py, sha: \"{digest}\" }}
+    steps:
+      - name: run_script
+        op: uv@1
+        with:
+          script: \"scripts/{{{{file}}}}\"
+          sha256: \"{{{{sha}}}}\"
+          reads: [\"in/{{{{id}}}}.csv\"]
+          produces: [\"build/{{{{id}}}}.csv\"]
+"
+            ),
+        );
+        let esc = run_arc(&["protocol", "check", "templated_link"], tmp.path());
+        assert_eq!(esc.code, 1, "{}", esc.stderr);
+        assert!(
+            esc.stderr.contains("resolves outside the Protocol folder"),
+            "{}",
+            esc.stderr
+        );
+    }
 }

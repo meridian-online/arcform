@@ -121,44 +121,14 @@ impl CarriedScript<'_> {
         assets
     }
 
-    /// Read the script's bytes from inside `dir`, refusing paths that leave the Protocol
-    /// folder by name or through a symbolic link, non-regular files, and unreadable files.
-    pub(super) fn read_script_inside(op: &str, script: &str, dir: &Path) -> Result<Vec<u8>> {
-        let rel = Path::new(script.trim());
-        let path = dir.join(rel);
-        if !crate::protocol_files::stays_inside_by_name(rel) {
-            return Err(refused(
-                op,
-                std::io::ErrorKind::PermissionDenied,
-                format!(
-                    "the script {script} resolves outside the Protocol folder {}. `{op}@1` \
-                     runs a file inside the Protocol folder.",
-                    dir.display()
-                ),
-            ));
-        }
-        let resolved = crate::subflow::canonicalize_inside(dir, &path).map_err(|e| match e {
-            Error::ManifestValidation(why) => refused(
-                op,
-                std::io::ErrorKind::PermissionDenied,
-                format!(
-                    "the script {script} cannot be resolved inside the Protocol folder {} \
-                     ({why}). `{op}@1` runs a file inside the Protocol folder.",
-                    dir.display()
-                ),
-            ),
-            Error::Io(io_err) => refused(
-                op,
-                io_err.kind(),
-                format!(
-                    "the script {script} is not readable at {}: {io_err}. `{op}@1` runs a \
-                     file the Protocol carries; it does not fetch one.",
-                    path.display()
-                ),
-            ),
-            other => refused(op, std::io::ErrorKind::Other, other.to_string()),
-        })?;
-        let meta = std::fs::metadata(&resolved).map_err(|e| {
+    /// Read the script's bytes relative to `dir`, refusing directories/non-regular files
+    /// and unreadable files. Author-written static paths (including shared scripts such as
+    /// `../../scripts/shared.py`) resolve from `dir` and are authenticated by `sha256:`;
+    /// templated `{{column}}` paths are contained separately by block preflight and tree
+    /// checks.
+    pub(super) fn read_script_file(op: &str, script: &str, dir: &Path) -> Result<Vec<u8>> {
+        let path = dir.join(script.trim());
+        let meta = std::fs::metadata(&path).map_err(|e| {
             refused(
                 op,
                 e.kind(),
@@ -180,7 +150,7 @@ impl CarriedScript<'_> {
                 ),
             ));
         }
-        std::fs::read(&resolved).map_err(|e| {
+        std::fs::read(&path).map_err(|e| {
             refused(
                 op,
                 e.kind(),
@@ -199,7 +169,7 @@ impl CarriedScript<'_> {
     /// or differs will be so again on the second attempt.
     pub(super) fn pinned_bytes(&self, dir: &Path) -> Result<Vec<u8>> {
         let (op, script) = (self.op, self.script);
-        let bytes = Self::read_script_inside(op, script, dir)?;
+        let bytes = Self::read_script_file(op, script, dir)?;
         let found = crate::state::content_hash(&bytes);
         let expected = self.sha256.trim();
         if found != expected {
@@ -229,7 +199,7 @@ fn plain_reason(err: Error) -> String {
 }
 
 /// Verify a carried-script operator step (`uv@1`, `bun@1`, `uvr@1`) against its script
-/// file in `dir`: validates the config, ensures the script resolves inside `dir` as a
+/// file resolved from `dir`: validates the config, ensures the script is a readable
 /// regular file, hashes its bytes against `sha256`, and runs the operator's pre-spawn
 /// script header checks (PEP 723 dependency pins on `uv@1`; UTF-8 and absence of an
 /// inline `# /// script` header on `uvr@1`).
@@ -268,15 +238,16 @@ pub(crate) fn verify_carried_script(
     }
 }
 
-/// Check that a static `script:` path for a carried-script step exists inside `dir` as a
-/// regular file, when `sha256:` is templated from a runtime list and cannot be hashed yet.
+/// Check that a static `script:` path for a carried-script step exists as a regular file
+/// resolved from `dir`, when `sha256:` is templated from a runtime list and cannot be
+/// hashed yet.
 #[cfg(feature = "cli")]
 pub(crate) fn verify_script_file_present(
     op_name: &str,
     script: &str,
     dir: &Path,
 ) -> std::result::Result<(), String> {
-    CarriedScript::read_script_inside(op_name, script, dir)
+    CarriedScript::read_script_file(op_name, script, dir)
         .map(|_| ())
         .map_err(plain_reason)
 }
