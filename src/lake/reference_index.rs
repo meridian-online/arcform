@@ -1962,6 +1962,9 @@ fn publish_index_from_store_catalog(
                 continue;
             }
             Err(StoreError::Throttled) if attempt + 1 < MAX_UPLOAD_ATTEMPTS => {
+                // Discard `built` on throttle too so a retry never pairs a stale build
+                // with a newer `HEAD(key)` ETag written while we backed off.
+                built = None;
                 std::thread::sleep(std::time::Duration::from_millis(
                     50 * u64::from(attempt + 1),
                 ));
@@ -3738,7 +3741,99 @@ tables:
         assert_eq!(
             mid_racer.cat_gets.load(Ordering::SeqCst),
             2,
-            "PreconditionFailed retry must discard built and rebuild"
+            "PreconditionFailed retry must rebuild from fresh catalogue and readable copies"
+        );
+
+        // Throttled retry must also rebuild rather than pairing a stale build with a
+        // newer HEAD(key) ETag written by a concurrent publisher.
+        struct ThrottledRacer {
+            inner: DirStore,
+            cat_gets: AtomicUsize,
+            index_puts: AtomicUsize,
+        }
+        impl ObjectStore for ThrottledRacer {
+            fn get(&self, key: &str) -> std::result::Result<Option<(Vec<u8>, ETag)>, StoreError> {
+                if key == "catalog/open.ducklake" {
+                    self.cat_gets.fetch_add(1, Ordering::SeqCst);
+                }
+                self.inner.get(key)
+            }
+            fn head(
+                &self,
+                key: &str,
+            ) -> std::result::Result<Option<super::super::store::ObjectHead>, StoreError>
+            {
+                self.inner.head(key)
+            }
+            fn put(
+                &self,
+                key: &str,
+                bytes: &[u8],
+                cond: PutCondition,
+                cache_control: Option<&str>,
+            ) -> std::result::Result<ETag, StoreError> {
+                self.inner.put(key, bytes, cond, cache_control)
+            }
+            fn put_typed(
+                &self,
+                key: &str,
+                bytes: &[u8],
+                cond: PutCondition,
+                cache_control: Option<&str>,
+                content_type: Option<&str>,
+            ) -> std::result::Result<ETag, StoreError> {
+                if key == "catalog/reference-index.json.gz"
+                    && self.index_puts.fetch_add(1, Ordering::SeqCst) == 0
+                {
+                    self.inner.put(
+                        key,
+                        b"racer-during-throttle",
+                        PutCondition::Any,
+                        Some(CACHE_CONTROL),
+                    )?;
+                    return Err(StoreError::Throttled);
+                }
+                self.inner
+                    .put_typed(key, bytes, cond, cache_control, content_type)
+            }
+            fn put_file(
+                &self,
+                key: &str,
+                path: &Path,
+                cond: PutCondition,
+                cache_control: Option<&str>,
+            ) -> std::result::Result<ETag, StoreError> {
+                self.inner.put_file(key, path, cond, cache_control)
+            }
+        }
+        let throttled = ThrottledRacer {
+            inner: DirStore::new(store_dir.path().join("throttled-racer")),
+            cat_gets: AtomicUsize::new(0),
+            index_puts: AtomicUsize::new(0),
+        };
+        throttled
+            .inner
+            .put(
+                "catalog/open.ducklake",
+                &fs::read(lake.catalog_path()).unwrap(),
+                PutCondition::Any,
+                None,
+            )
+            .unwrap();
+        let thr_res = publish_index_for_catalog(
+            &opts,
+            &throttled,
+            "catalog/open.ducklake",
+            "catalog/reference-index.json.gz",
+            false,
+        )
+        .unwrap();
+        assert_eq!(thr_res.status, "uploaded");
+        assert_eq!(throttled.index_puts.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            throttled.cat_gets.load(Ordering::SeqCst),
+            2,
+            "Throttled retry must rebuild from fresh catalogue and readable copies"
         );
     }
 
