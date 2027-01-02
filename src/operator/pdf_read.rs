@@ -280,20 +280,14 @@ mod read {
         fn push_piece(&mut self, piece: &str, g: GlyphGeom) {
             let can_join = if let Some(cur) = &self.current {
                 let base_size = cur.font_size.max(g.font_size);
-                let perp_tol = if base_size > 0.0 {
-                    (base_size * 0.5).min(self.line_tolerance.max(0.5))
+                let (perp_tol, max_gap, min_gap) = if base_size > 0.0 {
+                    (
+                        (base_size * 0.5).min(self.line_tolerance.max(0.5)),
+                        (base_size * 0.15).max(0.5),
+                        -(base_size * 0.5).max(0.5),
+                    )
                 } else {
-                    self.line_tolerance.max(0.5)
-                };
-                let max_gap = if base_size > 0.0 {
-                    (base_size * 0.15).max(0.5)
-                } else {
-                    1.0
-                };
-                let min_gap = if base_size > 0.0 {
-                    -(base_size * 0.5).max(0.5)
-                } else {
-                    -1.0
+                    (self.line_tolerance.max(0.5), 1.0, -1.0)
                 };
                 let dot_dir = cur.dir.0 * g.dir.0 + cur.dir.1 * g.dir.1;
                 let (ux, uy) = cur.dir;
@@ -465,18 +459,6 @@ mod read {
                 self.flush();
                 return Ok(());
             }
-            if !font_size.is_finite()
-                || !width.is_finite()
-                || !spacing.is_finite()
-                || !trm.m11.is_finite()
-                || !trm.m12.is_finite()
-                || !trm.m21.is_finite()
-                || !trm.m22.is_finite()
-                || !trm.m31.is_finite()
-                || !trm.m32.is_finite()
-            {
-                return Ok(());
-            }
             let adv = width * font_size;
             let corners = [(0.0, 0.0), (adv, 0.0), (0.0, font_size), (adv, font_size)];
             let mut x0 = f64::INFINITY;
@@ -500,21 +482,34 @@ mod read {
             );
             let (dvx, dvy) = self.to_visual_vec(trm.m11, trm.m12);
             let dlen = dvx.hypot(dvy);
-            let dir = if dlen > 0.0 && dlen.is_finite() {
+            let dir = if dlen.is_finite() && dlen > 0.0 {
                 (dvx / dlen, dvy / dlen)
             } else {
                 (1.0, 0.0)
             };
             let eff_font_size = (trm.m21 * font_size).hypot(trm.m22 * font_size) * self.user_unit;
-            if !x0.is_finite()
-                || !x1.is_finite()
-                || !top.is_finite()
-                || !bottom.is_finite()
-                || !origin.0.is_finite()
-                || !origin.1.is_finite()
-                || !expected_next.0.is_finite()
-                || !expected_next.1.is_finite()
-                || !eff_font_size.is_finite()
+            if ![
+                font_size,
+                width,
+                spacing,
+                trm.m11,
+                trm.m12,
+                trm.m21,
+                trm.m22,
+                trm.m31,
+                trm.m32,
+                x0,
+                x1,
+                top,
+                bottom,
+                origin.0,
+                origin.1,
+                expected_next.0,
+                expected_next.1,
+                eff_font_size,
+            ]
+            .into_iter()
+            .all(f64::is_finite)
             {
                 return Ok(());
             }
@@ -1163,6 +1158,17 @@ ET
             assert_eq!(l180.len(), 1);
             let texts180: Vec<&str> = w180.iter().map(|w| w.text.as_str()).collect();
             assert_eq!(texts180, ["BETA", "ALPHA"]);
+
+            // Ordinary horizontal text matrix on /Rotate 270: letters advance upwards along
+            // the transformed baseline, preserving whole words with swapped page dimensions.
+            let rot270_horiz =
+                synthetic_pdf([-20.0, 10.0, 580.0, 410.0], Some(270), None, None, stream);
+            let (&p270, &o270) = rot270_horiz.get_pages().iter().next().unwrap();
+            let (w270, _) = extract_page_layout(&rot270_horiz, p270, o270, 2.0).unwrap();
+            let texts270: Vec<&str> = w270.iter().map(|w| w.text.as_str()).collect();
+            assert_eq!(texts270, ["BETA", "ALPHA"]);
+            assert!((w270[0].page_width - 400.0).abs() < 1e-6);
+            assert!((w270[0].page_height - 600.0).abs() < 1e-6);
         }
 
         #[test]
@@ -1214,6 +1220,73 @@ ET
             assert!((words[0].font_size - 20.0).abs() < 1e-6);
             // top diff = 1.5 * 2.0 = 3.0pt.
             assert!(((words[1].top - words[0].top) - 3.0).abs() < 1e-6);
+
+            // Integer /UserUnit scales identically, while non-positive /UserUnit falls back to 1.0.
+            let mut int_doc = synthetic_pdf([0.0, 0.0, 300.0, 200.0], None, None, None, stream);
+            let (&ipage, &ioid) = int_doc.get_pages().iter().next().unwrap();
+            int_doc
+                .get_dictionary_mut(ioid)
+                .unwrap()
+                .set("UserUnit", Object::Integer(2));
+            let (iwords, _) = extract_page_layout(&int_doc, ipage, ioid, 2.0).unwrap();
+            assert!((iwords[0].page_width - 600.0).abs() < 1e-6);
+            assert!((iwords[0].font_size - 20.0).abs() < 1e-6);
+
+            let zero_doc = synthetic_pdf([0.0, 0.0, 300.0, 200.0], None, None, Some(0.0), stream);
+            let (&zpage, &zoid) = zero_doc.get_pages().iter().next().unwrap();
+            let (zwords, zlines) = extract_page_layout(&zero_doc, zpage, zoid, 2.0).unwrap();
+            assert!((zwords[0].page_width - 300.0).abs() < 1e-6);
+            assert!((zwords[0].font_size - 10.0).abs() < 1e-6);
+            assert_eq!(zlines.len(), 1);
+        }
+
+        #[test]
+        fn layout_collector_guards_degenerate_transforms_zero_font_and_embedded_spaces() {
+            let mut collector = LayoutCollector::new(0, 10.0, 2.0);
+            let mb = MediaBox {
+                llx: 0.0,
+                lly: 0.0,
+                urx: 100.0,
+                ury: 100.0,
+            };
+            collector.begin_page(1, &mb, None).unwrap();
+
+            // Non-finite inputs and overflowing projected coordinates are skipped cleanly.
+            let ident = Transform::row_major(1.0, 0.0, 0.0, 1.0, 10.0, 80.0);
+            collector
+                .output_character(&ident, 0.5, f64::NAN, 10.0, "BAD")
+                .unwrap();
+            let huge = Transform::row_major(1.0, 0.0, 0.0, 1.0, 1e308, 80.0);
+            collector
+                .output_character(&huge, 0.5, 0.0, 10.0, "INF")
+                .unwrap();
+
+            // Degenerate zero-scale baseline (dlen == 0) falls back to (1, 0) instead of NaN
+            // and joins consecutive glyphs at the same origin.
+            let zero_x = Transform::row_major(0.0, 0.0, 0.0, 1.0, 10.0, 80.0);
+            collector
+                .output_character(&zero_x, 0.5, 0.0, 10.0, "A")
+                .unwrap();
+            collector
+                .output_character(&zero_x, 0.5, 0.0, 10.0, "B")
+                .unwrap();
+
+            // Zero font size uses fallback tolerances (max_gap = 1.0pt, perp_tol = line_tolerance).
+            let z0 = Transform::row_major(1.0, 0.0, 0.0, 1.0, 20.0, 60.0);
+            let z1 = Transform::row_major(1.0, 0.0, 0.0, 1.0, 20.075, 59.975); // +0.75pt x, +0.25pt y after *10
+            collector.output_character(&z0, 0.0, 0.0, 0.0, "Z").unwrap();
+            collector.output_character(&z1, 0.0, 0.0, 0.0, "0").unwrap();
+
+            // Embedded whitespace splits a multi-character glyph into distinct words.
+            let ws = Transform::row_major(1.0, 0.0, 0.0, 1.0, 10.0, 40.0);
+            collector
+                .output_character(&ws, 0.5, 0.0, 10.0, " foo bar ")
+                .unwrap();
+            collector.end_page().unwrap();
+
+            let (words, _) = collector.finish(1);
+            let texts: Vec<&str> = words.iter().map(|w| w.text.as_str()).collect();
+            assert_eq!(texts, ["AB", "Z0", "foo", "bar"]);
         }
     }
 }
