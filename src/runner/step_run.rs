@@ -2003,11 +2003,14 @@ impl StepRun<'_> {
                         .take()
                 });
                 drop(ctx);
-                let drained_rotated = std::mem::take(
+                let drained_rotated: std::collections::BTreeMap<String, String> = std::mem::take(
                     &mut *child_rotated
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner),
-                );
+                )
+                .into_iter()
+                .filter(|(var, _)| step_secrets.get(var).is_some())
+                .collect();
                 let rotated_merge = self.session.merge_rotated_secrets(drained_rotated);
                 self.session
                     .sync_scrubber(self.scrubber, Some(self.stream), &mut None);

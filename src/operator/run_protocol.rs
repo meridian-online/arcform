@@ -373,11 +373,17 @@ impl Operator for RunProtocol {
         };
         let stdin_payload = build_secrets_stdin_payload(&resolved_secrets)?;
 
-        // Private mode-0700 temp directory for any Snowflake refresh-token rotations the
-        // child run writes via `--secret-updates`, merged back into the parent on both
-        // success and failure.
-        let child_updates_dir = crate::inspect::ScratchDir::new()?;
-        let child_updates_path = child_updates_dir.path().join("updates.json");
+        // Only pass a private mode-0700 `--secret-updates` file when this step explicitly
+        // forwards secrets to the child, and filter returned keys strictly to
+        // `forwarded_secret_names` so a child can never overwrite unforwarded parent secrets.
+        let child_updates_dir = if !forwarded_secret_names.is_empty() {
+            Some(crate::inspect::ScratchDir::new()?)
+        } else {
+            None
+        };
+        let child_updates_path = child_updates_dir
+            .as_ref()
+            .map(|dir| dir.path().join("updates.json"));
 
         let mut cmd = build_child_command(ChildCommandSpec {
             executable: &crate::shell::arc_executable(),
@@ -387,7 +393,7 @@ impl Operator for RunProtocol {
             cfg: &cfg,
             resolved_inputs: &resolved_inputs,
             forwarded_secret_names: &forwarded_secret_names,
-            secret_updates: Some(&child_updates_path),
+            secret_updates: child_updates_path.as_deref(),
             next_stack: &next_stack,
             next_depth,
             force: ctx.force,
@@ -400,27 +406,36 @@ impl Operator for RunProtocol {
         let exec_res = execute_child_command(&mut cmd, stdin_payload, ctx.timeout, ctx.step_name);
 
         // Harvest any rotated secrets the child persisted BEFORE returning any error or
-        // formatting stderr, so rotated tokens reach the parent's cache, scrubber and
-        // `--secret-updates` file even when the child fails or times out.
-        if let Ok(updates) =
-            crate::connection::snowflake_signin::read_secret_updates(&child_updates_path)
-            && !updates.is_empty()
+        // formatting stderr, filtered strictly to `forwarded_secret_names`, so rotated
+        // forwarded tokens reach the parent's cache, scrubber and `--secret-updates` file
+        // even when the child fails or times out, while unforwarded keys are ignored.
+        if let Some(ref updates_path) = child_updates_path
+            && let Ok(raw_updates) =
+                crate::connection::snowflake_signin::read_secret_updates(updates_path)
         {
-            let new_vals: Vec<String> = updates.values().cloned().collect();
-            {
-                let mut forwarded = ctx
-                    .forwarded_secrets
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                forwarded.extend(new_vals.iter().cloned());
-            }
-            child_scrubber = child_scrubber.merged_with(&new_vals);
-            if let Some(sink) = ctx.rotated_secrets {
-                let mut guard = sink
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                for (var, val) in updates {
-                    guard.insert(var, val);
+            let allowed: BTreeSet<&str> =
+                forwarded_secret_names.iter().map(String::as_str).collect();
+            let updates: BTreeMap<String, String> = raw_updates
+                .into_iter()
+                .filter(|(var, _)| allowed.contains(var.as_str()))
+                .collect();
+            if !updates.is_empty() {
+                let new_vals: Vec<String> = updates.values().cloned().collect();
+                {
+                    let mut forwarded = ctx
+                        .forwarded_secrets
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    forwarded.extend(new_vals.iter().cloned());
+                }
+                child_scrubber = child_scrubber.merged_with(&new_vals);
+                if let Some(sink) = ctx.rotated_secrets {
+                    let mut guard = sink
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    for (var, val) in updates {
+                        guard.insert(var, val);
+                    }
                 }
             }
         }

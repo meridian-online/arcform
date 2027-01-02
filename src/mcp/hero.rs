@@ -2081,15 +2081,22 @@ fn database_browse_snowflake_child(
     let data_dir = tmp.path().join("out");
 
     let mut cmd = std::process::Command::new(crate::shell::arc_executable());
-    cmd.arg("database").arg(action);
+    cmd.arg("database")
+        .arg(action)
+        .arg("--connection")
+        .arg(connection)
+        .arg("--dir")
+        .arg(dir)
+        .arg("--secret-updates")
+        .arg(&updates_path)
+        .arg("--json");
     match action {
         "tables" => {}
         "describe" => {
-            cmd.arg(required_string(args, "table")?);
+            cmd.arg("--").arg(required_string(args, "table")?);
         }
         "sample" => {
-            cmd.arg(required_string(args, "table")?)
-                .arg("--into")
+            cmd.arg("--into")
                 .arg(&data_dir)
                 .arg("--rows")
                 .arg(limits.rows.to_string())
@@ -2102,6 +2109,7 @@ fn database_browse_snowflake_child(
                     }
                 }
             }
+            cmd.arg("--").arg(required_string(args, "table")?);
         }
         "query" => {
             let sql = required_string(args, "sql")?;
@@ -2110,8 +2118,7 @@ fn database_browse_snowflake_child(
                 Some(val) => serde_json::from_value::<QueryIn>(val.clone())
                     .map_err(|_| format!("`in` must be \"database\" or \"duckdb\", not {val}"))?,
             };
-            cmd.arg(sql)
-                .arg("--into")
+            cmd.arg("--into")
                 .arg(&data_dir)
                 .arg("--in")
                 .arg(match query_in {
@@ -2121,21 +2128,16 @@ fn database_browse_snowflake_child(
                 .arg("--rows")
                 .arg(limits.rows.to_string())
                 .arg("--seconds")
-                .arg(limits.seconds.to_string());
+                .arg(limits.seconds.to_string())
+                .arg("--")
+                .arg(sql);
         }
         _ => unreachable!(),
     }
-    cmd.arg("--connection")
-        .arg(connection)
-        .arg("--dir")
-        .arg(dir)
-        .arg("--secret-updates")
-        .arg(&updates_path)
-        .arg("--json")
-        .env(
-            crate::local_assets::catalogue::SNOWFLAKE_DRIVER_ENV,
-            &driver_path,
-        );
+    cmd.env(
+        crate::local_assets::catalogue::SNOWFLAKE_DRIVER_ENV,
+        &driver_path,
+    );
 
     let output = cmd
         .output()
@@ -2177,8 +2179,8 @@ fn database_browse_snowflake_child(
     }
 
     match action {
-        "tables" => Ok(ToolOutput::json(attach_notice(json!({ "tables": parsed })))),
-        "describe" => Ok(ToolOutput::json(attach_notice(parsed))),
+        // `arc database tables --json` already serialises `{"tables": [...]}`.
+        "tables" | "describe" => Ok(ToolOutput::json(attach_notice(parsed))),
         "sample" => {
             let sample: Sample = serde_json::from_value(parsed).map_err(|e| e.to_string())?;
             let mut tables = Vec::with_capacity(sample.files.len());

@@ -969,6 +969,46 @@ impl Session {
         }
 
         let target = self.resolve_target_name(request.on())?;
+        let sf_oauth_key = self.connections.get(&target).and_then(|conn| {
+            if conn.r#type != ConnectionType::Snowflake {
+                return None;
+            }
+            if ["password", "private_key", "token"]
+                .iter()
+                .any(|slot| conn.credentials.contains_key(*slot))
+            {
+                return None;
+            }
+            let account = conn.host.clone()?;
+            let env_var = conn.credentials.get("refresh_token")?.clone();
+            Some((account, env_var))
+        });
+        // Proactively renew a Snowflake OAuth access token before it expires (within
+        // `REFRESH_LEAD`), reopening the handle with the new temporary secret so active
+        // sessions lasting beyond ~10 minutes never fail on an expired access token.
+        if let Some((ref account, ref env_var)) = sf_oauth_key
+            && self.snowflake_tokens.needs_refresh(account, env_var)
+            && !cancelled.load(Ordering::SeqCst)
+        {
+            let conn_cfg = self
+                .connections
+                .get(&target)
+                .expect("connection exists")
+                .clone();
+            let (resolved_conn, resolved_secrets) =
+                self.resolve_snowflake_connection(&target, &conn_cfg, out)?;
+            let app_name = next_pg_application_name(conn_cfg.r#type);
+            let fresh = open_handle(
+                &target,
+                &resolved_conn,
+                &resolved_secrets,
+                &self.dir,
+                request.timeout_seconds(),
+                app_name,
+            )?;
+            fresh.clear_first_deadline();
+            self.remotes.insert(target.clone(), fresh);
+        }
         let mut retried = false;
         loop {
             let (interrupt, pg_cancel, is_network) = {
@@ -1014,10 +1054,17 @@ impl Session {
                 Err(err)
                     if !retried
                         && is_network
-                        && err.code == DatabaseErrorCode::Unreachable
+                        && (err.code == DatabaseErrorCode::Unreachable
+                            || (sf_oauth_key.is_some()
+                                && err.code == DatabaseErrorCode::SignIn))
                         && !cancelled.load(Ordering::SeqCst) =>
                 {
                     retried = true;
+                    if err.code == DatabaseErrorCode::SignIn
+                        && let Some((ref account, ref env_var)) = sf_oauth_key
+                    {
+                        self.snowflake_tokens.invalidate(account, env_var);
+                    }
                     // Drop the dead connection before opening a fresh one so any lock or
                     // socket is released cleanly.
                     let conn_cfg = self

@@ -1048,6 +1048,23 @@ impl TokenCache {
         &self.replaced_secrets
     }
 
+    /// Whether the cached access token for `(account, env_var)` is absent or within
+    /// [`REFRESH_LEAD`] (two minutes) of expiry.
+    pub(crate) fn needs_refresh(&self, account: &str, env_var: &str) -> bool {
+        let key = (account.trim().to_ascii_lowercase(), env_var.to_string());
+        match self.entries.get(&key) {
+            Some(entry) => Instant::now() + REFRESH_LEAD >= entry.expires_at,
+            None => true,
+        }
+    }
+
+    /// Drop any cached access token for `(account, env_var)` while keeping its latest
+    /// rotated refresh token, so the next `resolve` performs a fresh exchange.
+    pub(crate) fn invalidate(&mut self, account: &str, env_var: &str) {
+        let key = (account.trim().to_ascii_lowercase(), env_var.to_string());
+        self.entries.remove(&key);
+    }
+
     /// Record a rotated refresh token learned from a child `run_protocol` run so future
     /// refreshes use the newest token and `--secret-updates` receives it.
     pub(crate) fn record_external_replacement(&mut self, env_var: String, new_rt: String) {

@@ -690,18 +690,9 @@ fn open_attached_inner(
             ),
         ));
     }
-    // One-shot `arc database` commands using Snowflake browser OAuth exchange the
-    // refresh token into an access token here (`arc database serve` does it with a
-    // session-scoped TokenCache before calling `open_handle`).
-    let mut rotated_secret_var: Option<String> = None;
-    if kind == Kind::Snowflake
-        && let Some(env_var) = connection.credentials.get("refresh_token").cloned()
-        && !["password", "private_key", "token"]
-            .iter()
-            .any(|slot| connection.credentials.contains_key(*slot))
-    {
-        // Validate `--secret-updates` BEFORE calling Snowflake so an unusable target
-        // refuses immediately without rotating and losing the refresh token.
+    // Prepare or verify the Snowflake ADBC driver BEFORE exchanging any refresh token
+    // over HTTP so offline or missing-driver refusals never rotate and lose a credential.
+    if kind == Kind::Snowflake {
         if let Some(path) = opts.secret_updates {
             crate::connection::snowflake_signin::validate_secret_updates_path(path).map_err(
                 |e| {
@@ -715,6 +706,26 @@ fn open_attached_inner(
                 },
             )?;
         }
+        if opts.allow_env_set {
+            snowflake::ensure_process_snowflake_driver_single_threaded(offline)?;
+        } else if !snowflake::has_valid_process_snowflake_driver() {
+            return Err(DatabaseError::new(
+                DatabaseErrorCode::Failed,
+                "Snowflake ADBC driver path is not configured for this process; set \
+                 SNOWFLAKE_ADBC_DRIVER_PATH or install the Snowflake driver pack first",
+            ));
+        }
+    }
+    // One-shot `arc database` commands using Snowflake browser OAuth exchange the
+    // refresh token into an access token here (`arc database serve` does it with a
+    // session-scoped TokenCache before calling `open_handle`).
+    let mut rotated_secret_var: Option<String> = None;
+    if kind == Kind::Snowflake
+        && let Some(env_var) = connection.credentials.get("refresh_token").cloned()
+        && !["password", "private_key", "token"]
+            .iter()
+            .any(|slot| connection.credentials.contains_key(*slot))
+    {
         let account = connection.host.as_deref().ok_or_else(|| {
             DatabaseError::new(
                 DatabaseErrorCode::Refused,
@@ -755,17 +766,6 @@ fn open_attached_inner(
             .credentials
             .insert("token".to_string(), synthetic_var.to_string());
         env.insert(synthetic_var.to_string(), access.token);
-    }
-    if kind == Kind::Snowflake {
-        if opts.allow_env_set {
-            snowflake::ensure_process_snowflake_driver_single_threaded(offline)?;
-        } else if !snowflake::has_valid_process_snowflake_driver() {
-            return Err(DatabaseError::new(
-                DatabaseErrorCode::Failed,
-                "Snowflake ADBC driver path is not configured for this process; set \
-                 SNOWFLAKE_ADBC_DRIVER_PATH or install the Snowflake driver pack first",
-            ));
-        }
     }
     // A read-only attach of a file that is not there would be refused in DuckDB's words,
     // or, for SQLite, could make the file.
@@ -1049,7 +1049,15 @@ impl Attached {
             &self.pins,
         ) {
             Ok(secrets) => {
-                *self.secrets.borrow_mut() = secrets;
+                // Keep any pre-exchange secrets (such as Snowflake's original and rotated
+                // refresh tokens) alongside the secrets attached into DuckDB.
+                let mut held = self.secrets.borrow_mut();
+                for secret in secrets {
+                    if !held.contains(&secret) {
+                        held.push(secret);
+                    }
+                }
+                drop(held);
                 let settings = read_as_held(self.kind);
                 if !settings.is_empty() {
                     self.conn

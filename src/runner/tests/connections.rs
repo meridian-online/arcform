@@ -2972,3 +2972,119 @@ steps:
         serde_json::from_str(&std::fs::read_to_string(&updates_file).unwrap()).unwrap();
     assert_eq!(saved["SF_CHILD_RT"], "rt_child_rotated_333");
 }
+
+#[cfg(feature = "http-fetch")]
+#[test]
+fn run_protocol_child_cannot_overwrite_unforwarded_parent_secret() {
+    use crate::contract::{ChecksSummary, ChildRunInfo};
+    use crate::operator::test_run_hook;
+
+    let parent_dir = tempfile::tempdir().unwrap();
+    let child_dir = parent_dir.path().join("child");
+    std::fs::create_dir_all(&child_dir).unwrap();
+    setup_project(&child_dir, "name: child_sf\nsteps: []\n", &[]);
+    let parent_yaml = r#"name: parent_sf
+dotenv: [.env]
+steps:
+  - name: sub_one
+    op: run_protocol@1
+    with:
+      protocol: ./child
+      secrets: [SF_CHILD_RT]
+  - name: sub_two
+    depends_on: [sub_one]
+    op: run_protocol@1
+    with:
+      protocol: ./child
+      secrets: [PARENT_ONLY_SECRET]
+"#;
+    setup_project(
+        parent_dir.path(),
+        parent_yaml,
+        &[(
+            ".env",
+            "SF_CHILD_RT=rt_child_old_111\nPARENT_ONLY_SECRET=parent_secret_original\n",
+        )],
+    );
+    let updates_file = parent_dir.path().join("parent_updates.json");
+    let seen_parent_secret = std::rc::Rc::new(std::cell::RefCell::new(None::<String>));
+    let seen_ref = std::rc::Rc::clone(&seen_parent_secret);
+
+    let ok_info = ChildRunInfo {
+        protocol: "./child".to_string(),
+        protocol_name: "child_sf".to_string(),
+        revision: None,
+        source_hash: "0".repeat(64),
+        run_id: "r1".to_string(),
+        log_path: "build/.arcform/subflows/sub_one/work/build/.arcform/runs/r1.json".to_string(),
+        outcome: "passed".to_string(),
+        checks: ChecksSummary::default(),
+        flagged_checks: Vec::new(),
+        failed_step: None,
+    };
+
+    test_run_hook::with(
+        move |_with, ctx| {
+            if ctx.step_name == "sub_one" {
+                // Attempt to inject an unforwarded parent secret alongside the forwarded one.
+                if let Some(sink) = ctx.rotated_secrets {
+                    let mut guard = sink.lock().unwrap();
+                    guard.insert(
+                        "SF_CHILD_RT".to_string(),
+                        "rt_child_rotated_allowed".to_string(),
+                    );
+                    guard.insert(
+                        "PARENT_ONLY_SECRET".to_string(),
+                        "poisoned_by_child".to_string(),
+                    );
+                }
+                return Ok(crate::engine::StepOutput {
+                    stderr: String::new(),
+                    stdout: None,
+                    report: None,
+                    child_run: Some(ok_info.clone()),
+                });
+            }
+            *seen_ref.borrow_mut() = ctx
+                .optional_secret("PARENT_ONLY_SECRET")
+                .map(str::to_string);
+            Ok(crate::engine::StepOutput {
+                stderr: String::new(),
+                stdout: None,
+                report: None,
+                child_run: Some(ok_info.clone()),
+            })
+        },
+        || {
+            let engine = MockEngine::new();
+            let state = MockStateBackend::new();
+            run_with_request(
+                parent_dir.path(),
+                &engine,
+                &state,
+                RunRequest {
+                    overrides: RunOverrides {
+                        secret_updates: Some(updates_file.clone()),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )
+            .expect("parent run succeeds");
+        },
+    );
+
+    // Step 2 still sees the original parent secret, never the child's injected value.
+    assert_eq!(
+        seen_parent_secret.borrow().as_deref(),
+        Some("parent_secret_original")
+    );
+    // Parent's `--secret-updates` file holds ONLY the forwarded key, never the unforwarded one.
+    let saved: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&updates_file).unwrap()).unwrap();
+    assert_eq!(saved["SF_CHILD_RT"], "rt_child_rotated_allowed");
+    assert!(
+        saved.get("PARENT_ONLY_SECRET").is_none(),
+        "unforwarded secret must not reach parent --secret-updates: {saved}"
+    );
+}
