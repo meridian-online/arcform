@@ -462,8 +462,9 @@ impl ReferenceIndexPolicy {
         for (filter_id, pairs) in &by_filter {
             let mut seen_norm: Option<(NormalisationRule, &str, &str)> = None;
             let mut seen_prefix: Option<(PrefixRule, &str, &str)> = None;
+            let mut seen_value_pattern: Option<(&str, &str)> = None;
             for (t, c) in pairs {
-                let (norm, prefix, _) = self.column_policy(t, c);
+                let (norm, prefix, value_pattern) = self.column_policy(t, c);
                 if let Some(n) = norm {
                     if let Some((prev, pt, pc)) = seen_norm
                         && prev != n
@@ -484,6 +485,14 @@ impl ReferenceIndexPolicy {
                     }
                     seen_prefix = Some((p, t.as_str(), c.as_str()));
                 }
+                if value_pattern.is_some() {
+                    seen_value_pattern = Some((t.as_str(), c.as_str()));
+                }
+            }
+            if let (Some((p, pt, pc)), Some((vt, vc))) = (seen_prefix, seen_value_pattern) {
+                return Err(fault(format!(
+                    "config filter {filter_id:?} cannot combine prefix_rule ({p:?} on {pt}.{pc}) with value_pattern (on {vt}.{vc})"
+                )));
             }
         }
         Ok(())
@@ -1688,10 +1697,12 @@ fn catalog_key_from_url(catalog: &str) -> Option<String> {
 /// `Content-Type: application/gzip`, `Cache-Control: public, max-age=60`, and
 /// signed `x-amz-meta-sha256`.
 ///
-/// Inside each attempt, checks source catalogue freshness (from `store` when the
-/// catalogue key resides in `store`, or by re-fetching an external HTTP(S) URL)
-/// and uses conditional `IfMatch` / `IfAbsent` puts re-reading `HEAD(key)` on
-/// each attempt. Writes `out` only from the final settled build.
+/// Inside each attempt, reads `HEAD(key)` first before fetching the catalogue
+/// and building (so any concurrent index upload during the build causes the
+/// conditional `IfMatch` / `IfAbsent` PUT to fail with `PreconditionFailed` and
+/// retry cleanly). When the catalogue key resides in `store`, also re-checks
+/// catalogue freshness after building. Writes `out` only from the final settled
+/// build.
 pub fn publish_index(
     build_opts: &BuildOptions,
     store: Option<&dyn ObjectStore>,
@@ -1731,10 +1742,14 @@ pub fn publish_index(
         return publish_index_from_store_catalog(build_opts, store, &ck, key, out, force);
     }
 
-    // External HTTP catalogue URL not in `store`: stage and rebuild on each
-    // attempt so a PreconditionFailed retry never overwrites a newer index
-    // with stale bytes.
+    // External HTTP catalogue URL not in `store`: read HEAD(key) BEFORE staging
+    // and building on each attempt so a newer index uploaded during the build
+    // triggers PreconditionFailed and a fresh rebuild.
     for attempt in 0..MAX_UPLOAD_ATTEMPTS {
+        let existing = store
+            .head(key)
+            .map_err(|e| fault(format!("HEAD `{key}` failed: {e}")))?;
+
         let (_staged, local_copy) = download_catalog_to_temp(&cleaned, build_opts.bypass_edge)?;
         let mut opts = build_opts.clone();
         opts.local_catalog_copy = Some(local_copy);
@@ -1744,9 +1759,6 @@ pub fn publish_index(
         let datasets = index.datasets.len();
         let filters = index.filters.len();
 
-        let existing = store
-            .head(key)
-            .map_err(|e| fault(format!("HEAD `{key}` failed: {e}")))?;
         if !force
             && let Some(head) = &existing
             && head.sha256.as_deref() == Some(sha256.as_str())
@@ -1806,12 +1818,13 @@ pub fn publish_index(
 /// Build and conditionally upload `key` from `catalog_key` in `store`, guarding
 /// against concurrent publishes advancing the catalogue between read and write.
 ///
-/// Inside each attempt, checks whether `catalog_key`'s ETag has moved; if so,
-/// fetches the newer catalogue and rebuilds before writing. Uses conditional
-/// `IfMatch` / `IfAbsent` puts re-reading `HEAD(key)` on each attempt. If a
-/// concurrent newer publish keeps advancing the catalogue past
-/// [`MAX_UPLOAD_ATTEMPTS`], returns `status: "superseded"` rather than
-/// overwriting a newer snapshot's index with stale bytes.
+/// Inside each attempt, reads `HEAD(key)` first before reading `catalog_key`
+/// and building so any concurrent index upload during the build fails the
+/// conditional `IfMatch` / `IfAbsent` PUT with `PreconditionFailed`, triggering
+/// a full rebuild from fresh readable copies. Also re-checks `catalog_key`'s
+/// ETag after building. If a concurrent newer publish keeps advancing the
+/// catalogue past [`MAX_UPLOAD_ATTEMPTS`], returns `status: "superseded"` rather
+/// than overwriting a newer snapshot's index with stale bytes.
 pub fn publish_index_for_catalog(
     build_opts: &BuildOptions,
     store: &dyn ObjectStore,
@@ -1845,6 +1858,13 @@ fn publish_index_from_store_catalog(
     let mut last_superseded = false;
 
     for attempt in 0..MAX_UPLOAD_ATTEMPTS {
+        // Read the target index's ETag BEFORE reading the catalogue or Parquet copies
+        // so any index uploaded concurrently while we build causes our conditional PUT
+        // to fail with PreconditionFailed instead of overwriting the newer index.
+        let existing = store
+            .head(key)
+            .map_err(|e| fault(format!("HEAD `{key}` failed: {e}")))?;
+
         let current_cat_etag = store
             .etag(catalog_key)
             .map_err(|e| fault(format!("read version of `{catalog_key}`: {e}")))?
@@ -1895,9 +1915,6 @@ fn publish_index_from_store_catalog(
         }
         last_superseded = false;
 
-        let existing = store
-            .head(key)
-            .map_err(|e| fault(format!("HEAD `{key}` failed: {e}")))?;
         if !force
             && let Some(head) = &existing
             && head.sha256.as_deref() == Some(b.sha256.as_str())
@@ -1938,7 +1955,12 @@ fn publish_index_from_store_catalog(
                     etag: Some(etag.0),
                 });
             }
-            Err(StoreError::PreconditionFailed) if attempt + 1 < MAX_UPLOAD_ATTEMPTS => continue,
+            Err(StoreError::PreconditionFailed) if attempt + 1 < MAX_UPLOAD_ATTEMPTS => {
+                // Another publisher wrote `key` during our build; discard `built` so the
+                // retry re-reads any readable copies that landed in the meantime.
+                built = None;
+                continue;
+            }
             Err(StoreError::Throttled) if attempt + 1 < MAX_UPLOAD_ATTEMPTS => {
                 std::thread::sleep(std::time::Duration::from_millis(
                     50 * u64::from(attempt + 1),
@@ -3223,6 +3245,47 @@ tables:
                 .to_string()
                 .contains("conflicting prefix_rule")
         );
+
+        // Combining prefix_rule on one shared-filter member with value_pattern on
+        // another member is refused; exact-bloom shared filter with value_pattern is allowed.
+        let bad_cross: ReferenceIndexPolicy = serde_yaml::from_str(
+            r#"
+shared_filters:
+  shared_fips:
+    members:
+      - { table: alpha.left, column: code }
+      - { table: beta.right, column: code }
+tables:
+  alpha.left:
+    keys: { code: { prefix_rule: gb_sector } }
+  beta.right:
+    extra_keys:
+      - { column: code, value_pattern: "^[A-Z]+$" }
+"#,
+        )
+        .unwrap();
+        assert!(
+            bad_cross
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("cannot combine prefix_rule")
+        );
+        let ok_exact_vp: ReferenceIndexPolicy = serde_yaml::from_str(
+            r#"
+shared_filters:
+  shared_fips:
+    members:
+      - { table: alpha.left, column: code }
+      - { table: beta.right, column: code }
+tables:
+  beta.right:
+    extra_keys:
+      - { column: code, value_pattern: "^[0-9]+$" }
+"#,
+        )
+        .unwrap();
+        assert!(ok_exact_vp.validate().is_ok());
     }
 
     #[test]
@@ -3474,7 +3537,7 @@ tables:
             outcome.datasets, 2,
             "must rebuild from v2 catalogue instead of uploading stale v1 index"
         );
-        assert_eq!(racing.cat_gets.load(Ordering::SeqCst), 2);
+        assert_eq!(racing.cat_gets.load(Ordering::SeqCst), 3);
         assert_eq!(racing.index_puts.load(Ordering::SeqCst), 2);
 
         // Same freshness + `--out` sync guarantee via `publish_index` (CLI path).
@@ -3500,7 +3563,7 @@ tables:
         .unwrap();
         assert_eq!(cli_outcome.status, "uploaded");
         assert_eq!(cli_outcome.datasets, 2);
-        assert_eq!(racing_cli.cat_gets.load(Ordering::SeqCst), 2);
+        assert_eq!(racing_cli.cat_gets.load(Ordering::SeqCst), 3);
         assert_eq!(racing_cli.index_puts.load(Ordering::SeqCst), 2);
         let written_out = fs::read(&out_file).unwrap();
         assert_eq!(sha256_hex(&written_out), cli_outcome.sha256);
@@ -3578,6 +3641,104 @@ tables:
                 false,
             )
             .is_err()
+        );
+
+        // Mid-build concurrent index upload (with catalogue ETag unchanged!) must fail
+        // the first conditional PUT with PreconditionFailed because HEAD(key) ran before
+        // get(catalog_key), and the retry must discard `built` and rebuild.
+        struct MidBuildRacer {
+            inner: DirStore,
+            cat_gets: AtomicUsize,
+            index_puts: AtomicUsize,
+        }
+        impl ObjectStore for MidBuildRacer {
+            fn get(&self, key: &str) -> std::result::Result<Option<(Vec<u8>, ETag)>, StoreError> {
+                let res = self.inner.get(key)?;
+                if key == "catalog/open.ducklake"
+                    && self.cat_gets.fetch_add(1, Ordering::SeqCst) == 0
+                {
+                    // Another publisher uploads a competing index while we are building.
+                    self.inner.put(
+                        "catalog/reference-index.json.gz",
+                        b"concurrent-racer",
+                        PutCondition::Any,
+                        Some(CACHE_CONTROL),
+                    )?;
+                }
+                Ok(res)
+            }
+            fn head(
+                &self,
+                key: &str,
+            ) -> std::result::Result<Option<super::super::store::ObjectHead>, StoreError>
+            {
+                self.inner.head(key)
+            }
+            fn put(
+                &self,
+                key: &str,
+                bytes: &[u8],
+                cond: PutCondition,
+                cache_control: Option<&str>,
+            ) -> std::result::Result<ETag, StoreError> {
+                self.inner.put(key, bytes, cond, cache_control)
+            }
+            fn put_typed(
+                &self,
+                key: &str,
+                bytes: &[u8],
+                cond: PutCondition,
+                cache_control: Option<&str>,
+                content_type: Option<&str>,
+            ) -> std::result::Result<ETag, StoreError> {
+                if key == "catalog/reference-index.json.gz" {
+                    self.index_puts.fetch_add(1, Ordering::SeqCst);
+                }
+                self.inner
+                    .put_typed(key, bytes, cond, cache_control, content_type)
+            }
+            fn put_file(
+                &self,
+                key: &str,
+                path: &Path,
+                cond: PutCondition,
+                cache_control: Option<&str>,
+            ) -> std::result::Result<ETag, StoreError> {
+                self.inner.put_file(key, path, cond, cache_control)
+            }
+        }
+        let mid_racer = MidBuildRacer {
+            inner: DirStore::new(store_dir.path().join("mid-racer")),
+            cat_gets: AtomicUsize::new(0),
+            index_puts: AtomicUsize::new(0),
+        };
+        mid_racer
+            .inner
+            .put(
+                "catalog/open.ducklake",
+                &fs::read(lake.catalog_path()).unwrap(),
+                PutCondition::Any,
+                None,
+            )
+            .unwrap();
+        let mid_res = publish_index_for_catalog(
+            &opts,
+            &mid_racer,
+            "catalog/open.ducklake",
+            "catalog/reference-index.json.gz",
+            false,
+        )
+        .unwrap();
+        assert_eq!(mid_res.status, "uploaded");
+        assert_eq!(
+            mid_racer.index_puts.load(Ordering::SeqCst),
+            2,
+            "first PUT must be refused by pre-build HEAD ETag"
+        );
+        assert_eq!(
+            mid_racer.cat_gets.load(Ordering::SeqCst),
+            2,
+            "PreconditionFailed retry must discard built and rebuild"
         );
     }
 
@@ -3963,6 +4124,70 @@ tables:
                 false
             )
             .is_err()
+        );
+        assert!(
+            publish_index_for_catalog(
+                &base_opts,
+                &bad_head,
+                "catalog/open.ducklake",
+                "catalog/reference-index.json.gz",
+                false,
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("injected head error")
+        );
+
+        // External-URL `publish_index` reads `HEAD(key)` BEFORE downloading the catalogue:
+        // when `head(catalog_key)` returns `Ok(None)` and `head(index_key)` fails, the
+        // error comes from `HEAD` even if the catalogue URL is 404.
+        struct HeadIndexFails;
+        impl ObjectStore for HeadIndexFails {
+            fn get(&self, _: &str) -> std::result::Result<Option<(Vec<u8>, ETag)>, StoreError> {
+                Ok(None)
+            }
+            fn head(
+                &self,
+                key: &str,
+            ) -> std::result::Result<Option<super::super::store::ObjectHead>, StoreError>
+            {
+                if key == "catalog/reference-index.json.gz" {
+                    Err(StoreError::Other("pre-download head error".to_string()))
+                } else {
+                    Ok(None)
+                }
+            }
+            fn put(
+                &self,
+                _: &str,
+                _: &[u8],
+                _: PutCondition,
+                _: Option<&str>,
+            ) -> std::result::Result<ETag, StoreError> {
+                unreachable!()
+            }
+            fn put_file(
+                &self,
+                _: &str,
+                _: &Path,
+                _: PutCondition,
+                _: Option<&str>,
+            ) -> std::result::Result<ETag, StoreError> {
+                unreachable!()
+            }
+        }
+        let pre_err = publish_index(
+            &missing_http,
+            Some(&HeadIndexFails),
+            "catalog/reference-index.json.gz",
+            None,
+            false,
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            pre_err.to_string().contains("pre-download head error"),
+            "HEAD(key) must run before downloading catalogue; got: {pre_err}"
         );
 
         let always_412 = ErrorStore {
