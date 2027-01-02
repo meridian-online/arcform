@@ -22,10 +22,10 @@ pub(crate) fn dbx_ident(value: &str) -> String {
     format!("`{}`", value.replace('`', "``"))
 }
 
-/// A Databricks string literal. A backslash escapes inside one, so both it and `'` are
-/// escaped with one.
+/// A Databricks string literal. A backslash escapes inside one, so `\`, `'`, `\n`, and `\r`
+/// are escaped with one.
 pub(crate) fn dbx_literal(value: &str) -> String {
-    format!("'{}'", value.replace('\\', "\\\\").replace('\'', "\\'"))
+    format!("'{}'", super::bigquery::bq_escape(value))
 }
 
 /// `catalogue.schema.table`, each part quoted.

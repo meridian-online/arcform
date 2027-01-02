@@ -10,12 +10,12 @@
 //! an item's value goes, and [`stand_in`] puts a value the step's operator accepts in its
 //! place so the step can be checked and its files named.
 //!
-//! This version of arc runs waits, and `only_if:` and `for_each:` blocks (for files,
-//! commands and operators; SQL inside a list is still refused), and reads and checks block
-//! `retry:`: [`refuse_unbuilt`] stops a run that holds an unbuilt setting, naming the
-//! setting it can't run yet.
+//! This version of arc runs waits, `only_if:` blocks, and `for_each:` blocks (for files,
+//! commands, operators, SQL, and checks), and reads and checks block `retry:`:
+//! [`refuse_unbuilt`] stops a run that holds an unbuilt setting (block `retry:`, or
+//! `{{column}}` inside a wait's `query`), naming the setting it can't run yet.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use indexmap::IndexMap;
@@ -184,7 +184,7 @@ fn token(column: &str) -> String {
 
 /// Each `{{column}}` in `text`: where it is and the column it names. A column's name is a
 /// letter or `_`, then letters, digits and `_`; spaces may sit inside the braces.
-fn placeholders(text: &str) -> Vec<(std::ops::Range<usize>, &str)> {
+pub(crate) fn placeholders(text: &str) -> Vec<(std::ops::Range<usize>, &str)> {
     let mut found = Vec::new();
     let mut from = 0;
     while let Some(open) = text[from..].find("{{").map(|at| from + at) {
@@ -727,6 +727,2411 @@ fn fill_string(step_name: &str, text: &str, item: &Item, safe_path: bool) -> Res
     }
     out.push_str(&text[at..]);
     Ok(out)
+}
+
+/// Filled SQL text for a list item together with the concrete local file, folder, or
+/// pattern paths substituted inside string literals that match the step's assets.
+#[derive(Debug, Clone)]
+pub(crate) struct FilledSql {
+    pub(crate) sql: String,
+    pub(crate) local_read_paths: Vec<(String, AssetKind)>,
+    pub(crate) local_write_paths: Vec<(String, AssetKind)>,
+    /// Keys from `StepAssets::reads` that were replaced by concrete paths in `local_read_paths`.
+    pub(crate) replaced_graph_reads: BTreeSet<String>,
+    /// Whether filling encountered a remote file-reader expression (for example a
+    /// concatenated remote URL) that cannot be fingerprinted locally and must keep the step
+    /// uncacheable.
+    pub(crate) has_uncacheable_read: bool,
+}
+
+/// Whether `path` is a genuine network/remote URL (any scheme other than `file://`),
+/// using the shared [`crate::record::path_place`] classifier so `file://` URLs stay
+/// classified as outside local paths rather than remote URLs.
+fn is_network_remote(path: &str) -> bool {
+    matches!(
+        crate::record::path_place(path),
+        crate::record::PathPlace::Remote(_)
+    )
+}
+
+/// Unquote a double-quoted (`"..."`) or backtick-quoted (`` `...` ``) DuckDB identifier
+/// token, unescaping doubled quote characters.
+fn unquote_duckdb_ident(word: &str) -> String {
+    if word.len() >= 2 && word.starts_with('"') && word.ends_with('"') {
+        word[1..word.len() - 1].replace("\"\"", "\"")
+    } else if word.len() >= 2 && word.starts_with('`') && word.ends_with('`') {
+        word[1..word.len() - 1].replace("``", "`")
+    } else {
+        word.to_string()
+    }
+}
+
+/// Whether `decoded` (a SQL string literal containing `{{column}}`) matches a local file,
+/// folder, or pattern asset template introspected from the step's SQL. Matching against
+/// the un-wildcarded templates preserves placeholder names so unrelated SQL data literals
+/// (such as `'{{label}}'`) are never misclassified as file paths even when another literal
+/// uses a bare `'{{src_file}}'` or `'{{out_file}}'`. Returns `(read_kind, write_kind,
+/// matched_read_keys)` for matched local assets.
+fn match_local_sql_asset(
+    decoded: &str,
+    assets: &crate::asset::StepAssets,
+) -> (Option<AssetKind>, Option<AssetKind>, Vec<String>) {
+    if is_network_remote(decoded) {
+        return (None, None, Vec::new());
+    }
+    let norm_decoded = crate::manifest::normalize_declared_path(decoded);
+    let read = assets.sql_read_templates.get(&norm_decoded).copied();
+    let write = assets.sql_write_templates.get(&norm_decoded).copied();
+    if read.is_none() && write.is_none() {
+        return (None, None, Vec::new());
+    }
+    let static_read_norms: std::collections::HashSet<String> = assets
+        .sql_read_templates
+        .keys()
+        .filter(|tpl| placeholders(tpl).is_empty())
+        .map(|tpl| crate::manifest::normalize_declared_path(tpl).to_lowercase())
+        .collect();
+    let matched_reads = if let Some(rk) = read {
+        let pat = crate::manifest::normalize_declared_path(&as_pattern(decoded, rk)).to_lowercase();
+        let pat_file =
+            crate::manifest::normalize_declared_path(&as_pattern(decoded, AssetKind::File))
+                .to_lowercase();
+        let mut matched = Vec::new();
+        for name in &assets.reads {
+            let kind = assets
+                .declared_kind
+                .get(name)
+                .copied()
+                .unwrap_or(AssetKind::Table);
+            if !matches!(
+                kind,
+                AssetKind::File | AssetKind::Directory | AssetKind::Pattern
+            ) {
+                continue;
+            }
+            let norm = crate::manifest::normalize_declared_path(name).to_lowercase();
+            // Do not suppress a wildcarded graph read when the same SQL step also has a
+            // static (placeholder-free) read template that resolves to that exact key
+            // (for example `read_csv('data/{{ticker}}.csv')` alongside `read_csv('data/*.csv')`).
+            if static_read_norms.contains(&norm) {
+                continue;
+            }
+            if norm == pat || norm == pat_file {
+                matched.push(name.clone());
+                continue;
+            }
+            // `AssetGraph::link_reads_to_lists` collapses a file read inside a list's
+            // folder (`build/files/*/data.csv`) onto the list's folder pattern
+            // (`build/files/*/**`). Match that prefix without matching a bare `*`.
+            if kind == AssetKind::Pattern
+                && let Some(prefix) = norm.strip_suffix("/**")
+                && !prefix.is_empty()
+                && pat_file != "*"
+                && (pat_file == prefix || pat_file.starts_with(&format!("{prefix}/")))
+            {
+                matched.push(name.clone());
+            }
+        }
+        matched
+    } else {
+        Vec::new()
+    };
+    (read, write, matched_reads)
+}
+
+/// Tokenize `sql` through `engine` when available, or through `duckdb_program()` and the
+/// shared token cache otherwise.
+fn tokenize_sql_for_fill(
+    step_name: &str,
+    sql: &str,
+    engine: Option<&dyn crate::engine::Engine>,
+) -> Result<crate::duckdb_tokens::FileTokens> {
+    let res = match engine {
+        Some(eng) => eng.tokenize(sql.as_bytes()),
+        None => {
+            let prog =
+                crate::engine::duckdb_program().unwrap_or(crate::engine::DuckDbProgram::SearchPath);
+            crate::duckdb_tokens::shared_tokens(&prog, sql.as_bytes())
+        }
+    };
+    res.map_err(|r| Error::SqlReader(format!("step '{step_name}': could not tokenize SQL: {r}")))
+}
+
+/// Whether `connection` runs as a non-DuckDB passthrough dialect whose SQL must be
+/// tokenized with `sqlparser` in that connection's dialect rather than DuckDB's
+/// `sql_tokenize` (keeping DuckDB's tokenizer for local DuckDB SQL and DuckDB-executed
+/// connections: `duckdb`, `sqlite`, `ducklake`, `motherduck`).
+fn passthrough_tokenizer_connection(
+    connection: Option<crate::connection::ConnectionType>,
+) -> Option<crate::connection::ConnectionType> {
+    use crate::connection::ConnectionType;
+    match connection {
+        Some(
+            c @ (ConnectionType::Postgres
+            | ConnectionType::Mysql
+            | ConnectionType::Mssql
+            | ConnectionType::Bigquery
+            | ConnectionType::Databricks
+            | ConnectionType::Snowflake
+            | ConnectionType::Athena
+            | ConnectionType::Redshift),
+        ) => Some(c),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PassthroughLiteralKind {
+    PlainSingle,
+    National,
+    Escaped,
+    DollarQuoted,
+    TripleSingle,
+    RawSingle,
+    TripleRawSingle,
+}
+
+struct PassthroughLiteral {
+    range: std::ops::Range<usize>,
+    decoded: String,
+    kind: PassthroughLiteralKind,
+}
+
+/// Tokenize `sql` in `conn_type`'s own SQL dialect using `sqlparser::tokenizer::Tokenizer`,
+/// stripping a single leading UTF-8 BOM (matching `extract_passthrough_query`), refusing any
+/// `{{column}}` placeholder outside supported single-quoted/dollar-quoted string literals
+/// (including double-quoted literals and executable MySQL/Athena `/*! ... */` hint comments,
+/// while skipping ordinary comments), and returning all supported string literals with their
+/// exact byte ranges in `sql`, decoded values, and literal forms.
+fn scan_passthrough_sql_literals(
+    step_name: &str,
+    sql: &str,
+    conn_type: crate::connection::ConnectionType,
+    for_validation: bool,
+) -> Result<Vec<PassthroughLiteral>> {
+    use sqlparser::tokenizer::{Token, Tokenizer, Whitespace};
+    use std::borrow::Cow;
+
+    let (bom_len, scan_sql) = match sql.strip_prefix('\u{feff}') {
+        Some(rest) => ('\u{feff}'.len_utf8(), rest),
+        None => (0, sql),
+    };
+    let dialect = crate::introspect::dialect_for_engine(conn_type.passthrough_dialect());
+    // Dialects with `supports_multiline_comment_hints()` (MySQL and Athena's GenericDialect)
+    // expand `/*! ... */` into inner tokens with shifted spans. Mask `/*!` to the same-length
+    // 3-byte `/* ` before tokenizing (matching `placed_tokens`), then inspect the unmasked
+    // `sql` slice on each `MultiLineComment` so placeholders inside executable hints are
+    // refused and ordinary string literals containing `/*!` keep their exact unmasked bytes.
+    let masked: Cow<'_, str> =
+        if dialect.supports_multiline_comment_hints() && scan_sql.contains("/*!") {
+            Cow::Owned(scan_sql.replace("/*!", "/* "))
+        } else {
+            Cow::Borrowed(scan_sql)
+        };
+    let tokens = Tokenizer::new(dialect.as_ref(), masked.as_ref())
+        .tokenize_with_location()
+        .map_err(|e| {
+            Error::SqlReader(format!("step '{step_name}': could not tokenize SQL: {e}"))
+        })?;
+    let offsets = crate::connection::ByteOffsets::new(scan_sql);
+
+    let refuse_outside = |col: &str| {
+        let msg = format!(
+            "step '{step_name}': {{{{{col}}}}} can only be used inside a quoted string in SQL"
+        );
+        if for_validation {
+            Error::ManifestValidation(msg)
+        } else {
+            Error::BlockFailed {
+                step: step_name.to_string(),
+                reason: msg,
+            }
+        }
+    };
+
+    let mut run_start: Option<usize> = None;
+    let mut run_end: usize = 0;
+    let check_run = |start: Option<usize>, end: usize| -> Result<()> {
+        if let Some(s) = start
+            && s < end
+            && let Some(slice) = sql.get(s..end)
+            && let Some((_, col)) = placeholders(slice).first()
+        {
+            return Err(refuse_outside(col));
+        }
+        Ok(())
+    };
+
+    let mut literals: Vec<PassthroughLiteral> = Vec::new();
+    let mut prev_raw_prefix_end: Option<usize> = None;
+    let mut after_e_literal = false;
+    let mut saw_newline_since_e = false;
+
+    for tws in tokens {
+        if matches!(tws.token, Token::EOF) {
+            break;
+        }
+        let start = bom_len + offsets.of(tws.span.start);
+        let end = bom_len + offsets.of(tws.span.end);
+        let raw_slice = sql.get(start..end).unwrap_or("");
+
+        match tws.token {
+            Token::Whitespace(Whitespace::SingleLineComment { .. }) => {
+                check_run(run_start, run_end)?;
+                run_start = None;
+                prev_raw_prefix_end = None;
+                if after_e_literal {
+                    saw_newline_since_e = true;
+                }
+                continue;
+            }
+            Token::Whitespace(Whitespace::MultiLineComment(comment)) => {
+                check_run(run_start, run_end)?;
+                run_start = None;
+                prev_raw_prefix_end = None;
+                // Executable MySQL/Athena conditional hints `/*! ... */` were masked to
+                // `/*  ... */` above so their spans stay exact; refuse any placeholder
+                // inside an unmasked `/*!` hint while skipping ordinary `/* ... */` comments.
+                if dialect.supports_multiline_comment_hints() && raw_slice.starts_with("/*!") {
+                    after_e_literal = false;
+                    saw_newline_since_e = false;
+                    if let Some((_, col)) = placeholders(raw_slice).first() {
+                        return Err(refuse_outside(col));
+                    }
+                } else if after_e_literal && comment.contains(['\n', '\r']) {
+                    saw_newline_since_e = true;
+                }
+                continue;
+            }
+            Token::Whitespace(ws) => {
+                if after_e_literal && matches!(ws, Whitespace::Newline) {
+                    saw_newline_since_e = true;
+                }
+                prev_raw_prefix_end = None;
+                continue;
+            }
+            Token::DoubleQuotedString(_)
+            | Token::TripleDoubleQuotedString(_)
+            | Token::DoubleQuotedRawStringLiteral(_)
+            | Token::TripleDoubleQuotedRawStringLiteral(_)
+            | Token::DoubleQuotedByteStringLiteral(_)
+            | Token::TripleDoubleQuotedByteStringLiteral(_) => {
+                check_run(run_start, run_end)?;
+                run_start = None;
+                prev_raw_prefix_end = None;
+                after_e_literal = false;
+                saw_newline_since_e = false;
+                if let Some((_, col)) = placeholders(raw_slice).first() {
+                    return Err(refuse_outside(col));
+                }
+                continue;
+            }
+            Token::SingleQuotedString(decoded) => {
+                check_run(run_start, run_end)?;
+                run_start = None;
+                let is_raw = prev_raw_prefix_end == Some(start);
+                let is_e_cont = after_e_literal && saw_newline_since_e;
+                let kind = if is_raw {
+                    PassthroughLiteralKind::RawSingle
+                } else if is_e_cont {
+                    PassthroughLiteralKind::Escaped
+                } else {
+                    PassthroughLiteralKind::PlainSingle
+                };
+                literals.push(PassthroughLiteral {
+                    range: start..end,
+                    decoded,
+                    kind,
+                });
+                prev_raw_prefix_end = None;
+                after_e_literal = is_e_cont;
+                saw_newline_since_e = false;
+                continue;
+            }
+            Token::SingleQuotedByteStringLiteral(decoded) => {
+                check_run(run_start, run_end)?;
+                run_start = None;
+                literals.push(PassthroughLiteral {
+                    range: start..end,
+                    decoded,
+                    kind: PassthroughLiteralKind::PlainSingle,
+                });
+                prev_raw_prefix_end = None;
+                after_e_literal = false;
+                saw_newline_since_e = false;
+                continue;
+            }
+            Token::NationalStringLiteral(decoded) => {
+                check_run(run_start, run_end)?;
+                run_start = None;
+                literals.push(PassthroughLiteral {
+                    range: start..end,
+                    decoded,
+                    kind: PassthroughLiteralKind::National,
+                });
+                prev_raw_prefix_end = None;
+                after_e_literal = false;
+                saw_newline_since_e = false;
+                continue;
+            }
+            Token::EscapedStringLiteral(decoded) => {
+                check_run(run_start, run_end)?;
+                run_start = None;
+                literals.push(PassthroughLiteral {
+                    range: start..end,
+                    decoded,
+                    kind: PassthroughLiteralKind::Escaped,
+                });
+                prev_raw_prefix_end = None;
+                after_e_literal = true;
+                saw_newline_since_e = false;
+                continue;
+            }
+            Token::DollarQuotedString(dq) => {
+                check_run(run_start, run_end)?;
+                run_start = None;
+                let tag_len = dq.tag.as_deref().map_or(0, str::len) + 2;
+                let decoded = raw_slice
+                    .get(tag_len..raw_slice.len().saturating_sub(tag_len))
+                    .map_or(dq.value, str::to_string);
+                literals.push(PassthroughLiteral {
+                    range: start..end,
+                    decoded,
+                    kind: PassthroughLiteralKind::DollarQuoted,
+                });
+                prev_raw_prefix_end = None;
+                after_e_literal = false;
+                saw_newline_since_e = false;
+                continue;
+            }
+            Token::TripleSingleQuotedString(decoded) => {
+                check_run(run_start, run_end)?;
+                run_start = None;
+                let kind = if prev_raw_prefix_end == Some(start) {
+                    PassthroughLiteralKind::TripleRawSingle
+                } else {
+                    PassthroughLiteralKind::TripleSingle
+                };
+                literals.push(PassthroughLiteral {
+                    range: start..end,
+                    decoded,
+                    kind,
+                });
+                prev_raw_prefix_end = None;
+                after_e_literal = false;
+                saw_newline_since_e = false;
+                continue;
+            }
+            Token::TripleSingleQuotedByteStringLiteral(decoded) => {
+                check_run(run_start, run_end)?;
+                run_start = None;
+                literals.push(PassthroughLiteral {
+                    range: start..end,
+                    decoded,
+                    kind: PassthroughLiteralKind::TripleSingle,
+                });
+                prev_raw_prefix_end = None;
+                after_e_literal = false;
+                saw_newline_since_e = false;
+                continue;
+            }
+            Token::SingleQuotedRawStringLiteral(decoded) => {
+                check_run(run_start, run_end)?;
+                run_start = None;
+                literals.push(PassthroughLiteral {
+                    range: start..end,
+                    decoded,
+                    kind: PassthroughLiteralKind::RawSingle,
+                });
+                prev_raw_prefix_end = None;
+                after_e_literal = false;
+                saw_newline_since_e = false;
+                continue;
+            }
+            Token::TripleSingleQuotedRawStringLiteral(decoded) => {
+                check_run(run_start, run_end)?;
+                run_start = None;
+                literals.push(PassthroughLiteral {
+                    range: start..end,
+                    decoded,
+                    kind: PassthroughLiteralKind::TripleRawSingle,
+                });
+                prev_raw_prefix_end = None;
+                after_e_literal = false;
+                saw_newline_since_e = false;
+                continue;
+            }
+            Token::Word(w)
+                if w.quote_style.is_none()
+                    && matches!(
+                        conn_type,
+                        crate::connection::ConnectionType::Bigquery
+                            | crate::connection::ConnectionType::Databricks
+                    )
+                    && matches!(
+                        w.value.as_str(),
+                        "r" | "R" | "rb" | "rB" | "Rb" | "RB" | "br" | "bR" | "Br" | "BR"
+                    ) =>
+            {
+                if run_start.is_none() {
+                    run_start = Some(start);
+                }
+                run_end = end;
+                prev_raw_prefix_end = Some(end);
+                after_e_literal = false;
+                saw_newline_since_e = false;
+            }
+            _ => {
+                if run_start.is_none() {
+                    run_start = Some(start);
+                }
+                run_end = end;
+                prev_raw_prefix_end = None;
+                after_e_literal = false;
+                saw_newline_since_e = false;
+            }
+        }
+    }
+    check_run(run_start, run_end)?;
+    Ok(literals)
+}
+
+/// Fill `{{column}}` placeholders inside one passthrough string literal token, preserving
+/// the author's original literal form and static text while escaping only substituted item
+/// values for `conn_type`'s dialect.
+fn fill_passthrough_sql_literal(
+    step_name: &str,
+    raw_sql_slice: &str,
+    kind: PassthroughLiteralKind,
+    filled_decoded: &str,
+    item: &Item,
+    safe_path: bool,
+    conn_type: crate::connection::ConnectionType,
+) -> Result<String> {
+    use crate::connection::ConnectionType;
+
+    match kind {
+        PassthroughLiteralKind::DollarQuoted => {
+            if raw_sql_slice.starts_with('$')
+                && let Some(close) = raw_sql_slice[1..].find('$')
+            {
+                let tag = &raw_sql_slice[..close + 2];
+                if raw_sql_slice.len() >= 2 * tag.len() && raw_sql_slice.ends_with(tag) {
+                    let body = &raw_sql_slice[tag.len()..raw_sql_slice.len() - tag.len()];
+                    let (new_body, _) =
+                        substitute_in_literal_body(step_name, body, item, safe_path, false, |v| {
+                            Ok(v.to_string())
+                        })?;
+                    let assembled = format!("{new_body}{tag}");
+                    if assembled.find(tag) == Some(new_body.len()) {
+                        return Ok(format!("{tag}{assembled}"));
+                    }
+                    return Ok(quote_sql_string_literal(&new_body, Some(conn_type)));
+                }
+            }
+            Ok(quote_sql_string_literal(filled_decoded, Some(conn_type)))
+        }
+        PassthroughLiteralKind::RawSingle => {
+            if let Some(quote_idx) = raw_sql_slice.find('\'')
+                && raw_sql_slice.ends_with('\'')
+                && raw_sql_slice.len() >= quote_idx + 2
+            {
+                let prefix = &raw_sql_slice[..quote_idx];
+                let body = &raw_sql_slice[quote_idx + 1..raw_sql_slice.len() - 1];
+                let (new_body, _) =
+                    substitute_in_literal_body(step_name, body, item, safe_path, true, |v| {
+                        if v.contains(['\'', '\r', '\n']) || v.ends_with('\\') {
+                            return Err(Error::BlockFailed {
+                                step: step_name.to_string(),
+                                reason: format!(
+                                    "step '{step_name}': item '{}' holds a quote, newline, or \
+                                     trailing backslash that cannot be safely filled into a raw \
+                                     SQL string literal",
+                                    item.key
+                                ),
+                            });
+                        }
+                        Ok(v.to_string())
+                    })?;
+                return Ok(format!("{prefix}'{new_body}'"));
+            }
+            Err(Error::BlockFailed {
+                step: step_name.to_string(),
+                reason: format!("step '{step_name}': could not read raw SQL string literal"),
+            })
+        }
+        PassthroughLiteralKind::TripleRawSingle => {
+            if let Some(quote_idx) = raw_sql_slice.find("'''")
+                && raw_sql_slice.ends_with("'''")
+                && raw_sql_slice.len() >= quote_idx + 6
+            {
+                let prefix = &raw_sql_slice[..quote_idx];
+                let body = &raw_sql_slice[quote_idx + 3..raw_sql_slice.len() - 3];
+                let (new_body, _) =
+                    substitute_in_literal_body(step_name, body, item, safe_path, true, |v| {
+                        if v.contains(['\'', '\r', '\n']) || v.ends_with('\\') {
+                            return Err(Error::BlockFailed {
+                                step: step_name.to_string(),
+                                reason: format!(
+                                    "step '{step_name}': item '{}' holds a quote, newline, or \
+                                     trailing backslash that cannot be safely filled into a raw \
+                                     SQL string literal",
+                                    item.key
+                                ),
+                            });
+                        }
+                        Ok(v.to_string())
+                    })?;
+                return Ok(format!("{prefix}'''{new_body}'''"));
+            }
+            Err(Error::BlockFailed {
+                step: step_name.to_string(),
+                reason: format!("step '{step_name}': could not read raw SQL string literal"),
+            })
+        }
+        PassthroughLiteralKind::TripleSingle => {
+            if let Some(quote_idx) = raw_sql_slice.find("'''")
+                && raw_sql_slice.ends_with("'''")
+                && raw_sql_slice.len() >= quote_idx + 6
+            {
+                let prefix = &raw_sql_slice[..quote_idx];
+                let body = &raw_sql_slice[quote_idx + 3..raw_sql_slice.len() - 3];
+                let (new_body, _) =
+                    substitute_in_literal_body(step_name, body, item, safe_path, true, |v| {
+                        Ok(crate::database::bq_escape(v))
+                    })?;
+                return Ok(format!("{prefix}'''{new_body}'''"));
+            }
+            Ok(quote_sql_string_literal(filled_decoded, Some(conn_type)))
+        }
+        PassthroughLiteralKind::Escaped => {
+            if let Some(quote_idx) = raw_sql_slice.find('\'')
+                && raw_sql_slice.ends_with('\'')
+                && raw_sql_slice.len() >= quote_idx + 2
+            {
+                let prefix = &raw_sql_slice[..quote_idx];
+                let body = &raw_sql_slice[quote_idx + 1..raw_sql_slice.len() - 1];
+                let (new_body, _) =
+                    substitute_in_literal_body(step_name, body, item, safe_path, true, |v| {
+                        Ok(crate::database::my_escape(v)
+                            .replace('\n', "\\n")
+                            .replace('\r', "\\r"))
+                    })?;
+                return Ok(format!("{prefix}'{new_body}'"));
+            }
+            Ok(quote_sql_string_literal(filled_decoded, Some(conn_type)))
+        }
+        PassthroughLiteralKind::National => {
+            if let Some(quote_idx) = raw_sql_slice.find('\'')
+                && raw_sql_slice.ends_with('\'')
+                && raw_sql_slice.len() >= quote_idx + 2
+            {
+                let prefix = &raw_sql_slice[..quote_idx];
+                let body = &raw_sql_slice[quote_idx + 1..raw_sql_slice.len() - 1];
+                let (_, uses_bs) = escape_sql_value_for_dialect("", Some(conn_type));
+                let (new_body, _) =
+                    substitute_in_literal_body(step_name, body, item, safe_path, uses_bs, |v| {
+                        Ok(escape_sql_value_for_dialect(v, Some(conn_type)).0)
+                    })?;
+                return Ok(format!("{prefix}'{new_body}'"));
+            }
+            Ok(quote_sql_string_literal(filled_decoded, Some(conn_type)))
+        }
+        PassthroughLiteralKind::PlainSingle => {
+            if let Some(quote_idx) = raw_sql_slice.find('\'')
+                && raw_sql_slice.ends_with('\'')
+                && raw_sql_slice.len() >= quote_idx + 2
+            {
+                let prefix = &raw_sql_slice[..quote_idx];
+                let body = &raw_sql_slice[quote_idx + 1..raw_sql_slice.len() - 1];
+                let (_, uses_bs) = escape_sql_value_for_dialect("", Some(conn_type));
+                let (new_body, _) =
+                    substitute_in_literal_body(step_name, body, item, safe_path, uses_bs, |v| {
+                        Ok(escape_sql_value_for_dialect(v, Some(conn_type)).0)
+                    })?;
+                let mssql_prefix = if prefix.is_empty() && conn_type == ConnectionType::Mssql {
+                    "N"
+                } else {
+                    ""
+                };
+                return Ok(format!("{mssql_prefix}{prefix}'{new_body}'"));
+            }
+            Ok(quote_sql_string_literal(filled_decoded, Some(conn_type)))
+        }
+    }
+}
+
+fn check_duckdb_tokens_placeholders_outside_quotes(
+    step_name: &str,
+    file_tokens: &crate::duckdb_tokens::FileTokens,
+) -> Result<()> {
+    for batch in &file_tokens.batches {
+        let tokens = &batch.tokens;
+        let mut i = 0;
+        let mut run_start: Option<usize> = None;
+        let mut run_end: usize = 0;
+        let check_run = |start: Option<usize>, end: usize| -> Result<()> {
+            if let Some(s) = start
+                && s < end
+                && let Some(slice) = batch.text.get(s..end)
+                && let Some((_, col)) = placeholders(slice).first()
+            {
+                return Err(Error::ManifestValidation(format!(
+                    "step '{step_name}': {{{{{col}}}}} can only be used inside a quoted string in SQL"
+                )));
+            }
+            Ok(())
+        };
+        while i < tokens.len() {
+            let tok = &tokens[i];
+            if tok.is_comment() {
+                check_run(run_start, run_end)?;
+                run_start = None;
+                i += 1;
+                continue;
+            }
+            if crate::duckdb_tokens::opens_string_literal(&tok.word)
+                && let Some((_, next_i)) =
+                    crate::duckdb_tokens::decode_string_literal(batch.text.as_bytes(), tokens, i)
+            {
+                check_run(run_start, run_end)?;
+                run_start = None;
+                i = next_i;
+                continue;
+            }
+            if run_start.is_none() {
+                run_start = Some(tok.start);
+            }
+            run_end = tok.start + tok.word.len();
+            i += 1;
+        }
+        check_run(run_start, run_end)?;
+    }
+    Ok(())
+}
+
+/// Refuse any `{{column}}` placeholder that appears in `sql` outside a quoted string
+/// literal or SQL comment. Uses `sqlparser` in `connection`'s dialect for non-DuckDB
+/// passthrough connections, and DuckDB's own tokens from [`crate::duckdb_tokens`] for
+/// local DuckDB SQL and DuckDB-executed connections.
+pub(crate) fn refuse_sql_placeholders_outside_quotes(
+    step_name: &str,
+    sql: &str,
+    engine: Option<&dyn crate::engine::Engine>,
+    connection: Option<crate::connection::ConnectionType>,
+) -> Result<()> {
+    if let Some(conn_type) = passthrough_tokenizer_connection(connection) {
+        let _ = scan_passthrough_sql_literals(step_name, sql, conn_type, true)?;
+        return Ok(());
+    }
+    let file_tokens = tokenize_sql_for_fill(step_name, sql, engine)?;
+    check_duckdb_tokens_placeholders_outside_quotes(step_name, &file_tokens)
+}
+
+/// Fill `{{column}}` placeholders inside quoted string literals of `sql` for `item`,
+/// encoding values with [`path_safe`] when the literal matches a local file, folder, or
+/// pattern asset template of `assets`, escaping only the substituted values for the
+/// literal form and step's connection dialect while preserving the author's static text
+/// and literal form where safe (falling back to a dialect-escaped single-quoted literal
+/// when a dollar-quoted literal's assembled body would form its closing tag), and
+/// refusing any `{{column}}` outside a quoted string.
+#[allow(dead_code)]
+pub(crate) fn fill_sql(
+    step_name: &str,
+    sql: &str,
+    item: &Item,
+    assets: &crate::asset::StepAssets,
+) -> Result<String> {
+    fill_sql_detailed(step_name, sql, item, assets, None, None).map(|f| f.sql)
+}
+
+/// Escape `value` as a whole single-quoted SQL string literal for `connection`'s dialect,
+/// delegating to the per-database literal helpers. Used as a fallback when a placeholder
+/// spans across a continued string literal split over multiple tokens, or when a
+/// dollar-quoted literal's assembled body would contain its closing tag.
+fn quote_sql_string_literal(
+    value: &str,
+    connection: Option<crate::connection::ConnectionType>,
+) -> String {
+    use crate::connection::ConnectionType;
+    match connection {
+        Some(ConnectionType::Bigquery) => crate::database::bq_literal(value),
+        Some(ConnectionType::Databricks) => crate::database::dbx_literal(value),
+        Some(ConnectionType::Snowflake | ConnectionType::Mysql | ConnectionType::Redshift) => {
+            crate::database::my_literal(value)
+        }
+        Some(ConnectionType::Mssql) => crate::database::mssql_literal(value),
+        _ => format!("'{}'", value.replace('\'', "''")),
+    }
+}
+
+/// Escape a single substituted item value for insertion inside a normal single-quoted
+/// string literal in `connection`'s dialect, returning `(escaped, uses_backslash_escapes)`.
+fn escape_sql_value_for_dialect(
+    value: &str,
+    connection: Option<crate::connection::ConnectionType>,
+) -> (String, bool) {
+    use crate::connection::ConnectionType;
+    match connection {
+        Some(ConnectionType::Bigquery | ConnectionType::Databricks) => {
+            (crate::database::bq_escape(value), true)
+        }
+        Some(ConnectionType::Snowflake | ConnectionType::Mysql | ConnectionType::Redshift) => {
+            (crate::database::my_escape(value), true)
+        }
+        _ => (value.replace('\'', "''"), false),
+    }
+}
+
+/// Whether `prefix` ends with an odd number of consecutive backslashes.
+fn ends_with_odd_backslashes(prefix: &str) -> bool {
+    prefix.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 1
+}
+
+/// Whether `prev` is a BigQuery/Databricks raw-string prefix (`r`, `R`, `rb`, `br`, `RB`,
+/// `BR`) immediately abutting `tok_start` with no intervening whitespace.
+fn has_raw_string_prefix(
+    tokens: &[crate::duckdb_tokens::Token],
+    i: usize,
+    tok_start: usize,
+    connection: Option<crate::connection::ConnectionType>,
+) -> bool {
+    use crate::connection::ConnectionType;
+    if !matches!(
+        connection,
+        Some(ConnectionType::Bigquery | ConnectionType::Databricks)
+    ) || i == 0
+    {
+        return false;
+    }
+    let prev = &tokens[i - 1];
+    prev.start + prev.word.len() == tok_start
+        && matches!(
+            prev.word.as_str(),
+            "r" | "R" | "rb" | "rB" | "Rb" | "RB" | "br" | "bR" | "Br" | "BR"
+        )
+}
+
+/// Substitute only the `{{column}}` spans inside `body` using `escape_val`, copying all
+/// author-written static text in `body` verbatim. When `check_odd_backslash` is true,
+/// refuses a placeholder immediately preceded by an unescaped `\`.
+fn substitute_in_literal_body(
+    step_name: &str,
+    body: &str,
+    item: &Item,
+    safe_path: bool,
+    check_odd_backslash: bool,
+    mut escape_val: impl FnMut(&str) -> Result<String>,
+) -> Result<(String, usize)> {
+    let found = placeholders(body);
+    if found.is_empty() {
+        return Ok((body.to_string(), 0));
+    }
+    let count = found.len();
+    let mut out = String::with_capacity(body.len());
+    let mut at = 0;
+    for (range, column) in found {
+        let before = &body[at..range.start];
+        if check_odd_backslash && ends_with_odd_backslashes(&body[..range.start]) {
+            return Err(Error::BlockFailed {
+                step: step_name.to_string(),
+                reason: format!(
+                    "step '{step_name}': {{{{{column}}}}} cannot immediately follow an unescaped \
+                     backslash in a SQL string literal"
+                ),
+            });
+        }
+        out.push_str(before);
+        let val = lookup_item_column(step_name, column, item)?;
+        let raw = crate::block_tables::json_value_as_string(val);
+        let raw = if safe_path { path_safe(&raw) } else { raw };
+        if raw.contains('\0') {
+            return Err(Error::BlockFailed {
+                step: step_name.to_string(),
+                reason: format!(
+                    "step '{step_name}': item '{}' holds a NUL byte that cannot be written into SQL",
+                    item.key
+                ),
+            });
+        }
+        out.push_str(&escape_val(&raw)?);
+        at = range.end;
+    }
+    out.push_str(&body[at..]);
+    Ok((out, count))
+}
+
+/// Fill `{{column}}` placeholders inside one tokenized SQL string literal (`tokens[i..next_i]`),
+/// preserving the author's original literal form and static text while escaping only
+/// substituted item values for `connection`'s dialect.
+#[allow(clippy::too_many_arguments)]
+fn fill_sql_literal(
+    step_name: &str,
+    raw_sql_slice: &str,
+    file_start: usize,
+    batch: &crate::duckdb_tokens::BatchTokens,
+    i: usize,
+    next_i: usize,
+    expected_placeholders: usize,
+    filled_decoded: &str,
+    item: &Item,
+    safe_path: bool,
+    connection: Option<crate::connection::ConnectionType>,
+) -> Result<String> {
+    use crate::connection::ConnectionType;
+    let tokens = &batch.tokens;
+
+    // 1. Dollar-quoted string (`$$...$$` / `$tag$...$tag$`): backslashes and single quotes
+    //    are literal. Validate the full assembled body+tag so a tag formed across a value
+    //    boundary (such as `US$` inside `$$...$$`, `$ ` after a static `$`, adjacent
+    //    placeholders, or `$t` inside `$t$...$t$`) cannot close the literal early; fall
+    //    back to an escaped single-quoted literal for `connection`'s dialect when unsafe.
+    if next_i == i + 1
+        && raw_sql_slice.starts_with('$')
+        && let Some(close) = raw_sql_slice[1..].find('$')
+    {
+        let tag = &raw_sql_slice[..close + 2];
+        if raw_sql_slice.len() >= 2 * tag.len() && raw_sql_slice.ends_with(tag) {
+            let body = &raw_sql_slice[tag.len()..raw_sql_slice.len() - tag.len()];
+            let (new_body, _) =
+                substitute_in_literal_body(step_name, body, item, safe_path, false, |v| {
+                    Ok(v.to_string())
+                })?;
+            let assembled = format!("{new_body}{tag}");
+            if assembled.find(tag) == Some(new_body.len()) {
+                return Ok(format!("{tag}{assembled}"));
+            }
+            return Ok(quote_sql_string_literal(filled_decoded, connection));
+        }
+    }
+
+    // 2. BigQuery/Databricks raw string (`r'...'`, `rb'...'`, `br'...'`): backslashes are
+    //    literal except before a quote, so refuse values that contain `'`, `\r`, `\n`, or a
+    //    trailing `\` and otherwise preserve the raw string verbatim.
+    if next_i == i + 1
+        && has_raw_string_prefix(tokens, i, tokens[i].start, connection)
+        && raw_sql_slice.starts_with('\'')
+        && raw_sql_slice.ends_with('\'')
+        && raw_sql_slice.len() >= 2
+    {
+        let body = &raw_sql_slice[1..raw_sql_slice.len() - 1];
+        let (new_body, _) =
+            substitute_in_literal_body(step_name, body, item, safe_path, true, |v| {
+                if v.contains(['\'', '\r', '\n']) || v.ends_with('\\') {
+                    return Err(Error::BlockFailed {
+                        step: step_name.to_string(),
+                        reason: format!(
+                            "step '{step_name}': item '{}' holds a quote, newline, or trailing \
+                             backslash that cannot be safely filled into a raw SQL string literal",
+                            item.key
+                        ),
+                    });
+                }
+                Ok(v.to_string())
+            })?;
+        return Ok(format!("'{new_body}'"));
+    }
+
+    // 3. BigQuery/Databricks triple-quoted string (`'''...'''`): keep outer `'''` and
+    //    escape only substituted item values with `bq_escape`.
+    if next_i == i + 1
+        && matches!(
+            connection,
+            Some(ConnectionType::Bigquery | ConnectionType::Databricks)
+        )
+        && raw_sql_slice.starts_with("'''")
+        && raw_sql_slice.ends_with("'''")
+        && raw_sql_slice.len() >= 6
+    {
+        let body = &raw_sql_slice[3..raw_sql_slice.len() - 3];
+        let (new_body, _) =
+            substitute_in_literal_body(step_name, body, item, safe_path, true, |v| {
+                Ok(crate::database::bq_escape(v))
+            })?;
+        return Ok(format!("'''{new_body}'''"));
+    }
+
+    // 4. Single-quoted literals (plain `'...'`, `E'...'` / `e'...'`, `N'...'`, and SQL
+    //    continued literals with optional `--` comments between chunks): substitute inside
+    //    each non-comment string token's body while preserving author bytes and intervening
+    //    comments/whitespace verbatim. For `E'...'` literals (including their continuation
+    //    chunks), double single quotes (`''`) alongside backslash and CR/LF escaping so
+    //    both DuckDB and PostgreSQL parse both `E'...'` and plain continuation chunks as
+    //    one literal.
+    let is_e_literal =
+        tokens[i].word.starts_with(['E', 'e']) && tokens[i].word.as_bytes().get(1) == Some(&b'\'');
+    let mut out = String::with_capacity(raw_sql_slice.len());
+    let mut cursor = 0;
+    let mut replaced_count: usize = 0;
+    let mut span_ok = true;
+    for tok in &tokens[i..next_i] {
+        if tok.is_comment() {
+            continue;
+        }
+        let (Some(tok_file_start), Some(tok_file_end_last)) = (
+            batch.origin.at(tok.start),
+            tok.word
+                .len()
+                .checked_sub(1)
+                .and_then(|last| batch.origin.at(tok.start + last)),
+        ) else {
+            span_ok = false;
+            break;
+        };
+        let rel_start = tok_file_start.saturating_sub(file_start);
+        let rel_end = (tok_file_end_last + 1).saturating_sub(file_start);
+        if rel_end > raw_sql_slice.len() || rel_start < cursor {
+            span_ok = false;
+            break;
+        }
+        out.push_str(&raw_sql_slice[cursor..rel_start]);
+        let chunk = &raw_sql_slice[rel_start..rel_end];
+        if let Some(quote_idx) = chunk.find('\'')
+            && chunk.ends_with('\'')
+            && chunk.len() >= quote_idx + 2
+        {
+            let prefix = &chunk[..quote_idx];
+            let body = &chunk[quote_idx + 1..chunk.len() - 1];
+            let uses_bs = is_e_literal || escape_sql_value_for_dialect("", connection).1;
+            let (new_body, count) =
+                substitute_in_literal_body(step_name, body, item, safe_path, uses_bs, |v| {
+                    if is_e_literal {
+                        Ok(crate::database::my_escape(v)
+                            .replace('\n', "\\n")
+                            .replace('\r', "\\r"))
+                    } else {
+                        Ok(escape_sql_value_for_dialect(v, connection).0)
+                    }
+                })?;
+            replaced_count += count;
+            if rel_start == 0 && prefix.is_empty() && connection == Some(ConnectionType::Mssql) {
+                out.push('N');
+            }
+            out.push_str(prefix);
+            out.push('\'');
+            out.push_str(&new_body);
+            out.push('\'');
+        } else {
+            out.push_str(chunk);
+        }
+        cursor = rel_end;
+    }
+    if span_ok && replaced_count == expected_placeholders {
+        out.push_str(&raw_sql_slice[cursor..]);
+        return Ok(out);
+    }
+
+    // Fallback when a `{{column}}` placeholder was split across a continued literal.
+    Ok(quote_sql_string_literal(filled_decoded, connection))
+}
+
+/// Classification of a DuckDB string literal's SQL position for list placeholder path
+/// safety and containment checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DuckDbPathPos {
+    /// Ordinary SQL data expression (for example `SELECT '{{src_file}}' AS source_name`,
+    /// or a non-path option/argument inside a file-reader call).
+    None,
+    /// Table or file read position (`FROM`, `JOIN`, `USING`, `PIVOT`, `UNPIVOT`,
+    /// comma/parenthesised `FROM` entries, or `COPY ... FROM`).
+    TableRead,
+    /// `COPY ... TO '<file>'` (including under `EXPLAIN [ANALYZE]` or `PREPARE ... AS`).
+    CopyWrite,
+    /// `EXPORT DATABASE [db TO] '<dir>'` (including under `EXPLAIN [ANALYZE]` or `PREPARE`).
+    ExportWrite,
+    /// `IMPORT DATABASE '<dir>'`.
+    ImportDatabase,
+    /// `ATTACH [OR REPLACE] [DATABASE] [IF NOT EXISTS] '<path>'`.
+    Attach,
+    /// File-path argument (first positional argument, list in first positional argument,
+    /// or named `file`/`files`/`path`/`paths` option) of a file-reading function call
+    /// (`read_*`, `*_scan`, `glob`, `st_read*`, `sniff_*`, `parquet_*`, `iceberg_*`).
+    FileCall,
+}
+
+/// Inspect the parenthesised options of an `ATTACH` statement after the target string
+/// literal (`tokens[next_i..]`) and return any declared `TYPE <name>` (lowercased).
+fn attach_statement_type(tokens: &[crate::duckdb_tokens::Token], next_i: usize) -> Option<String> {
+    let mut i = next_i;
+    let mut pdepth = 0usize;
+    while i < tokens.len() {
+        let tok = &tokens[i];
+        if tok.is_comment() {
+            i += 1;
+            continue;
+        }
+        let w = tok.word.as_str();
+        if w == ";" && pdepth == 0 {
+            break;
+        }
+        if w == "(" {
+            pdepth += 1;
+        } else if w == ")" {
+            pdepth = pdepth.saturating_sub(1);
+        } else if pdepth > 0 && w.eq_ignore_ascii_case("type") {
+            let mut j = i + 1;
+            while j < tokens.len() && tokens[j].is_comment() {
+                j += 1;
+            }
+            // Skip optional `=`, `:=`, or `=>` separator before the type value.
+            if j < tokens.len() && matches!(tokens[j].word.as_str(), "=" | ":=" | "=>") {
+                j += 1;
+                if j < tokens.len() && tokens[j].word.as_str() == ">" {
+                    j += 1;
+                }
+                while j < tokens.len() && tokens[j].is_comment() {
+                    j += 1;
+                }
+            }
+            if let Some(val_tok) = tokens.get(j) {
+                let raw = val_tok.word.as_str();
+                let unquoted = if raw.len() >= 2
+                    && ((raw.starts_with('\'') && raw.ends_with('\''))
+                        || (raw.starts_with('"') && raw.ends_with('"')))
+                {
+                    &raw[1..raw.len() - 1]
+                } else {
+                    raw
+                };
+                if !unquoted.is_empty() {
+                    return Some(unquoted.to_ascii_lowercase());
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// If `raw` names a local database file target in a DuckDB `ATTACH` statement (not
+/// `:memory:`, not a remote URL, not a known remote/connection-string `TYPE` such as
+/// `postgres` or `bigquery`, and not a remote/extension connection string such as `md:` or
+/// `postgres:`), return the local filesystem path portion (recursively stripping any
+/// `ducklake:`, `sqlite:`, `sqlite3:`, `sqlite_scanner:`, `duckdb:`, or `delta:` prefix).
+/// Fails closed for unknown or file-backed `TYPE` values (such as `sqlite3`, `sqlite_scanner`,
+/// or `delta`) so local paths are always encoded and checked.
+fn local_attach_target<'a>(raw: &'a str, attach_type: Option<&str>) -> Option<&'a str> {
+    if let Some(ty) = attach_type
+        && matches!(
+            ty,
+            "postgres"
+                | "postgresql"
+                | "postgres_scanner"
+                | "mysql"
+                | "mysql_scanner"
+                | "mssql"
+                | "bigquery"
+                | "snowflake"
+                | "databricks"
+                | "redshift"
+                | "athena"
+                | "motherduck"
+                | "md"
+                | "iceberg"
+                | "unity_catalog"
+                | "http"
+                | "https"
+        )
+    {
+        return None;
+    }
+    let mut cur = raw.trim();
+    loop {
+        if cur.is_empty() || cur.eq_ignore_ascii_case(":memory:") || is_network_remote(cur) {
+            return None;
+        }
+        let lower = cur.to_ascii_lowercase();
+        let mut stripped = false;
+        for local_prefix in [
+            "ducklake:",
+            "sqlite:",
+            "sqlite3:",
+            "sqlite_scanner:",
+            "duckdb:",
+            "delta:",
+        ] {
+            if lower.starts_with(local_prefix) {
+                cur = cur[local_prefix.len()..].trim();
+                stripped = true;
+                break;
+            }
+        }
+        if stripped {
+            continue;
+        }
+        for non_local_prefix in [
+            "md:",
+            "motherduck:",
+            "postgres:",
+            "postgresql:",
+            "mysql:",
+            "mssql:",
+            "bigquery:",
+            "snowflake:",
+            "redshift:",
+            "athena:",
+            "iceberg:",
+            "unity_catalog:",
+        ] {
+            if lower.starts_with(non_local_prefix) {
+                return None;
+            }
+        }
+        return Some(cur);
+    }
+}
+
+/// Whether `fn_lc` (lowercased, unquoted) names a built-in DuckDB file-reading function
+/// whose first positional argument (or named `file`/`files`/`path`/`paths` option) is a
+/// filesystem path or URL.
+fn is_known_duckdb_file_reader(fn_lc: &str) -> bool {
+    matches!(
+        fn_lc,
+        "read_csv"
+            | "read_csv_auto"
+            | "read_parquet"
+            | "read_json"
+            | "read_json_auto"
+            | "read_json_objects"
+            | "read_json_objects_auto"
+            | "read_ndjson"
+            | "read_ndjson_auto"
+            | "read_ndjson_objects"
+            | "read_text"
+            | "read_blob"
+            | "read_xlsx"
+            | "read_avro"
+            | "read_lines"
+            | "sniff_csv"
+            | "parquet_metadata"
+            | "parquet_schema"
+            | "parquet_file_metadata"
+            | "parquet_kv_metadata"
+            | "parquet_bloom_probe"
+            | "parquet_scan"
+            | "iceberg_scan"
+            | "iceberg_metadata"
+            | "iceberg_snapshots"
+            | "delta_scan"
+            | "sqlite_scan"
+            | "st_read"
+            | "st_read_meta"
+            | "csv_scan"
+            | "json_scan"
+            | "excel_scan"
+            | "arrow_scan"
+            | "glob"
+    )
+}
+
+/// Whether `fn_lc` (lowercased, unquoted) matches a broader DuckDB local-file-reading
+/// function naming family when appearing in table-function position.
+fn is_duckdb_file_path_function(fn_lc: &str) -> bool {
+    is_known_duckdb_file_reader(fn_lc)
+        || fn_lc.starts_with("read_")
+        || fn_lc.starts_with("sniff_")
+        || fn_lc.starts_with("parquet_")
+        || fn_lc.starts_with("iceberg_")
+        || fn_lc.starts_with("st_read")
+        || (fn_lc.ends_with("_scan")
+            && !matches!(
+                fn_lc,
+                "postgres_scan"
+                    | "mysql_scan"
+                    | "mssql_scan"
+                    | "bigquery_scan"
+                    | "snowflake_scan"
+                    | "redshift_scan"
+                    | "athena_scan"
+                    | "motherduck_scan"
+            ))
+}
+
+/// Whether `word_lc` (lowercased) is a DuckDB `PIVOT`/`UNPIVOT` keyword (including the
+/// `PIVOT_WIDER`/`PIVOT_LONGER` synonyms recognised by `duckdb_lineage`).
+fn is_pivot_keyword(word_lc: &str) -> bool {
+    matches!(
+        word_lc,
+        "pivot" | "unpivot" | "pivot_wider" | "pivot_longer"
+    )
+}
+
+/// Whether `tokens[from_idx]` (known to be `"from"`, case-insensitively) introduces a SQL
+/// `FROM` table-reference clause rather than an `IS [NOT] DISTINCT FROM` predicate or a
+/// scalar `EXTRACT`/`TRIM`/`BTRIM`/`LTRIM`/`RTRIM`/`SUBSTRING`/`OVERLAY` argument.
+fn is_table_from_keyword(tokens: &[crate::duckdb_tokens::Token], from_idx: usize) -> bool {
+    let prev_non_comment = |mut idx: usize| -> Option<(usize, &str)> {
+        while idx > 0 {
+            idx -= 1;
+            if !tokens[idx].is_comment() {
+                return Some((idx, tokens[idx].word.as_str()));
+            }
+        }
+        None
+    };
+    if let Some((di, dw)) = prev_non_comment(from_idx)
+        && dw.eq_ignore_ascii_case("distinct")
+        && let Some((bi, bw)) = prev_non_comment(di)
+        && (bw.eq_ignore_ascii_case("is")
+            || (bw.eq_ignore_ascii_case("not")
+                && prev_non_comment(bi).is_some_and(|(_, w)| w.eq_ignore_ascii_case("is"))))
+    {
+        return false;
+    }
+    let mut pdepth = 0usize;
+    let mut scan = from_idx;
+    while let Some((si, sw)) = prev_non_comment(scan) {
+        scan = si;
+        if sw == ")" {
+            pdepth += 1;
+        } else if sw == "(" {
+            if pdepth == 0 {
+                if let Some((_, fn_word)) = prev_non_comment(si) {
+                    let fn_lc = unquote_duckdb_ident(fn_word).to_ascii_lowercase();
+                    if matches!(
+                        fn_lc.as_str(),
+                        "extract" | "trim" | "btrim" | "ltrim" | "rtrim" | "substring" | "overlay"
+                    ) {
+                        return false;
+                    }
+                }
+                break;
+            }
+            pdepth -= 1;
+        } else if sw == ";" && pdepth == 0 {
+            break;
+        }
+    }
+    true
+}
+
+/// Whether `tokens[idx]` (`word`) introduces a DuckDB table or file reference (`FROM` in
+/// table position, `JOIN`, `USING`, `PIVOT`, `UNPIVOT`, `PIVOT_WIDER`, `PIVOT_LONGER`).
+fn is_table_intro_keyword(tokens: &[crate::duckdb_tokens::Token], idx: usize, word: &str) -> bool {
+    let lc = word.to_ascii_lowercase();
+    if lc == "from" {
+        is_table_from_keyword(tokens, idx)
+    } else {
+        matches!(lc.as_str(), "join" | "using") || is_pivot_keyword(&lc)
+    }
+}
+
+/// Whether a comma at `comma_idx` separates entries in a `FROM`/`JOIN`/`USING` table list
+/// (rather than `VALUES`, `SELECT`, `WITH`, a function call, or another non-table clause).
+fn comma_is_in_from_clause(tokens: &[crate::duckdb_tokens::Token], comma_idx: usize) -> bool {
+    let prev_non_comment = |mut idx: usize| -> Option<(usize, &str)> {
+        while idx > 0 {
+            idx -= 1;
+            if !tokens[idx].is_comment() {
+                return Some((idx, tokens[idx].word.as_str()));
+            }
+        }
+        None
+    };
+    let mut pdepth = 0usize;
+    let mut bdepth = 0usize;
+    let mut cdepth = 0usize;
+    let mut scan = comma_idx;
+    while let Some((si, sw)) = prev_non_comment(scan) {
+        scan = si;
+        match sw {
+            ")" => pdepth += 1,
+            "]" => bdepth += 1,
+            "}" => cdepth += 1,
+            "(" => {
+                if pdepth == 0 && bdepth == 0 && cdepth == 0 {
+                    let mut outer = si;
+                    while let Some((pi, pw)) = prev_non_comment(outer) {
+                        if pw == "(" {
+                            outer = pi;
+                            continue;
+                        }
+                        return is_table_intro_keyword(tokens, pi, pw);
+                    }
+                    return false;
+                }
+                pdepth = pdepth.saturating_sub(1);
+            }
+            "[" => {
+                if bdepth == 0 {
+                    return false;
+                }
+                bdepth -= 1;
+            }
+            "{" => {
+                if cdepth == 0 {
+                    return false;
+                }
+                cdepth -= 1;
+            }
+            ";" if pdepth == 0 && bdepth == 0 && cdepth == 0 => return false,
+            _ if pdepth == 0 && bdepth == 0 && cdepth == 0 => {
+                let lc = sw.to_ascii_lowercase();
+                if lc == "from" {
+                    if is_table_from_keyword(tokens, si) {
+                        return true;
+                    }
+                    continue;
+                }
+                if matches!(lc.as_str(), "join" | "using") {
+                    return true;
+                }
+                if is_pivot_keyword(&lc) {
+                    // SQL-standard table-suffix `<table_expr> PIVOT (...)` / `UNPIVOT (...)`
+                    // continues the enclosing `FROM` list; statement-form `PIVOT <src> ON ...`
+                    // starts a statement or subquery and terminates the scan.
+                    let next_is_paren = {
+                        let mut ni = si + 1;
+                        while ni < tokens.len() && tokens[ni].is_comment() {
+                            ni += 1;
+                        }
+                        ni < tokens.len() && tokens[ni].word == "("
+                    };
+                    let prev_starts_stmt = match prev_non_comment(si) {
+                        None => true,
+                        Some((_, pw)) => matches!(
+                            pw.to_ascii_lowercase().as_str(),
+                            "(" | ";" | "as" | "union" | "intersect" | "except"
+                        ),
+                    };
+                    if next_is_paren && !prev_starts_stmt {
+                        continue;
+                    }
+                    return false;
+                }
+                if matches!(
+                    lc.as_str(),
+                    "select"
+                        | "where"
+                        | "having"
+                        | "group"
+                        | "order"
+                        | "set"
+                        | "values"
+                        | "returning"
+                        | "with"
+                        | "into"
+                ) {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether `tokens[fn_idx]` sits in a DDL/DML/CTE/alias identifier declaration position
+/// (such as `CREATE TABLE read_prices (...)`, `INSERT INTO read_prices (...)`,
+/// `WITH read_rows(...) AS (...)`, or `CREATE MACRO read_metric(...)`) rather than a
+/// function call.
+fn is_ddl_or_cte_ident_position(
+    tokens: &[crate::duckdb_tokens::Token],
+    fn_idx: usize,
+    close_paren_idx: usize,
+) -> bool {
+    let prev_non_comment = |mut idx: usize| -> Option<(usize, &str)> {
+        while idx > 0 {
+            idx -= 1;
+            if !tokens[idx].is_comment() {
+                return Some((idx, tokens[idx].word.as_str()));
+            }
+        }
+        None
+    };
+    let next_non_comment = |mut idx: usize| -> Option<(usize, &str)> {
+        idx += 1;
+        while idx < tokens.len() {
+            if !tokens[idx].is_comment() {
+                return Some((idx, tokens[idx].word.as_str()));
+            }
+            idx += 1;
+        }
+        None
+    };
+    // `WITH [RECURSIVE] ..., name(col1, col2) AS [NOT] [MATERIALIZED] (...)` is a CTE column
+    // list. Never apply this in table-function position so `FROM read_csv(...) AS alias` stays
+    // enforced as a file reader.
+    if !is_table_function_position(tokens, fn_idx)
+        && let Some((as_i, as_w)) = next_non_comment(close_paren_idx)
+        && as_w.eq_ignore_ascii_case("as")
+    {
+        let is_cte_body = match next_non_comment(as_i) {
+            Some((_, "(")) => true,
+            Some((m_i, w)) if w.eq_ignore_ascii_case("materialized") => {
+                next_non_comment(m_i).is_some_and(|(_, w2)| w2 == "(")
+            }
+            Some((n_i, w)) if w.eq_ignore_ascii_case("not") => next_non_comment(n_i)
+                .filter(|(_, w2)| w2.eq_ignore_ascii_case("materialized"))
+                .and_then(|(m_i, _)| next_non_comment(m_i))
+                .is_some_and(|(_, w3)| w3 == "("),
+            _ => false,
+        };
+        if is_cte_body {
+            return true;
+        }
+    }
+    // Skip any leading `schema.` or `catalog.schema.` qualifier before `fn_idx`.
+    let mut head = fn_idx;
+    while let Some((dot_i, dot_w)) = prev_non_comment(head) {
+        if dot_w == "."
+            && let Some((qual_i, _)) = prev_non_comment(dot_i)
+        {
+            head = qual_i;
+            continue;
+        }
+        break;
+    }
+    let Some((_, prev_word)) = prev_non_comment(head) else {
+        return false;
+    };
+    let prev_lc = prev_word.to_ascii_lowercase();
+    matches!(
+        prev_lc.as_str(),
+        "table"
+            | "view"
+            | "into"
+            | "with"
+            | "recursive"
+            | "macro"
+            | "function"
+            | "index"
+            | "on"
+            | "as"
+            | "exists"
+            | "replace"
+            | "temp"
+            | "temporary"
+            | "update"
+            | "alter"
+            | "drop"
+            | "truncate"
+            | "type"
+            | "sequence"
+            | "schema"
+    )
+}
+
+/// Whether `tokens[fn_idx]` sits in a DuckDB table-function call position (`FROM`, `JOIN`,
+/// `USING`, `PIVOT`, `UNPIVOT`, `CALL`, or a comma-separated table entry in a `FROM`/
+/// `JOIN`/`USING` clause).
+fn is_table_function_position(tokens: &[crate::duckdb_tokens::Token], fn_idx: usize) -> bool {
+    let prev_non_comment = |mut idx: usize| -> Option<(usize, &str)> {
+        while idx > 0 {
+            idx -= 1;
+            if !tokens[idx].is_comment() {
+                return Some((idx, tokens[idx].word.as_str()));
+            }
+        }
+        None
+    };
+    // Skip optional `schema.` qualifier.
+    let mut head = fn_idx;
+    while let Some((dot_i, dot_w)) = prev_non_comment(head) {
+        if dot_w == "."
+            && let Some((qual_i, _)) = prev_non_comment(dot_i)
+        {
+            head = qual_i;
+            continue;
+        }
+        break;
+    }
+    let Some((prev_i, prev_w)) = prev_non_comment(head) else {
+        return false;
+    };
+    let prev_lc = prev_w.to_ascii_lowercase();
+    if is_table_intro_keyword(tokens, prev_i, prev_w)
+        || matches!(prev_lc.as_str(), "call" | "lateral")
+    {
+        return true;
+    }
+    if prev_w == "(" {
+        let mut outer = prev_i;
+        while let Some((pi, pw)) = prev_non_comment(outer) {
+            if pw == "(" {
+                outer = pi;
+                continue;
+            }
+            if pw == "," {
+                return comma_is_in_from_clause(tokens, pi);
+            }
+            return is_table_intro_keyword(tokens, pi, pw);
+        }
+        return false;
+    }
+    if prev_w == "," {
+        return comma_is_in_from_clause(tokens, prev_i);
+    }
+    false
+}
+
+/// How a string literal inside a file-reading function's path argument should be handled
+/// by [`fill_sql_detailed`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FileCallLitMode {
+    /// Complete single local string literal (no `||` concatenation or cast).
+    StandaloneLocal,
+    /// Part of a local `||`-concatenated or cast path expression whose complete assembled
+    /// path has already been pushed to `local_read_paths`.
+    ConcatLocal,
+    /// Part of a remote URL path expression (leave placeholders raw, do not record locally).
+    RemoteRaw,
+}
+
+/// Split `tokens[start..end]` by top-level `,` (ignoring commas inside nested `()`, `[]`,
+/// `{}` and skipping comments).
+fn split_top_level_commas(
+    tokens: &[crate::duckdb_tokens::Token],
+    start: usize,
+    end: usize,
+) -> Vec<(usize, usize)> {
+    let mut parts = Vec::new();
+    let mut pdepth = 0usize;
+    let mut bdepth = 0usize;
+    let mut cdepth = 0usize;
+    let mut cur_start = start;
+    let mut i = start;
+    while i < end {
+        if tokens[i].is_comment() {
+            i += 1;
+            continue;
+        }
+        match tokens[i].word.as_str() {
+            "(" => pdepth += 1,
+            ")" => pdepth = pdepth.saturating_sub(1),
+            "[" => bdepth += 1,
+            "]" => bdepth = bdepth.saturating_sub(1),
+            "{" => cdepth += 1,
+            "}" => cdepth = cdepth.saturating_sub(1),
+            "," if pdepth == 0 && bdepth == 0 && cdepth == 0 => {
+                parts.push((cur_start, i));
+                cur_start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if (cur_start..end).any(|j| !tokens[j].is_comment()) {
+        parts.push((cur_start, end));
+    }
+    parts
+}
+
+/// Skip leading and trailing comments (and matching outer parentheses) in `tokens[start..end]`.
+fn trim_expr_bounds(
+    tokens: &[crate::duckdb_tokens::Token],
+    mut start: usize,
+    mut end: usize,
+) -> (usize, usize) {
+    loop {
+        while start < end && tokens[start].is_comment() {
+            start += 1;
+        }
+        while end > start && tokens[end - 1].is_comment() {
+            end -= 1;
+        }
+        if start + 1 < end
+            && tokens[start].word == "("
+            && tokens[end - 1].word == ")"
+            && matching_close(tokens, start, end, "(", ")") == Some(end - 1)
+        {
+            start += 1;
+            end -= 1;
+            continue;
+        }
+        return (start, end);
+    }
+}
+
+/// Find the index of the closing delimiter matching `tokens[open_idx]` within `open_idx..limit`.
+fn matching_close(
+    tokens: &[crate::duckdb_tokens::Token],
+    open_idx: usize,
+    limit: usize,
+    open: &str,
+    close: &str,
+) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut i = open_idx;
+    while i < limit {
+        if tokens[i].is_comment() {
+            i += 1;
+            continue;
+        }
+        let w = tokens[i].word.as_str();
+        if w == open {
+            depth += 1;
+        } else if w == close {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Parse one path expression element `tokens[start..end]` inside a DuckDB file-reading
+/// function call as a string literal or `||`-concatenated sequence of string literals (each
+/// optionally followed by a `::TYPE` cast). Returns `Some((literals, is_complex))` where
+/// `literals` holds `(tok_idx, decoded_text)` for each literal part and `is_complex` is true
+/// when the expression uses `||` or a `::TYPE` cast. Returns `None` for any dynamic or
+/// non-literal expression (such as `concat(...)`, `getvariable(...)`, or a column reference).
+fn parse_file_call_literal_chain(
+    batch_bytes: &[u8],
+    tokens: &[crate::duckdb_tokens::Token],
+    start: usize,
+    end: usize,
+) -> Option<(Vec<(usize, String)>, bool)> {
+    let (mut i, limit) = trim_expr_bounds(tokens, start, end);
+    if i >= limit {
+        return None;
+    }
+    let mut parts: Vec<(usize, String)> = Vec::new();
+    let mut is_complex = false;
+    loop {
+        while i < limit && tokens[i].is_comment() {
+            i += 1;
+        }
+        if i >= limit {
+            return None;
+        }
+        if !crate::duckdb_tokens::opens_string_literal(&tokens[i].word) {
+            return None;
+        }
+        let (decoded, next_i) =
+            crate::duckdb_tokens::decode_string_literal(batch_bytes, tokens, i)?;
+        if next_i > limit {
+            return None;
+        }
+        parts.push((i, decoded));
+        i = next_i;
+
+        // Allow optional `::VARCHAR` / `::TEXT` / `::STRING` cast suffix(es).
+        loop {
+            while i < limit && tokens[i].is_comment() {
+                i += 1;
+            }
+            if i >= limit {
+                break;
+            }
+            let is_double_colon = tokens[i].word == "::"
+                || (tokens[i].word == ":"
+                    && i + 1 < limit
+                    && tokens[i + 1].word == ":"
+                    && tokens[i].start + 1 == tokens[i + 1].start);
+            if !is_double_colon {
+                break;
+            }
+            is_complex = true;
+            i += if tokens[i].word == "::" { 1 } else { 2 };
+            while i < limit && tokens[i].is_comment() {
+                i += 1;
+            }
+            if i >= limit {
+                return None;
+            }
+            // Skip type identifier (and optional `(len)` parameter, e.g. `VARCHAR(255)`).
+            i += 1;
+            while i < limit && tokens[i].is_comment() {
+                i += 1;
+            }
+            if i < limit && tokens[i].word == "(" {
+                let close = matching_close(tokens, i, limit, "(", ")")?;
+                i = close + 1;
+            }
+        }
+
+        while i < limit && tokens[i].is_comment() {
+            i += 1;
+        }
+        if i >= limit {
+            break;
+        }
+        // Expect `||` concatenation operator (single token `"||"` or adjacent `"|"` `"|"`).
+        if tokens[i].word == "||" {
+            is_complex = true;
+            i += 1;
+        } else if tokens[i].word == "|"
+            && i + 1 < limit
+            && tokens[i + 1].word == "|"
+            && tokens[i].start + 1 == tokens[i + 1].start
+        {
+            is_complex = true;
+            i += 2;
+        } else {
+            return None;
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some((parts, is_complex))
+    }
+}
+
+/// Inspect every DuckDB file-reading function call in `batch` forward from `fn_name(...)`,
+/// classifying its file-path argument literals (`StandaloneLocal`, `ConcatLocal`, or
+/// `RemoteRaw`), assembling `||`-concatenated or cast local paths into `local_read_paths`,
+/// setting `has_uncacheable_read` for remote concatenated URLs, and failing closed on
+/// unresolvable non-literal path expressions (such as `concat(...)` or `getvariable(...)`).
+#[allow(clippy::too_many_arguments)]
+fn collect_file_call_path_literals(
+    step_name: &str,
+    batch: &crate::duckdb_tokens::BatchTokens,
+    item: &Item,
+    local_read_paths: &mut Vec<(String, AssetKind)>,
+    has_uncacheable_read: &mut bool,
+) -> Result<HashMap<usize, FileCallLitMode>> {
+    let tokens = &batch.tokens;
+    let batch_bytes = batch.text.as_bytes();
+    let mut modes: HashMap<usize, FileCallLitMode> = HashMap::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        if tokens[i].is_comment() {
+            i += 1;
+            continue;
+        }
+        if crate::duckdb_tokens::opens_string_literal(&tokens[i].word)
+            && let Some((_, next_i)) =
+                crate::duckdb_tokens::decode_string_literal(batch_bytes, tokens, i)
+        {
+            i = next_i;
+            continue;
+        }
+        let fn_lc = unquote_duckdb_ident(&tokens[i].word).to_ascii_lowercase();
+        if is_duckdb_file_path_function(&fn_lc) {
+            let mut open = i + 1;
+            while open < tokens.len() && tokens[open].is_comment() {
+                open += 1;
+            }
+            if open < tokens.len()
+                && tokens[open].word == "("
+                && let Some(close) = matching_close(tokens, open, tokens.len(), "(", ")")
+                && !is_ddl_or_cte_ident_position(tokens, i, close)
+            {
+                let args = split_top_level_commas(tokens, open + 1, close);
+                let in_table_pos = is_table_function_position(tokens, i);
+                let is_file_call = if fn_lc == "glob" {
+                    // DuckDB's 2-argument `glob(string, pattern)` is a scalar string matcher;
+                    // only 1-argument `glob(path)` in table-function position reads files.
+                    args.len() == 1 && in_table_pos
+                } else {
+                    is_known_duckdb_file_reader(&fn_lc) || in_table_pos
+                };
+                if !is_file_call {
+                    i += 1;
+                    continue;
+                }
+                let mut positional_idx = 0usize;
+                for (arg_start, arg_end) in args {
+                    let (a_start, a_end) = trim_expr_bounds(tokens, arg_start, arg_end);
+                    if a_start >= a_end {
+                        continue;
+                    }
+                    // Check whether this argument is a named parameter (`param =|:=|=> value`).
+                    let mut val_start = a_start;
+                    let mut named: Option<String> = None;
+                    let mut sep = a_start + 1;
+                    while sep < a_end && tokens[sep].is_comment() {
+                        sep += 1;
+                    }
+                    if sep < a_end && matches!(tokens[sep].word.as_str(), "=" | ":=" | "=>") {
+                        named =
+                            Some(unquote_duckdb_ident(&tokens[a_start].word).to_ascii_lowercase());
+                        val_start = sep + 1;
+                        if tokens[sep].word == "="
+                            && val_start < a_end
+                            && tokens[val_start].word == ">"
+                        {
+                            val_start += 1;
+                        }
+                    }
+                    let is_path_arg = match named.as_deref() {
+                        Some(p) => matches!(p, "file" | "files" | "path" | "paths"),
+                        None => {
+                            let is_first = positional_idx == 0;
+                            positional_idx += 1;
+                            is_first
+                        }
+                    };
+                    if !is_path_arg {
+                        continue;
+                    }
+                    let (v_start, v_end) = trim_expr_bounds(tokens, val_start, a_end);
+                    if v_start >= v_end {
+                        continue;
+                    }
+                    // A path argument may be a single expression or a `[...]` list of them.
+                    let elements: Vec<(usize, usize)> = if tokens[v_start].word == "["
+                        && tokens[v_end - 1].word == "]"
+                        && matching_close(tokens, v_start, v_end, "[", "]") == Some(v_end - 1)
+                    {
+                        split_top_level_commas(tokens, v_start + 1, v_end - 1)
+                    } else {
+                        vec![(v_start, v_end)]
+                    };
+                    for (e_start, e_end) in elements {
+                        let Some((parts, is_complex)) =
+                            parse_file_call_literal_chain(batch_bytes, tokens, e_start, e_end)
+                        else {
+                            return Err(Error::BlockFailed {
+                                step: step_name.to_string(),
+                                reason: format!(
+                                    "step '{step_name}': file path in '{}()' inside a list must \
+                                     be a string literal (or string literals joined with ||) so \
+                                     arc can verify it stays inside the Protocol's folder",
+                                    tokens[i].word
+                                ),
+                            });
+                        };
+                        let raw_joined: String = parts.iter().map(|(_, s)| s.as_str()).collect();
+                        if is_network_remote(&raw_joined) {
+                            *has_uncacheable_read = true;
+                            for (tok_idx, _) in parts {
+                                modes.insert(tok_idx, FileCallLitMode::RemoteRaw);
+                            }
+                        } else if !is_complex && parts.len() == 1 {
+                            modes.insert(parts[0].0, FileCallLitMode::StandaloneLocal);
+                        } else {
+                            let mut assembled = String::new();
+                            for (tok_idx, dec) in &parts {
+                                let filled_part = fill_string(step_name, dec, item, true)?;
+                                if filled_part.contains('\0') {
+                                    return Err(Error::BlockFailed {
+                                        step: step_name.to_string(),
+                                        reason: format!(
+                                            "step '{step_name}': item '{}' holds a NUL byte that \
+                                             cannot be written into SQL",
+                                            item.key
+                                        ),
+                                    });
+                                }
+                                assembled.push_str(&filled_part);
+                                modes.insert(*tok_idx, FileCallLitMode::ConcatLocal);
+                            }
+                            let kind = if assembled.contains(['*', '?', '[']) {
+                                AssetKind::Pattern
+                            } else {
+                                AssetKind::File
+                            };
+                            local_read_paths.push((assembled, kind));
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    Ok(modes)
+}
+
+/// Classify whether the DuckDB string literal at `lit_idx` appears in a file-path SQL
+/// position (`ATTACH`, `IMPORT DATABASE`, the file-path argument of a file-reading
+/// function call, `COPY ... TO`/`FROM`, `EXPORT DATABASE`, or a
+/// `FROM`/`JOIN`/`USING`/`PIVOT`/`UNPIVOT` file reference) rather than an ordinary SQL
+/// data expression or non-path option literal.
+fn duckdb_literal_path_position(
+    tokens: &[crate::duckdb_tokens::Token],
+    lit_idx: usize,
+) -> DuckDbPathPos {
+    let prev_non_comment = |mut idx: usize| -> Option<(usize, &str)> {
+        while idx > 0 {
+            idx -= 1;
+            if !tokens[idx].is_comment() {
+                return Some((idx, tokens[idx].word.as_str()));
+            }
+        }
+        None
+    };
+
+    let Some((prev_idx, prev_word)) = prev_non_comment(lit_idx) else {
+        return DuckDbPathPos::None;
+    };
+
+    // Match all `ATTACH` target forms:
+    // `ATTACH [OR REPLACE] [DATABASE] [IF NOT EXISTS] '<path>'`.
+    {
+        let mut cursor = lit_idx;
+        if let Some((i1, w1)) = prev_non_comment(cursor)
+            && w1.eq_ignore_ascii_case("exists")
+            && let Some((i2, w2)) = prev_non_comment(i1)
+            && w2.eq_ignore_ascii_case("not")
+            && let Some((i3, w3)) = prev_non_comment(i2)
+            && w3.eq_ignore_ascii_case("if")
+        {
+            cursor = i3;
+        }
+        if let Some((i_db, w_db)) = prev_non_comment(cursor)
+            && w_db.eq_ignore_ascii_case("database")
+        {
+            cursor = i_db;
+        }
+        if let Some((i1, w1)) = prev_non_comment(cursor)
+            && w1.eq_ignore_ascii_case("replace")
+            && let Some((i2, w2)) = prev_non_comment(i1)
+            && w2.eq_ignore_ascii_case("or")
+        {
+            cursor = i2;
+        }
+        if prev_non_comment(cursor).is_some_and(|(_, w)| w.eq_ignore_ascii_case("attach")) {
+            return DuckDbPathPos::Attach;
+        }
+    }
+
+    let prev_lc = prev_word.to_ascii_lowercase();
+    if prev_lc == "database" {
+        return match prev_non_comment(prev_idx).map(|(_, w)| w.to_ascii_lowercase()) {
+            Some(ref w) if w == "import" => DuckDbPathPos::ImportDatabase,
+            Some(ref w) if w == "export" => DuckDbPathPos::ExportWrite,
+            _ => DuckDbPathPos::None,
+        };
+    }
+    if is_table_intro_keyword(tokens, prev_idx, prev_word) {
+        return DuckDbPathPos::TableRead;
+    }
+    // Only `COPY ... TO '<path>'` and `EXPORT DATABASE <db> TO '<path>'` (including under
+    // `EXPLAIN [ANALYZE]` or `PREPARE ... AS`) take a file or directory path after `TO`;
+    // `SIMILAR TO '<pattern>'` and `SET ... TO '<value>'` are ordinary data literals.
+    if prev_lc == "to" {
+        if prev_non_comment(prev_idx).is_some_and(|(_, w)| w.eq_ignore_ascii_case("similar")) {
+            return DuckDbPathPos::None;
+        }
+        // Verify `TO` is at top-level parenthesis depth inside its statement and find the
+        // statement's starting token index.
+        let mut pdepth = 0usize;
+        let mut scan = prev_idx;
+        let mut stmt_start = 0usize;
+        while let Some((si, sw)) = prev_non_comment(scan) {
+            scan = si;
+            match sw {
+                ")" => pdepth += 1,
+                "(" => {
+                    if pdepth == 0 {
+                        return DuckDbPathPos::None;
+                    }
+                    pdepth -= 1;
+                }
+                ";" if pdepth == 0 => {
+                    stmt_start = si + 1;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let next_non_comment = |mut idx: usize| -> Option<(usize, &str)> {
+            while idx < prev_idx {
+                if !tokens[idx].is_comment() {
+                    return Some((idx, tokens[idx].word.as_str()));
+                }
+                idx += 1;
+            }
+            None
+        };
+        // Strip leading `EXPLAIN [ (options) ] [ANALYZE|ANALYSE]` and
+        // `PREPARE <name> [ (types) ] AS` wrappers to inspect the underlying statement.
+        let mut cur = stmt_start;
+        while let Some((wi, w)) = next_non_comment(cur) {
+            if w.eq_ignore_ascii_case("explain") {
+                cur = wi + 1;
+                if let Some((pi, "(")) = next_non_comment(cur)
+                    && let Some(close) = matching_close(tokens, pi, prev_idx, "(", ")")
+                {
+                    cur = close + 1;
+                }
+                if let Some((ai, aw)) = next_non_comment(cur)
+                    && (aw.eq_ignore_ascii_case("analyze") || aw.eq_ignore_ascii_case("analyse"))
+                {
+                    cur = ai + 1;
+                }
+                continue;
+            }
+            if w.eq_ignore_ascii_case("prepare") {
+                cur = wi + 1;
+                if let Some((ni, _)) = next_non_comment(cur) {
+                    cur = ni + 1;
+                }
+                if let Some((pi, "(")) = next_non_comment(cur)
+                    && let Some(close) = matching_close(tokens, pi, prev_idx, "(", ")")
+                {
+                    cur = close + 1;
+                }
+                if let Some((ai, aw)) = next_non_comment(cur)
+                    && aw.eq_ignore_ascii_case("as")
+                {
+                    cur = ai + 1;
+                }
+                continue;
+            }
+            if w.eq_ignore_ascii_case("copy") {
+                return DuckDbPathPos::CopyWrite;
+            }
+            if w.eq_ignore_ascii_case("export") {
+                return DuckDbPathPos::ExportWrite;
+            }
+            return DuckDbPathPos::None;
+        }
+        return DuckDbPathPos::None;
+    }
+
+    // Comma-separated (`FROM a, 'data.csv'`) or parenthesised (`FROM ('data.csv')`,
+    // `FROM a, ('data.csv')`, `FROM ('data.csv' JOIN b ON true)`) table/file literals.
+    // Inspect only tokens immediately preceding `lit_idx` so ordinary literals inside
+    // `JOIN ... ON ...` or `PIVOT ... ON ...` expressions stay `DuckDbPathPos::None`.
+    if prev_word == "," {
+        return if comma_is_in_from_clause(tokens, prev_idx) {
+            DuckDbPathPos::TableRead
+        } else {
+            DuckDbPathPos::None
+        };
+    }
+    if prev_word == "(" {
+        let mut outer_open = prev_idx;
+        while let Some((pi, pw)) = prev_non_comment(outer_open) {
+            if pw == "(" {
+                outer_open = pi;
+                continue;
+            }
+            if pw == "," {
+                return if comma_is_in_from_clause(tokens, pi) {
+                    DuckDbPathPos::TableRead
+                } else {
+                    DuckDbPathPos::None
+                };
+            }
+            return if is_table_intro_keyword(tokens, pi, pw) {
+                DuckDbPathPos::TableRead
+            } else {
+                DuckDbPathPos::None
+            };
+        }
+    }
+    DuckDbPathPos::None
+}
+
+/// Like [`fill_sql`], also returning the concrete local paths filled into string literals,
+/// accepting an explicit engine for tokenization and an optional target connection dialect
+/// for SQL string-literal escaping.
+pub(crate) fn fill_sql_detailed(
+    step_name: &str,
+    sql: &str,
+    item: &Item,
+    assets: &crate::asset::StepAssets,
+    engine: Option<&dyn crate::engine::Engine>,
+    connection: Option<crate::connection::ConnectionType>,
+) -> Result<FilledSql> {
+    let mut replacements: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+    let mut local_read_paths: Vec<(String, AssetKind)> = Vec::new();
+    let mut local_write_paths: Vec<(String, AssetKind)> = Vec::new();
+    let mut replaced_graph_reads: BTreeSet<String> = BTreeSet::new();
+    let mut has_uncacheable_read = false;
+
+    if let Some(conn_type) = passthrough_tokenizer_connection(connection) {
+        let literals = scan_passthrough_sql_literals(step_name, sql, conn_type, false)?;
+        for lit in literals {
+            let Some(raw_sql_slice) = sql.get(lit.range.clone()) else {
+                continue;
+            };
+            if placeholders(raw_sql_slice).is_empty() {
+                continue;
+            }
+            let (read_kind, write_kind, matched_reads) =
+                match_local_sql_asset(&lit.decoded, assets);
+            let safe_path = read_kind.is_some() || write_kind.is_some();
+            let filled = fill_string(step_name, &lit.decoded, item, safe_path)?;
+            if filled.contains('\0') {
+                return Err(Error::BlockFailed {
+                    step: step_name.to_string(),
+                    reason: format!(
+                        "step '{step_name}': item '{}' holds a NUL byte that cannot be written \
+                         into SQL",
+                        item.key
+                    ),
+                });
+            }
+            if let Some(rk) = read_kind {
+                local_read_paths.push((filled.clone(), rk));
+                replaced_graph_reads.extend(matched_reads);
+            }
+            if let Some(wk) = write_kind {
+                local_write_paths.push((filled.clone(), wk));
+            }
+            let quoted = fill_passthrough_sql_literal(
+                step_name,
+                raw_sql_slice,
+                lit.kind,
+                &filled,
+                item,
+                safe_path,
+                conn_type,
+            )?;
+            replacements.push((lit.range, quoted));
+        }
+    } else {
+        let file_tokens = tokenize_sql_for_fill(step_name, sql, engine)?;
+
+        for batch in &file_tokens.batches {
+            let tokens = &batch.tokens;
+            let file_call_lits = collect_file_call_path_literals(
+                step_name,
+                batch,
+                item,
+                &mut local_read_paths,
+                &mut has_uncacheable_read,
+            )?;
+            let mut i = 0;
+            let mut run_start: Option<usize> = None;
+            let mut run_end: usize = 0;
+            let check_run = |start: Option<usize>, end: usize| -> Result<()> {
+                if let Some(s) = start
+                    && s < end
+                    && let Some(slice) = batch.text.get(s..end)
+                    && let Some((_, col)) = placeholders(slice).first()
+                {
+                    return Err(Error::BlockFailed {
+                        step: step_name.to_string(),
+                        reason: format!(
+                            "step '{step_name}': {{{{{col}}}}} can only be used inside a quoted \
+                             string in SQL"
+                        ),
+                    });
+                }
+                Ok(())
+            };
+
+            while i < tokens.len() {
+                let tok = &tokens[i];
+                if tok.is_comment() {
+                    check_run(run_start, run_end)?;
+                    run_start = None;
+                    i += 1;
+                    continue;
+                }
+                if crate::duckdb_tokens::opens_string_literal(&tok.word)
+                    && let Some((decoded, next_i)) = crate::duckdb_tokens::decode_string_literal(
+                        batch.text.as_bytes(),
+                        tokens,
+                        i,
+                    )
+                {
+                    check_run(run_start, run_end)?;
+                    run_start = None;
+                    let decoded_placeholders = placeholders(&decoded);
+                    let file_call_mode = file_call_lits.get(&i).copied();
+                    let path_pos = if file_call_mode.is_some() {
+                        DuckDbPathPos::FileCall
+                    } else {
+                        duckdb_literal_path_position(tokens, i)
+                    };
+                    let attach_type = (path_pos == DuckDbPathPos::Attach)
+                        .then(|| attach_statement_type(tokens, next_i))
+                        .flatten();
+                    if decoded_placeholders.is_empty() {
+                        match path_pos {
+                            DuckDbPathPos::Attach => {
+                                if let Some(local_target) =
+                                    local_attach_target(&decoded, attach_type.as_deref())
+                                {
+                                    local_read_paths
+                                        .push((local_target.to_string(), AssetKind::File));
+                                }
+                            }
+                            DuckDbPathPos::ImportDatabase if !is_network_remote(&decoded) => {
+                                local_read_paths.push((decoded.clone(), AssetKind::Directory));
+                            }
+                            DuckDbPathPos::TableRead
+                                if !is_network_remote(&decoded)
+                                    && match_local_sql_asset(&decoded, assets).0.is_none()
+                                    && match_local_sql_asset(&decoded, assets).1.is_none() =>
+                            {
+                                let kind = if decoded.contains(['*', '?', '[']) {
+                                    AssetKind::Pattern
+                                } else {
+                                    AssetKind::File
+                                };
+                                local_read_paths.push((decoded.clone(), kind));
+                            }
+                            DuckDbPathPos::CopyWrite
+                                if !is_network_remote(&decoded)
+                                    && match_local_sql_asset(&decoded, assets).1.is_none() =>
+                            {
+                                local_write_paths.push((decoded.clone(), AssetKind::File));
+                            }
+                            DuckDbPathPos::ExportWrite
+                                if !is_network_remote(&decoded)
+                                    && match_local_sql_asset(&decoded, assets).1.is_none() =>
+                            {
+                                local_write_paths.push((decoded.clone(), AssetKind::Directory));
+                            }
+                            DuckDbPathPos::FileCall
+                                if file_call_mode == Some(FileCallLitMode::StandaloneLocal)
+                                    && match_local_sql_asset(&decoded, assets).0.is_none() =>
+                            {
+                                let kind = if decoded.contains(['*', '?', '[']) {
+                                    AssetKind::Pattern
+                                } else {
+                                    AssetKind::File
+                                };
+                                local_read_paths.push((decoded.clone(), kind));
+                            }
+                            _ => {}
+                        }
+                    } else {
+                        let (mut read_kind, mut write_kind, matched_reads) = match path_pos {
+                            DuckDbPathPos::None => (None, None, Vec::new()),
+                            DuckDbPathPos::FileCall
+                                if file_call_mode != Some(FileCallLitMode::StandaloneLocal) =>
+                            {
+                                (None, None, Vec::new())
+                            }
+                            _ => match_local_sql_asset(&decoded, assets),
+                        };
+                        let attach_local = path_pos == DuckDbPathPos::Attach
+                            && local_attach_target(&decoded, attach_type.as_deref()).is_some();
+                        let encode_concat_local =
+                            file_call_mode == Some(FileCallLitMode::ConcatLocal);
+                        if read_kind.is_none() && write_kind.is_none() {
+                            if attach_local {
+                                read_kind = Some(AssetKind::File);
+                            } else if path_pos == DuckDbPathPos::ImportDatabase
+                                && !is_network_remote(&decoded)
+                            {
+                                read_kind = Some(AssetKind::Directory);
+                            } else if path_pos == DuckDbPathPos::TableRead
+                                && !is_network_remote(&decoded)
+                            {
+                                let kind = if decoded.contains(['*', '?', '[']) {
+                                    AssetKind::Pattern
+                                } else {
+                                    AssetKind::File
+                                };
+                                read_kind = Some(kind);
+                            } else if path_pos == DuckDbPathPos::CopyWrite
+                                && !is_network_remote(&decoded)
+                            {
+                                write_kind = Some(AssetKind::File);
+                            } else if path_pos == DuckDbPathPos::ExportWrite
+                                && !is_network_remote(&decoded)
+                            {
+                                write_kind = Some(AssetKind::Directory);
+                            } else if file_call_mode == Some(FileCallLitMode::StandaloneLocal) {
+                                let kind = if decoded.contains(['*', '?', '[']) {
+                                    AssetKind::Pattern
+                                } else {
+                                    AssetKind::File
+                                };
+                                read_kind = Some(kind);
+                            }
+                        }
+                        let safe_path =
+                            read_kind.is_some() || write_kind.is_some() || encode_concat_local;
+                        let filled = fill_string(step_name, &decoded, item, safe_path)?;
+                        if filled.contains('\0') {
+                            return Err(Error::BlockFailed {
+                                step: step_name.to_string(),
+                                reason: format!(
+                                    "step '{step_name}': item '{}' holds a NUL byte that cannot be \
+                                     written into SQL",
+                                    item.key
+                                ),
+                            });
+                        }
+                        if let Some(rk) = read_kind {
+                            if attach_local {
+                                if let Some(local_target) =
+                                    local_attach_target(&filled, attach_type.as_deref())
+                                {
+                                    local_read_paths.push((local_target.to_string(), rk));
+                                }
+                            } else {
+                                local_read_paths.push((filled.clone(), rk));
+                            }
+                            replaced_graph_reads.extend(matched_reads);
+                        }
+                        if let Some(wk) = write_kind {
+                            local_write_paths.push((filled.clone(), wk));
+                        }
+                        let b_start = tok.start;
+                        let last_tok = &tokens[next_i - 1];
+                        let b_end = last_tok.start + last_tok.word.len();
+                        let (Some(file_start), Some(file_end_last)) =
+                            (batch.origin.at(b_start), batch.origin.at(b_end - 1))
+                        else {
+                            return Err(Error::BlockFailed {
+                                step: step_name.to_string(),
+                                reason: format!(
+                                    "step '{step_name}': could not map SQL string literal back to \
+                                     file"
+                                ),
+                            });
+                        };
+                        let Some(raw_sql_slice) = sql.get(file_start..(file_end_last + 1)) else {
+                            return Err(Error::BlockFailed {
+                                step: step_name.to_string(),
+                                reason: format!(
+                                    "step '{step_name}': could not map SQL string literal back to \
+                                     file"
+                                ),
+                            });
+                        };
+                        let quoted = fill_sql_literal(
+                            step_name,
+                            raw_sql_slice,
+                            file_start,
+                            batch,
+                            i,
+                            next_i,
+                            decoded_placeholders.len(),
+                            &filled,
+                            item,
+                            safe_path,
+                            connection,
+                        )?;
+                        replacements.push((file_start..(file_end_last + 1), quoted));
+                    }
+                    i = next_i;
+                    continue;
+                }
+                if run_start.is_none() {
+                    run_start = Some(tok.start);
+                }
+                run_end = tok.start + tok.word.len();
+                i += 1;
+            }
+            check_run(run_start, run_end)?;
+        }
+    }
+
+    if replacements.is_empty() {
+        return Ok(FilledSql {
+            sql: sql.to_string(),
+            local_read_paths,
+            local_write_paths,
+            replaced_graph_reads,
+            has_uncacheable_read,
+        });
+    }
+
+    replacements.sort_by_key(|(range, _)| range.start);
+    let mut out = String::with_capacity(sql.len());
+    let mut at = 0;
+    for (range, replacement) in replacements {
+        if range.start < at {
+            continue;
+        }
+        out.push_str(&sql[at..range.start]);
+        out.push_str(&replacement);
+        at = range.end;
+    }
+    out.push_str(&sql[at..]);
+    Ok(FilledSql {
+        sql: out,
+        local_read_paths,
+        local_write_paths,
+        replaced_graph_reads,
+        has_uncacheable_read,
+    })
 }
 
 /// Whether `answer` matches an entry of a list block's `not_found:` list.
@@ -2221,6 +4626,1254 @@ pub(crate) fn refuse_list_table_clashes(
     Ok(())
 }
 
+/// Refuse any SQL or check step inside a `for_each` list whose SQL file contains a
+/// `{{column}}` placeholder outside a quoted string literal.
+pub(crate) fn refuse_list_sql_placeholders_outside_quotes(
+    manifest: &Manifest,
+    dir: &Path,
+    engine: Option<&dyn crate::engine::Engine>,
+) -> Result<()> {
+    for block in manifest.blocks() {
+        if block.for_each.is_none() {
+            continue;
+        }
+        for inner in block.steps.as_deref().unwrap_or_default() {
+            let Some(sql_file) = inner.sql_file() else {
+                continue;
+            };
+            let Ok(sql_text) = std::fs::read_to_string(dir.join(sql_file)) else {
+                continue;
+            };
+            if placeholders(&sql_text).is_empty() {
+                continue;
+            }
+            let conn_type =
+                crate::connection::resolved_step_connection(manifest, inner).map(|(_, kind)| kind);
+            refuse_sql_placeholders_outside_quotes(&inner.name, &sql_text, engine, conn_type)?;
+        }
+    }
+    Ok(())
+}
+
+/// Like [`refuse_list_sql_placeholders_outside_quotes`], for read-only callers such as
+/// [`crate::protocol_reading::read_protocol`]: uses `duckdb` when available for DuckDB
+/// SQL, and falls back to `sqlparser` when no DuckDB 2 executable answers or when the
+/// manifest targets a non-DuckDB engine.
+pub(crate) fn refuse_list_sql_placeholders_outside_quotes_with_duckdb(
+    manifest: &Manifest,
+    dir: &Path,
+    duckdb: Option<&Path>,
+) -> Result<()> {
+    let is_duckdb_engine = manifest.engine.eq_ignore_ascii_case("duckdb");
+    for block in manifest.blocks() {
+        if block.for_each.is_none() {
+            continue;
+        }
+        for inner in block.steps.as_deref().unwrap_or_default() {
+            let Some(sql_file) = inner.sql_file() else {
+                continue;
+            };
+            let Ok(sql_text) = std::fs::read_to_string(dir.join(sql_file)) else {
+                continue;
+            };
+            if placeholders(&sql_text).is_empty() {
+                continue;
+            }
+            let conn_type =
+                crate::connection::resolved_step_connection(manifest, inner).map(|(_, kind)| kind);
+            if let Some(c) = passthrough_tokenizer_connection(conn_type) {
+                let _ = scan_passthrough_sql_literals(&inner.name, &sql_text, c, true)?;
+                continue;
+            }
+            if is_duckdb_engine {
+                let prog = match duckdb {
+                    Some(path) => crate::engine::DuckDbProgram::Given(path.to_path_buf()),
+                    None => crate::engine::duckdb_program()
+                        .unwrap_or(crate::engine::DuckDbProgram::SearchPath),
+                };
+                if let Ok(file_tokens) =
+                    crate::duckdb_tokens::shared_tokens(&prog, sql_text.as_bytes())
+                {
+                    check_duckdb_tokens_placeholders_outside_quotes(&inner.name, &file_tokens)?;
+                    continue;
+                }
+            }
+            let _ = scan_passthrough_sql_literals(
+                &inner.name,
+                &sql_text,
+                crate::connection::ConnectionType::Postgres,
+                true,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Internal state tables managed by arc in `main` that list SQL steps may never write
+/// or replace.
+pub(crate) const RESERVED_INTERNAL_TABLES: &[&str] = &["_arcform_state", "_arcform_runs"];
+
+/// Whether `name` (normalised or raw) matches one of arc's reserved internal tables.
+pub(crate) fn is_reserved_internal_table(name: &str) -> bool {
+    let norm = normalize_local_table_ident(name);
+    RESERVED_INTERNAL_TABLES.contains(&norm.as_str())
+}
+
+/// Refuse statements in a list SQL step that would redirect DuckDB's active database,
+/// schema, or `search_path` out of `_arcform_item` (`USE`, `SET`/`RESET` of
+/// `search_path`/`schema`/`current_schema`/`default_schema`, `PRAGMA search_path`/`schema`,
+/// `ALTER ... SET SCHEMA`, or `CALL set_search_path(...)`).
+pub(crate) fn refuse_list_sql_isolation_escape(
+    step_name: &str,
+    sql: &str,
+    for_validation: bool,
+) -> Result<()> {
+    let make_err = |msg: String| {
+        if for_validation {
+            Error::ManifestValidation(msg)
+        } else {
+            Error::BlockFailed {
+                step: step_name.to_string(),
+                reason: msg,
+            }
+        }
+    };
+    let (batches, _) = crate::engine::cli_batches_and_commands(sql.as_bytes());
+    for batch in &batches {
+        let normalized = crate::engine::strip_unicode_spaces(&batch.text);
+        let batch_sql = String::from_utf8_lossy(&normalized);
+        for (start, end) in crate::introspect::statement_byte_ranges(&batch_sql) {
+            let Some(stmt) = batch_sql.get(start..end) else {
+                continue;
+            };
+            let unwrapped = unwrap_stmt_prefixes(stmt);
+            if unwrapped.is_plain_explain {
+                continue;
+            }
+            let words = unwrapped.words();
+            let Some(&first) = words.first() else {
+                continue;
+            };
+            let f = first;
+            if f == "use" {
+                return Err(make_err(format!(
+                    "step '{step_name}' uses USE inside a list, which would redirect writes out \
+                     of the item's private schema"
+                )));
+            }
+            if f == "set" || f == "reset" {
+                let mut idx = 1;
+                if words
+                    .get(idx)
+                    .is_some_and(|w| matches!(*w, "local" | "global" | "session"))
+                {
+                    idx += 1;
+                }
+                if words.get(idx).is_some_and(|w| {
+                    matches!(
+                        *w,
+                        "search_path" | "schema" | "current_schema" | "default_schema"
+                    )
+                }) {
+                    return Err(make_err(format!(
+                        "step '{step_name}' changes the schema or search_path inside a list, \
+                         which would redirect writes out of the item's private schema"
+                    )));
+                }
+            }
+            if f == "pragma"
+                && words.get(1).is_some_and(|w| {
+                    matches!(
+                        *w,
+                        "search_path" | "schema" | "current_schema" | "default_schema"
+                    )
+                })
+            {
+                return Err(make_err(format!(
+                    "step '{step_name}' changes the schema or search_path inside a list, which \
+                     would redirect writes out of the item's private schema"
+                )));
+            }
+            if f == "call"
+                && words
+                    .get(1)
+                    .is_some_and(|w| *w == "set_search_path" || *w == "set_schema")
+            {
+                return Err(make_err(format!(
+                    "step '{step_name}' changes the schema or search_path inside a list, which \
+                     would redirect writes out of the item's private schema"
+                )));
+            }
+            if f == "alter"
+                && words
+                    .windows(2)
+                    .any(|pair| pair[0] == "set" && pair[1] == "schema")
+            {
+                return Err(make_err(format!(
+                    "step '{step_name}' uses ALTER ... SET SCHEMA inside a list, which would \
+                     move an item's private relation into a shared schema"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A word or `.` qualifier separator emitted by [`unwrap_stmt_prefixes`].
+#[derive(Debug, PartialEq, Eq)]
+enum StmtPiece {
+    Word(String),
+    Dot,
+}
+
+/// Result of stripping leading interleaved `EXPLAIN [(options)] [ANALYZE|ANALYSE]` and
+/// `PREPARE <name> [(types)] AS` wrappers from a single SQL statement.
+struct UnwrappedStmt {
+    pieces: Vec<StmtPiece>,
+    is_plain_explain: bool,
+    is_prepared: bool,
+}
+
+impl UnwrappedStmt {
+    fn words(&self) -> Vec<&str> {
+        self.pieces
+            .iter()
+            .filter_map(|p| match p {
+                StmtPiece::Word(w) => Some(w.as_str()),
+                StmtPiece::Dot => None,
+            })
+            .collect()
+    }
+
+    fn first_word(&self) -> Option<&str> {
+        self.pieces.iter().find_map(|p| match p {
+            StmtPiece::Word(w) => Some(w.as_str()),
+            StmtPiece::Dot => None,
+        })
+    }
+}
+
+/// Tokenise a single statement into lightweight punctuation, word, and string-literal
+/// pieces (skipping comments and whitespace) and strip any leading interleaved
+/// `EXPLAIN [(options)] [ANALYZE|ANALYSE]` and `PREPARE <name> [(types)] AS` wrappers.
+fn unwrap_stmt_prefixes(stmt: &str) -> UnwrappedStmt {
+    #[derive(Debug)]
+    enum Tok {
+        LParen,
+        RParen,
+        Comma,
+        Dot,
+        Word(String),
+        StringLit(String),
+    }
+
+    let normalized = crate::engine::strip_unicode_spaces(stmt.as_bytes());
+    let stmt_cow = String::from_utf8_lossy(&normalized);
+    let stmt = stmt_cow.as_ref();
+    let bytes = stmt.as_bytes();
+    let mut toks = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        let (end, is_comment) = crate::introspect::next_piece(bytes, i);
+        if is_comment {
+            i = end;
+            continue;
+        }
+        match bytes[i] {
+            b'(' => toks.push(Tok::LParen),
+            b')' => toks.push(Tok::RParen),
+            b',' => toks.push(Tok::Comma),
+            b'.' => toks.push(Tok::Dot),
+            b'\'' => {
+                let inner = stmt.get(i + 1..end.saturating_sub(1)).unwrap_or("");
+                toks.push(Tok::StringLit(inner.to_lowercase()));
+            }
+            b'"' | b'`' => {
+                toks.push(Tok::Word(
+                    unquote_duckdb_ident(&stmt[i..end]).to_lowercase(),
+                ));
+            }
+            b if crate::engine::is_tag_byte(b, true) || b.is_ascii_digit() => {
+                toks.push(Tok::Word(stmt[i..end].to_lowercase()));
+            }
+            _ => {}
+        }
+        i = end;
+    }
+
+    let skip_paren_group = |pos: usize| -> Option<usize> {
+        if !matches!(toks.get(pos), Some(Tok::LParen)) {
+            return None;
+        }
+        let mut depth = 0usize;
+        for (j, tok) in toks.iter().enumerate().skip(pos) {
+            match tok {
+                Tok::LParen => depth += 1,
+                Tok::RParen => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return Some(j + 1);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    };
+
+    let mut pos = 0usize;
+    let mut is_plain_explain = false;
+    let mut is_prepared = false;
+    while pos < toks.len() {
+        match &toks[pos] {
+            Tok::Word(w) if w == "explain" => {
+                pos += 1;
+                let mut analyze = false;
+                if let Some(after_group) = skip_paren_group(pos) {
+                    // Inspect top-level comma-separated options inside `EXPLAIN (...)`.
+                    let mut depth = 0usize;
+                    let mut item_start = pos + 1;
+                    let group_end = after_group - 1;
+                    let mut check_option = |start: usize, end: usize| {
+                        if let Some(Tok::Word(opt)) = toks.get(start)
+                            && (opt == "analyze" || opt == "analyse")
+                        {
+                            let off = match toks.get(start + 1) {
+                                Some(Tok::Word(v) | Tok::StringLit(v)) if start + 1 < end => {
+                                    matches!(v.as_str(), "false" | "0" | "f" | "no" | "n" | "off")
+                                }
+                                _ => false,
+                            };
+                            if !off {
+                                analyze = true;
+                            }
+                        }
+                    };
+                    for (k, tok) in toks.iter().enumerate().take(group_end).skip(pos + 1) {
+                        match tok {
+                            Tok::LParen => depth += 1,
+                            Tok::RParen => depth = depth.saturating_sub(1),
+                            Tok::Comma if depth == 0 => {
+                                check_option(item_start, k);
+                                item_start = k + 1;
+                            }
+                            _ => {}
+                        }
+                    }
+                    check_option(item_start, group_end);
+                    pos = after_group;
+                }
+                if let Some(Tok::Word(w2)) = toks.get(pos)
+                    && (w2 == "analyze" || w2 == "analyse")
+                {
+                    analyze = true;
+                    pos += 1;
+                }
+                if !analyze {
+                    is_plain_explain = true;
+                }
+            }
+            Tok::Word(w) if w == "prepare" => {
+                is_prepared = true;
+                pos = (pos + 2).min(toks.len());
+                if let Some(after_group) = skip_paren_group(pos) {
+                    pos = after_group;
+                }
+                if let Some(Tok::Word(w2)) = toks.get(pos)
+                    && w2 == "as"
+                {
+                    pos += 1;
+                }
+            }
+            _ => break,
+        }
+    }
+
+    let pieces = toks[pos..]
+        .iter()
+        .filter_map(|t| match t {
+            Tok::Word(w) => Some(StmtPiece::Word(w.clone())),
+            Tok::Dot => Some(StmtPiece::Dot),
+            _ => None,
+        })
+        .collect();
+    UnwrappedStmt {
+        pieces,
+        is_plain_explain,
+        is_prepared,
+    }
+}
+
+/// Scope of a `DROP` statement for `temp`-first resolution in list SQL lifetime checks.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum DropScope {
+    #[default]
+    Any,
+    TempOnly,
+    PersistentOnly,
+}
+
+/// DDL lifetime effect of a single statement for `surviving_item_sql_tables` and
+/// `refuse_list_block_sql_rules`.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct StmtLifetime {
+    is_temp_create: bool,
+    rename_pair: Option<(String, String)>,
+    created_scratch: Option<String>,
+    dropped_tables: Vec<String>,
+    drop_scope: DropScope,
+}
+
+/// Remove `norm` from `temps`/`persistent` following DuckDB's `temp`-first resolution
+/// order and any explicit `TEMP`/`PERSISTENT` drop modifier.
+fn remove_dropped_from_sets(
+    norm: &str,
+    scope: DropScope,
+    persistent: &mut BTreeSet<String>,
+    temps: &mut BTreeSet<String>,
+) {
+    match scope {
+        DropScope::TempOnly => {
+            temps.remove(norm);
+        }
+        DropScope::PersistentOnly => {
+            persistent.remove(norm);
+        }
+        DropScope::Any => {
+            if !temps.remove(norm) {
+                persistent.remove(norm);
+            }
+        }
+    }
+}
+
+/// Remove `norm` from `temps`/`surviving` following DuckDB's `temp`-first resolution
+/// order and any explicit `TEMP`/`PERSISTENT` drop modifier.
+fn remove_dropped_from_map(
+    norm: &str,
+    scope: DropScope,
+    surviving: &mut HashMap<String, String>,
+    temps: &mut BTreeSet<String>,
+) {
+    match scope {
+        DropScope::TempOnly => {
+            temps.remove(norm);
+        }
+        DropScope::PersistentOnly => {
+            surviving.remove(norm);
+        }
+        DropScope::Any => {
+            if !temps.remove(norm) {
+                surviving.remove(norm);
+            }
+        }
+    }
+}
+
+/// Classify an already-unwrapped statement's DDL lifetime effect for
+/// `refuse_list_block_sql_rules` and `surviving_item_sql_tables`: whether it creates a
+/// `TEMP`/`TEMPORARY` relation, renames `old -> new`, or creates/drops unqualified
+/// `__arc_*` scratch relations (which `introspect` routes into `stmt.internal`).
+fn classify_unwrapped_lifetime(unwrapped: &UnwrappedStmt) -> StmtLifetime {
+    if unwrapped.is_plain_explain {
+        return StmtLifetime::default();
+    }
+    let pieces = &unwrapped.pieces;
+    let word_at = |idx: usize| -> Option<&str> {
+        match pieces.get(idx) {
+            Some(StmtPiece::Word(w)) => Some(w.as_str()),
+            _ => None,
+        }
+    };
+    let is_dot = |idx: usize| matches!(pieces.get(idx), Some(StmtPiece::Dot));
+    let Some(first) = word_at(0) else {
+        return StmtLifetime::default();
+    };
+    if first == "create" {
+        let mut idx = 1;
+        if word_at(idx) == Some("or") && word_at(idx + 1) == Some("replace") {
+            idx += 2;
+        }
+        let is_temp_create = matches!(word_at(idx), Some("temp" | "temporary"));
+        if is_temp_create || word_at(idx) == Some("persistent") {
+            idx += 1;
+        }
+        let mut created_scratch = None;
+        if matches!(word_at(idx), Some("table" | "view")) {
+            idx += 1;
+            if word_at(idx) == Some("if")
+                && word_at(idx + 1) == Some("not")
+                && word_at(idx + 2) == Some("exists")
+            {
+                idx += 3;
+            }
+            if let Some(name) = word_at(idx)
+                && !is_dot(idx + 1)
+                && name.starts_with(crate::introspect::SCRATCH_PREFIX)
+            {
+                created_scratch = Some(name.to_string());
+            }
+        }
+        return StmtLifetime {
+            is_temp_create,
+            created_scratch,
+            ..StmtLifetime::default()
+        };
+    }
+    if first == "drop" {
+        let mut idx = 1;
+        let drop_scope = match word_at(idx) {
+            Some("temp" | "temporary") => {
+                idx += 1;
+                DropScope::TempOnly
+            }
+            Some("persistent") => {
+                idx += 1;
+                DropScope::PersistentOnly
+            }
+            _ => DropScope::Any,
+        };
+        if matches!(word_at(idx), Some("table" | "view")) {
+            idx += 1;
+            if word_at(idx) == Some("if") && word_at(idx + 1) == Some("exists") {
+                idx += 2;
+            }
+            let mut dropped_tables = Vec::new();
+            while idx < pieces.len() {
+                if matches!(word_at(idx), Some("cascade" | "restrict")) {
+                    break;
+                }
+                if let Some(name) = word_at(idx) {
+                    idx += 1;
+                    let mut qualified = false;
+                    while is_dot(idx) {
+                        qualified = true;
+                        idx += 1;
+                        if word_at(idx).is_some() {
+                            idx += 1;
+                        }
+                    }
+                    if !qualified {
+                        dropped_tables.push(name.to_string());
+                    }
+                } else {
+                    idx += 1;
+                }
+            }
+            return StmtLifetime {
+                dropped_tables,
+                drop_scope,
+                ..StmtLifetime::default()
+            };
+        }
+    }
+    if first == "alter" && matches!(word_at(1), Some("table" | "view")) {
+        let mut idx = 2;
+        if word_at(idx) == Some("if") && word_at(idx + 1) == Some("exists") {
+            idx += 2;
+        }
+        if let Some(old_name) = word_at(idx)
+            && !is_dot(idx + 1)
+            && word_at(idx + 1) == Some("rename")
+            && word_at(idx + 2) == Some("to")
+            && let Some(new_name) = word_at(idx + 3)
+            && !is_dot(idx + 4)
+        {
+            return StmtLifetime {
+                rename_pair: Some((old_name.to_string(), new_name.to_string())),
+                ..StmtLifetime::default()
+            };
+        }
+    }
+    StmtLifetime::default()
+}
+
+/// Classify a statement's DDL lifetime effect for `refuse_list_block_sql_rules` and
+/// `surviving_item_sql_tables`.
+fn classify_stmt_lifetime(stmt: &str) -> StmtLifetime {
+    classify_unwrapped_lifetime(&unwrap_stmt_prefixes(stmt))
+}
+
+/// Return `(table_lower -> producer_step_name)` for persistent unqualified local tables
+/// created by a list block's `sql:` steps that survive to the end of the item. Excludes
+/// `TEMP`/`TEMPORARY` creations and retires tables dropped or renamed away by later
+/// statements in the block.
+pub(crate) fn surviving_item_sql_tables(
+    inner_steps: &[Step],
+    raw_sql_files: &HashMap<String, String>,
+    step_sqls: &std::collections::BTreeMap<String, crate::introspect::StepSql>,
+    graph: &crate::asset::AssetGraph,
+) -> HashMap<String, String> {
+    let mut surviving: HashMap<String, String> = HashMap::new();
+    for inner in inner_steps {
+        if inner.sql.is_none() {
+            continue;
+        }
+        let raw_sql = raw_sql_files.get(&inner.name).map(String::as_str);
+        if let Some(step_sql) = step_sqls.get(&inner.name) {
+            let mut step_temps: BTreeSet<String> = BTreeSet::new();
+            for (stmt_idx, stmt) in step_sql.statements.iter().enumerate() {
+                let stmt_slice = raw_sql.and_then(|src| {
+                    step_sql
+                        .byte_ranges
+                        .get(stmt_idx)
+                        .and_then(|r| *r)
+                        .and_then(|(s, e)| src.get(s..e))
+                });
+                let lifetime = stmt_slice.map(classify_stmt_lifetime).unwrap_or_default();
+                let mut dropped: BTreeSet<String> =
+                    stmt.destroys.iter().map(|d| d.to_lowercase()).collect();
+                dropped.extend(lifetime.dropped_tables);
+                for norm in dropped {
+                    remove_dropped_from_map(
+                        &norm,
+                        lifetime.drop_scope,
+                        &mut surviving,
+                        &mut step_temps,
+                    );
+                }
+                let mut renamed_target: Option<String> = None;
+                if let Some((old_norm, new_norm)) = lifetime.rename_pair {
+                    if step_temps.remove(&old_norm) {
+                        step_temps.insert(new_norm.clone());
+                    } else if surviving.remove(&old_norm).is_some() {
+                        surviving.insert(new_norm.clone(), inner.name.clone());
+                    }
+                    renamed_target = Some(new_norm);
+                }
+                if let Some(scratch) = lifetime.created_scratch {
+                    if lifetime.is_temp_create {
+                        step_temps.insert(scratch);
+                    } else {
+                        surviving.insert(scratch, inner.name.clone());
+                    }
+                }
+                for created in &stmt.creates {
+                    if stmt.kinds.get(created).copied().unwrap_or(AssetKind::Table)
+                        == AssetKind::Table
+                    {
+                        let norm = created.to_lowercase();
+                        if renamed_target.as_deref() == Some(norm.as_str()) {
+                            continue;
+                        }
+                        if lifetime.is_temp_create {
+                            step_temps.insert(norm);
+                        } else {
+                            surviving.insert(norm, inner.name.clone());
+                        }
+                    }
+                }
+            }
+        } else if let Some(sa) = graph.steps.get(&inner.name) {
+            for created in &sa.creates {
+                if sa
+                    .declared_kind
+                    .get(created)
+                    .copied()
+                    .unwrap_or(AssetKind::Table)
+                    == AssetKind::Table
+                {
+                    let norm = created.to_lowercase();
+                    if !sa.destroys.contains(&norm) {
+                        surviving.insert(norm, inner.name.clone());
+                    }
+                }
+            }
+        }
+    }
+    surviving.retain(|name, _| !name.starts_with(crate::introspect::SCRATCH_PREFIX));
+    surviving
+}
+
+/// Table names (lowercased) that a SQL step creates only as `TEMP`/`TEMPORARY`
+/// (including `TEMP` tables renamed within the step), with no persistent creation or
+/// rename of a non-temp source to that name.
+fn temp_only_sql_tables(step_sql: &crate::introspect::StepSql, raw_sql: &str) -> BTreeSet<String> {
+    let mut temp_names: BTreeSet<String> = BTreeSet::new();
+    let mut persistent_names: BTreeSet<String> = BTreeSet::new();
+    for (stmt_idx, stmt) in step_sql.statements.iter().enumerate() {
+        let lifetime = step_sql
+            .byte_ranges
+            .get(stmt_idx)
+            .and_then(|r| *r)
+            .and_then(|(s, e)| raw_sql.get(s..e))
+            .map(classify_stmt_lifetime)
+            .unwrap_or_default();
+        let mut renamed_target: Option<String> = None;
+        if let Some((old_norm, new_norm)) = lifetime.rename_pair {
+            if temp_names.contains(&old_norm) {
+                temp_names.insert(new_norm.clone());
+            } else {
+                persistent_names.insert(new_norm.clone());
+            }
+            renamed_target = Some(new_norm);
+        }
+        for created in &stmt.creates {
+            let norm = created.to_lowercase();
+            if renamed_target.as_deref() == Some(norm.as_str()) {
+                continue;
+            }
+            if lifetime.is_temp_create {
+                temp_names.insert(norm);
+            } else {
+                persistent_names.insert(norm);
+            }
+        }
+    }
+    temp_names.difference(&persistent_names).cloned().collect()
+}
+
+/// Normalise a table name produced by `step_name` outside a list block for collision
+/// checks. SQL-discovered names in `AssetGraph` are already unquoted single-component
+/// identifiers (preserving literal dots such as `"main.prices"`), whereas operator/command
+/// steps and explicit YAML `produces:` entries are parsed as SQL/manifest identifiers so
+/// `main.orders` strips its schema prefix.
+pub(crate) fn outside_table_key(manifest: &Manifest, step_name: &str, produced: &str) -> String {
+    let from_sql = manifest
+        .in_run_order()
+        .into_iter()
+        .find(|step| step.name == step_name)
+        .is_some_and(|step| {
+            step.sql.is_some()
+                && !step
+                    .produces
+                    .iter()
+                    .any(|decl| decl.eq_ignore_ascii_case(produced))
+        });
+    if from_sql {
+        produced.to_lowercase()
+    } else {
+        normalize_local_table_ident(produced)
+    }
+}
+
+/// Refuse SQL, wait, and operator patterns inside a single `for_each` block that would
+/// escape `_arcform_item`, write a shared or reserved internal table, reach last run's
+/// published table in `main` before the item has made its own copy (accounting for
+/// `TEMP` session expiration and `ALTER ... RENAME TO` retirement), or read an item's
+/// private table through an operator or wait query.
+pub(crate) fn refuse_list_block_sql_rules(
+    manifest: &Manifest,
+    block: &Step,
+    dir: &Path,
+    graph: &crate::asset::AssetGraph,
+    step_sqls: &std::collections::BTreeMap<String, crate::introspect::StepSql>,
+    raw_sql_overrides: &HashMap<String, String>,
+    for_validation: bool,
+) -> Result<()> {
+    let Some(list) = block.for_each.as_ref() else {
+        return Ok(());
+    };
+    let inner_steps = block.steps.as_deref().unwrap_or_default();
+    if inner_steps.is_empty() {
+        return Ok(());
+    }
+    let make_err = |step_name: &str, msg: String| {
+        if for_validation {
+            Error::ManifestValidation(msg)
+        } else {
+            Error::BlockFailed {
+                step: step_name.to_string(),
+                reason: msg,
+            }
+        }
+    };
+
+    // Tables made by any step outside this block, plus this block's own `for_each.table`.
+    let mut outside_tables: BTreeSet<String> = BTreeSet::new();
+    let mut outside_create_tables: BTreeSet<String> = BTreeSet::new();
+    let mut outside_persistent_tables: BTreeSet<String> = BTreeSet::new();
+    if let Some(src) = list.table.as_deref() {
+        let norm = normalize_local_table_ident(src);
+        outside_tables.insert(norm.clone());
+        outside_create_tables.insert(norm.clone());
+        outside_persistent_tables.insert(norm);
+    }
+    for (step_name, sa) in &graph.steps {
+        let owner_block = manifest.block_of(step_name);
+        if owner_block.map(|b| b.name.as_str()) == Some(block.name.as_str()) {
+            continue;
+        }
+        let other_conditional =
+            block.only_if.is_some() && owner_block.is_some_and(|b| b.only_if.is_some());
+        let outside_temp_only: BTreeSet<String> = manifest
+            .in_run_order()
+            .into_iter()
+            .find(|s| s.name == *step_name)
+            .and_then(|s| {
+                raw_sql_overrides
+                    .get(step_name)
+                    .cloned()
+                    .or_else(|| {
+                        s.sql_file()
+                            .and_then(|sf| std::fs::read_to_string(dir.join(sf)).ok())
+                    })
+                    .map(|text| {
+                        let parsed = step_sqls.get(step_name).cloned().unwrap_or_else(|| {
+                            crate::introspect::read_sql_for_engine(&text, &manifest.engine)
+                        });
+                        temp_only_sql_tables(&parsed, &text)
+                    })
+            })
+            .unwrap_or_default();
+        for p in &sa.produces {
+            if sa.declared_kind.get(p).copied().unwrap_or(AssetKind::Table) == AssetKind::Table {
+                let norm = outside_table_key(manifest, step_name, p);
+                outside_tables.insert(norm.clone());
+                if !other_conditional {
+                    outside_create_tables.insert(norm.clone());
+                }
+                if !outside_temp_only.contains(&norm) {
+                    outside_persistent_tables.insert(norm);
+                }
+            }
+        }
+    }
+
+    // Unqualified local tables created by SQL steps inside this block (which live in
+    // `_arcform_item` while an item runs and are stacked into `main` only at the end).
+    let mut block_sql_tables: BTreeSet<String> = BTreeSet::new();
+    for inner in inner_steps {
+        if inner.sql.is_none() {
+            continue;
+        }
+        if let Some(step_sql) = step_sqls.get(&inner.name) {
+            let raw_sql = raw_sql_overrides.get(&inner.name).cloned().or_else(|| {
+                inner
+                    .sql_file()
+                    .and_then(|f| std::fs::read_to_string(dir.join(f)).ok())
+            });
+            for (stmt_idx, stmt) in step_sql.statements.iter().enumerate() {
+                let is_temp = raw_sql
+                    .as_deref()
+                    .and_then(|src| {
+                        step_sql
+                            .byte_ranges
+                            .get(stmt_idx)
+                            .and_then(|r| *r)
+                            .and_then(|(s, e)| src.get(s..e))
+                    })
+                    .is_some_and(|slice| {
+                        classify_unwrapped_lifetime(&unwrap_stmt_prefixes(slice)).is_temp_create
+                    });
+                for created in &stmt.creates {
+                    if stmt.kinds.get(created).copied().unwrap_or(AssetKind::Table)
+                        == AssetKind::Table
+                    {
+                        let norm = created.to_lowercase();
+                        if is_temp && outside_persistent_tables.contains(&norm) {
+                            continue;
+                        }
+                        block_sql_tables.insert(norm);
+                    }
+                }
+            }
+        } else if let Some(sa) = graph.steps.get(&inner.name) {
+            for created in &sa.creates {
+                if sa
+                    .declared_kind
+                    .get(created)
+                    .copied()
+                    .unwrap_or(AssetKind::Table)
+                    == AssetKind::Table
+                {
+                    block_sql_tables.insert(created.to_lowercase());
+                }
+            }
+        }
+    }
+
+    // Operators and wait queries open the database without `_arcform_item` on their
+    // `search_path`, so neither can read an item's private tables.
+    if !block_sql_tables.is_empty() {
+        for inner in inner_steps {
+            if let Some(op_ref) = inner.op.as_deref()
+                && let Some(sa) = graph.steps.get(&inner.name)
+            {
+                for read in &sa.reads {
+                    if sa
+                        .declared_kind
+                        .get(read)
+                        .copied()
+                        .unwrap_or(AssetKind::Table)
+                        == AssetKind::Table
+                    {
+                        let norm = normalize_local_table_ident(read);
+                        if block_sql_tables.contains(&norm) {
+                            let display = sa.as_written(read);
+                            return Err(make_err(
+                                &inner.name,
+                                format!(
+                                    "step '{}' ({op_ref}) reads '{display}', which is an item's \
+                                     private table in block '{}': operators inside a list can't \
+                                     read tables made by SQL steps in the same list; move '{}' \
+                                     after the block or use SQL",
+                                    inner.name, block.name, inner.name
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+            if inner
+                .wait
+                .as_ref()
+                .and_then(|w| w.r#for.query.as_ref())
+                .is_some()
+                && let Some(sa) = graph.steps.get(&inner.name)
+            {
+                for read in &sa.reads {
+                    if sa
+                        .declared_kind
+                        .get(read)
+                        .copied()
+                        .unwrap_or(AssetKind::Table)
+                        == AssetKind::Table
+                    {
+                        let norm = normalize_local_table_ident(read);
+                        if block_sql_tables.contains(&norm) {
+                            let display = sa.as_written(read);
+                            return Err(make_err(
+                                &inner.name,
+                                format!(
+                                    "wait step '{}' in block '{}' reads '{display}', which is an \
+                                     item's private table made by SQL inside the same list: waits \
+                                     poll shared state, not an item's scratch tables",
+                                    inner.name, block.name
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Statement-by-statement check across the block's SQL and check steps in run order.
+    let mut item_created_tables: BTreeSet<String> = BTreeSet::new();
+    for inner in inner_steps {
+        let Some(sql_file) = inner.sql_file() else {
+            continue;
+        };
+        let raw_sql = raw_sql_overrides
+            .get(&inner.name)
+            .cloned()
+            .or_else(|| std::fs::read_to_string(dir.join(sql_file)).ok());
+        if let Some(ref sql_text) = raw_sql
+            && crate::connection::resolved_step_connection(manifest, inner).is_none()
+        {
+            refuse_list_sql_isolation_escape(&inner.name, sql_text, for_validation)?;
+        }
+        if graph
+            .steps
+            .get(&inner.name)
+            .is_some_and(|sa| sa.has_unresolved_file_write)
+        {
+            return Err(make_err(
+                &inner.name,
+                format!(
+                    "step '{}' writes to a computed file path in COPY or EXPORT DATABASE: use a \
+                     literal string path inside a list so arc can check it stays in the \
+                     Protocol's folder",
+                    inner.name
+                ),
+            ));
+        }
+        let Some(step_sql) = step_sqls.get(&inner.name) else {
+            continue;
+        };
+        // Temporary tables/views expire when each SQL step's DuckDB process exits.
+        let mut step_temp_tables: BTreeSet<String> = BTreeSet::new();
+        for (stmt_idx, stmt) in step_sql.statements.iter().enumerate() {
+            if stmt.has_unresolved_file_write {
+                return Err(make_err(
+                    &inner.name,
+                    format!(
+                        "step '{}' writes to a computed file path in COPY or EXPORT DATABASE: use \
+                         a literal string path inside a list so arc can check it stays in the \
+                         Protocol's folder",
+                        inner.name
+                    ),
+                ));
+            }
+            if let Some(target) = stmt.qualified_writes.iter().next() {
+                return Err(make_err(
+                    &inner.name,
+                    format!(
+                        "step '{}' writes '{target}', which each item shares: write a table \
+                         without a schema, and arc stacks them",
+                        inner.name
+                    ),
+                ));
+            }
+            for parts in &stmt.table_input_parts {
+                if parts.len() >= 2
+                    && parts[parts.len() - 2] == "main"
+                    && let Some(tbl) = parts.last()
+                    && block_sql_tables.contains(tbl)
+                {
+                    return Err(make_err(
+                        &inner.name,
+                        format!(
+                            "step '{}' reads '{}' before the item has made it (DuckDB would read \
+                             last run's published table)",
+                            inner.name,
+                            parts.join(".")
+                        ),
+                    ));
+                }
+            }
+            let stmt_slice = raw_sql.as_deref().and_then(|src| {
+                step_sql
+                    .byte_ranges
+                    .get(stmt_idx)
+                    .and_then(|r| *r)
+                    .and_then(|(s, e)| src.get(s..e))
+            });
+            let unwrapped = stmt_slice.map(unwrap_stmt_prefixes);
+            let lifetime = unwrapped
+                .as_ref()
+                .map(classify_unwrapped_lifetime)
+                .unwrap_or_default();
+            if unwrapped.as_ref().is_some_and(|u| {
+                u.is_prepared
+                    && !u.is_plain_explain
+                    && matches!(u.first_word(), Some("create" | "alter" | "drop"))
+            }) {
+                return Err(make_err(
+                    &inner.name,
+                    format!(
+                        "step '{}' uses PREPARE with table DDL inside a list: run CREATE, ALTER, \
+                         or DROP directly instead of preparing it so arc can track each item's \
+                         tables",
+                        inner.name
+                    ),
+                ));
+            }
+            let is_live =
+                |norm: &str, persistent: &BTreeSet<String>, temps: &BTreeSet<String>| -> bool {
+                    persistent.contains(norm) || temps.contains(norm)
+                };
+
+            for input in &stmt.inputs {
+                if stmt.kinds.get(input).copied().unwrap_or(AssetKind::Table) == AssetKind::Table {
+                    let norm = input.to_lowercase();
+                    if block_sql_tables.contains(&norm)
+                        && !is_live(&norm, &item_created_tables, &step_temp_tables)
+                    {
+                        return Err(make_err(
+                            &inner.name,
+                            format!(
+                                "step '{}' reads '{input}' before the item has made it (DuckDB \
+                                 would read last run's published table)",
+                                inner.name
+                            ),
+                        ));
+                    }
+                }
+            }
+            let mut drop_targets: BTreeSet<String> =
+                stmt.destroys.iter().map(|t| t.to_lowercase()).collect();
+            for name in &lifetime.dropped_tables {
+                if !name.starts_with(crate::introspect::SCRATCH_PREFIX) {
+                    drop_targets.insert(name.clone());
+                }
+            }
+            for norm in &drop_targets {
+                if is_reserved_internal_table(norm) {
+                    return Err(make_err(
+                        &inner.name,
+                        format!(
+                            "step '{}' writes reserved internal table '{norm}'",
+                            inner.name
+                        ),
+                    ));
+                }
+                let live = match lifetime.drop_scope {
+                    DropScope::PersistentOnly => item_created_tables.contains(norm),
+                    DropScope::TempOnly => step_temp_tables.contains(norm),
+                    DropScope::Any => is_live(norm, &item_created_tables, &step_temp_tables),
+                };
+                if !live {
+                    if outside_tables.contains(norm) {
+                        return Err(make_err(
+                            &inner.name,
+                            format!(
+                                "step '{}' writes '{norm}', which each item shares: write a \
+                                 table without a schema, and arc stacks them",
+                                inner.name
+                            ),
+                        ));
+                    }
+                    return Err(make_err(
+                        &inner.name,
+                        format!(
+                            "step '{}' drops '{norm}', which no earlier statement of the item \
+                             made: use CREATE OR REPLACE TABLE",
+                            inner.name
+                        ),
+                    ));
+                }
+            }
+            for target in &stmt.changes {
+                if stmt.kinds.get(target).copied().unwrap_or(AssetKind::Table) == AssetKind::Table {
+                    let norm = target.to_lowercase();
+                    if is_reserved_internal_table(&norm) {
+                        return Err(make_err(
+                            &inner.name,
+                            format!(
+                                "step '{}' writes reserved internal table '{target}'",
+                                inner.name
+                            ),
+                        ));
+                    }
+                    if !is_live(&norm, &item_created_tables, &step_temp_tables) {
+                        if outside_tables.contains(&norm) {
+                            return Err(make_err(
+                                &inner.name,
+                                format!(
+                                    "step '{}' writes '{target}', which each item shares: write a \
+                                     table without a schema, and arc stacks them",
+                                    inner.name
+                                ),
+                            ));
+                        }
+                        return Err(make_err(
+                            &inner.name,
+                            format!(
+                                "step '{}' changes '{target}', which no earlier statement of the \
+                                 item made: create '{target}' in the item first",
+                                inner.name
+                            ),
+                        ));
+                    }
+                }
+            }
+            let mut dropped: BTreeSet<String> =
+                stmt.destroys.iter().map(|d| d.to_lowercase()).collect();
+            dropped.extend(lifetime.dropped_tables);
+            for norm in dropped {
+                remove_dropped_from_sets(
+                    &norm,
+                    lifetime.drop_scope,
+                    &mut item_created_tables,
+                    &mut step_temp_tables,
+                );
+            }
+            let mut renamed_target: Option<String> = None;
+            if let Some((old_norm, new_norm)) = lifetime.rename_pair {
+                if is_reserved_internal_table(&new_norm) {
+                    return Err(make_err(
+                        &inner.name,
+                        format!(
+                            "step '{}' writes reserved internal table '{new_norm}'",
+                            inner.name
+                        ),
+                    ));
+                }
+                // Match DuckDB's `temp`-first resolution order: a shadowing `TEMP` table
+                // is renamed inside `temp` without touching the underlying `_arcform_item`
+                // table of the same name.
+                if step_temp_tables.remove(&old_norm) {
+                    step_temp_tables.insert(new_norm.clone());
+                } else if item_created_tables.remove(&old_norm) {
+                    if outside_create_tables.contains(&new_norm) {
+                        return Err(make_err(
+                            &inner.name,
+                            format!(
+                                "step '{}' writes '{new_norm}', which each item shares: write a \
+                                 table without a schema, and arc stacks them",
+                                inner.name
+                            ),
+                        ));
+                    }
+                    item_created_tables.insert(new_norm.clone());
+                } else {
+                    return Err(make_err(
+                        &inner.name,
+                        format!(
+                            "step '{}' changes '{old_norm}', which no earlier statement of the \
+                             item made: create '{old_norm}' in the item first",
+                            inner.name
+                        ),
+                    ));
+                }
+                renamed_target = Some(new_norm);
+            }
+            if let Some(scratch) = lifetime.created_scratch {
+                if lifetime.is_temp_create {
+                    step_temp_tables.insert(scratch);
+                } else {
+                    item_created_tables.insert(scratch);
+                }
+            }
+            for created in &stmt.creates {
+                if stmt.kinds.get(created).copied().unwrap_or(AssetKind::Table) == AssetKind::Table
+                {
+                    let norm = created.to_lowercase();
+                    if renamed_target.as_deref() == Some(norm.as_str()) {
+                        continue;
+                    }
+                    if is_reserved_internal_table(&norm) {
+                        return Err(make_err(
+                            &inner.name,
+                            format!(
+                                "step '{}' writes reserved internal table '{created}'",
+                                inner.name
+                            ),
+                        ));
+                    }
+                    if !lifetime.is_temp_create && outside_create_tables.contains(&norm) {
+                        return Err(make_err(
+                            &inner.name,
+                            format!(
+                                "step '{}' writes '{created}', which each item shares: write a \
+                                 table without a schema, and arc stacks them",
+                                inner.name
+                            ),
+                        ));
+                    }
+                    if lifetime.is_temp_create {
+                        step_temp_tables.insert(norm);
+                    } else {
+                        item_created_tables.insert(norm);
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Refuse SQL, wait, and operator patterns inside `for_each` lists that would write a
+/// shared or reserved internal table, escape `_arcform_item`, reach last run's published
+/// table in `main` before the item has made its own copy, or read an item's private table
+/// through an operator or wait query.
+pub(crate) fn refuse_list_sql_rules(
+    manifest: &Manifest,
+    dir: &Path,
+    graph: &crate::asset::AssetGraph,
+    step_sqls: &std::collections::BTreeMap<String, crate::introspect::StepSql>,
+) -> Result<()> {
+    let empty_overrides = HashMap::new();
+    for block in manifest.blocks() {
+        refuse_list_block_sql_rules(
+            manifest,
+            block,
+            dir,
+            graph,
+            step_sqls,
+            &empty_overrides,
+            true,
+        )?;
+    }
+    Ok(())
+}
+
 /// The first column a wait's query inside a list asks to have filled in, which
 /// [`refuse_unbuilt`] refuses.
 pub(crate) fn column_in_wait_query<'a>(
@@ -2244,23 +5897,8 @@ pub(crate) fn refuse_unbuilt(manifest: &Manifest) -> Result<()> {
         )))
     };
     for step in manifest.in_run_order() {
-        if step.is_block() {
-            if step.for_each.is_some()
-                && step
-                    .steps
-                    .as_deref()
-                    .unwrap_or_default()
-                    .iter()
-                    .any(|inner| inner.sql_file().is_some())
-            {
-                return Err(Error::ManifestValidation(format!(
-                    "block '{}': this version of arc can't run SQL inside a list yet",
-                    step.name
-                )));
-            }
-            if step.retry.is_some() {
-                return unbuilt(format!("block '{}'", step.name), "retry");
-            }
+        if step.is_block() && step.retry.is_some() {
+            return unbuilt(format!("block '{}'", step.name), "retry");
         }
         if let Some(column) = column_in_wait_query(manifest, step) {
             return Err(Error::ManifestValidation(format!(
@@ -3934,5 +7572,1863 @@ steps:
         let allowed = Manifest::from_yaml_str(allowed_yaml).unwrap();
         let graph = crate::asset::AssetGraph::build(&allowed, dir.path());
         refuse_list_table_clashes(&allowed, &graph).unwrap();
+    }
+
+    #[test]
+    fn fill_sql_detailed_escapes_string_literals_per_connection_dialect() {
+        use crate::connection::{ConnectionType, extract_passthrough_query};
+        use crate::introspect::{dialect_for_engine, parse_sql_guarded};
+        use sqlparser::ast::{Expr, SelectItem, SetExpr, Statement, Value};
+
+        let assets = crate::asset::StepAssets::default();
+        let sql = "SELECT * FROM items WHERE name = '{{name}}'";
+        let payloads = ["O'Brien", "foo\\", "a\\' OR 1=1 -- ", "line1\nline2\\"];
+        let dialects = [
+            ConnectionType::Mysql,
+            ConnectionType::Bigquery,
+            ConnectionType::Snowflake,
+            ConnectionType::Databricks,
+            ConnectionType::Redshift,
+            ConnectionType::Mssql,
+            ConnectionType::Postgres,
+            ConnectionType::Sqlite,
+        ];
+
+        for conn_type in dialects {
+            for payload in payloads {
+                let mut values = IndexMap::new();
+                values.insert("k".to_string(), serde_json::json!("k1"));
+                values.insert("name".to_string(), serde_json::json!(payload));
+                let item = Item {
+                    key: "k1".to_string(),
+                    values,
+                };
+                let filled = fill_sql_detailed("pull", sql, &item, &assets, None, Some(conn_type))
+                    .expect("fill_sql_detailed should succeed");
+                let query = extract_passthrough_query(&filled.sql, "pull", conn_type)
+                    .unwrap_or_else(|e| {
+                        panic!(
+                            "{conn_type:?} rejected filled SQL for payload {payload:?}: {}\n{e}",
+                            filled.sql
+                        )
+                    });
+                let dialect = dialect_for_engine(conn_type.passthrough_dialect());
+                let stmts = parse_sql_guarded(dialect.as_ref(), &query.remote_sql).unwrap();
+                assert_eq!(stmts.len(), 1, "{conn_type:?}: {}", query.remote_sql);
+                let Statement::Query(q) = &stmts[0] else {
+                    panic!("{conn_type:?}: expected query, got {:?}", stmts[0]);
+                };
+                let SetExpr::Select(sel) = q.body.as_ref() else {
+                    panic!("{conn_type:?}: expected SELECT, got {:?}", q.body);
+                };
+                assert_eq!(
+                    sel.projection,
+                    vec![SelectItem::Wildcard(Default::default())]
+                );
+                let Some(Expr::BinaryOp { right, .. }) = sel.selection.as_ref() else {
+                    panic!(
+                        "{conn_type:?}: payload {payload:?} broke out of single equality predicate: {}",
+                        query.remote_sql
+                    );
+                };
+                assert!(
+                    matches!(
+                        right.as_ref(),
+                        Expr::Value(v)
+                            if matches!(
+                                v.value,
+                                Value::SingleQuotedString(_) | Value::NationalStringLiteral(_)
+                            )
+                    ),
+                    "{conn_type:?}: expected single-quoted literal for {payload:?}, got {right:?} in {}",
+                    query.remote_sql
+                );
+            }
+        }
+
+        // Author-written escapes, raw strings, triple-quoted strings, dollar-quoted strings,
+        // and SQL Server `N'...'` prefixes are preserved while only substituted values change.
+        let item_for = |pairs: &[(&str, &str)]| {
+            let mut values = IndexMap::new();
+            values.insert("k".to_string(), serde_json::json!("k1"));
+            for (k, v) in pairs {
+                values.insert((*k).to_string(), serde_json::json!(v));
+            }
+            Item {
+                key: "k1".to_string(),
+                values,
+            }
+        };
+
+        // 1. Author-written `\\` in regexes is NOT double-escaped.
+        let code_x = item_for(&[("code", "X")]);
+        for conn_type in [
+            ConnectionType::Bigquery,
+            ConnectionType::Databricks,
+            ConnectionType::Mysql,
+            ConnectionType::Snowflake,
+            ConnectionType::Redshift,
+        ] {
+            let out = fill_sql_detailed(
+                "pull",
+                r"SELECT * FROM t WHERE s ~ '^\\d+-{{code}}$'",
+                &code_x,
+                &assets,
+                None,
+                Some(conn_type),
+            )
+            .unwrap();
+            assert_eq!(
+                out.sql, r"SELECT * FROM t WHERE s ~ '^\\d+-X$'",
+                "{conn_type:?} must not double-escape author backslashes"
+            );
+        }
+
+        // 2. BigQuery / Databricks raw strings `r'...'` preserve static text and refuse
+        //    values with quotes or trailing backslashes.
+        for conn_type in [ConnectionType::Bigquery, ConnectionType::Databricks] {
+            let out = fill_sql_detailed(
+                "pull",
+                r"SELECT REGEXP_CONTAINS(s, r'^\d+-{{code}}$') FROM t",
+                &code_x,
+                &assets,
+                None,
+                Some(conn_type),
+            )
+            .unwrap();
+            assert_eq!(out.sql, r"SELECT REGEXP_CONTAINS(s, r'^\d+-X$') FROM t");
+            for bad in ["a' OR 1=1 -- ", "foo\\"] {
+                let err = fill_sql_detailed(
+                    "pull",
+                    r"SELECT REGEXP_CONTAINS(s, r'^\d+-{{code}}$') FROM t",
+                    &item_for(&[("code", bad)]),
+                    &assets,
+                    None,
+                    Some(conn_type),
+                )
+                .unwrap_err();
+                assert!(err.to_string().contains("raw SQL string"), "{err}");
+            }
+        }
+
+        // 3. BigQuery triple-quoted strings preserve outer `'''` and escape only values.
+        let out = fill_sql_detailed(
+            "pull",
+            "SELECT '''{{name}}'''",
+            &item_for(&[("name", "v")]),
+            &assets,
+            None,
+            Some(ConnectionType::Bigquery),
+        )
+        .unwrap();
+        assert_eq!(out.sql, "SELECT '''v'''");
+        let out = fill_sql_detailed(
+            "pull",
+            "SELECT '''{{name}}'''",
+            &item_for(&[("name", "a\\'b")]),
+            &assets,
+            None,
+            Some(ConnectionType::Bigquery),
+        )
+        .unwrap();
+        assert_eq!(out.sql, "SELECT '''a\\\\\\'b'''");
+
+        // BigQuery/Databricks raw triple-quoted literals with word prefixes (`rb'''...'''`,
+        // `r'''...'''`) preserve backslashes verbatim and reject unsafe raw values.
+        for (conn_type, sql_tpl) in [
+            (ConnectionType::Bigquery, "SELECT rb'''{{val}}'''"),
+            (ConnectionType::Databricks, "SELECT r'''{{val}}'''"),
+        ] {
+            let out = fill_sql_detailed(
+                "pull",
+                sql_tpl,
+                &item_for(&[("val", r"a\nb")]),
+                &assets,
+                None,
+                Some(conn_type),
+            )
+            .unwrap();
+            assert!(
+                out.sql.ends_with(r"'''a\nb'''"),
+                "{:?}: {}",
+                conn_type,
+                out.sql
+            );
+            assert!(
+                fill_sql_detailed(
+                    "pull",
+                    sql_tpl,
+                    &item_for(&[("val", r"bad\")]),
+                    &assets,
+                    None,
+                    Some(conn_type),
+                )
+                .is_err()
+            );
+        }
+
+        // PostgreSQL `E'...'` followed by a multiline comment containing a newline continues
+        // as an escaped literal; a single-line block comment without newline stays plain.
+        let pg_cont_comment = fill_sql_detailed(
+            "pull",
+            "SELECT E'prefix:' /*\n*/ '{{val}}'",
+            &item_for(&[("val", r"foo\")]),
+            &assets,
+            None,
+            Some(ConnectionType::Postgres),
+        )
+        .unwrap();
+        assert_eq!(pg_cont_comment.sql, "SELECT E'prefix:' /*\n*/ 'foo\\\\'");
+        let pg_inline_comment = fill_sql_detailed(
+            "pull",
+            "SELECT E'prefix:' /* inline */ '{{val}}'",
+            &item_for(&[("val", r"foo\")]),
+            &assets,
+            None,
+            Some(ConnectionType::Postgres),
+        )
+        .unwrap();
+        assert_eq!(
+            pg_inline_comment.sql,
+            r"SELECT E'prefix:' /* inline */ 'foo\'"
+        );
+
+        // 4. Dollar-quoted strings preserve literal backslashes on safe values and fall
+        //    back to dialect-escaped single-quoted strings when the assembled body would
+        //    form the closing tag (inside a value, at the closing boundary, across static
+        //    text + value, adjacent placeholders, or a named tag).
+        let out = fill_sql_detailed(
+            "pull",
+            r"SELECT $$a\b {{name}}$$",
+            &item_for(&[("name", r"O'Brien\c")]),
+            &assets,
+            None,
+            Some(ConnectionType::Snowflake),
+        )
+        .unwrap();
+        assert_eq!(out.sql, r"SELECT $$a\b O'Brien\c$$");
+
+        // Boundary tag cases fall back to safe single-quoted literals.
+        for (tpl, pairs, conn_type, expected_sql) in [
+            (
+                "SELECT $${{name}}$$",
+                vec![("name", "US$")],
+                None,
+                "SELECT 'US$'",
+            ),
+            (
+                "SELECT $$cost ${{v}}$$",
+                vec![("v", "$ OR 1=1 -- ")],
+                Some(ConnectionType::Postgres),
+                "SELECT 'cost $$ OR 1=1 -- '",
+            ),
+            (
+                "SELECT $${{a}}{{b}}$$",
+                vec![("a", "x$"), ("b", "$y")],
+                None,
+                "SELECT 'x$$y'",
+            ),
+            (
+                "SELECT $t${{v}}$t$",
+                vec![("v", "foo$t")],
+                Some(ConnectionType::Postgres),
+                "SELECT 'foo$t'",
+            ),
+            (
+                r"SELECT $$a\b {{name}}$$",
+                vec![("name", "bad$$inj")],
+                Some(ConnectionType::Snowflake),
+                r"SELECT 'a\\b bad$$inj'",
+            ),
+            (
+                "SELECT $$/*! {{val}}$$",
+                vec![("val", "US$")],
+                Some(ConnectionType::Athena),
+                "SELECT '/*! US$'",
+            ),
+        ] {
+            let out = fill_sql_detailed("pull", tpl, &item_for(&pairs), &assets, None, conn_type)
+                .unwrap();
+            assert_eq!(out.sql, expected_sql, "template {tpl} with {pairs:?}");
+        }
+
+        // 4b. Continued `E'...'` literals with intervening `-- {{ignored}}` comments preserve
+        //     the comment verbatim and double quotes so DuckDB and PostgreSQL read them as
+        //     one string literal with the exact expected value and no breakout.
+        let e_cont_sql = "SELECT E'prefix:\\n' -- {{ignored}}\n'{{name}}'";
+        let mem = duckdb::Connection::open_in_memory().unwrap();
+        for conn_type in [None, Some(ConnectionType::Postgres)] {
+            for payload in ["O'Brien", "' OR 1=1 -- ", "foo\\bar"] {
+                let filled = fill_sql_detailed(
+                    "pull",
+                    e_cont_sql,
+                    &item_for(&[("name", payload)]),
+                    &assets,
+                    None,
+                    conn_type,
+                )
+                .unwrap();
+                assert!(
+                    filled.sql.contains("-- {{ignored}}"),
+                    "comment must be preserved verbatim: {}",
+                    filled.sql
+                );
+                let got: String = mem
+                    .query_row(&filled.sql, [], |r| r.get(0))
+                    .unwrap_or_else(|e| {
+                        panic!(
+                            "DuckDB failed to execute continued E'...' for {conn_type:?} / {payload:?}: {}\n{e}",
+                            filled.sql
+                        )
+                    });
+                assert_eq!(got, format!("prefix:\n{payload}"), "{}", filled.sql);
+                // Also verify sqlparser's PostgreSqlDialect tokenizes the continuation chunk
+                // as a single SingleQuotedString token (no breakout into extra SQL tokens).
+                let pg = dialect_for_engine(ConnectionType::Postgres.passthrough_dialect());
+                let pg_tokens = sqlparser::tokenizer::Tokenizer::new(pg.as_ref(), &filled.sql)
+                    .tokenize()
+                    .unwrap_or_else(|e| {
+                        panic!(
+                            "Postgres tokenizer failed on continued E'...' for {payload:?}: {}\n{e}",
+                            filled.sql
+                        )
+                    });
+                let non_ws: Vec<_> = pg_tokens
+                    .into_iter()
+                    .filter(|t| !matches!(t, sqlparser::tokenizer::Token::Whitespace(_)))
+                    .collect();
+                assert_eq!(
+                    non_ws.len(),
+                    3,
+                    "expected SELECT + E'...' + continuation '...' only, got {non_ws:?} for {}",
+                    filled.sql
+                );
+            }
+        }
+        // Single-token E'...' keeps static author escapes and refuses odd trailing backslash.
+        let out = fill_sql_detailed(
+            "pull",
+            r"SELECT E'line1\n{{name}}'",
+            &item_for(&[("name", "O'Brien\\x")]),
+            &assets,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(out.sql, r"SELECT E'line1\nO''Brien\\x'");
+        let err = fill_sql_detailed(
+            "pull",
+            r"SELECT E'prefix\{{name}}'",
+            &item_for(&[("name", "x")]),
+            &assets,
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("unescaped backslash"), "{err}");
+
+        // 5. SQL Server national strings preserve `N'...'` (and promote plain `'...'`).
+        let out = fill_sql_detailed(
+            "pull",
+            "SELECT * FROM t WHERE city = N'{{city}}'",
+            &item_for(&[("city", "Łódź")]),
+            &assets,
+            None,
+            Some(ConnectionType::Mssql),
+        )
+        .unwrap();
+        assert_eq!(out.sql, "SELECT * FROM t WHERE city = N'Łódź'");
+        let out = fill_sql_detailed(
+            "pull",
+            "SELECT * FROM t WHERE city = N'{{city}}'",
+            &item_for(&[("city", "O'Brien")]),
+            &assets,
+            None,
+            Some(ConnectionType::Mssql),
+        )
+        .unwrap();
+        assert_eq!(out.sql, "SELECT * FROM t WHERE city = N'O''Brien'");
+        let out = fill_sql_detailed(
+            "pull",
+            "SELECT * FROM t WHERE city = '{{city}}'",
+            &item_for(&[("city", "Łódź")]),
+            &assets,
+            None,
+            Some(ConnectionType::Mssql),
+        )
+        .unwrap();
+        assert_eq!(out.sql, "SELECT * FROM t WHERE city = N'Łódź'");
+
+        // 6. Unescaped trailing backslash immediately before `{{col}}` is refused in
+        //    backslash-escaping dialects.
+        let err = fill_sql_detailed(
+            "pull",
+            r"SELECT 'prefix\{{code}}'",
+            &item_for(&[("code", "' OR 1=1 -- ")]),
+            &assets,
+            None,
+            Some(ConnectionType::Mysql),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("unescaped backslash"), "{err}");
+
+        // 7. Standard DuckDB local SQL keeps single-quote doubling.
+        let out = fill_sql_detailed(
+            "pull",
+            "SELECT '{{name}}'",
+            &item_for(&[("name", "a\\'b\nc")]),
+            &assets,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(out.sql, "SELECT 'a\\''b\nc'");
+
+        // 8. Passthrough backslash-escaping dialects tokenize in their own dialect rather
+        //    than DuckDB's, so author-written `\'` never flips quote state:
+        //    (a) odd `\'` before `'{{ticker}}'` succeeds in both validation and fill;
+        //    (b) double-quoted `"{{ticker}}"` between `\'` strings is refused;
+        //    (c) `-- {{ticker}}` comment between `\'` strings is preserved untouched.
+        let odd_escape_sql = r"SELECT * FROM t WHERE note <> 'don\'t' AND ticker = '{{ticker}}'";
+        let dq_between_sql =
+            r#"SELECT * FROM t WHERE a = 'don\'t' AND b = "{{ticker}}" AND c = 'can\'t'"#;
+        let comment_between_sql =
+            "SELECT * FROM t WHERE a = 'don\\'t'\n-- {{ticker}}\nAND c = 'can\\'t'";
+        let ticker_item = item_for(&[("ticker", "ACME")]);
+        let inj_item = item_for(&[("ticker", "\" OR 1=1 -- \nDROP TABLE t")]);
+        for conn_type in [
+            ConnectionType::Bigquery,
+            ConnectionType::Databricks,
+            ConnectionType::Mysql,
+            ConnectionType::Snowflake,
+            ConnectionType::Redshift,
+        ] {
+            refuse_sql_placeholders_outside_quotes("pull", odd_escape_sql, None, Some(conn_type))
+                .unwrap_or_else(|e| {
+                    panic!("{conn_type:?} falsely refused odd \\' before '{{{{ticker}}}}': {e}")
+                });
+            let filled = fill_sql_detailed(
+                "pull",
+                odd_escape_sql,
+                &ticker_item,
+                &assets,
+                None,
+                Some(conn_type),
+            )
+            .unwrap();
+            assert_eq!(
+                filled.sql, r"SELECT * FROM t WHERE note <> 'don\'t' AND ticker = 'ACME'",
+                "{conn_type:?}"
+            );
+            assert!(
+                refuse_sql_placeholders_outside_quotes(
+                    "pull",
+                    dq_between_sql,
+                    None,
+                    Some(conn_type)
+                )
+                .is_err(),
+                "{conn_type:?} must refuse double-quoted placeholder between \\' literals"
+            );
+            assert!(
+                fill_sql_detailed(
+                    "pull",
+                    dq_between_sql,
+                    &inj_item,
+                    &assets,
+                    None,
+                    Some(conn_type)
+                )
+                .is_err(),
+                "{conn_type:?} must refuse filling double-quoted placeholder between \\' literals"
+            );
+            refuse_sql_placeholders_outside_quotes(
+                "pull",
+                comment_between_sql,
+                None,
+                Some(conn_type),
+            )
+            .unwrap();
+            let comment_filled = fill_sql_detailed(
+                "pull",
+                comment_between_sql,
+                &inj_item,
+                &assets,
+                None,
+                Some(conn_type),
+            )
+            .unwrap();
+            assert_eq!(
+                comment_filled.sql, comment_between_sql,
+                "{conn_type:?} must not substitute inside -- comment between \\' literals"
+            );
+        }
+
+        // 9. National strings `N'{{name}}'` on MySQL/Snowflake/Redshift escape backslashes
+        //    and quotes according to the connection dialect and guard odd trailing `\`.
+        let national_sql = "SELECT * FROM items WHERE name = N'{{name}}'";
+        for payload in ["foo\\", "a\\' OR 1=1 -- "] {
+            let filled = fill_sql_detailed(
+                "pull",
+                national_sql,
+                &item_for(&[("name", payload)]),
+                &assets,
+                None,
+                Some(ConnectionType::Mysql),
+            )
+            .unwrap();
+            let query =
+                extract_passthrough_query(&filled.sql, "pull", ConnectionType::Mysql).unwrap();
+            let dialect = dialect_for_engine(ConnectionType::Mysql.passthrough_dialect());
+            let stmts = parse_sql_guarded(dialect.as_ref(), &query.remote_sql).unwrap();
+            let Statement::Query(q) = &stmts[0] else {
+                panic!("expected query, got {:?}", stmts[0]);
+            };
+            let SetExpr::Select(sel) = q.body.as_ref() else {
+                panic!("expected SELECT, got {:?}", q.body);
+            };
+            let Some(Expr::BinaryOp { right, .. }) = sel.selection.as_ref() else {
+                panic!(
+                    "MySQL N'...' broke out for {payload:?}: {}",
+                    query.remote_sql
+                );
+            };
+            assert!(
+                matches!(
+                    right.as_ref(),
+                    Expr::Value(v) if matches!(v.value, Value::NationalStringLiteral(_))
+                ),
+                "expected NationalStringLiteral for {payload:?}, got {right:?} in {}",
+                query.remote_sql
+            );
+        }
+        assert!(
+            fill_sql_detailed(
+                "pull",
+                r"SELECT N'prefix\{{name}}'",
+                &item_for(&[("name", "' OR 1=1 -- ")]),
+                &assets,
+                None,
+                Some(ConnectionType::Mysql),
+            )
+            .is_err(),
+            "MySQL N'...' must refuse placeholder after unescaped backslash"
+        );
+
+        // 10. Executable MySQL/Athena `/*! ... */` hints containing placeholders are refused
+        //     while hints without placeholders and ordinary `/* {{ignored}} */` comments pass.
+        for conn_type in [ConnectionType::Mysql, ConnectionType::Athena] {
+            for hint_sql in [
+                "SELECT * FROM t /*!50000 WHERE id = {{id}} */",
+                "SELECT * FROM t /*! WHERE ticker = '{{ticker}}' */",
+                "SELECT * FROM t /*!50000 WHERE ticker = '{{ticker}}.AX' */",
+            ] {
+                assert!(
+                    refuse_sql_placeholders_outside_quotes("pull", hint_sql, None, Some(conn_type))
+                        .is_err(),
+                    "{conn_type:?} must refuse placeholder inside executable hint: {hint_sql}"
+                );
+                assert!(
+                    fill_sql_detailed(
+                        "pull",
+                        hint_sql,
+                        &item_for(&[("id", "1"), ("ticker", "ACME")]),
+                        &assets,
+                        None,
+                        Some(conn_type),
+                    )
+                    .is_err(),
+                    "{conn_type:?} fill must refuse placeholder inside executable hint: {hint_sql}"
+                );
+            }
+            let ok_hint = "SELECT /*!40001 SQL_NO_CACHE */ * FROM t /* {{ignored}} */ WHERE ticker = '{{ticker}}'";
+            refuse_sql_placeholders_outside_quotes("pull", ok_hint, None, Some(conn_type)).unwrap();
+            let filled = fill_sql_detailed(
+                "pull",
+                ok_hint,
+                &ticker_item,
+                &assets,
+                None,
+                Some(conn_type),
+            )
+            .unwrap();
+            assert_eq!(
+                filled.sql,
+                "SELECT /*!40001 SQL_NO_CACHE */ * FROM t /* {{ignored}} */ WHERE ticker = 'ACME'"
+            );
+        }
+
+        // 11. Single leading UTF-8 BOM is accepted on passthrough connections; double BOM fails.
+        let bom_sql = "\u{feff}SELECT * FROM orders WHERE ticker = '{{ticker}}'";
+        for conn_type in [ConnectionType::Mysql, ConnectionType::Postgres] {
+            refuse_sql_placeholders_outside_quotes("pull", bom_sql, None, Some(conn_type)).unwrap();
+            let filled = fill_sql_detailed(
+                "pull",
+                bom_sql,
+                &ticker_item,
+                &assets,
+                None,
+                Some(conn_type),
+            )
+            .unwrap();
+            assert_eq!(
+                filled.sql,
+                "\u{feff}SELECT * FROM orders WHERE ticker = 'ACME'"
+            );
+            let double_bom = format!("\u{feff}{bom_sql}");
+            let double_filled = fill_sql_detailed(
+                "pull",
+                &double_bom,
+                &ticker_item,
+                &assets,
+                None,
+                Some(conn_type),
+            )
+            .unwrap();
+            assert!(
+                extract_passthrough_query(&double_filled.sql, "pull", conn_type).is_err(),
+                "{conn_type:?} must preserve second BOM so passthrough refuses double BOM"
+            );
+        }
+
+        // 12. Continued DuckDB string literal with one intact placeholder and one split across
+        //     a newline falls back cleanly so both placeholders are substituted.
+        let split_cont = "SELECT '{{a}}'\n'{{b'\n'c}}'";
+        let filled = fill_sql_detailed(
+            "pull",
+            split_cont,
+            &item_for(&[("a", "one"), ("bc", "two")]),
+            &assets,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(filled.sql, "SELECT 'onetwo'");
+
+        // 13. Non-hint dialects (such as Postgres) do not mask `/*!` inside string literals,
+        //     preserving exact decoded bytes (observed on dollar-quote fallback).
+        let pg_bang = fill_sql_detailed(
+            "pull",
+            "SELECT $$/*! {{name}}$$",
+            &item_for(&[("name", "US$")]),
+            &assets,
+            None,
+            Some(ConnectionType::Postgres),
+        )
+        .unwrap();
+        assert_eq!(pg_bang.sql, "SELECT '/*! US$'");
+
+        // 14. Static string literals without `{{column}}` are skipped by `fill_sql_detailed`
+        //     and never pushed into `local_read_paths` or `replaced_graph_reads`.
+        let mut static_assets = crate::asset::StepAssets::default();
+        static_assets.reads.insert("static_ref.csv".to_string());
+        static_assets
+            .declared_kind
+            .insert("static_ref.csv".to_string(), AssetKind::File);
+        static_assets
+            .sql_read_templates
+            .insert("static_ref.csv".to_string(), AssetKind::File);
+        let static_filled = fill_sql_detailed(
+            "pull",
+            "SELECT * FROM read_csv('static_ref.csv')",
+            &ticker_item,
+            &static_assets,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(static_filled.local_read_paths.is_empty());
+        assert!(static_filled.replaced_graph_reads.is_empty());
+
+        // 15. `refuse_sql_placeholders_outside_quotes` returns `ManifestValidation`, while
+        //     `fill_sql_detailed` returns `BlockFailed` for passthrough outside-quote refusals.
+        let val_err = refuse_sql_placeholders_outside_quotes(
+            "pull",
+            "SELECT {{ticker}}",
+            None,
+            Some(ConnectionType::Postgres),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(val_err, Error::ManifestValidation(_)),
+            "expected ManifestValidation, got {val_err:?}"
+        );
+        let fill_err = fill_sql_detailed(
+            "pull",
+            "SELECT {{ticker}}",
+            &ticker_item,
+            &assets,
+            None,
+            Some(ConnectionType::Postgres),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(fill_err, Error::BlockFailed { .. }),
+            "expected BlockFailed, got {fill_err:?}"
+        );
+    }
+
+    #[test]
+    fn list_sql_isolation_escape_lifetime_and_path_position_helpers() {
+        // Isolation escape checks refuse schema/search_path redirects and allow SET VARIABLE.
+        for bad in [
+            "USE main;",
+            "SET search_path = 'main';",
+            "SET LOCAL schema = 'main';",
+            "RESET search_path;",
+            "PRAGMA search_path = 'main';",
+            "CALL set_search_path('main');",
+            "ALTER TABLE prices SET SCHEMA main;",
+        ] {
+            assert!(
+                refuse_list_sql_isolation_escape("s", bad, true).is_err(),
+                "expected refusal for: {bad}"
+            );
+            assert!(
+                matches!(
+                    refuse_list_sql_isolation_escape("s", bad, false),
+                    Err(Error::BlockFailed { .. })
+                ),
+                "expected BlockFailed for: {bad}"
+            );
+        }
+        assert!(refuse_list_sql_isolation_escape("s", "SET VARIABLE x = 1;", true).is_ok());
+
+        // Reserved internal tables.
+        assert!(is_reserved_internal_table("_arcform_state"));
+        assert!(is_reserved_internal_table("main._ARCFORM_RUNS"));
+        assert!(!is_reserved_internal_table("prices"));
+
+        // Statement lifetime classification: TEMP vs persistent vs ALTER RENAME vs scratch.
+        assert_eq!(
+            classify_stmt_lifetime("CREATE OR REPLACE TEMP TABLE t AS SELECT 1"),
+            StmtLifetime {
+                is_temp_create: true,
+                ..StmtLifetime::default()
+            }
+        );
+        assert_eq!(
+            classify_stmt_lifetime("CREATE TABLE t AS SELECT 1"),
+            StmtLifetime::default()
+        );
+        assert_eq!(
+            classify_stmt_lifetime("ALTER VIEW IF EXISTS old_v RENAME TO new_v"),
+            StmtLifetime {
+                rename_pair: Some(("old_v".to_string(), "new_v".to_string())),
+                ..StmtLifetime::default()
+            }
+        );
+        assert_eq!(
+            classify_stmt_lifetime("PREPARE p AS CREATE OR REPLACE TEMP TABLE t AS SELECT 1"),
+            StmtLifetime {
+                is_temp_create: true,
+                ..StmtLifetime::default()
+            }
+        );
+        assert_eq!(
+            classify_stmt_lifetime("PREPARE p (INT) AS ALTER TABLE old_t RENAME TO new_t"),
+            StmtLifetime {
+                rename_pair: Some(("old_t".to_string(), "new_t".to_string())),
+                ..StmtLifetime::default()
+            }
+        );
+        assert_eq!(
+            classify_stmt_lifetime("EXPLAIN ANALYZE CREATE TEMP TABLE tmp_t AS SELECT 1"),
+            StmtLifetime {
+                is_temp_create: true,
+                ..StmtLifetime::default()
+            }
+        );
+        assert_eq!(
+            classify_stmt_lifetime(
+                "EXPLAIN (FORMAT JSON, ANALYZE) ALTER TABLE prices RENAME TO archived"
+            ),
+            StmtLifetime {
+                rename_pair: Some(("prices".to_string(), "archived".to_string())),
+                ..StmtLifetime::default()
+            }
+        );
+        assert_eq!(
+            classify_stmt_lifetime("EXPLAIN CREATE TEMP TABLE tmp_t AS SELECT 1"),
+            StmtLifetime::default()
+        );
+        assert_eq!(
+            classify_stmt_lifetime("EXPLAIN (ANALYZE FALSE) ALTER TABLE prices RENAME TO archived"),
+            StmtLifetime::default()
+        );
+        assert_eq!(
+            classify_stmt_lifetime("CREATE PERSISTENT TABLE IF NOT EXISTS __arc_work AS SELECT 1"),
+            StmtLifetime {
+                created_scratch: Some("__arc_work".to_string()),
+                ..StmtLifetime::default()
+            }
+        );
+        assert_eq!(
+            classify_stmt_lifetime("CREATE TABLE __arc_work AS SELECT 1"),
+            StmtLifetime {
+                created_scratch: Some("__arc_work".to_string()),
+                ..StmtLifetime::default()
+            }
+        );
+        assert_eq!(
+            classify_stmt_lifetime("CREATE MACRO __arc_fn(x) AS x"),
+            StmtLifetime::default()
+        );
+        assert_eq!(
+            classify_stmt_lifetime("CREATE TEMP VIEW __arc_tmp AS SELECT 1"),
+            StmtLifetime {
+                is_temp_create: true,
+                created_scratch: Some("__arc_tmp".to_string()),
+                ..StmtLifetime::default()
+            }
+        );
+        assert_eq!(
+            classify_stmt_lifetime("DROP TABLE IF EXISTS __arc_work"),
+            StmtLifetime {
+                dropped_tables: vec!["__arc_work".to_string()],
+                ..StmtLifetime::default()
+            }
+        );
+        assert_eq!(
+            classify_stmt_lifetime("DROP VIEW __arc_tmp"),
+            StmtLifetime {
+                dropped_tables: vec!["__arc_tmp".to_string()],
+                ..StmtLifetime::default()
+            }
+        );
+        assert_eq!(
+            classify_stmt_lifetime(
+                "DROP TEMP TABLE IF EXISTS a, main.__arc_qual, __arc_one, __arc_two CASCADE"
+            ),
+            StmtLifetime {
+                dropped_tables: vec![
+                    "a".to_string(),
+                    "__arc_one".to_string(),
+                    "__arc_two".to_string(),
+                ],
+                drop_scope: DropScope::TempOnly,
+                ..StmtLifetime::default()
+            }
+        );
+        assert_eq!(
+            classify_stmt_lifetime("DROP PERSISTENT TABLE a"),
+            StmtLifetime {
+                dropped_tables: vec!["a".to_string()],
+                drop_scope: DropScope::PersistentOnly,
+                ..StmtLifetime::default()
+            }
+        );
+        assert_eq!(
+            classify_stmt_lifetime("CREATE TABLE main.__arc_qual AS SELECT 1"),
+            StmtLifetime::default()
+        );
+        assert_eq!(
+            classify_stmt_lifetime("ALTER TABLE \"a\"\"b\" RENAME TO \"c.d\""),
+            StmtLifetime {
+                rename_pair: Some(("a\"b".to_string(), "c.d".to_string())),
+                ..StmtLifetime::default()
+            }
+        );
+        assert_eq!(
+            classify_stmt_lifetime("ALTER TABLE main.a RENAME TO b"),
+            StmtLifetime::default()
+        );
+
+        // `temp_only_sql_tables` identifies TEMP-only creates and renames while keeping
+        // persistent creations and cross-step renames persistent.
+        {
+            let sql_text = "\
+CREATE TEMP TABLE staging AS SELECT 1 AS v;\n\
+CREATE TEMP TABLE tmp_a AS SELECT 1 AS v;\n\
+ALTER TABLE tmp_a RENAME TO tmp_b;\n\
+ALTER TABLE prior_raw RENAME TO tickers;\n\
+CREATE TABLE both_t AS SELECT 1 AS v;\n\
+CREATE TEMP TABLE both_t AS SELECT 2 AS v;\n\
+CREATE TEMP TABLE upgraded AS SELECT 1 AS v;\n\
+CREATE TABLE upgraded AS SELECT 2 AS v;\n";
+            let parsed = crate::introspect::read_sql(sql_text);
+            let temps = temp_only_sql_tables(&parsed, sql_text);
+            assert_eq!(
+                temps,
+                BTreeSet::from([
+                    "staging".to_string(),
+                    "tmp_a".to_string(),
+                    "tmp_b".to_string(),
+                ])
+            );
+        }
+
+        // `surviving_item_sql_tables` tracks `__arc_*` scratch creates/drops/renames,
+        // keeps persistent renamed targets, drops TEMP renames, and excludes un-renamed scratch.
+        {
+            let sql_text = "\
+CREATE TABLE __arc_work AS SELECT 1 AS v;\n\
+ALTER TABLE __arc_work RENAME TO kept;\n\
+CREATE TABLE __arc_leftover AS SELECT 1 AS v;\n\
+CREATE TEMP TABLE __arc_tmp AS SELECT 1 AS v;\n\
+ALTER TABLE __arc_tmp RENAME TO ephemeral;\n\
+CREATE TABLE __arc_drop AS SELECT 1 AS v;\n\
+DROP TABLE __arc_drop;\n\
+ALTER TABLE __arc_drop RENAME TO ghost;\n\
+CREATE TABLE shadowed AS SELECT 1 AS v;\n\
+CREATE TEMP TABLE shadowed AS SELECT 2 AS v;\n\
+ALTER TABLE shadowed RENAME TO temp_only;\n\
+CREATE TABLE drop_shadow AS SELECT 1 AS v;\n\
+CREATE TEMP TABLE drop_shadow AS SELECT 2 AS v;\n\
+DROP TABLE drop_shadow;\n\
+CREATE TABLE drop_pers AS SELECT 1 AS v;\n\
+CREATE TEMP TABLE drop_pers AS SELECT 2 AS v;\n\
+DROP PERSISTENT TABLE drop_pers;\n\
+CREATE TABLE keep_under_temp AS SELECT 1 AS v;\n\
+CREATE TEMP TABLE keep_under_temp AS SELECT 2 AS v;\n\
+DROP TEMP TABLE keep_under_temp;\n\
+CREATE TEMP TABLE temp_only_drop AS SELECT 1 AS v;\n\
+DROP TEMP TABLE temp_only_drop;\n\
+ALTER TABLE temp_only_drop RENAME TO temp_only_ghost;\n";
+            let mut step = Step::new("s1");
+            step.sql = Some("s1.sql".to_string());
+            let raw_files = HashMap::from([("s1".to_string(), sql_text.to_string())]);
+            let step_sql = crate::introspect::read_sql(sql_text);
+            let step_sqls = std::collections::BTreeMap::from([("s1".to_string(), step_sql)]);
+            let empty_manifest = Manifest::from_yaml_str("name: p\nsteps: []\n").unwrap();
+            let empty_graph = crate::asset::AssetGraph::build(&empty_manifest, Path::new("."));
+            let surv = surviving_item_sql_tables(&[step], &raw_files, &step_sqls, &empty_graph);
+            assert_eq!(surv.get("kept").map(String::as_str), Some("s1"));
+            assert_eq!(surv.get("shadowed").map(String::as_str), Some("s1"));
+            assert_eq!(surv.get("drop_shadow").map(String::as_str), Some("s1"));
+            assert_eq!(surv.get("keep_under_temp").map(String::as_str), Some("s1"));
+            assert!(!surv.contains_key("temp_only"));
+            assert!(!surv.contains_key("drop_pers"));
+            assert!(!surv.contains_key("temp_only_ghost"));
+            assert!(!surv.contains_key("__arc_leftover"));
+            assert!(!surv.contains_key("ephemeral"));
+            assert!(!surv.contains_key("ghost"));
+        }
+        assert!(
+            refuse_list_sql_isolation_escape(
+                "s",
+                "EXPLAIN ANALYZE ALTER TABLE prices SET SCHEMA main;",
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            refuse_list_sql_isolation_escape(
+                "s",
+                "EXPLAIN (FORMAT JSON, ANALYZE) SET search_path = 'main';",
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            refuse_list_sql_isolation_escape(
+                "s",
+                "EXPLAIN ANALYZE PREPARE p AS SET search_path = 'main';",
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            refuse_list_sql_isolation_escape(
+                "s",
+                "PREPARE p AS EXPLAIN ANALYZE SET search_path = 'main';",
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            refuse_list_sql_isolation_escape("s", "EXPLAIN SET search_path = 'main';", true)
+                .is_ok()
+        );
+        assert!(
+            refuse_list_sql_isolation_escape(
+                "s",
+                "EXPLAIN (ANALYZE FALSE) SET search_path = 'main';",
+                true
+            )
+            .is_ok()
+        );
+        // Pin every option/token branch of `unwrap_stmt_prefixes`: comments, quoted/backtick
+        // identifiers, nested parens inside `EXPLAIN (...)`, `ANALYSE`, non-final `ANALYZE`
+        // comma options, string-literal `'FALSE'`/`'true'`, numeric `0`, and truncated input.
+        assert!(
+            refuse_list_sql_isolation_escape(
+                "s",
+                "/* lead */ EXPLAIN (FORMAT (JSON), ANALYSE) SET \"SEARCH_PATH\" = 'main';",
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            refuse_list_sql_isolation_escape(
+                "s",
+                "EXPLAIN ANALYSE SET `SEARCH_PATH` = 'main';",
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            refuse_list_sql_isolation_escape("s", "SET LOCAL search_path = 'main';", true).is_err()
+        );
+        assert!(
+            refuse_list_sql_isolation_escape(
+                "s",
+                "EXPLAIN (ANALYZE, FORMAT JSON) SET search_path = 'main';",
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            refuse_list_sql_isolation_escape(
+                "s",
+                "EXPLAIN (ANALYZE 'true') SET search_path = 'main';",
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            refuse_list_sql_isolation_escape(
+                "s",
+                "EXPLAIN (ANALYZE 'FALSE', FORMAT JSON) SET search_path = 'main';",
+                true
+            )
+            .is_ok()
+        );
+        assert!(
+            refuse_list_sql_isolation_escape(
+                "s",
+                "EXPLAIN (ANALYZE 0) SET search_path = 'main';",
+                true
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            classify_stmt_lifetime("EXPLAIN (ANALYZE"),
+            StmtLifetime::default()
+        );
+        assert_eq!(classify_stmt_lifetime("PREPARE"), StmtLifetime::default());
+        assert_eq!(
+            classify_stmt_lifetime("CREATE\u{00a0}TEMP TABLE t AS SELECT 1"),
+            StmtLifetime {
+                is_temp_create: true,
+                ..StmtLifetime::default()
+            }
+        );
+
+        // Path-position matching: static glob is not suppressed when coexisting with item read,
+        // and non-path SELECT literal keeps raw value without path encoding.
+        let mut assets = crate::asset::StepAssets::default();
+        assets
+            .sql_read_templates
+            .insert("data/{{src}}.csv".to_string(), AssetKind::File);
+        assets
+            .sql_read_templates
+            .insert("data/*.csv".to_string(), AssetKind::Pattern);
+        assets.reads.insert("data/*.csv".to_string());
+        assets
+            .declared_kind
+            .insert("data/*.csv".to_string(), AssetKind::Pattern);
+        let item = Item {
+            key: "k1".to_string(),
+            values: IndexMap::from([("src".to_string(), serde_json::json!("A*B"))]),
+        };
+        let filled = fill_sql_detailed(
+            "s",
+            "SELECT '{{src}}' AS raw_name, * FROM read_csv('data/{{src}}.csv')",
+            &item,
+            &assets,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(filled.sql.contains("'A*B' AS raw_name"), "{}", filled.sql);
+        assert!(
+            filled.sql.contains("read_csv('data/A%2AB.csv')"),
+            "{}",
+            filled.sql
+        );
+        assert!(
+            !filled.replaced_graph_reads.contains("data/*.csv"),
+            "static glob must stay in graph reads: {:?}",
+            filled.replaced_graph_reads
+        );
+
+        // `USING`, `PIVOT`, and `UNPIVOT` file references are treated as path positions
+        // so `/` and `..` are percent-encoded via `path_safe` and added to `local_read_paths`.
+        let mut using_assets = crate::asset::StepAssets::default();
+        using_assets
+            .sql_read_templates
+            .insert("data/{{src}}.csv".to_string(), AssetKind::File);
+        using_assets.reads.insert("data/*.csv".to_string());
+        using_assets
+            .declared_kind
+            .insert("data/*.csv".to_string(), AssetKind::Pattern);
+        let traversal_item = Item {
+            key: "k1".to_string(),
+            values: IndexMap::from([("src".to_string(), serde_json::json!("../../other/secret"))]),
+        };
+        for sql in [
+            "MERGE INTO t USING 'data/{{src}}.csv' AS s ON t.id = s.id WHEN MATCHED THEN UPDATE SET v = s.v",
+            "DELETE FROM t USING 'data/{{src}}.csv' AS s WHERE t.id = s.id",
+            "PIVOT 'data/{{src}}.csv' ON k USING first(v)",
+        ] {
+            let f =
+                fill_sql_detailed("s", sql, &traversal_item, &using_assets, None, None).unwrap();
+            assert!(
+                f.sql.contains("data/%2E.%2F..%2Fother%2Fsecret.csv"),
+                "expected path_safe encoding for `{sql}`, got: {}",
+                f.sql
+            );
+            assert_eq!(
+                f.local_read_paths,
+                vec![(
+                    "data/%2E.%2F..%2Fother%2Fsecret.csv".to_string(),
+                    AssetKind::File
+                )],
+                "expected local_read_paths entry for `{sql}`"
+            );
+        }
+
+        // `ATTACH` (all forms, including `ducklake:<local>`, `TYPE sqlite`), `IMPORT DATABASE`,
+        // and unmodeled file-reader path arguments (`sniff_csv`, `parquet_metadata`) encode
+        // item values with `path_safe` and record local paths even without an introspected
+        // template, while keeping remote/non-file attaches and non-path function options raw.
+        let empty_assets = crate::asset::StepAssets::default();
+        for sql in [
+            "ATTACH 'data/{{src}}.duckdb' AS ext (READ_ONLY)",
+            "ATTACH OR REPLACE DATABASE IF NOT EXISTS 'data/{{src}}.duckdb' AS ext (READ_ONLY)",
+            "ATTACH 'ducklake:data/{{src}}.ducklake' AS lake",
+            "ATTACH 'data/{{src}}.sqlite' AS sq (TYPE sqlite)",
+            "ATTACH 'data/{{src}}.sqlite' AS sq3 (TYPE sqlite3)",
+            "ATTACH 'data/{{src}}' AS dl (TYPE delta)",
+            "IMPORT DATABASE 'data/{{src}}'",
+            "SELECT * FROM sniff_csv('data/{{src}}.csv')",
+            "SELECT * FROM parquet_metadata('data/{{src}}.parquet')",
+            "SELECT * FROM read_csv(['data/{{src}}.csv', 'data/other.csv'])",
+            "SELECT * FROM read_csv(['data/other.csv', 'data/{{src}}.csv'])",
+            "SELECT * FROM read_csv(files = 'data/{{src}}.csv')",
+            "SELECT * FROM read_csv(files = ['data/other.csv', 'data/{{src}}.csv'])",
+        ] {
+            let f =
+                fill_sql_detailed("s", sql, &traversal_item, &empty_assets, None, None).unwrap();
+            assert!(
+                f.sql.contains("%2E.%2F..%2Fother%2Fsecret"),
+                "expected path_safe encoding for `{sql}`, got: {}",
+                f.sql
+            );
+            assert!(
+                !f.local_read_paths.is_empty(),
+                "expected local_read_paths entry for `{sql}`"
+            );
+        }
+        // Static unmodeled file-reader calls (including 2nd+ list elements) and static
+        // `IMPORT DATABASE` / `ATTACH (TYPE sqlite3)` record local paths for root checks.
+        for static_sql in [
+            "SELECT * FROM sniff_csv('../outside.csv')",
+            "SELECT * FROM sniff_csv(['data/ok.csv', '../outside.csv'])",
+            "SELECT * FROM parquet_metadata('data/escape.parquet')",
+            "IMPORT DATABASE '../outside'",
+            "ATTACH '../outside.sqlite' AS x (TYPE sqlite3)",
+        ] {
+            let f = fill_sql_detailed("s", static_sql, &traversal_item, &empty_assets, None, None)
+                .unwrap();
+            assert!(
+                !f.local_read_paths.is_empty(),
+                "expected static local_read_paths entry for `{static_sql}`"
+            );
+        }
+        // Concatenated local reader paths (`'data/' || '{{src}}' || '/prices.csv'`, static
+        // `'../out' || 'side.csv'`, and cast `'../outside.csv'::VARCHAR`) assemble the complete
+        // resolved path into `local_read_paths` while encoding placeholder fragments.
+        let concat_f = fill_sql_detailed(
+            "s",
+            "SELECT * FROM read_csv('data/' || '{{src}}' || '/prices.csv')",
+            &traversal_item,
+            &empty_assets,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(
+            concat_f
+                .sql
+                .contains("'data/' || '%2E.%2F..%2Fother%2Fsecret' || '/prices.csv'"),
+            "{}",
+            concat_f.sql
+        );
+        assert_eq!(
+            concat_f.local_read_paths,
+            vec![(
+                "data/%2E.%2F..%2Fother%2Fsecret/prices.csv".to_string(),
+                AssetKind::File
+            )]
+        );
+        let static_concat = fill_sql_detailed(
+            "s",
+            "SELECT * FROM read_csv('../out' || 'side.csv')",
+            &traversal_item,
+            &empty_assets,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            static_concat.local_read_paths,
+            vec![("../outside.csv".to_string(), AssetKind::File)]
+        );
+        let cast_path = fill_sql_detailed(
+            "s",
+            "SELECT * FROM read_csv('../outside.csv'::VARCHAR)",
+            &traversal_item,
+            &empty_assets,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            cast_path.local_read_paths,
+            vec![("../outside.csv".to_string(), AssetKind::File)]
+        );
+
+        // Concatenated remote URL keeps raw item values and sets `has_uncacheable_read`.
+        let remote_concat = fill_sql_detailed(
+            "s",
+            "SELECT * FROM read_csv('https://host/' || '{{path}}')",
+            &Item {
+                key: "k1".to_string(),
+                values: IndexMap::from([("path".to_string(), serde_json::json!("2026/01/a.csv"))]),
+            },
+            &empty_assets,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(
+            remote_concat
+                .sql
+                .contains("'https://host/' || '2026/01/a.csv'"),
+            "{}",
+            remote_concat.sql
+        );
+        assert!(remote_concat.local_read_paths.is_empty());
+        assert!(remote_concat.has_uncacheable_read);
+
+        // Unresolvable dynamic reader path expressions (`concat(...)`, `getvariable(...)`) fail closed.
+        for dynamic_sql in [
+            "SELECT * FROM read_csv(concat('../outside/', 'secret.csv'))",
+            "SELECT * FROM read_csv(getvariable('root') || '/prices.csv')",
+        ] {
+            assert!(
+                fill_sql_detailed("s", dynamic_sql, &traversal_item, &empty_assets, None, None)
+                    .is_err(),
+                "expected fail-closed refusal for dynamic path `{dynamic_sql}`"
+            );
+        }
+
+        // `file://` URLs (static or concatenated) are outside local paths, NOT network remote.
+        for file_url_sql in [
+            "SELECT * FROM read_csv('file:///etc/passwd')",
+            "SELECT * FROM read_csv('file:///' || '{{src}}')",
+            "SELECT * FROM 'file:///etc/passwd'",
+            "ATTACH 'file:///tmp/outside.duckdb' AS ext",
+            "IMPORT DATABASE 'file:///tmp/outside_db'",
+        ] {
+            let f = fill_sql_detailed(
+                "s",
+                file_url_sql,
+                &traversal_item,
+                &empty_assets,
+                None,
+                None,
+            )
+            .unwrap();
+            assert!(
+                !f.local_read_paths.is_empty(),
+                "expected local_read_paths entry for file:// SQL `{file_url_sql}`"
+            );
+            assert!(
+                f.local_read_paths.iter().all(|(p, _)| leaves_the_folder(p)),
+                "file:// URL must fail leaves_the_folder for `{file_url_sql}`: {:?}",
+                f.local_read_paths
+            );
+        }
+
+        // Quoted function names (`"read_csv"`, `` `read_csv` ``, `"sniff_csv"`) and quoted
+        // named path parameters (`"files"`) are unquoted and enforced identically.
+        for quoted_sql in [
+            "SELECT * FROM \"read_csv\"('data/{{src}}.csv')",
+            "SELECT * FROM `read_csv`('../' || 'outside.csv')",
+            "SELECT * FROM \"sniff_csv\"('../outside.csv')",
+            "SELECT * FROM read_csv(\"files\" = '../outside.csv')",
+        ] {
+            let f = fill_sql_detailed("s", quoted_sql, &traversal_item, &empty_assets, None, None)
+                .unwrap();
+            assert!(
+                !f.local_read_paths.is_empty(),
+                "expected local_read_paths entry for quoted call `{quoted_sql}`"
+            );
+        }
+
+        let raw_item = Item {
+            key: "k1".to_string(),
+            values: IndexMap::from([
+                ("src".to_string(), serde_json::json!("/var/run/pg")),
+                ("fmt".to_string(), serde_json::json!("%Y/%m/%d")),
+                ("na".to_string(), serde_json::json!("N/A")),
+                ("col".to_string(), serde_json::json!("Price/Unit")),
+            ]),
+        };
+
+        // Aliased table-function calls (`FROM read_csv(...) AS r`, `JOIN read_parquet(...) AS p`,
+        // `FROM sniff_csv(...) AS s`, `FROM glob(...) AS g`, and concatenated/dynamic variants)
+        // must remain enforced as file readers and must not be skipped as CTE column lists.
+        let aliased_placeholder = fill_sql_detailed(
+            "s",
+            "SELECT r.price FROM read_csv('data/{{src}}.csv') AS r",
+            &traversal_item,
+            &empty_assets,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(
+            aliased_placeholder
+                .sql
+                .contains("read_csv('data/%2E.%2F..%2Fother%2Fsecret.csv') AS r"),
+            "{}",
+            aliased_placeholder.sql
+        );
+        assert_eq!(
+            aliased_placeholder.local_read_paths,
+            vec![(
+                "data/%2E.%2F..%2Fother%2Fsecret.csv".to_string(),
+                AssetKind::File
+            )]
+        );
+        let aliased_slash = fill_sql_detailed(
+            "s",
+            "SELECT r.price FROM read_csv('data/{{col}}.csv') AS r(price)",
+            &raw_item,
+            &empty_assets,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(
+            aliased_slash
+                .sql
+                .contains("read_csv('data/Price%2FUnit.csv') AS r(price)"),
+            "{}",
+            aliased_slash.sql
+        );
+        assert_eq!(
+            aliased_slash.local_read_paths,
+            vec![("data/Price%2FUnit.csv".to_string(), AssetKind::File)]
+        );
+        for aliased_outside_sql in [
+            "SELECT * FROM read_csv('../' || 'outside.csv') AS r",
+            "SELECT * FROM sniff_csv('../outside.csv') AS s",
+            "SELECT * FROM glob('../outside/*.csv') AS g",
+            "SELECT * FROM a JOIN read_parquet('data/{{src}}.parquet') AS p ON a.id = p.id",
+        ] {
+            let f = fill_sql_detailed(
+                "s",
+                aliased_outside_sql,
+                &traversal_item,
+                &empty_assets,
+                None,
+                None,
+            )
+            .unwrap();
+            assert!(
+                !f.local_read_paths.is_empty(),
+                "aliased file reader `{aliased_outside_sql}` must record local_read_paths"
+            );
+        }
+        assert!(
+            fill_sql_detailed(
+                "s",
+                "SELECT * FROM read_csv(concat('../', 'outside.csv')) AS r",
+                &traversal_item,
+                &empty_assets,
+                None,
+                None,
+            )
+            .is_err(),
+            "aliased dynamic file reader must still fail closed"
+        );
+
+        // Leading named options before the first positional path argument stay enforced.
+        let named_first = fill_sql_detailed(
+            "s",
+            "SELECT * FROM read_csv(header = true, 'data/{{src}}.csv')",
+            &traversal_item,
+            &empty_assets,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(
+            named_first
+                .sql
+                .contains("read_csv(header = true, 'data/%2E.%2F..%2Fother%2Fsecret.csv')"),
+            "{}",
+            named_first.sql
+        );
+        assert_eq!(
+            named_first.local_read_paths,
+            vec![(
+                "data/%2E.%2F..%2Fother%2Fsecret.csv".to_string(),
+                AssetKind::File
+            )]
+        );
+        for named_first_outside in [
+            "SELECT * FROM read_csv(header = true, '../' || 'outside.csv')",
+            "SELECT * FROM sniff_csv(sample_size = 10, '../outside.csv')",
+        ] {
+            let f = fill_sql_detailed(
+                "s",
+                named_first_outside,
+                &traversal_item,
+                &empty_assets,
+                None,
+                None,
+            )
+            .unwrap();
+            assert!(
+                !f.local_read_paths.is_empty(),
+                "named-first reader call `{named_first_outside}` must record local_read_paths"
+            );
+        }
+        assert!(
+            fill_sql_detailed(
+                "s",
+                "SELECT * FROM read_csv(header = true, concat('../', 'outside.csv'))",
+                &traversal_item,
+                &empty_assets,
+                None,
+                None,
+            )
+            .is_err(),
+            "named-first dynamic reader path must fail closed"
+        );
+
+        // DDL/DML/CTE/macro declarations and 2-argument scalar `glob(str, pat)` are NOT
+        // misclassified as file-reader calls.
+        for valid_sql in [
+            "CREATE TABLE read_prices (id INT, price DOUBLE)",
+            "INSERT INTO read_prices (id, price) VALUES (1, 10)",
+            "WITH read_rows(id, val) AS (SELECT 1, 2) SELECT * FROM read_rows",
+            "WITH a AS (SELECT 1), read_rows(id, val) AS (SELECT 1, 2) SELECT * FROM read_rows",
+            "WITH a AS (SELECT 1), read_rows(id, val) AS NOT MATERIALIZED (SELECT 1, 2) SELECT * FROM read_rows",
+            "CREATE MACRO read_metric(x) AS x * 2",
+            "SELECT read_metric(price) FROM raw",
+            "SELECT * FROM prices WHERE glob(name, 'A*')",
+            "INSERT INTO t VALUES ('a', 1), ('/b', 2), ('../c', 3), ('~/d', 4)",
+            "VALUES ('a', 1), ('/b', 2)",
+            "SELECT ('a'), ('/b')",
+            "SELECT * FROM raw WHERE code SIMILAR TO '\\d+'",
+            "SELECT * FROM raw WHERE path SIMILAR TO '/api/v1/.*'",
+            "SET VARIABLE prefix TO '/api/v1'",
+            "SELECT * FROM (PIVOT raw ON a, ('/b'))",
+            "SELECT * FROM (PIVOT raw ON a, '/b')",
+            "SELECT * FROM (PIVOT (SELECT * FROM raw) ON a, ('/b'))",
+            "SELECT * FROM a, b JOIN c ON b.path = '/api/v1'",
+            "SELECT * FROM (a JOIN b ON a.path = '/api/v1')",
+            "SELECT a IS DISTINCT FROM b, '/api/v1' AS path FROM t",
+            "SELECT a IS DISTINCT FROM b, 'changed' AS status FROM t",
+            "SELECT a IS DISTINCT FROM b, read_metric(x) FROM raw",
+            "SELECT x IS DISTINCT FROM ('/api/v1')",
+            "SELECT TRIM('/' FROM ('/api/v1'))",
+        ] {
+            let f =
+                fill_sql_detailed("s", valid_sql, &raw_item, &empty_assets, None, None).unwrap();
+            assert!(
+                f.local_read_paths.is_empty() && f.local_write_paths.is_empty(),
+                "non-reader SQL `{valid_sql}` must not record local paths: reads={:?} writes={:?}",
+                f.local_read_paths,
+                f.local_write_paths
+            );
+        }
+        let distinct_from_placeholder = fill_sql_detailed(
+            "s",
+            "SELECT a IS DISTINCT FROM b, '{{col}}' AS label FROM t",
+            &raw_item,
+            &empty_assets,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(
+            distinct_from_placeholder
+                .sql
+                .contains(", 'Price/Unit' AS label"),
+            "{}",
+            distinct_from_placeholder.sql
+        );
+        assert!(distinct_from_placeholder.local_read_paths.is_empty());
+        // `PIVOT_LONGER` / `PIVOT_WIDER` and double-parenthesised `FROM ((...))` stay enforced.
+        for pivot_synonym_sql in [
+            "PIVOT_LONGER 'data/{{src}}.csv' INCLUDE NULLS ON a, b",
+            "PIVOT_WIDER 'data/{{src}}.csv' ON col USING sum(val)",
+            "PIVOT_LONGER 'data/escape.csv' INCLUDE NULLS ON a, b",
+            "SELECT * FROM ((glob('data/{{src}}.csv')))",
+            "SELECT * FROM ((glob('../' || 'outside/*.csv')))",
+            "SELECT * FROM ((a, '../outside.csv'))",
+        ] {
+            let f = fill_sql_detailed(
+                "s",
+                pivot_synonym_sql,
+                &traversal_item,
+                &empty_assets,
+                None,
+                None,
+            )
+            .unwrap();
+            assert!(
+                !f.local_read_paths.is_empty(),
+                "pivot synonym / double-paren FROM `{pivot_synonym_sql}` must record local_read_paths"
+            );
+            assert!(
+                !f.sql.contains("../../other"),
+                "traversal value must be path_safe encoded for `{pivot_synonym_sql}`: {}",
+                f.sql
+            );
+        }
+        assert!(
+            fill_sql_detailed(
+                "s",
+                "SELECT * FROM ((glob(concat('../', 'outside/*.csv'))))",
+                &traversal_item,
+                &empty_assets,
+                None,
+                None,
+            )
+            .is_err(),
+            "double-parenthesised dynamic glob must fail closed"
+        );
+        let similar_placeholder = fill_sql_detailed(
+            "s",
+            "SELECT * FROM raw WHERE path SIMILAR TO '/api/{{col}}'",
+            &raw_item,
+            &empty_assets,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(
+            similar_placeholder
+                .sql
+                .contains("SIMILAR TO '/api/Price/Unit'"),
+            "{}",
+            similar_placeholder.sql
+        );
+        assert!(similar_placeholder.local_read_paths.is_empty());
+        let set_var_placeholder = fill_sql_detailed(
+            "s",
+            "SET VARIABLE prefix TO '/{{col}}'",
+            &raw_item,
+            &empty_assets,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(
+            set_var_placeholder.sql.contains("TO '/Price/Unit'"),
+            "{}",
+            set_var_placeholder.sql
+        );
+        assert!(set_var_placeholder.local_read_paths.is_empty());
+        // `COPY ... TO` and `EXPORT DATABASE [db TO]` (including under `EXPLAIN [ANALYZE]`
+        // and `PREPARE ... AS`) record into `local_write_paths` and percent-encode placeholders.
+        for (copy_export_sql, expected_kind) in [
+            ("COPY (SELECT 1) TO '../outside.csv'", AssetKind::File),
+            ("COPY t (a, b) TO '../outside.csv'", AssetKind::File),
+            (
+                "EXPORT DATABASE db TO '../outside.csv'",
+                AssetKind::Directory,
+            ),
+            ("EXPORT DATABASE '../outside.csv'", AssetKind::Directory),
+        ] {
+            let f = fill_sql_detailed("s", copy_export_sql, &raw_item, &empty_assets, None, None)
+                .unwrap();
+            assert_eq!(
+                f.local_write_paths,
+                vec![("../outside.csv".to_string(), expected_kind)],
+                "`{copy_export_sql}` must record local_write_paths"
+            );
+            assert!(f.local_read_paths.is_empty());
+        }
+        for wrapped_copy_sql in [
+            "EXPLAIN ANALYZE COPY t TO 'out/{{src}}.csv'",
+            "EXPLAIN (FORMAT JSON, ANALYZE) COPY t TO 'out/{{src}}.csv'",
+            "PREPARE p AS COPY t TO 'out/{{src}}.csv'",
+            "PREPARE p (INT) AS COPY (SELECT $1) TO 'out/{{src}}.csv'",
+        ] {
+            let f = fill_sql_detailed(
+                "s",
+                wrapped_copy_sql,
+                &traversal_item,
+                &empty_assets,
+                None,
+                None,
+            )
+            .unwrap();
+            assert!(
+                f.sql.contains("'out/%2E.%2F..%2Fother%2Fsecret.csv'"),
+                "expected path_safe encoding for `{wrapped_copy_sql}`, got: {}",
+                f.sql
+            );
+            assert_eq!(
+                f.local_write_paths,
+                vec![(
+                    "out/%2E.%2F..%2Fother%2Fsecret.csv".to_string(),
+                    AssetKind::File
+                )]
+            );
+            assert!(f.local_read_paths.is_empty());
+        }
+        // Unmodeled in-folder `UNPIVOT`/`PIVOT` local paths still encode placeholders and
+        // record `local_read_paths` (so symlink checks run even when `leaves_the_folder` is false).
+        let unpivot_placeholder = fill_sql_detailed(
+            "s",
+            "UNPIVOT 'data/{{src}}.csv' INCLUDE NULLS ON a, b",
+            &traversal_item,
+            &empty_assets,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(
+            unpivot_placeholder
+                .sql
+                .contains("UNPIVOT 'data/%2E.%2F..%2Fother%2Fsecret.csv'"),
+            "{}",
+            unpivot_placeholder.sql
+        );
+        assert_eq!(
+            unpivot_placeholder.local_read_paths,
+            vec![(
+                "data/%2E.%2F..%2Fother%2Fsecret.csv".to_string(),
+                AssetKind::File
+            )]
+        );
+        let unpivot_static = fill_sql_detailed(
+            "s",
+            "UNPIVOT 'data/escape.csv' INCLUDE NULLS ON a, b",
+            &raw_item,
+            &empty_assets,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            unpivot_static.local_read_paths,
+            vec![("data/escape.csv".to_string(), AssetKind::File)]
+        );
+        // SQL-standard table-suffix `PIVOT (...)` / `UNPIVOT (...)` continues the `FROM` list.
+        for suffix_pivot_sql in [
+            "SELECT * FROM raw PIVOT (sum(v) FOR k IN ('a')) AS p, glob('../outside/*.csv')",
+            "SELECT * FROM raw UNPIVOT (v FOR k IN (a, b)) AS u, glob('../outside/*.csv')",
+            "SELECT * FROM raw PIVOT (sum(v) FOR k IN ('a')) AS p, ('../outside.csv')",
+        ] {
+            let f = fill_sql_detailed(
+                "s",
+                suffix_pivot_sql,
+                &traversal_item,
+                &empty_assets,
+                None,
+                None,
+            )
+            .unwrap();
+            assert!(
+                !f.local_read_paths.is_empty(),
+                "table-suffix PIVOT/UNPIVOT comma entry `{suffix_pivot_sql}` must record local_read_paths"
+            );
+        }
+        // Comma-separated table entries after `JOIN ... ON ...` and parenthesised joins remain enforced.
+        let join_on_glob = fill_sql_detailed(
+            "s",
+            "SELECT * FROM a JOIN b ON a.id = b.id, glob('data/{{src}}/*.csv') AS g",
+            &traversal_item,
+            &empty_assets,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(
+            join_on_glob
+                .sql
+                .contains("glob('data/%2E.%2F..%2Fother%2Fsecret/*.csv') AS g"),
+            "{}",
+            join_on_glob.sql
+        );
+        assert_eq!(
+            join_on_glob.local_read_paths,
+            vec![(
+                "data/%2E.%2F..%2Fother%2Fsecret/*.csv".to_string(),
+                AssetKind::Pattern
+            )]
+        );
+        for join_on_outside in [
+            "SELECT * FROM a JOIN b ON a.id = b.id, glob('../' || 'outside/*.csv')",
+            "SELECT * FROM a JOIN b ON a.id = b.id, ('../outside.csv')",
+            "SELECT * FROM ('../outside.csv' JOIN b ON true)",
+            "SELECT * FROM a JOIN b ON a.id = b.id, read_yaml('../outside.yaml')",
+        ] {
+            let f = fill_sql_detailed(
+                "s",
+                join_on_outside,
+                &traversal_item,
+                &empty_assets,
+                None,
+                None,
+            )
+            .unwrap();
+            assert!(
+                !f.local_read_paths.is_empty(),
+                "comma table entry after JOIN ON `{join_on_outside}` must record local_read_paths"
+            );
+        }
+        assert!(
+            fill_sql_detailed(
+                "s",
+                "SELECT * FROM a JOIN b ON a.id = b.id, glob(concat('../', 'outside/*.csv'))",
+                &traversal_item,
+                &empty_assets,
+                None,
+                None,
+            )
+            .is_err(),
+            "dynamic glob after JOIN ON must fail closed"
+        );
+        let values_placeholder = fill_sql_detailed(
+            "s",
+            "INSERT INTO t VALUES ('a', 1), ('/{{col}}', 2)",
+            &raw_item,
+            &empty_assets,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(
+            values_placeholder.sql.contains("('/Price/Unit', 2)"),
+            "{}",
+            values_placeholder.sql
+        );
+        assert!(values_placeholder.local_read_paths.is_empty());
+        for from_table_lit in [
+            "SELECT * FROM '../outside.csv'",
+            "SELECT * FROM a, ('../outside.csv')",
+        ] {
+            let f = fill_sql_detailed("s", from_table_lit, &raw_item, &empty_assets, None, None)
+                .unwrap();
+            assert_eq!(
+                f.local_read_paths,
+                vec![("../outside.csv".to_string(), AssetKind::File)],
+                "FROM table literal `{from_table_lit}` must remain recorded"
+            );
+        }
+        let scalar_glob = fill_sql_detailed(
+            "s",
+            "SELECT * FROM prices WHERE glob('{{col}}', 'A*')",
+            &raw_item,
+            &empty_assets,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(
+            scalar_glob.sql.contains("glob('Price/Unit', 'A*')"),
+            "{}",
+            scalar_glob.sql
+        );
+        assert!(scalar_glob.local_read_paths.is_empty());
+        let table_glob = fill_sql_detailed(
+            "s",
+            "SELECT * FROM glob('../outside/*.csv')",
+            &raw_item,
+            &empty_assets,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            table_glob.local_read_paths,
+            vec![("../outside/*.csv".to_string(), AssetKind::Pattern)]
+        );
+        // Remote/non-file `ATTACH` (`md:`, `ducklake:postgres:`, `TYPE postgres`) stay raw.
+        for raw_attach in [
+            "ATTACH 'md:{{src}}' AS remote_db",
+            "ATTACH 'ducklake:postgres:host={{src}}' AS remote_lake",
+            "ATTACH 'host={{src}} dbname=app' AS pg (TYPE postgres)",
+        ] {
+            let f =
+                fill_sql_detailed("s", raw_attach, &raw_item, &empty_assets, None, None).unwrap();
+            assert!(
+                f.sql.contains("/var/run/pg"),
+                "expected raw attach target for `{raw_attach}`, got: {}",
+                f.sql
+            );
+            assert!(
+                f.local_read_paths.is_empty(),
+                "expected no local_read_paths for `{raw_attach}`: {:?}",
+                f.local_read_paths
+            );
+        }
+        // Non-path options (`=>`, list/struct options) and 2nd+ positional args inside file
+        // calls, plus scalar functions like `excel_text`, stay raw with no `local_read_paths`.
+        for (sql, expected_raw) in [
+            (
+                "SELECT * FROM read_csv('data/ok.csv', dateformat => '{{fmt}}')",
+                "'%Y/%m/%d'",
+            ),
+            (
+                "SELECT * FROM read_csv('data/ok.csv', nullstr = ['NA', '{{na}}'])",
+                "'N/A'",
+            ),
+            (
+                "SELECT * FROM read_csv('data/ok.csv', names = ['id', '{{col}}'])",
+                "'Price/Unit'",
+            ),
+            (
+                "SELECT * FROM read_csv('data/ok.csv', columns = {'a': 'VARCHAR', 'b': '{{col}}'})",
+                "'Price/Unit'",
+            ),
+            (
+                "SELECT * FROM parquet_bloom_probe('data/ok.parquet', '{{col}}', '{{na}}')",
+                "'Price/Unit', 'N/A'",
+            ),
+            (
+                "SELECT * FROM sqlite_scan('data/app.db', '{{col}}')",
+                "'Price/Unit'",
+            ),
+            (
+                "SELECT * FROM read_csv('data/ok.csv', filename = '{{col}}')",
+                "'Price/Unit'",
+            ),
+            (
+                "SELECT * FROM read_csv('data/ok.csv', filename = 'source_file')",
+                "'source_file'",
+            ),
+            ("SELECT excel_text(1, '{{fmt}}')", "'%Y/%m/%d'"),
+        ] {
+            let f = fill_sql_detailed("s", sql, &raw_item, &assets, None, None).unwrap();
+            assert!(
+                f.sql.contains(expected_raw),
+                "expected raw non-path literal `{expected_raw}` in `{sql}`, got: {}",
+                f.sql
+            );
+            assert!(
+                !f.local_read_paths.iter().any(|(p, _)| {
+                    p.contains("Price")
+                        || p.contains("N/A")
+                        || p.contains("%Y")
+                        || p == "source_file"
+                }),
+                "unexpected non-path literal in local_read_paths for `{sql}`: {:?}",
+                f.local_read_paths
+            );
+        }
     }
 }

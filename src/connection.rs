@@ -24,14 +24,15 @@ mod prelude;
 pub(crate) mod snowflake_signin;
 
 pub(crate) use needs::{
-    Definitions, Needs, all_connection_names, mongodb_connections_named, needed, prelude_for,
+    Definitions, ItemViewAnalysis, Needs, SessionCatalog, all_connection_names,
+    database_session_objects, item_created_views, mongodb_connections_named, needed, prelude_for,
     step_needs, step_reaches_via_definitions,
 };
 pub(crate) use passthrough::{
-    PassthroughRejection, databricks_write_refusal, extract_passthrough_query,
+    ByteOffsets, PassthroughRejection, databricks_write_refusal, extract_passthrough_query,
     extract_passthrough_select, extract_passthrough_select_classified, extract_single_select,
     placed_tokens, query_writes, render_check_passthrough_expr, render_passthrough_sql,
-    snowflake_write_refusal,
+    render_passthrough_sql_in_schema, snowflake_write_refusal,
 };
 pub use prelude::{
     ConnectionDescriptor, ConnectionPrelude, IMPLICIT_ENGINE_ALIAS, PreludeMode, PreludeOptions,

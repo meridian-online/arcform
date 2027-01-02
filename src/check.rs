@@ -1326,6 +1326,25 @@ fn check_sql_shape(
     Ok((start, end))
 }
 
+/// [`read_check_query`] over already-loaded SQL text `text` (used for list-item checks
+/// whose `{{column}}` placeholders have already been filled).
+pub(crate) fn read_check_query_from_text(
+    manifest: &Manifest,
+    step: &Step,
+    text: &str,
+) -> Result<StepQuery> {
+    let file = step.sql_file().unwrap_or_default();
+    let read = crate::asset::read_step_sql(
+        manifest,
+        step,
+        text,
+        None,
+        &crate::connection::connection_catalog(manifest),
+    )?;
+    let (start, end) = check_sql_shape(step, file, &read)?;
+    Ok(query_at(text, start, end))
+}
+
 /// The one query of a check or measure step's file, as written, without its trailing `;`,
 /// and how many lines of the file come before it. The file is read as the step runs
 /// ([`crate::asset::read_step_sql`]): DuckDB SQL on a Protocol arc runs, unless the step
@@ -1337,15 +1356,7 @@ pub(crate) fn read_check_query(dir: &Path, manifest: &Manifest, step: &Step) -> 
         path: path.clone(),
         source,
     })?;
-    let read = crate::asset::read_step_sql(
-        manifest,
-        step,
-        &text,
-        None,
-        &crate::connection::connection_catalog(manifest),
-    )?;
-    let (start, end) = check_sql_shape(step, file, &read)?;
-    Ok(query_at(&text, start, end))
+    read_check_query_from_text(manifest, step, &text)
 }
 
 /// [`read_check_query`], as the step runs: a query on a connection is sent there, through
@@ -1358,6 +1369,26 @@ pub(crate) fn check_query(
     local_catalog: &str,
 ) -> Result<CheckQuery> {
     let query = read_check_query(dir, manifest, step)?;
+    wrap_check_query(manifest, step, query, local_catalog)
+}
+
+/// Like [`check_query`], starting from already-filled SQL text `text`.
+pub(crate) fn check_query_from_text(
+    manifest: &Manifest,
+    step: &Step,
+    text: &str,
+    local_catalog: &str,
+) -> Result<CheckQuery> {
+    let query = read_check_query_from_text(manifest, step, text)?;
+    wrap_check_query(manifest, step, query, local_catalog)
+}
+
+fn wrap_check_query(
+    manifest: &Manifest,
+    step: &Step,
+    query: StepQuery,
+    local_catalog: &str,
+) -> Result<CheckQuery> {
     let Some((alias, kind)) = step
         .connection
         .as_ref()

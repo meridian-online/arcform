@@ -104,6 +104,8 @@ pub struct SqlAssets {
     /// Unquoted lowercased identifier parts for each non-scratch table input, preserved so
     /// passthrough queries and stored-view expansion never need to split dot-joined names.
     pub(crate) table_input_parts: BTreeSet<Vec<String>>,
+    /// Table writes or drops that name a schema or database (`main.x`, `other.t`), lowercased.
+    pub(crate) qualified_writes: BTreeSet<String>,
     /// How this statement acts on the database and filesystem.
     pub(crate) form: StatementForm,
     /// Case-preserved literal file or directory destination for `CopyTo` and
@@ -156,6 +158,7 @@ impl Default for SqlAssets {
             through_write_keys: BTreeSet::new(),
             has_ambiguous_through_table: false,
             table_input_parts: BTreeSet::new(),
+            qualified_writes: BTreeSet::new(),
             form: StatementForm::Other,
             file_destination: None,
             dynamic_table_calls: false,
@@ -427,6 +430,9 @@ impl SqlAssets {
     /// preserving whether the statement created or changed the table for statement-level
     /// readings.
     fn record_table_output(&mut self, table: TableAsset, verb: OutputVerb) {
+        if table.parts.len() >= 2 {
+            self.qualified_writes.insert(table.parts.join("."));
+        }
         if table.is_scratch() {
             self.internal.insert(table.name);
             return;
@@ -452,21 +458,26 @@ impl SqlAssets {
     /// file changes that file at the graph level while remaining a destroy at the
     /// statement level.
     fn record_table_destroyed(&mut self, table: TableAsset) {
+        if table.parts.len() >= 2 {
+            self.qualified_writes.insert(table.parts.join("."));
+        }
         if table.is_scratch() {
             self.internal.insert(table.name);
-        } else if table.kind == AssetKind::File {
-            if let Some(key) = &table.through_key {
-                self.through_write_keys.insert(key.clone());
-            }
-            self.has_ambiguous_through_table |= table.ambiguous_through;
-            Self::note_through(
-                &mut self.through_destroys,
-                &mut self.through_connections,
-                &table,
-            );
-            self.record_output(table.name, table.kind, OutputVerb::Change);
         } else {
-            self.destroys.insert(table.name);
+            if table.kind == AssetKind::File {
+                if let Some(key) = &table.through_key {
+                    self.through_write_keys.insert(key.clone());
+                }
+                self.has_ambiguous_through_table |= table.ambiguous_through;
+                Self::note_through(
+                    &mut self.through_destroys,
+                    &mut self.through_connections,
+                    &table,
+                );
+                self.record_output(table.name, table.kind, OutputVerb::Change);
+            } else {
+                self.destroys.insert(table.name);
+            }
         }
     }
 }
@@ -753,6 +764,7 @@ fn merge(into: &mut SqlAssets, from: SqlAssets) {
     into.through_write_keys.extend(from.through_write_keys);
     into.has_ambiguous_through_table |= from.has_ambiguous_through_table;
     into.table_input_parts.extend(from.table_input_parts);
+    into.qualified_writes.extend(from.qualified_writes);
     if into.form == StatementForm::Other && from.form != StatementForm::Other {
         into.form = from.form;
     }
@@ -1430,8 +1442,10 @@ fn duckdb_step_named(reading: &duckdb_lineage::StepReading, naming: Naming) -> S
         let mut assets = duckdb_statement_named(statement, naming);
         let mut read_by = ReadBy::DuckDb;
         // A statement-level `PIVOT` returns rows, so it is a query here too. `EXPLAIN`
-        // (with or without `ANALYZE`) cannot be wrapped inside `CREATE TEMP TABLE … AS`.
+        // (with or without `ANALYZE`) and `PREPARE ... AS` cannot be wrapped inside
+        // `CREATE TEMP TABLE … AS`.
         let mut is_query = !statement.explained
+            && !statement.prepared
             && matches!(
                 statement.form,
                 duckdb_lineage::Form::Query | duckdb_lineage::Form::Pivot
@@ -2085,6 +2099,9 @@ fn duckdb_output_verb(statement: &duckdb_lineage::Statement, produced: &Relation
 
 fn duckdb_statement_form(statement: &duckdb_lineage::Statement) -> StatementForm {
     use duckdb_lineage::Form;
+    if statement.prepared {
+        return StatementForm::Other;
+    }
     match &statement.form {
         Form::Query | Form::Pivot => StatementForm::Query,
         Form::SetVariable => StatementForm::Session,
@@ -2945,14 +2962,21 @@ fn extract_from_statement_in_scope(
             }
         }
 
-        // ALTER VIEW — modifies the view (change), new query reads from tables (inputs)
+        // ALTER VIEW — modifies the view (change), new query reads from tables (inputs),
+        // and RENAME TO creates the destination view name.
         Statement::AlterView(AlterView {
             name, operation, ..
         }) => {
             assets.form = StatementForm::Mutate;
             assets.record_table_output(naming.object(name), OutputVerb::Change);
-            if let AlterViewOperation::As { query, .. } = operation {
-                extract_inputs_from_query(query, assets, naming, scope);
+            match operation {
+                AlterViewOperation::As { query, .. } => {
+                    extract_inputs_from_query(query, assets, naming, scope);
+                }
+                AlterViewOperation::RenameTo { new_name } => {
+                    assets.record_table_output(naming.object(new_name), OutputVerb::Create);
+                }
+                _ => {}
             }
         }
 
@@ -3042,6 +3066,14 @@ fn extract_from_statement_in_scope(
         | Statement::ExplainTable { .. } => {
             assets.form = StatementForm::Query;
             assets.touches_session_or_catalog = true;
+        }
+
+        Statement::Prepare { statement, .. } => {
+            extract_from_statement_in_scope(statement, assets, naming, scope);
+            // Keep `PREPARE` as `StatementForm::Other` so steps holding prepared statements
+            // remain marked opaque for re-baselining while still surfacing writes and
+            // unresolved file destinations.
+            assets.form = StatementForm::Other;
         }
 
         // Other mutating DDL/DML statements. `CALL f(...)` runs a table/procedure

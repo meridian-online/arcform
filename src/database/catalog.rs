@@ -137,10 +137,17 @@ pub(super) fn pg_literal(value: &str) -> String {
     }
 }
 
+/// Escape the body of a string literal for dialects where `\` escapes and `''` escapes `'`
+/// (MySQL, Snowflake, Redshift): `\` and `'` are each doubled so `\\''` stays inside the
+/// string in both default mode and MySQL's `NO_BACKSLASH_ESCAPES` mode.
+pub(crate) fn my_escape(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('\'', "''")
+}
+
 /// A MySQL string literal: `\` and `'` each doubled, which reads the same with
 /// `NO_BACKSLASH_ESCAPES` off, its default.
-pub(super) fn my_literal(value: &str) -> String {
-    format!("'{}'", value.replace('\\', "\\\\").replace('\'', "''"))
+pub(crate) fn my_literal(value: &str) -> String {
+    format!("'{}'", my_escape(value))
 }
 
 /// A MySQL identifier: in backticks, each one inside doubled.
@@ -1258,16 +1265,19 @@ impl Attached {
                 "SELECT schema_name AS s, table_name AS t, 'table' AS kind, \
                  NULL AS row_count, NULL AS bytes FROM duckdb_tables() \
                  WHERE database_name = {alias} AND NOT internal AND NOT temporary \
+                 AND NOT starts_with(schema_name, '_arcform_') \
                  UNION ALL \
                  SELECT schema_name, view_name, 'view', NULL, NULL FROM duckdb_views() \
-                 WHERE database_name = {alias} AND NOT internal AND NOT temporary"
+                 WHERE database_name = {alias} AND NOT internal AND NOT temporary \
+                 AND NOT starts_with(schema_name, '_arcform_')"
             ),
         )?;
         let columns = self.local_rows(
             clock,
             &format!(
                 "SELECT schema_name, table_name, column_index, column_name \
-                 FROM duckdb_columns() WHERE database_name = {alias} AND NOT internal"
+                 FROM duckdb_columns() WHERE database_name = {alias} AND NOT internal \
+                 AND NOT starts_with(schema_name, '_arcform_')"
             ),
         )?;
         Ok((tables, columns))

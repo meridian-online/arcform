@@ -431,6 +431,11 @@ pub fn read_protocol(dir: &Path, options: &ReadOptions) -> Result<ProtocolReadin
         let refusals: Vec<String> = graph.unreadable.iter().map(|u| u.refusal()).collect();
         return Err(Error::SqlReader(refusals.join("\n")));
     }
+    crate::block::refuse_list_sql_placeholders_outside_quotes_with_duckdb(
+        &manifest,
+        dir,
+        options.duckdb.as_deref(),
+    )?;
     if !graph.passthrough_refusals.is_empty() {
         return Err(Error::SqlReader(graph.passthrough_refusals.join("\n")));
     }
@@ -446,6 +451,7 @@ pub fn read_protocol(dir: &Path, options: &ReadOptions) -> Result<ProtocolReadin
     crate::block::refuse_conditional_outer_asset_writes(&manifest, &graph)?;
     crate::block::refuse_publishing_sql(&manifest, &graph)?;
     crate::block::refuse_list_table_clashes(&manifest, &graph)?;
+    crate::block::refuse_list_sql_rules(&manifest, dir, &graph, &built.sql_steps)?;
     graph.validate_no_input_writes(&manifest, dir, options.duckdb.as_deref())?;
     graph.validate_no_case_collisions()?;
     let in_order = manifest.in_run_order();
@@ -1074,6 +1080,7 @@ mod tests {
                 with: Vec::new(),
                 options: Vec::new(),
                 explained: false,
+                prepared: false,
                 is_create: false,
                 or_replace: false,
                 session_only: true,
@@ -1406,5 +1413,594 @@ steps:
                 .to_string();
             assert!(err.contains("outside"), "{err}");
         }
+    }
+
+    #[test]
+    fn read_protocol_refuses_list_sql_rules_and_unquoted_placeholders() {
+        let yaml = r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each: { values: [ACME], key: ticker }
+    steps:
+      - name: s
+        sql: s.sql
+"#;
+        for (label, sql, expected_substr) in [
+            (
+                "qualified_write",
+                "CREATE TABLE main.x AS SELECT 1 AS v;",
+                "main.x",
+            ),
+            (
+                "search_path_escape",
+                "SET search_path = 'main';\nCREATE TABLE x AS SELECT 1 AS v;",
+                "search_path",
+            ),
+            (
+                "unquoted_placeholder",
+                "CREATE TABLE x AS SELECT {{ticker}} AS k;",
+                "inside a quoted string",
+            ),
+            (
+                "unresolved_copy_target",
+                "COPY (SELECT 1) TO PROGRAM 'cat';",
+                "computed file path",
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            write(dir.path(), yaml, &[("s.sql", sql)]);
+            let err = read_protocol(dir.path(), &ReadOptions::default())
+                .expect_err(&format!("case '{label}' should be refused"))
+                .to_string();
+            assert!(
+                err.contains(expected_substr),
+                "case '{label}' expected '{expected_substr}', got: {err}"
+            );
+        }
+
+        // Plan-only `EXPLAIN PREPARE` does not execute DDL and is accepted, while
+        // `EXPLAIN ANALYZE PREPARE` with table DDL is refused.
+        let explain_prepare_ok_dir = tempfile::tempdir().unwrap();
+        write(
+            explain_prepare_ok_dir.path(),
+            yaml,
+            &[("s.sql", "EXPLAIN PREPARE p AS DROP TABLE prices;")],
+        );
+        read_protocol(explain_prepare_ok_dir.path(), &ReadOptions::default())
+            .expect("plan-only EXPLAIN PREPARE must not be refused as prepared table DDL");
+        let explain_analyze_prepare_dir = tempfile::tempdir().unwrap();
+        write(
+            explain_analyze_prepare_dir.path(),
+            yaml,
+            &[("s.sql", "EXPLAIN ANALYZE PREPARE p AS DROP TABLE prices;")],
+        );
+        let err = read_protocol(explain_analyze_prepare_dir.path(), &ReadOptions::default())
+            .expect_err("EXPLAIN ANALYZE PREPARE with table DDL must be refused")
+            .to_string();
+        assert!(err.contains("uses PREPARE with table DDL"), "{err}");
+
+        // Rename lifetime rules: persistent rename stays live in step 2; temp rename stays
+        // live within the same step but expires before step 2.
+        let two_step_yaml = r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each: { values: [ACME], key: ticker }
+    steps:
+      - name: s1
+        sql: s1.sql
+      - name: s2
+        sql: s2.sql
+"#;
+        let persistent_rename_dir = tempfile::tempdir().unwrap();
+        write(
+            persistent_rename_dir.path(),
+            two_step_yaml,
+            &[
+                (
+                    "s1.sql",
+                    "CREATE TABLE a AS SELECT 1 AS v;\nALTER TABLE a RENAME TO b;",
+                ),
+                ("s2.sql", "DELETE FROM b;"),
+            ],
+        );
+        read_protocol(persistent_rename_dir.path(), &ReadOptions::default())
+            .expect("persistent renamed table must stay live in step 2");
+
+        let temp_rename_same_step_dir = tempfile::tempdir().unwrap();
+        write(
+            temp_rename_same_step_dir.path(),
+            yaml,
+            &[(
+                "s.sql",
+                "CREATE TEMP TABLE a AS SELECT 1 AS v;\nALTER TABLE a RENAME TO b;\nDELETE FROM b;",
+            )],
+        );
+        read_protocol(temp_rename_same_step_dir.path(), &ReadOptions::default())
+            .expect("temp renamed table must stay live within the same step");
+
+        let temp_rename_next_step_dir = tempfile::tempdir().unwrap();
+        write(
+            temp_rename_next_step_dir.path(),
+            two_step_yaml,
+            &[
+                (
+                    "s1.sql",
+                    "CREATE TEMP TABLE a AS SELECT 1 AS v;\nALTER TABLE a RENAME TO b;",
+                ),
+                ("s2.sql", "DELETE FROM b;"),
+            ],
+        );
+        let err = read_protocol(temp_rename_next_step_dir.path(), &ReadOptions::default())
+            .expect_err("temp renamed table must expire before step 2")
+            .to_string();
+        assert!(err.contains("changes 'b'"), "{err}");
+
+        let scratch_rename_dir = tempfile::tempdir().unwrap();
+        write(
+            scratch_rename_dir.path(),
+            yaml,
+            &[(
+                "s.sql",
+                "ALTER TABLE IF EXISTS __arc_missing RENAME TO prices;\nDELETE FROM prices;",
+            )],
+        );
+        let err = read_protocol(scratch_rename_dir.path(), &ReadOptions::default())
+            .expect_err("renaming an uncreated __arc_* scratch table must be refused fail-closed")
+            .to_string();
+        assert!(err.contains("changes '__arc_missing'"), "{err}");
+
+        // Created `__arc_*` scratch tables can be renamed (persistent or TEMP), while
+        // dropping a scratch table retires it before any later rename.
+        let scratch_created_rename_dir = tempfile::tempdir().unwrap();
+        write(
+            scratch_created_rename_dir.path(),
+            two_step_yaml,
+            &[
+                (
+                    "s1.sql",
+                    "CREATE TABLE __arc_work AS SELECT 1 AS v;\nALTER TABLE __arc_work RENAME TO prices;",
+                ),
+                ("s2.sql", "DELETE FROM prices;"),
+            ],
+        );
+        read_protocol(scratch_created_rename_dir.path(), &ReadOptions::default())
+            .expect("persistent __arc_* table renamed to prices must stay live in step 2");
+
+        let scratch_temp_rename_dir = tempfile::tempdir().unwrap();
+        write(
+            scratch_temp_rename_dir.path(),
+            yaml,
+            &[(
+                "s.sql",
+                "CREATE TEMP TABLE __arc_work AS SELECT 1 AS v;\nALTER TABLE __arc_work RENAME TO prices;\nDELETE FROM prices;",
+            )],
+        );
+        read_protocol(scratch_temp_rename_dir.path(), &ReadOptions::default())
+            .expect("TEMP __arc_* table renamed to prices must stay live within the same step");
+
+        let scratch_temp_rename_next_step_dir = tempfile::tempdir().unwrap();
+        write(
+            scratch_temp_rename_next_step_dir.path(),
+            two_step_yaml,
+            &[
+                (
+                    "s1.sql",
+                    "CREATE TEMP TABLE __arc_work AS SELECT 1 AS v;\nALTER TABLE __arc_work RENAME TO prices;",
+                ),
+                ("s2.sql", "DELETE FROM prices;"),
+            ],
+        );
+        let err = read_protocol(
+            scratch_temp_rename_next_step_dir.path(),
+            &ReadOptions::default(),
+        )
+        .expect_err("TEMP __arc_* table renamed to prices must expire before step 2")
+        .to_string();
+        assert!(err.contains("changes 'prices'"), "{err}");
+
+        let scratch_dropped_rename_dir = tempfile::tempdir().unwrap();
+        write(
+            scratch_dropped_rename_dir.path(),
+            yaml,
+            &[(
+                "s.sql",
+                "CREATE TABLE __arc_work AS SELECT 1 AS v;\nDROP TABLE __arc_work;\nALTER TABLE IF EXISTS __arc_work RENAME TO prices;",
+            )],
+        );
+        let err = read_protocol(scratch_dropped_rename_dir.path(), &ReadOptions::default())
+            .expect_err("renaming a dropped __arc_* scratch table must be refused")
+            .to_string();
+        assert!(err.contains("changes '__arc_work'"), "{err}");
+
+        // Multi-table DROP retires `__arc_*` scratch tables too, and quoted identifiers
+        // with dots (`"main.prices"`) or doubled quotes (`"a""b"`) are matched literally.
+        let multi_drop_scratch_dir = tempfile::tempdir().unwrap();
+        write(
+            multi_drop_scratch_dir.path(),
+            yaml,
+            &[(
+                "s.sql",
+                "CREATE TABLE a AS SELECT 1 AS v;\n\
+                 CREATE TABLE __arc_work AS SELECT 1 AS v;\n\
+                 DROP TABLE a, __arc_work;\n\
+                 ALTER TABLE IF EXISTS __arc_work RENAME TO prices;\n\
+                 DELETE FROM prices;",
+            )],
+        );
+        let err = read_protocol(multi_drop_scratch_dir.path(), &ReadOptions::default())
+            .expect_err("multi-table DROP must retire __arc_work before rename")
+            .to_string();
+        assert!(err.contains("changes '__arc_work'"), "{err}");
+
+        let dotted_ident_dir = tempfile::tempdir().unwrap();
+        write(
+            dotted_ident_dir.path(),
+            yaml,
+            &[(
+                "s.sql",
+                "CREATE TABLE \"main.prices\" AS SELECT 1 AS v;\nDELETE FROM prices;",
+            )],
+        );
+        let err = read_protocol(dotted_ident_dir.path(), &ReadOptions::default())
+            .expect_err("quoted \"main.prices\" must not make unqualified prices live")
+            .to_string();
+        assert!(err.contains("changes 'prices'"), "{err}");
+
+        let escaped_quote_rename_dir = tempfile::tempdir().unwrap();
+        write(
+            escaped_quote_rename_dir.path(),
+            yaml,
+            &[(
+                "s.sql",
+                "CREATE TABLE \"a\"\"b\" AS SELECT 1 AS v;\n\
+                 ALTER TABLE \"a\"\"b\" RENAME TO c;\n\
+                 DELETE FROM c;",
+            )],
+        );
+        read_protocol(escaped_quote_rename_dir.path(), &ReadOptions::default())
+            .expect("escaped double-quote table rename must match its created name");
+
+        let read_before_make_dir = tempfile::tempdir().unwrap();
+        write(
+            read_before_make_dir.path(),
+            two_step_yaml,
+            &[
+                ("s1.sql", "CREATE TABLE early AS SELECT * FROM later_t;"),
+                ("s2.sql", "CREATE TABLE later_t AS SELECT 1 AS v;"),
+            ],
+        );
+        let err = read_protocol(read_before_make_dir.path(), &ReadOptions::default())
+            .expect_err("reading a block table before creating it must be refused")
+            .to_string();
+        assert!(err.contains("reads 'later_t' before the item"), "{err}");
+
+        // Outside SQL `"main.prices"` collides with list `"main.prices"` (not plain `prices`),
+        // while an outside operator's `main.prices` still collides with plain `prices`.
+        let outside_and_list_yaml = r#"name: p
+db: build/p.duckdb
+steps:
+  - name: setup
+    sql: setup.sql
+  - name: items
+    for_each: { values: [ACME], key: ticker }
+    steps:
+      - name: s1
+        sql: s1.sql
+      - name: s2
+        sql: s2.sql
+"#;
+        let dotted_collision_dir = tempfile::tempdir().unwrap();
+        write(
+            dotted_collision_dir.path(),
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: setup
+    sql: setup.sql
+  - name: items
+    for_each: { values: [ACME], key: ticker }
+    steps:
+      - name: s
+        sql: s.sql
+"#,
+            &[
+                (
+                    "setup.sql",
+                    "CREATE TABLE \"main.prices\" AS SELECT 1 AS v;",
+                ),
+                ("s.sql", "CREATE TABLE \"main.prices\" AS SELECT 2 AS v;"),
+            ],
+        );
+        let err = read_protocol(dotted_collision_dir.path(), &ReadOptions::default())
+            .expect_err("outside and list SQL both creating \"main.prices\" must collide")
+            .to_string();
+        assert!(err.contains("which each item shares"), "{err}");
+
+        let dotted_distinct_dir = tempfile::tempdir().unwrap();
+        write(
+            dotted_distinct_dir.path(),
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: setup
+    sql: setup.sql
+  - name: items
+    for_each: { values: [ACME], key: ticker }
+    steps:
+      - name: s
+        sql: s.sql
+"#,
+            &[
+                (
+                    "setup.sql",
+                    "CREATE TABLE \"main.prices\" AS SELECT 1 AS v;",
+                ),
+                ("s.sql", "CREATE TABLE prices AS SELECT 2 AS v;"),
+            ],
+        );
+        read_protocol(dotted_distinct_dir.path(), &ReadOptions::default())
+            .expect("outside \"main.prices\" and list plain prices are distinct tables");
+
+        // DuckDB `temp`-first precedence: shadowing `CREATE TEMP TABLE a` renamed to
+        // `shared_out` renames only `temp.a`, so step 2's `DROP TABLE shared_out` must fail;
+        // and `DROP TABLE a` drops only `temp.a`, leaving `_arcform_item.a` live in step 2.
+        let shadow_rename_dir = tempfile::tempdir().unwrap();
+        write(
+            shadow_rename_dir.path(),
+            outside_and_list_yaml,
+            &[
+                ("setup.sql", "CREATE TABLE shared_out AS SELECT 1 AS v;"),
+                (
+                    "s1.sql",
+                    "CREATE TABLE a AS SELECT 1 AS v;\n\
+                     CREATE TEMP TABLE a AS SELECT 2 AS v;\n\
+                     ALTER TABLE a RENAME TO shared_out;",
+                ),
+                ("s2.sql", "DROP TABLE shared_out;"),
+            ],
+        );
+        let err = read_protocol(shadow_rename_dir.path(), &ReadOptions::default())
+            .expect_err("shadowing TEMP rename must not make shared_out live in step 2")
+            .to_string();
+        assert!(
+            err.contains("writes 'shared_out', which each item shares"),
+            "{err}"
+        );
+
+        let shadow_drop_keeps_persistent_dir = tempfile::tempdir().unwrap();
+        write(
+            shadow_drop_keeps_persistent_dir.path(),
+            two_step_yaml,
+            &[
+                (
+                    "s1.sql",
+                    "CREATE TABLE a AS SELECT 1 AS v;\n\
+                     CREATE TEMP TABLE a AS SELECT 2 AS v;\n\
+                     DROP TABLE a;",
+                ),
+                ("s2.sql", "DELETE FROM a;"),
+            ],
+        );
+        read_protocol(
+            shadow_drop_keeps_persistent_dir.path(),
+            &ReadOptions::default(),
+        )
+        .expect("unqualified DROP of shadowing TEMP table must leave persistent a live in step 2");
+
+        let drop_persistent_retires_dir = tempfile::tempdir().unwrap();
+        write(
+            drop_persistent_retires_dir.path(),
+            two_step_yaml,
+            &[
+                (
+                    "s1.sql",
+                    "CREATE TABLE a AS SELECT 1 AS v;\n\
+                     CREATE TEMP TABLE a AS SELECT 2 AS v;\n\
+                     DROP PERSISTENT TABLE a;",
+                ),
+                ("s2.sql", "DELETE FROM a;"),
+            ],
+        );
+        let err = read_protocol(drop_persistent_retires_dir.path(), &ReadOptions::default())
+            .expect_err("DROP PERSISTENT TABLE must retire persistent a before step 2")
+            .to_string();
+        assert!(err.contains("changes 'a'"), "{err}");
+
+        let drop_temp_retires_dir = tempfile::tempdir().unwrap();
+        write(
+            drop_temp_retires_dir.path(),
+            yaml,
+            &[(
+                "s.sql",
+                "CREATE TEMP TABLE t AS SELECT 1 AS v;\nDROP TEMP TABLE t;\nDELETE FROM t;",
+            )],
+        );
+        let err = read_protocol(drop_temp_retires_dir.path(), &ReadOptions::default())
+            .expect_err("DROP TEMP TABLE must retire t in the same step")
+            .to_string();
+        assert!(err.contains("changes 't'"), "{err}");
+
+        // Scoped DROP liveness checks:
+        // - `CREATE TEMP TABLE shared_out; DROP PERSISTENT TABLE shared_out;` must be refused
+        //   because `DROP PERSISTENT` skips `temp` and would drop `main.shared_out`.
+        // - `CREATE TEMP TABLE local_only; DROP PERSISTENT TABLE local_only;` must be refused.
+        // - `CREATE TABLE a; DROP TEMP TABLE a;` must be refused (`a` is not a temp table).
+        // - `CREATE TEMP TABLE shared_out; DROP TABLE shared_out;` and
+        //   `CREATE TEMP TABLE shared_out; DROP TEMP TABLE shared_out;` are allowed.
+        // - `DROP TABLE IF EXISTS __arc_scratch;` is allowed (scratch tables are exempt).
+        let drop_pers_escape_dir = tempfile::tempdir().unwrap();
+        write(
+            drop_pers_escape_dir.path(),
+            outside_and_list_yaml,
+            &[
+                ("setup.sql", "CREATE TABLE shared_out AS SELECT 1 AS v;"),
+                (
+                    "s1.sql",
+                    "CREATE TEMP TABLE shared_out AS SELECT 2 AS v;\n\
+                     DROP PERSISTENT TABLE shared_out;",
+                ),
+                ("s2.sql", "CREATE TABLE out_t AS SELECT 1 AS v;"),
+            ],
+        );
+        let err = read_protocol(drop_pers_escape_dir.path(), &ReadOptions::default())
+            .expect_err("DROP PERSISTENT TABLE on a TEMP-shadowed outside table must be refused")
+            .to_string();
+        assert!(
+            err.contains("writes 'shared_out', which each item shares"),
+            "{err}"
+        );
+
+        let drop_pers_temp_only_dir = tempfile::tempdir().unwrap();
+        write(
+            drop_pers_temp_only_dir.path(),
+            yaml,
+            &[(
+                "s.sql",
+                "CREATE TEMP TABLE local_only AS SELECT 2 AS v;\nDROP PERSISTENT TABLE local_only;",
+            )],
+        );
+        let err = read_protocol(drop_pers_temp_only_dir.path(), &ReadOptions::default())
+            .expect_err("DROP PERSISTENT TABLE without a persistent item table must be refused")
+            .to_string();
+        assert!(err.contains("drops 'local_only'"), "{err}");
+
+        let drop_temp_persistent_only_dir = tempfile::tempdir().unwrap();
+        write(
+            drop_temp_persistent_only_dir.path(),
+            yaml,
+            &[(
+                "s.sql",
+                "CREATE TABLE a AS SELECT 1 AS v;\nDROP TEMP TABLE a;",
+            )],
+        );
+        let err = read_protocol(
+            drop_temp_persistent_only_dir.path(),
+            &ReadOptions::default(),
+        )
+        .expect_err("DROP TEMP TABLE without a temp table must be refused")
+        .to_string();
+        assert!(err.contains("drops 'a'"), "{err}");
+
+        let drop_temp_shadow_ok_dir = tempfile::tempdir().unwrap();
+        write(
+            drop_temp_shadow_ok_dir.path(),
+            outside_and_list_yaml,
+            &[
+                ("setup.sql", "CREATE TABLE shared_out AS SELECT 1 AS v;"),
+                (
+                    "s1.sql",
+                    "CREATE TEMP TABLE shared_out AS SELECT 2 AS v;\n\
+                     DROP TABLE shared_out;\n\
+                     CREATE TEMP TABLE shared_out AS SELECT 3 AS v;\n\
+                     DROP TEMP TABLE shared_out;\n\
+                     DROP TABLE IF EXISTS __arc_scratch;",
+                ),
+                ("s2.sql", "CREATE TABLE out_t AS SELECT v FROM shared_out;"),
+            ],
+        );
+        read_protocol(drop_temp_shadow_ok_dir.path(), &ReadOptions::default())
+            .expect("dropping a TEMP-shadowed table via unqualified or TEMP DROP is allowed");
+
+        // A TEMP-only table with no persistent outside producer stays in `block_sql_tables`
+        // (even when an outside SQL step also runs `CREATE TEMP TABLE staging`) so a later
+        // step reading the expired TEMP table is still refused (preventing stale reads from
+        // last run's published table).
+        let expired_temp_dir = tempfile::tempdir().unwrap();
+        write(
+            expired_temp_dir.path(),
+            outside_and_list_yaml,
+            &[
+                ("setup.sql", "CREATE TEMP TABLE staging AS SELECT 0 AS v;"),
+                ("s1.sql", "CREATE TEMP TABLE staging AS SELECT 1 AS v;"),
+                ("s2.sql", "CREATE TABLE out_t AS SELECT v FROM staging;"),
+            ],
+        );
+        let err = read_protocol(expired_temp_dir.path(), &ReadOptions::default())
+            .expect_err("later step reading an expired TEMP-only table must be refused")
+            .to_string();
+        assert!(
+            err.contains("reads 'staging' before the item has made it"),
+            "{err}"
+        );
+
+        // Shadowing a persistent outside table produced by a non-SQL step (and used as
+        // `for_each.table`) with a TEMP table in s1 still allows s2 to read it.
+        let shadow_list_table_yaml = r#"name: p
+steps:
+  - name: seed_tickers
+    command: "true"
+    produces: [tickers]
+  - name: items
+    for_each: { table: tickers, key: ticker }
+    steps:
+      - name: s1
+        sql: s1.sql
+      - name: s2
+        sql: s2.sql
+"#;
+        let shadow_list_table_dir = tempfile::tempdir().unwrap();
+        write(
+            shadow_list_table_dir.path(),
+            shadow_list_table_yaml,
+            &[
+                (
+                    "s1.sql",
+                    "CREATE TEMP TABLE tickers AS SELECT 'X' AS ticker;",
+                ),
+                (
+                    "s2.sql",
+                    "CREATE TABLE out_t AS SELECT ticker FROM tickers;",
+                ),
+            ],
+        );
+        read_protocol(shadow_list_table_dir.path(), &ReadOptions::default())
+            .expect("TEMP shadow of for_each.table must still allow s2 to read for_each.table");
+
+        // An outside table produced by a two-step rename (`load.sql` + `rename.sql`) is
+        // persistent, so shadowing it with TEMP in s1 still allows s2 to read it.
+        let outside_rename_yaml = r#"name: p
+steps:
+  - name: load
+    sql: load.sql
+  - name: rename
+    sql: rename.sql
+  - name: items
+    for_each: { values: [ACME], key: ticker }
+    steps:
+      - name: s1
+        sql: s1.sql
+      - name: s2
+        sql: s2.sql
+"#;
+        let outside_rename_dir = tempfile::tempdir().unwrap();
+        write(
+            outside_rename_dir.path(),
+            outside_rename_yaml,
+            &[
+                ("load.sql", "CREATE TABLE raw AS SELECT 1 AS v;"),
+                ("rename.sql", "ALTER TABLE raw RENAME TO tickers;"),
+                ("s1.sql", "CREATE TEMP TABLE tickers AS SELECT 2 AS v;"),
+                ("s2.sql", "CREATE TABLE out_t AS SELECT v FROM tickers;"),
+            ],
+        );
+        read_protocol(outside_rename_dir.path(), &ReadOptions::default())
+            .expect("two-step outside rename must remain persistent when shadowed by TEMP in s1");
+
+        // DuckDB-less `read_protocol` callers still refuse unquoted placeholders via fallback.
+        let no_duckdb_dir = tempfile::tempdir().unwrap();
+        write(
+            no_duckdb_dir.path(),
+            yaml,
+            &[("s.sql", "CREATE TABLE x AS SELECT {{ticker}} AS k;")],
+        );
+        let opts = ReadOptions {
+            duckdb: Some(std::path::PathBuf::from("/nonexistent/duckdb-binary")),
+        };
+        let err = read_protocol(no_duckdb_dir.path(), &opts)
+            .expect_err("unquoted placeholder must be refused even without DuckDB")
+            .to_string();
+        assert!(err.contains("inside a quoted string"), "{err}");
     }
 }

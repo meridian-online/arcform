@@ -345,7 +345,8 @@ impl Catalogue {
         let mut stmt = conn
             .prepare(
                 "SELECT table_schema, table_name, column_name FROM information_schema.columns \
-                 WHERE table_schema NOT IN ('information_schema', 'pg_catalog')",
+                 WHERE table_schema NOT IN ('information_schema', 'pg_catalog') \
+                 AND NOT starts_with(table_schema, '_arcform_')",
             )
             .map_err(db)?;
         let rows = stmt

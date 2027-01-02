@@ -215,12 +215,6 @@ fn a_block_setting_that_isnt_built_is_refused_at_run() {
             "a refused Protocol ran a step"
         );
     };
-    unbuilt(
-        &protocol(
-            "  - name: company_files\n    for_each: { values: [ACME], key: ticker }\n    steps:\n      - name: s\n        sql: s.sql\n",
-        ),
-        "block 'company_files': this version of arc can't run SQL inside a list yet",
-    );
     let inner = "    steps:\n      - name: s\n        sql: s.sql\n";
     unbuilt(
         &protocol(&format!(

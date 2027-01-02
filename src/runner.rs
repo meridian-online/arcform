@@ -385,6 +385,17 @@ impl<'a> StepSqlSession<'a> {
         })
     }
 
+    /// Append the per-item scratch schema prelude (`_arcform_item`) to this session's
+    /// prelude SQL so unqualified tables land in `_arcform_item` while `main` stays readable.
+    fn with_item_prelude(mut self) -> Self {
+        let item_sql = crate::block_tables::item_prelude();
+        self.prelude_sql = Some(match self.prelude_sql {
+            Some(existing) if !existing.trim().is_empty() => format!("{existing}\n{item_sql}"),
+            _ => item_sql.to_string(),
+        });
+        self
+    }
+
     fn extra(&self) -> SqlExecutionExtra<'_> {
         SqlExecutionExtra {
             prelude_sql: self.prelude_sql.as_deref(),
@@ -554,6 +565,20 @@ fn run_step_query<T>(
     extensions: &mut ExtensionRecheck,
     run: impl FnOnce(&check::CheckQuery, &mut check::QueryContext) -> Result<T>,
 ) -> Result<T> {
+    let query = check::check_query(of.dir, of.manifest, of.step, of.local_catalog)?;
+    run_step_query_with(sql, of, query, step_notes, extensions, run)
+}
+
+/// Like [`run_step_query`], using an already-parsed [`check::CheckQuery`] (for example, a
+/// list item's check whose `{{column}}` placeholders have already been filled).
+fn run_step_query_with<T>(
+    sql: &SqlRun,
+    of: &StepQuery,
+    mut query: check::CheckQuery,
+    step_notes: &mut Vec<String>,
+    extensions: &mut ExtensionRecheck,
+    run: impl FnOnce(&check::CheckQuery, &mut check::QueryContext) -> Result<T>,
+) -> Result<T> {
     let &SqlRun {
         engine,
         db_path,
@@ -566,7 +591,7 @@ fn run_step_query<T>(
         step,
         dir,
         manifest,
-        local_catalog,
+        local_catalog: _,
         measures,
         history,
         secret_resolver,
@@ -574,7 +599,6 @@ fn run_step_query<T>(
         needs,
         offline,
     } = of;
-    let mut query = check::check_query(dir, manifest, step, local_catalog)?;
     let timeout = if step.connection.is_none() {
         let probe_start = Instant::now();
         if let Some(rewritten) = step_run::rewrite_bigquery_views_in_sql(
@@ -1110,6 +1134,48 @@ impl ConnectionSession {
         }
     }
 
+    pub(super) fn snapshot_definitions(&self) -> crate::connection::Definitions {
+        self.definitions.clone()
+    }
+
+    pub(super) fn restore_definitions(&mut self, defs: crate::connection::Definitions) {
+        self.definitions = defs;
+    }
+
+    pub(super) fn database_session_objects(
+        &self,
+        db_path: &Path,
+        block_name: &str,
+    ) -> Result<crate::connection::SessionCatalog> {
+        crate::connection::database_session_objects(
+            db_path,
+            block_name,
+            &self.names,
+            &self.definitions,
+        )
+    }
+
+    pub(super) fn item_created_views(
+        &self,
+        sql: &str,
+        catalog: &crate::connection::ConnectionCatalog,
+        prior_session: &crate::connection::SessionCatalog,
+        has_step_extensions: bool,
+        classify_session: bool,
+        retain_session_scratch: bool,
+    ) -> crate::connection::ItemViewAnalysis {
+        crate::connection::item_created_views(
+            sql,
+            &self.names,
+            &self.definitions,
+            catalog,
+            prior_session,
+            has_step_extensions,
+            classify_session,
+            retain_session_scratch,
+        )
+    }
+
     /// Which declared connections `step` reaches indirectly through stored Protocol views or
     /// macros (or `Needs::All` when definitions are unknown, `step`'s SQL cannot be read, or
     /// any referenced view or macro is dynamic).
@@ -1186,9 +1252,24 @@ impl ConnectionSession {
         }
 
         let mut steps = HashMap::new();
+        // Definitions created inside a `for_each:` block live in `_arcform_item` and are
+        // materialised/dropped before the list finishes; stacked outputs in `main` are
+        // plain tables, so snapshot `defs` on entering a `for_each:` block and restore it
+        // once the loop moves past that block's inner steps (and before post-run hooks).
+        let mut list_saved_defs: Option<(String, crate::connection::Definitions)> = None;
         // A block is walked too: its condition is SQL the engine runs, as a wait's query
         // is, and each connects to the databases it names.
         for step in manifest.in_run_order() {
+            if let Some((ref list_block, _)) = list_saved_defs
+                && manifest.block_of(&step.name).map(|b| b.name.as_str())
+                    != Some(list_block.as_str())
+            {
+                let (_, saved) = list_saved_defs.take().unwrap();
+                defs = saved;
+            }
+            if step.for_each.is_some() {
+                list_saved_defs = Some((step.name.clone(), defs.clone()));
+            }
             // An operator that reaches a connection needs that one attached, and its
             // credentials checked before the first step.
             if let Some(uses) = crate::operator::step_connection(step) {
@@ -1254,6 +1335,10 @@ impl ConnectionSession {
                     }
                 }
             }
+        }
+
+        if let Some((_, saved)) = list_saved_defs.take() {
+            defs = saved;
         }
 
         for hook in [
@@ -2921,6 +3006,9 @@ pub(crate) fn run_with_request(
             .collect();
         return Err(Error::SqlReader(refusals.join("\n")));
     }
+    // Check list SQL files for `{{column}}` outside quoted strings before reporting parse
+    // or check-shape refusals so `SELECT {{ticker}}` gets a direct refusal naming the step.
+    crate::block::refuse_list_sql_placeholders_outside_quotes(&manifest, dir, Some(engine))?;
     // A step on a connection whose SQL is not one query arc can send there is refused by
     // name: the graph holds it as touching nothing, and running it would write remotely.
     if !base_asset_graph.passthrough_refusals.is_empty() {
@@ -2940,6 +3028,7 @@ pub(crate) fn run_with_request(
     crate::block::refuse_conditional_outer_asset_writes(&manifest, &base_asset_graph)?;
     crate::block::refuse_publishing_sql(&manifest, &base_asset_graph)?;
     crate::block::refuse_list_table_clashes(&manifest, &base_asset_graph)?;
+    crate::block::refuse_list_sql_rules(&manifest, dir, &base_asset_graph, &step_sqls)?;
     base_asset_graph.validate_no_input_writes(&manifest, dir, None)?;
 
     // Resolve parameters: dotenv files → manifest defaults → CLI overrides.
@@ -3052,9 +3141,9 @@ pub(crate) fn run_with_request(
         _ => None,
     };
 
-    // Unbuilt block settings (SQL inside a list, block `retry`) are read and checked, and
-    // not run yet. Refused here, after each check above has had its say and before
-    // anything is initialised, so the refusal leaves no run behind.
+    // Unbuilt block settings (block `retry`, and `{{column}}` inside a list wait's `query`)
+    // are read and checked, and not run yet. Refused here, after each check above has had
+    // its say and before anything is initialised, so the refusal leaves no run behind.
     crate::block::refuse_unbuilt(&manifest)?;
 
     // Validate `--secret-updates` up front before any OAuth exchange (in this run or a
@@ -3400,6 +3489,7 @@ pub(crate) fn run_with_request(
                 engine,
                 state,
                 asset_graph: &asset_graph,
+                step_sqls: &step_sqls,
                 all_produced: &all_produced,
                 staleness: &staleness,
                 descriptors: &descriptors,

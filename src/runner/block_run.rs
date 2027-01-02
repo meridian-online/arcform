@@ -1360,7 +1360,7 @@ fn run_list_block(
             } else if kind == AssetKind::Table {
                 outside_table_producers.push((
                     step_name.clone(),
-                    crate::block::normalize_local_table_ident(p),
+                    crate::block::outside_table_key(run.manifest, step_name, p),
                 ));
             }
         }
@@ -1385,6 +1385,228 @@ fn run_list_block(
         .chain(progress.list_active_unowned_dirs.iter())
     {
         active_other_index.insert(&mut preflight_resolver, active_other);
+    }
+
+    // Preload each inner SQL/check file once, re-parsing and re-validating any SQL file
+    // generated or rewritten after `AssetGraph::build`, and map each SQL-created table
+    // (lowercased) to the inner step that produces it for stacked-table diagnostics.
+    let has_any_sql_inner = inner_steps.iter().any(|s| s.sql_file().is_some());
+    let mut raw_sql_files: HashMap<String, String> = HashMap::new();
+    let mut runtime_step_assets: HashMap<String, crate::asset::StepAssets> = HashMap::new();
+    let mut any_sql_changed_from_graph = false;
+    for inner in inner_steps {
+        if let Some(sql_file) = inner.sql_file()
+            && let Ok(text) = std::fs::read_to_string(run.dir.join(sql_file))
+                .or_else(|_| std::fs::read_to_string(run.effective_source_dir.join(sql_file)))
+        {
+            let current_digest = crate::asset::sha256_bytes(text.as_bytes());
+            let graph_digest = run
+                .asset_graph
+                .steps
+                .get(&inner.name)
+                .and_then(|sa| sa.sql_file_digest);
+            if graph_digest != Some(current_digest) {
+                any_sql_changed_from_graph = true;
+            }
+            raw_sql_files.insert(inner.name.clone(), text);
+        }
+    }
+    let mut refreshed_sqls: std::collections::BTreeMap<String, crate::introspect::StepSql> =
+        std::collections::BTreeMap::new();
+    let mut effective_graph_override: Option<crate::asset::AssetGraph> = None;
+    let conn_catalog = crate::connection::connection_catalog(run.manifest);
+    let declared_conn_files = declared_conn_file_paths(&conn_catalog);
+    if any_sql_changed_from_graph {
+        let mut effective_graph = run.asset_graph.clone();
+        for inner in inner_steps {
+            let Some(text) = raw_sql_files.get(&inner.name) else {
+                continue;
+            };
+            let conn_type = crate::connection::resolved_step_connection(run.manifest, inner)
+                .map(|(_, kind)| kind);
+            if let Err(err) = crate::block::refuse_sql_placeholders_outside_quotes(
+                &inner.name,
+                text,
+                Some(run.engine),
+                conn_type,
+            ) {
+                return Err(fail_early(
+                    run,
+                    progress,
+                    err,
+                    Some(list_info),
+                    condition_info,
+                ));
+            }
+            let (step_sql, fresh_sa) = match crate::asset::refresh_list_sql_step_assets(
+                run.manifest,
+                inner,
+                text,
+                None,
+                &conn_catalog,
+            ) {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    return Err(fail_early(
+                        run,
+                        progress,
+                        err,
+                        Some(list_info),
+                        condition_info,
+                    ));
+                }
+            };
+            if inner.sql.is_some() && crate::check::creates_remote_url(&fresh_sa) {
+                let err = Error::BlockFailed {
+                    step: block.name.clone(),
+                    reason: format!(
+                        "block '{}': '{}' publishes, so it can't be inside a list: put it after \
+                         the block",
+                        block.name, inner.name
+                    ),
+                };
+                return Err(fail_early(
+                    run,
+                    progress,
+                    err,
+                    Some(list_info),
+                    condition_info,
+                ));
+            }
+            for created in &fresh_sa.creates {
+                let kind = fresh_sa
+                    .declared_kind
+                    .get(created)
+                    .copied()
+                    .unwrap_or(AssetKind::Table);
+                if matches!(kind, AssetKind::File | AssetKind::Directory) {
+                    let written = fresh_sa.as_written(created);
+                    let err = Error::BlockFailed {
+                        step: block.name.clone(),
+                        reason: format!(
+                            "block '{}': step '{}' writes {written} for each item: use a column \
+                             in its path, such as {{{{{}}}}}",
+                            block.name, inner.name, list.key
+                        ),
+                    };
+                    return Err(fail_early(
+                        run,
+                        progress,
+                        err,
+                        Some(list_info),
+                        condition_info,
+                    ));
+                }
+            }
+            effective_graph
+                .steps
+                .insert(inner.name.clone(), fresh_sa.clone());
+            runtime_step_assets.insert(inner.name.clone(), fresh_sa);
+            refreshed_sqls.insert(inner.name.clone(), step_sql);
+        }
+        if let Err(err) = crate::block::refuse_list_block_sql_rules(
+            run.manifest,
+            block,
+            run.dir,
+            &effective_graph,
+            &refreshed_sqls,
+            &raw_sql_files,
+            false,
+        ) {
+            return Err(fail_early(
+                run,
+                progress,
+                err,
+                Some(list_info),
+                condition_info,
+            ));
+        }
+        effective_graph_override = Some(effective_graph);
+    }
+    let effective_step_sqls = if any_sql_changed_from_graph {
+        &refreshed_sqls
+    } else {
+        run.step_sqls
+    };
+    let effective_graph = effective_graph_override.as_ref().unwrap_or(run.asset_graph);
+    let mut sql_table_producers: HashMap<String, String> = crate::block::surviving_item_sql_tables(
+        inner_steps,
+        &raw_sql_files,
+        effective_step_sqls,
+        effective_graph,
+    );
+    let mut forbidden_tables: std::collections::HashSet<String> = std::collections::HashSet::new();
+    if let Some(src) = &list_source_table {
+        forbidden_tables.insert(src.clone());
+    }
+    for (_, tbl) in &outside_table_producers {
+        forbidden_tables.insert(tbl.clone());
+    }
+    for (_, tbl) in &progress.list_active_tables {
+        forbidden_tables.insert(tbl.clone());
+    }
+    for (_, tbl) in &all_items_tables {
+        forbidden_tables.insert(tbl.clone());
+    }
+    for (norm_lower, producer_step) in &sql_table_producers {
+        if list_source_table.as_deref() == Some(norm_lower.as_str()) {
+            let err = Error::BlockFailed {
+                step: block.name.clone(),
+                reason: format!(
+                    "block '{}': step '{producer_step}' writes table '{norm_lower}', which \
+                     clashes with the list's own source table",
+                    block.name
+                ),
+            };
+            return Err(fail_early(
+                run,
+                progress,
+                err,
+                Some(list_info),
+                condition_info,
+            ));
+        }
+        if let Some((other_step, _)) = outside_table_producers
+            .iter()
+            .find(|(_, t)| *t == *norm_lower)
+        {
+            let err = Error::BlockFailed {
+                step: block.name.clone(),
+                reason: format!(
+                    "block '{}': step '{producer_step}' writes table '{norm_lower}', which \
+                     collides with step '{other_step}'",
+                    block.name
+                ),
+            };
+            return Err(fail_early(
+                run,
+                progress,
+                err,
+                Some(list_info),
+                condition_info,
+            ));
+        }
+        if let Some((earlier_block, _)) = progress
+            .list_active_tables
+            .iter()
+            .find(|(_, t)| *t == *norm_lower)
+        {
+            let err = Error::BlockFailed {
+                step: block.name.clone(),
+                reason: format!(
+                    "block '{}': step '{producer_step}' writes table '{norm_lower}', which \
+                     collides with block '{earlier_block}'",
+                    block.name
+                ),
+            };
+            return Err(fail_early(
+                run,
+                progress,
+                err,
+                Some(list_info),
+                condition_info,
+            ));
+        }
     }
 
     let mut filled_writes: Vec<Vec<(String, AssetKind)>> = Vec::with_capacity(total);
@@ -1419,6 +1641,48 @@ fn run_list_block(
                 .and_then(|op| op.split('@').next())
                 .map(str::trim)
                 .is_some_and(crate::operator::pinned_script::runs_a_carried_script);
+            if let Some(raw_sql) = raw_sql_files.get(&inner.name) {
+                let default_sa = crate::asset::StepAssets::default();
+                let sa = runtime_step_assets
+                    .get(&inner.name)
+                    .or_else(|| run.asset_graph.steps.get(&inner.name))
+                    .unwrap_or(&default_sa);
+                let conn_type = crate::connection::resolved_step_connection(run.manifest, inner)
+                    .map(|(_, kind)| kind);
+                let filled_sql = match crate::block::fill_sql_detailed(
+                    &inner.name,
+                    raw_sql,
+                    item,
+                    sa,
+                    Some(run.engine),
+                    conn_type,
+                ) {
+                    Ok(f) => f,
+                    Err(err) => {
+                        return Err(fail_early(
+                            run,
+                            progress,
+                            err,
+                            Some(list_info),
+                            condition_info,
+                        ));
+                    }
+                };
+                for (path, is_read, is_pattern) in
+                    list_sql_local_paths(sa, &filled_sql, &declared_conn_files)
+                {
+                    step_local_paths.push((path, is_read, false, is_pattern));
+                }
+                for (path, kind) in filled_sql.local_write_paths {
+                    if matches!(kind, AssetKind::File | AssetKind::Directory)
+                        && !step_writes
+                            .iter()
+                            .any(|(existing, _, is_sc)| !is_sc && existing == &path)
+                    {
+                        step_writes.push((path, kind, false));
+                    }
+                }
+            }
             if let Some(op_ref) = &filled.op {
                 let op_impl = crate::operator::resolve(op_ref).ok();
                 let op_writes_sidecar = op_impl.is_some_and(|op| op.writes_sidecar());
@@ -1566,13 +1830,34 @@ fn run_list_block(
                 step_local_paths.push((path, true, from_source, false));
             }
             for tbl_read in &step_table_reads {
-                if crate::block::normalize_local_table_ident(tbl_read) == own_items_table {
+                let norm_read = crate::block::normalize_local_table_ident(tbl_read);
+                if norm_read == own_items_table {
                     let err = Error::BlockFailed {
                         step: block.name.clone(),
                         reason: format!(
                             "block '{}': item '{}': step '{}' reads '{tbl_read}', which is \
                              this block's own items table '{}_items'",
                             block.name, item.key, filled.name, block.name
+                        ),
+                    };
+                    return Err(fail_early(
+                        run,
+                        progress,
+                        err,
+                        Some(list_info),
+                        condition_info,
+                    ));
+                }
+                if filled.op.is_some()
+                    && let Some(sql_step) = sql_table_producers.get(&norm_read)
+                {
+                    let err = Error::BlockFailed {
+                        step: block.name.clone(),
+                        reason: format!(
+                            "block '{}': item '{}': operator step '{}' reads '{tbl_read}', \
+                             which is made by SQL step '{sql_step}' inside the same list \
+                             (operators cannot read an item's private tables)",
+                            block.name, item.key, filled.name
                         ),
                     };
                     return Err(fail_early(
@@ -1594,49 +1879,17 @@ fn run_list_block(
                 } else {
                     run.dir
                 };
-                let is_staged_input = *is_read
-                    && !*from_source
-                    && matches!(
-                        crate::subflow::staged_place(
-                            run.dir,
-                            &run.manifest.inputs,
-                            &crate::manifest::normalize_declared_path(path),
-                        ),
-                        Ok(Some(_))
-                    );
-                let escapes_lexically = crate::block::leaves_the_folder(path);
-                let escapes_symlink = if escapes_lexically || is_staged_input {
-                    false
-                } else {
-                    match escapes_root_via_symlink(root, path, *is_pattern) {
-                        Ok(b) => b,
-                        Err(e) => {
-                            let err = Error::BlockFailed {
-                                step: block.name.clone(),
-                                reason: format!(
-                                    "block '{}': item '{}': step '{}' could not verify path '{path}': {e}",
-                                    block.name, item.key, filled.name
-                                ),
-                            };
-                            return Err(fail_early(
-                                run,
-                                progress,
-                                err,
-                                Some(list_info),
-                                condition_info,
-                            ));
-                        }
-                    }
-                };
-                if escapes_lexically || escapes_symlink {
-                    let err = Error::BlockFailed {
-                        step: block.name.clone(),
-                        reason: format!(
-                            "block '{}': item '{}': step '{}' uses path '{path}', which leaves \
-                             the Protocol's folder",
-                            block.name, item.key, filled.name
-                        ),
-                    };
+                if let Err(err) = verify_list_local_path(
+                    root,
+                    &run.manifest.inputs,
+                    &block.name,
+                    &item.key,
+                    &filled.name,
+                    path,
+                    *is_read,
+                    *from_source,
+                    *is_pattern,
+                ) {
                     return Err(fail_early(
                         run,
                         progress,
@@ -1960,6 +2213,23 @@ fn run_list_block(
                         condition_info,
                     ));
                 }
+                if let Some(sql_step) = sql_table_producers.get(&norm_lower) {
+                    let err = Error::BlockFailed {
+                        step: block.name.clone(),
+                        reason: format!(
+                            "block '{}': item '{}': step '{}' writes table '{table}', which \
+                             collides with SQL step '{sql_step}'",
+                            block.name, item.key, filled.name
+                        ),
+                    };
+                    return Err(fail_early(
+                        run,
+                        progress,
+                        err,
+                        Some(list_info),
+                        condition_info,
+                    ));
+                }
                 written_tables.insert(norm_lower, (item.key.clone(), filled.name.clone()));
             }
             item_steps.push(filled);
@@ -1969,6 +2239,7 @@ fn run_list_block(
         filled_writes.push(item_declared_writes);
         filled_step_tables.push(item_step_tables);
     }
+    forbidden_tables.extend(written_tables.keys().cloned());
 
     // Record concrete filled writes on `progress.yes_blocks` when this list block is
     // conditional so a later conditional block that also answers yes is checked against
@@ -1986,7 +2257,7 @@ fn run_list_block(
                 }
             }
         }
-        for tbl in written_tables.keys() {
+        for tbl in written_tables.keys().chain(sql_table_producers.keys()) {
             if !yb
                 .assets
                 .iter()
@@ -2010,6 +2281,7 @@ fn run_list_block(
         first_error: Option<String>,
         first_not_found_error: Option<String>,
         packs: Vec<contract::PackUsage>,
+        check_agg: Option<contract::CheckSection>,
         child_run: Option<contract::ChildRunInfo>,
         item_file_hashes: Vec<(String, Vec<(String, String)>)>,
         has_non_file_outputs: bool,
@@ -2200,6 +2472,67 @@ fn run_list_block(
         }
     }
 
+    // Crash-recovery marker for an item whose SQL ran before the process was stopped: if
+    // a previous run died mid-item before `keep_item` committed, clear that interrupted
+    // item's SQL/check per-item state rows up front before clearing the marker (failing
+    // closed on any state error) and clear any leftover scratch tables before item 1 starts.
+    // Clearing the per-item state rows at block start ensures the recovery obligation cannot
+    // be lost even if that item later fails before SQL runs while another item runs SQL.
+    let inflight_state_key = item_sql_inflight_key(&block.name);
+    let pub_state_key = list_tables_published_key(&block.name);
+    if has_any_sql_inner {
+        let recover_res: Result<()> = (|| {
+            if let Some(st) = run.state.get_step_state(&inflight_state_key)?
+                && !st.artifact_hash.is_empty()
+            {
+                let keys_to_clear: Vec<String> =
+                    serde_json::from_str(&st.artifact_hash).map_err(|e| {
+                        Error::StateBackend(format!(
+                            "block '{}': could not parse in-flight SQL recovery keys: {e}",
+                            block.name
+                        ))
+                    })?;
+                for sk in &keys_to_clear {
+                    run.state.clear_step_state(sk)?;
+                }
+                run.state.clear_step_state(&inflight_state_key)?;
+            }
+            crate::block_tables::clear_item(run.db_path)
+        })();
+        if let Err(err) = recover_res {
+            return Err(fail_early(
+                run,
+                progress,
+                err,
+                Some(list_info),
+                condition_info,
+            ));
+        }
+    }
+    let base_session_catalog = if has_any_sql_inner {
+        match run
+            .session
+            .database_session_objects(run.db_path, &block.name)
+        {
+            Ok(session) => session,
+            Err(err) => {
+                return Err(fail_early(
+                    run,
+                    progress,
+                    err,
+                    Some(list_info),
+                    condition_info,
+                ));
+            }
+        }
+    } else {
+        crate::connection::SessionCatalog::default()
+    };
+    let mut any_item_kept_tables = false;
+    let mut outstanding_recovery_keys: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
+    let mut inflight_state_err: Option<Error> = None;
+
     for (idx, (((item, filled_steps), declared_writes), step_tables_for_item)) in items
         .iter()
         .zip(filled_all.iter())
@@ -2239,7 +2572,7 @@ fn run_list_block(
                 });
             }
         }
-        if pipeline_timed_out.is_some() {
+        if pipeline_timed_out.is_some() || inflight_state_err.is_some() {
             if let Some(held) = held_answers.get(&rec_key) {
                 next_answers.insert(rec_key.clone(), held.clone());
             }
@@ -2606,6 +2939,7 @@ fn run_list_block(
 
         let saved_env = progress.env_map.clone();
         let saved_captured = progress.captured_hashes.clone();
+        let saved_session_defs = run.session.snapshot_definitions();
         for (k, v) in crate::block::item_env(item) {
             progress.env_map.insert(k, v);
         }
@@ -2625,6 +2959,11 @@ fn run_list_block(
         let mut answers = ItemAnswers::default();
         let mut earlier_steps: Vec<(String, String)> = Vec::with_capacity(filled_steps.len());
         let mut earlier_for_question: Vec<(String, String)> = Vec::new();
+        let mut item_sql_due = false;
+        let mut item_sql_started = false;
+        let mut item_sql_step_indices: Vec<usize> = Vec::new();
+        let mut item_sql_producer_budgets: HashMap<String, Duration> = HashMap::new();
+        let mut item_session_catalog = base_session_catalog.clone();
 
         for (step_idx, filled) in filled_steps.iter().enumerate() {
             let owned = super::step_run::ItemOwned {
@@ -2638,6 +2977,92 @@ fn run_list_block(
                 held: held.not_found.as_ref(),
                 earlier_steps: &earlier_for_question,
             };
+            let mut preflight_freshness = None;
+            if filled.sql_file().is_some() {
+                if !item_sql_started {
+                    if !item_sql_due {
+                        let (due, first) = run.item_sql_chain_due(
+                            &block.name,
+                            !sql_table_producers.is_empty(),
+                            item,
+                            &filled_steps[step_idx..],
+                            &owned,
+                            &question,
+                            &runtime_step_assets,
+                            progress,
+                        );
+                        item_sql_due = due;
+                        preflight_freshness = first;
+                    }
+                    if item_sql_due {
+                        item_sql_started = true;
+                        let mut inflight_keys = outstanding_recovery_keys.clone();
+                        for (si, s) in filled_steps.iter().enumerate() {
+                            if s.sql_file().is_some() {
+                                inflight_keys.insert(item_step_keys[si].clone());
+                            }
+                        }
+                        let inflight_vec: Vec<String> = inflight_keys.into_iter().collect();
+                        let prep_err = serde_json::to_string(&inflight_vec)
+                            .map_err(|e| {
+                                Error::StateBackend(format!(
+                                    "block '{}': could not serialize in-flight SQL keys: {e}",
+                                    block.name
+                                ))
+                            })
+                            .and_then(|inflight_json| {
+                                crate::block_tables::clear_item(run.db_path).and_then(|()| {
+                                    run.state.record_step(
+                                        &inflight_state_key,
+                                        RanWith {
+                                            sql_hash: "list:inflight",
+                                            artifact_hash: &inflight_json,
+                                            ..RanWith::default()
+                                        },
+                                        StepStatus::Success,
+                                    )
+                                })
+                            });
+                        if let Err(err) = prep_err {
+                            let err = run.scrubber.scrub_error(err);
+                            let msg = concise_item_error(&err, run.scrubber);
+                            let check = filled.is_check().then(|| {
+                                let mut c = crate::check::not_run(filled, &err);
+                                run.scrubber.scrub_check_section(&mut c);
+                                c
+                            });
+                            item_failed_step = Some(filled.name.clone());
+                            item_message = Some(msg.clone());
+                            if first_failure.is_none() {
+                                first_failure =
+                                    Some(format!("{} ({}: {})", scrubbed_key, filled.name, msg));
+                            }
+                            if let Some(agg) = inner_aggs.get_mut(&filled.name) {
+                                agg.failed += 1;
+                                if agg.first_error.is_none() {
+                                    agg.first_error = Some(step_error_text(&err, run.scrubber));
+                                }
+                                if let Some(ref c) = check {
+                                    fold_item_check(&mut agg.check_agg, c.clone());
+                                }
+                            }
+                            this_item_steps.push(ItemStep {
+                                step: filled.name.clone(),
+                                state: "failed".to_string(),
+                                attempts: 0,
+                                start_sec: None,
+                                duration_sec: None,
+                                check,
+                                child_run: None,
+                            });
+                            break;
+                        }
+                    }
+                }
+                if item_sql_due {
+                    item_sql_step_indices.push(step_idx);
+                }
+            }
             let asked_with = run.asks_with(filled, item, &owned, &question, progress);
             let asking_at = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -2651,7 +3076,33 @@ fn run_list_block(
                     let later = &filled_steps[step_idx + 1..];
                     run.run_item_wait(filled, item, later, &owned, &question, progress)
                 }
-                None => run.run_item_step(filled, item, &list.not_found, &owned, progress),
+                None => {
+                    let (has_later_table_mutator, later_may_use_scratch) = later_step_sql_signals(
+                        &filled_steps[step_idx + 1..],
+                        run.dir,
+                        run.effective_source_dir,
+                        &runtime_step_assets,
+                        run.asset_graph,
+                    );
+                    run.run_item_step(
+                        filled,
+                        item,
+                        &list.not_found,
+                        &owned,
+                        super::step_run::ItemSqlMode {
+                            force_run_sql: item_sql_due,
+                            preflight_freshness,
+                            has_later_table_mutator,
+                            later_may_use_scratch,
+                            session_catalog: &mut item_session_catalog,
+                            runtime_step_assets: &mut runtime_step_assets,
+                            sql_table_producers: &mut sql_table_producers,
+                            forbidden_tables: &forbidden_tables,
+                            producer_budgets: &mut item_sql_producer_budgets,
+                        },
+                        progress,
+                    )
+                }
             };
             if step_res.state_touched {
                 all_nf_touched_states.insert(item_step_keys[step_idx].clone());
@@ -2773,6 +3224,9 @@ fn run_list_block(
                     if !agg.packs.iter().any(|p| p.pack_id == pack.pack_id) {
                         agg.packs.push(pack);
                     }
+                }
+                if let Some(check_sec) = step_res.check {
+                    fold_item_check(&mut agg.check_agg, check_sec);
                 }
                 if let Some(cr) = step_res.child_run {
                     match agg.child_run.as_mut() {
@@ -2933,8 +3387,117 @@ fn run_list_block(
             }
         }
 
+        // If SQL ran for this item, either commit its `_arcform_item` tables into
+        // `_arcform_blocks` (when every step of the item succeeded) or discard them and
+        // invalidate its SQL per-item state rows (so a failed or timed-out item rebuilds
+        // `_arcform_item` on the next run).
+        if item_sql_started {
+            let item_ok =
+                pipeline_timed_out.is_none() && item_failed_step.is_none() && !item_not_found;
+            let clear_item_sql_states = |outstanding: &mut std::collections::BTreeSet<String>| {
+                for &si in &item_sql_step_indices {
+                    let key = &item_step_keys[si];
+                    if run.state.clear_step_state(key).is_err() {
+                        outstanding.insert(key.clone());
+                    }
+                }
+            };
+            if item_ok {
+                let keep_timeouts = crate::block_tables::KeepTimeouts {
+                    pipeline_deadline: run
+                        .pipeline_timeout
+                        .and_then(|pt| run.pipeline_start.checked_add(pt)),
+                    pipeline_start: run.pipeline_start,
+                    producer_budgets: item_sql_producer_budgets,
+                };
+                // Invalidate the published marker before `keep_item` writes to
+                // `_arcform_blocks` so if a later item fails before `publish_tables` runs,
+                // the next recovery run still republishes this item's new rows.
+                let keep_res = run.state.clear_step_state(&pub_state_key).and_then(|_| {
+                    crate::block_tables::keep_item(
+                        run.db_path,
+                        block,
+                        item,
+                        &sql_table_producers,
+                        &forbidden_tables,
+                        Some(&keep_timeouts),
+                    )
+                });
+                match keep_res {
+                    Ok(kept) => {
+                        any_item_kept_tables |= kept;
+                    }
+                    Err(err @ Error::PipelineTimeout { .. }) => {
+                        pipeline_timed_out = Some(run.scrubber.scrub_error(err));
+                        clear_item_sql_states(&mut outstanding_recovery_keys);
+                    }
+                    Err(err) => {
+                        let err = run.scrubber.scrub_error(err);
+                        let producer = match &err {
+                            Error::BlockFailed { step, .. } | Error::StepTimeout { step } => {
+                                step.clone()
+                            }
+                            _ => block.name.clone(),
+                        };
+                        let msg = concise_item_error(&err, run.scrubber);
+                        item_failed_step = Some(producer.clone());
+                        item_message = Some(msg.clone());
+                        if first_failure.is_none() {
+                            first_failure =
+                                Some(format!("{} ({}: {})", scrubbed_key, producer, msg));
+                        }
+                        if let Some(agg) = inner_aggs.get_mut(&producer) {
+                            agg.failed += 1;
+                            if agg.first_error.is_none() {
+                                agg.first_error = Some(step_error_text(&err, run.scrubber));
+                            }
+                        }
+                        if let Some(step_entry) =
+                            this_item_steps.iter_mut().find(|s| s.step == producer)
+                        {
+                            step_entry.state = "failed".to_string();
+                        }
+                        clear_item_sql_states(&mut outstanding_recovery_keys);
+                    }
+                }
+            } else {
+                clear_item_sql_states(&mut outstanding_recovery_keys);
+            }
+            if outstanding_recovery_keys.is_empty() {
+                if let Err(err) = run.state.clear_step_state(&inflight_state_key) {
+                    inflight_state_err = Some(run.scrubber.scrub_error(err));
+                }
+            } else {
+                let remaining_vec: Vec<String> =
+                    outstanding_recovery_keys.iter().cloned().collect();
+                let persist_res = serde_json::to_string(&remaining_vec)
+                    .map_err(|e| {
+                        Error::StateBackend(format!(
+                            "block '{}': could not serialize remaining recovery keys: {e}",
+                            block.name
+                        ))
+                    })
+                    .and_then(|json| {
+                        run.state.record_step(
+                            &inflight_state_key,
+                            RanWith {
+                                sql_hash: "list:inflight",
+                                artifact_hash: &json,
+                                ..RanWith::default()
+                            },
+                            StepStatus::Success,
+                        )
+                    });
+                if let Err(err) = persist_res {
+                    inflight_state_err = Some(run.scrubber.scrub_error(err));
+                }
+            }
+            let _ = crate::block_tables::clear_item(run.db_path);
+        }
+
         progress.env_map = saved_env;
         progress.captured_hashes = saved_captured;
+        run.session.restore_definitions(saved_session_defs);
 
         // Re-hash every owned directory and regular file now that all inner steps of this
         // item have finished, so modifications by a later step of the same item are covered
@@ -3453,6 +4016,7 @@ fn run_list_block(
         }
 
         if pipeline_timed_out.is_none()
+            && inflight_state_err.is_none()
             && idx + 1 < total
             && (item_ran_a_step || item_asked_a_source)
             && let Some(pause) = list.pause_sec
@@ -3473,6 +4037,10 @@ fn run_list_block(
         }
     }
 
+    if has_any_sql_inner {
+        let _ = crate::block_tables::clear_item(run.db_path);
+    }
+
     // Determine whether every item returned `not_found`, or a pipeline timeout interrupted
     // a run where every item asked so far returned `not_found` (undecided fault), before
     // carrying out any deferred file/state cleanup or recording inner step summaries: both
@@ -3488,7 +4056,7 @@ fn run_list_block(
         && counts.not_found > 0;
     let rollback_not_found = all_not_found || undecided_not_found_timeout;
 
-    let mut inner_state_err: Option<Error> = None;
+    let mut inner_state_err: Option<Error> = inflight_state_err;
     // A list where nothing was found is a fault, so its answers aren't kept: the next run
     // asks about every item again.
     if rollback_not_found {
@@ -3945,7 +4513,7 @@ fn run_list_block(
             }
             pending_hashed.extend(pending_not_found_hashes.iter().cloned());
             pending_hashed.extend(pending_moved_hashes.iter().cloned());
-            if pipeline_timed_out.is_none() && counts.failed == 0 {
+            if pipeline_timed_out.is_none() && counts.failed == 0 && inner_state_err.is_none() {
                 for (old_key, old) in prior_outputs {
                     for rec in old.files {
                         candidates.push((old_key.clone(), rec, None));
@@ -4195,10 +4763,114 @@ fn run_list_block(
         progress
             .list_active_unowned_dirs
             .extend(active_run_unowned_dirs);
-        for tbl in written_tables.keys() {
+        for tbl in written_tables.keys().chain(sql_table_producers.keys()) {
             progress
                 .list_active_tables
                 .push((block.name.clone(), tbl.clone()));
+        }
+        if let Some(yb) = progress
+            .yes_blocks
+            .iter_mut()
+            .find(|yb| yb.name == block.name)
+        {
+            for tbl in sql_table_producers.keys() {
+                yb.assets.push((tbl.clone(), AssetKind::Table));
+            }
+        }
+    }
+
+    // Stack every `done` item's tables from `_arcform_blocks` into `main` in one
+    // transaction when the block has no failed items and was not rolled back or timed out.
+    let mut tables_republished = false;
+    if has_any_sql_inner
+        && pipeline_timed_out.is_none()
+        && counts.failed == 0
+        && !rollback_not_found
+        && inner_state_err.is_none()
+    {
+        match crate::block_tables::block_has_staged_tables(run.db_path, &block.name) {
+            Ok(true) => {
+                let done_keys: Vec<String> = items
+                    .iter()
+                    .zip(&item_states)
+                    .filter(|(_, st)| st.outcome == "done")
+                    .map(|(it, _)| it.key.clone())
+                    .collect();
+                let pub_sig =
+                    crate::state::content_hash(&serde_json::to_vec(&done_keys).unwrap_or_default());
+                match run.state.get_step_state(&pub_state_key) {
+                    Err(err) => {
+                        inner_state_err = Some(run.scrubber.scrub_error(err));
+                    }
+                    Ok(prior_row) => {
+                        let prior_pub_sig = prior_row
+                            .filter(|s| s.status == StepStatus::Success)
+                            .map(|s| s.artifact_hash);
+                        let overwritten_any_sql = block.only_if.is_some()
+                            && inner_steps.iter().any(|inner| {
+                                inner.sql.is_some()
+                                    && remade_by_another_condition(
+                                        run.manifest,
+                                        run.asset_graph,
+                                        run.state,
+                                        block,
+                                        &inner.name,
+                                        this_run(progress),
+                                    )
+                                    .unwrap_or(true)
+                            });
+                        let published_missing =
+                            match crate::block_tables::all_published_tables_exist(
+                                run.db_path,
+                                &block.name,
+                                &done_keys,
+                            ) {
+                                Ok(all_exist) => !all_exist,
+                                Err(err) => {
+                                    inner_state_err = Some(run.scrubber.scrub_error(err));
+                                    false
+                                }
+                            };
+                        let need_publish = inner_state_err.is_none()
+                            && (any_item_kept_tables
+                                || run.force
+                                || prior_pub_sig.as_deref() != Some(pub_sig.as_str())
+                                || overwritten_any_sql
+                                || published_missing);
+                        if need_publish {
+                            match crate::block_tables::publish_tables(
+                                run.db_path,
+                                block,
+                                &done_keys,
+                                &sql_table_producers,
+                                &forbidden_tables,
+                            ) {
+                                Ok(_published) => {
+                                    tables_republished = true;
+                                    if let Err(err) = run.state.record_step(
+                                        &pub_state_key,
+                                        RanWith {
+                                            sql_hash: "list:tables",
+                                            artifact_hash: &pub_sig,
+                                            ..RanWith::default()
+                                        },
+                                        StepStatus::Success,
+                                    ) {
+                                        inner_state_err = Some(run.scrubber.scrub_error(err));
+                                    }
+                                }
+                                Err(err) => {
+                                    inner_state_err = Some(run.scrubber.scrub_error(err));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(false) => {}
+            Err(err) => {
+                inner_state_err = Some(run.scrubber.scrub_error(err));
+            }
         }
     }
 
@@ -4266,7 +4938,11 @@ fn run_list_block(
         // "skipped" but a per-item Success row is newer than the plain summary row (or
         // the summary row is missing) after an earlier partial failure or timeout.
         let mut summary_caught_up = false;
-        if !rollback_not_found && (state_str == "success" || state_str == "skipped") {
+        let step_republished = tables_republished && inner.sql.is_some();
+        if !rollback_not_found
+            && inner_state_err.is_none()
+            && (state_str == "success" || state_str == "skipped")
+        {
             let mut summary_buf = String::new();
             for (k, files) in &agg.item_file_hashes {
                 summary_buf.push_str(k);
@@ -4303,13 +4979,13 @@ fn run_list_block(
                         prev.status == StepStatus::Success && prev.artifact_hash == summary_hash
                     });
                 if state_str == "skipped" {
-                    if prior_same && !removed_any_output {
+                    if prior_same && !removed_any_output && !step_republished {
                         return Ok(false);
                     }
                     let summary_ts = prior_state
                         .filter(|s| s.status == StepStatus::Success)
                         .map(|s| s.last_run_at);
-                    let mut behind = removed_any_output || overwritten_since;
+                    let mut behind = removed_any_output || overwritten_since || step_republished;
                     for key in &agg.skipped_state_keys {
                         if let Some(prev) = run.state.get_step_state(key)?
                             && prev.status == StepStatus::Success
@@ -4334,7 +5010,7 @@ fn run_list_block(
                     }
                     return Ok(behind);
                 }
-                if !prior_same || removed_any_output || run.force {
+                if !prior_same || removed_any_output || step_republished || run.force {
                     run.state.record_step(
                         &inner.name,
                         RanWith {
@@ -4381,18 +5057,46 @@ fn run_list_block(
                 ));
             }
         }
+        // Keep `step.check` and `run.checks` consistent with `state_str == "failed"` when
+        // a check step ran for earlier items and was then interrupted by a pipeline
+        // timeout or failed while persisting summary state.
+        let mut step_check = agg.check_agg.clone();
+        if inner.is_check()
+            && state_str == "failed"
+            && step_check
+                .as_ref()
+                .is_none_or(|c| c.success || (c.error.is_none() && c.severity == "warn"))
+        {
+            let fallback;
+            let err_for_check: &Error = if let Some(ref err) = pipeline_timed_out {
+                err
+            } else if let Some(ref err) = inner_state_err {
+                err
+            } else {
+                fallback = Error::BlockFailed {
+                    step: inner.name.clone(),
+                    reason: step_error
+                        .clone()
+                        .unwrap_or_else(|| format!("step '{}' failed", inner.name)),
+                };
+                &fallback
+            };
+            let mut c = crate::check::not_run(inner, err_for_check);
+            run.scrubber.scrub_check_section(&mut c);
+            fold_item_check(&mut step_check, c);
+        }
         run.stream.step(&inner.name, state_str);
         progress.step_outcomes.insert(
             inner.name.clone(),
             StepOutcome {
                 state: state_str.to_string(),
                 attempts: agg.attempts,
-                skip_reason: None,
+                skip_reason: (state_str == "skipped").then_some(SkipReason::HashClean),
                 error: step_error,
                 start_sec: agg.first_start,
                 duration_sec: (agg.ran > 0).then_some(agg.total_duration),
                 report: None,
-                check: None,
+                check: step_check,
                 measure: None,
                 packs: agg.packs.clone(),
                 child_run: agg.child_run.clone(),
@@ -5745,6 +6449,244 @@ struct RecordedItemOutputs {
 /// and contains no `:`).
 fn list_outputs_state_key(block_name: &str) -> String {
     format!(":list_outputs:{block_name}")
+}
+
+/// `_arcform_state` key tracking the item whose SQL is currently running in `_arcform_item`,
+/// cleared once `keep_item` commits so a killed run re-runs that item's SQL next time.
+fn item_sql_inflight_key(block_name: &str) -> String {
+    format!(":item_sql_inflight:{block_name}")
+}
+
+/// `_arcform_state` key recording the last published `done`-items digest for a list block's
+/// stacked tables in `main`.
+fn list_tables_published_key(block_name: &str) -> String {
+    format!(":list_tables_published:{block_name}")
+}
+
+/// Inspect the steps remaining after the current SQL step in a list block and return
+/// `(has_later_table_mutator, later_may_use_scratch)` from their current on-disk SQL
+/// files and cached [`StepAssets`].
+///
+/// A later `sql:` step is treated as a possible local-table mutator if an intervening
+/// command or operator step could rewrite its file before it runs, its current file cannot
+/// be read, its on-disk digest differs from its cached `sql_file_digest`, or its cached
+/// assets mark `mutates_local_database`. A later `sql:` or `check:` step may use a
+/// `__arc_*` scratch view if an intervening command/operator sits before it, its file
+/// cannot be read, or its current text mentions `__arc_` (case-insensitively).
+fn later_step_sql_signals(
+    later_steps: &[crate::manifest::Step],
+    dir: &Path,
+    effective_source_dir: &Path,
+    runtime_step_assets: &HashMap<String, crate::asset::StepAssets>,
+    asset_graph: &AssetGraph,
+) -> (bool, bool) {
+    let mut has_later_table_mutator = false;
+    let mut later_may_use_scratch = false;
+    for (offset, later) in later_steps.iter().enumerate() {
+        let Some(sql_file) = later.sql_file() else {
+            continue;
+        };
+        let has_intervening_writer = later_steps[..offset]
+            .iter()
+            .any(|mid| mid.command.is_some() || mid.op.is_some());
+        let text = if has_intervening_writer {
+            None
+        } else {
+            std::fs::read_to_string(dir.join(sql_file))
+                .or_else(|_| std::fs::read_to_string(effective_source_dir.join(sql_file)))
+                .ok()
+        };
+        later_may_use_scratch |= match text.as_deref() {
+            Some(src) => src
+                .to_ascii_lowercase()
+                .contains(crate::introspect::SCRATCH_PREFIX),
+            None => true,
+        };
+        if later.sql.is_some() {
+            has_later_table_mutator |= match text.as_deref() {
+                Some(src) => {
+                    let current_digest = crate::asset::sha256_bytes(src.as_bytes());
+                    let cached = runtime_step_assets
+                        .get(&later.name)
+                        .or_else(|| asset_graph.steps.get(&later.name));
+                    cached.is_none_or(|sa| {
+                        sa.sql_file_digest != Some(current_digest) || sa.mutates_local_database
+                    })
+                }
+                None => true,
+            };
+        }
+    }
+    (has_later_table_mutator, later_may_use_scratch)
+}
+
+/// Lowercased normalised paths of declared local-file connections in `conn_catalog`.
+pub(super) fn declared_conn_file_paths(
+    conn_catalog: &std::collections::BTreeMap<String, crate::connection::ConnectionAssetTarget>,
+) -> std::collections::HashSet<String> {
+    conn_catalog
+        .values()
+        .filter_map(|t| match t {
+            crate::connection::ConnectionAssetTarget::LocalFile(p) => {
+                Some(crate::manifest::normalize_declared_path(p).to_lowercase())
+            }
+            crate::connection::ConnectionAssetTarget::Remote => None,
+        })
+        .collect()
+}
+
+/// Local `(path, is_read, is_pattern)` entries from a list SQL step: both
+/// placeholder-substituted literals in `filled` and static templates in `sa`
+/// (excluding declared local-file connections).
+pub(super) fn list_sql_local_paths(
+    sa: &crate::asset::StepAssets,
+    filled: &crate::block::FilledSql,
+    declared_conn_files: &std::collections::HashSet<String>,
+) -> Vec<(String, bool, bool)> {
+    let mut out = Vec::new();
+    for (path, kind) in &filled.local_read_paths {
+        out.push((path.clone(), true, *kind == AssetKind::Pattern));
+    }
+    for (path, kind) in &filled.local_write_paths {
+        out.push((path.clone(), false, *kind == AssetKind::Pattern));
+    }
+    for (tpl, kind) in &sa.sql_read_templates {
+        if crate::block::placeholders(tpl).is_empty()
+            && !declared_conn_files
+                .contains(&crate::manifest::normalize_declared_path(tpl).to_lowercase())
+        {
+            out.push((tpl.clone(), true, *kind == AssetKind::Pattern));
+        }
+    }
+    for (tpl, kind) in &sa.sql_write_templates {
+        if crate::block::placeholders(tpl).is_empty()
+            && !declared_conn_files
+                .contains(&crate::manifest::normalize_declared_path(tpl).to_lowercase())
+        {
+            out.push((tpl.clone(), false, *kind == AssetKind::Pattern));
+        }
+    }
+    out
+}
+
+/// Verify that a local path used by a list item step does not escape `root` lexically or
+/// through a symlinked component (while preserving staged top-level `inputs:` reads).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn verify_list_local_path(
+    root: &Path,
+    inputs: &IndexMap<String, crate::manifest::InputSpec>,
+    block_name: &str,
+    item_key: &str,
+    step_name: &str,
+    path: &str,
+    is_read: bool,
+    from_source: bool,
+    is_pattern: bool,
+) -> Result<()> {
+    let is_staged_input = is_read
+        && !from_source
+        && matches!(
+            crate::subflow::staged_place(
+                root,
+                inputs,
+                &crate::manifest::normalize_declared_path(path),
+            ),
+            Ok(Some(_))
+        );
+    let escapes_lexically = crate::block::leaves_the_folder(path);
+    let escapes_symlink = if escapes_lexically || is_staged_input {
+        false
+    } else {
+        escapes_root_via_symlink(root, path, is_pattern).map_err(|e| Error::BlockFailed {
+            step: block_name.to_string(),
+            reason: format!(
+                "block '{block_name}': item '{item_key}': step '{step_name}' could not verify path \
+                 '{path}': {e}"
+            ),
+        })?
+    };
+    if escapes_lexically || escapes_symlink {
+        return Err(Error::BlockFailed {
+            step: block_name.to_string(),
+            reason: format!(
+                "block '{block_name}': item '{item_key}': step '{step_name}' uses path '{path}', \
+                 which leaves the Protocol's folder"
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Fold one item's check execution into the check step's own aggregated [`CheckSection`].
+/// Sums `rows_returned` across every item that ran and collects up to 20 flagged sample rows,
+/// aligning rows by column name when different items return differently ordered or shaped
+/// columns.
+fn fold_item_check(agg: &mut Option<contract::CheckSection>, mut section: contract::CheckSection) {
+    const MAX_SAMPLE_ROWS: usize = 20;
+    section.item = None;
+    match agg {
+        None => {
+            if section.sample.len() > MAX_SAMPLE_ROWS {
+                section.sample.truncate(MAX_SAMPLE_ROWS);
+            }
+            *agg = Some(section);
+        }
+        Some(existing) => {
+            existing.success &= section.success;
+            existing.rows_returned = existing.rows_returned.saturating_add(section.rows_returned);
+            if existing.sample_columns.is_empty() && !section.sample_columns.is_empty() {
+                existing.sample_columns = section.sample_columns.clone();
+                let width = existing.sample_columns.len();
+                for row in &mut existing.sample {
+                    if row.len() < width {
+                        row.resize(width, None);
+                    }
+                }
+            }
+            if existing.sample.len() < MAX_SAMPLE_ROWS && !section.sample.is_empty() {
+                let take = MAX_SAMPLE_ROWS - existing.sample.len();
+                if existing.sample_columns.is_empty()
+                    || section.sample_columns.is_empty()
+                    || existing.sample_columns == section.sample_columns
+                {
+                    let width = existing.sample_columns.len();
+                    for mut row in section.sample.into_iter().take(take) {
+                        if width > 0 && row.len() < width {
+                            row.resize(width, None);
+                        }
+                        existing.sample.push(row);
+                    }
+                } else {
+                    for col in &section.sample_columns {
+                        if !existing.sample_columns.iter().any(|c| c == col) {
+                            existing.sample_columns.push(col.clone());
+                        }
+                    }
+                    let width = existing.sample_columns.len();
+                    for row in &mut existing.sample {
+                        if row.len() < width {
+                            row.resize(width, None);
+                        }
+                    }
+                    let col_map: Vec<Option<usize>> = existing
+                        .sample_columns
+                        .iter()
+                        .map(|c| section.sample_columns.iter().position(|sc| sc == c))
+                        .collect();
+                    for row in section.sample.into_iter().take(take) {
+                        let aligned: Vec<Option<String>> = col_map
+                            .iter()
+                            .map(|pos| pos.and_then(|idx| row.get(idx)).cloned().flatten())
+                            .collect();
+                        existing.sample.push(aligned);
+                    }
+                }
+            }
+            if existing.error.is_none() && section.error.is_some() {
+                existing.error = section.error;
+            }
+        }
+    }
 }
 
 /// What a list block keeps about each item between runs beside its files, in
@@ -7490,6 +8432,7 @@ steps:
         // records the BigQuery view-probe note into `block_notes` before SQL execution.
         let engine = crate::engine::mock::MockEngine::new();
         engine.set_failure(1, "mock bq execution stopped");
+        let empty_step_sqls = std::collections::BTreeMap::new();
         let mut run = StepRun {
             manifest: &manifest,
             dir: dir.path(),
@@ -7499,6 +8442,7 @@ steps:
             engine: &engine,
             state: &state,
             asset_graph: &graph,
+            step_sqls: &empty_step_sqls,
             staleness: &staleness,
             descriptors: &descriptors,
             step_needs: &step_needs,
@@ -7990,5 +8934,207 @@ steps:
         assert!(rec.files.iter().any(|f| f.path == "build/dir_a"));
         assert!(rec.files.iter().any(|f| f.path == "build/dir_a/child.txt"));
         assert_eq!(rec.file_hashes.len(), 2);
+    }
+
+    #[test]
+    fn fold_item_check_aligns_sample_columns_by_name() {
+        let mut agg: Option<contract::CheckSection> = None;
+        let first = contract::CheckSection {
+            name: "flag".to_string(),
+            severity: "warn".to_string(),
+            risk: "mismatch".to_string(),
+            success: false,
+            rows_returned: 1,
+            sample_columns: vec!["a".to_string(), "b".to_string()],
+            sample: vec![vec![Some("1".to_string()), Some("2".to_string())]],
+            error: None,
+            item: Some("ACME".to_string()),
+        };
+        let second = contract::CheckSection {
+            name: "flag".to_string(),
+            severity: "warn".to_string(),
+            risk: "mismatch".to_string(),
+            success: false,
+            rows_returned: 1,
+            sample_columns: vec!["b".to_string(), "c".to_string(), "a".to_string()],
+            sample: vec![vec![
+                Some("20".to_string()),
+                Some("30".to_string()),
+                Some("10".to_string()),
+            ]],
+            error: None,
+            item: Some("APEX".to_string()),
+        };
+        fold_item_check(&mut agg, first);
+        fold_item_check(&mut agg, second);
+        let merged = agg.expect("merged check");
+        assert_eq!(merged.rows_returned, 2);
+        assert_eq!(merged.sample_columns, vec!["a", "b", "c"]);
+        assert_eq!(
+            merged.sample,
+            vec![
+                vec![Some("1".to_string()), Some("2".to_string()), None],
+                vec![
+                    Some("10".to_string()),
+                    Some("20".to_string()),
+                    Some("30".to_string()),
+                ],
+            ]
+        );
+    }
+
+    #[test]
+    fn list_sql_local_paths_includes_static_templates_and_excludes_declared_connections() {
+        let mut catalog = std::collections::BTreeMap::new();
+        catalog.insert(
+            "ext_db".to_string(),
+            crate::connection::ConnectionAssetTarget::LocalFile(
+                "./External/Ref.duckdb".to_string(),
+            ),
+        );
+        catalog.insert(
+            "warehouse".to_string(),
+            crate::connection::ConnectionAssetTarget::Remote,
+        );
+        let declared = declared_conn_file_paths(&catalog);
+        assert!(declared.contains("external/ref.duckdb"));
+        assert_eq!(declared.len(), 1);
+
+        let mut sa = crate::asset::StepAssets::default();
+        sa.sql_read_templates
+            .insert("data/ref.csv".to_string(), AssetKind::File);
+        sa.sql_read_templates
+            .insert("data/*.csv".to_string(), AssetKind::Pattern);
+        sa.sql_read_templates
+            .insert("data/{{ticker}}.csv".to_string(), AssetKind::File);
+        sa.sql_read_templates
+            .insert("External/Ref.duckdb".to_string(), AssetKind::File);
+        sa.sql_write_templates
+            .insert("out/static.parquet".to_string(), AssetKind::File);
+        sa.sql_write_templates
+            .insert("out/glob_*.parquet".to_string(), AssetKind::Pattern);
+        sa.sql_write_templates
+            .insert("out/{{ticker}}.parquet".to_string(), AssetKind::File);
+        sa.sql_write_templates
+            .insert("./External/Ref.duckdb".to_string(), AssetKind::File);
+
+        let filled = crate::block::FilledSql {
+            sql: String::new(),
+            local_read_paths: vec![
+                ("data/ACME.csv".to_string(), AssetKind::File),
+                ("data/ACME/*.csv".to_string(), AssetKind::Pattern),
+            ],
+            local_write_paths: vec![
+                ("out/ACME.parquet".to_string(), AssetKind::File),
+                ("out/ACME_*.parquet".to_string(), AssetKind::Pattern),
+            ],
+            has_uncacheable_read: false,
+            replaced_graph_reads: Default::default(),
+        };
+
+        let paths = list_sql_local_paths(&sa, &filled, &declared);
+        assert_eq!(
+            paths,
+            vec![
+                ("data/ACME.csv".to_string(), true, false),
+                ("data/ACME/*.csv".to_string(), true, true),
+                ("out/ACME.parquet".to_string(), false, false),
+                ("out/ACME_*.parquet".to_string(), false, true),
+                ("data/*.csv".to_string(), true, true),
+                ("data/ref.csv".to_string(), true, false),
+                ("out/glob_*.parquet".to_string(), false, true),
+                ("out/static.parquet".to_string(), false, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn later_step_sql_signals_tracks_live_disk_files_digests_and_intervening_writers() {
+        let dir = tempfile::tempdir().unwrap();
+        let src_dir = tempfile::tempdir().unwrap();
+        let readonly_sql = "SELECT 1;";
+        let mutating_sql = "INSERT INTO raw VALUES (2);";
+        let scratch_sql = "ALTER VIEW __ARC_TMP RENAME TO out_v;";
+        std::fs::write(dir.path().join("s_ro.sql"), readonly_sql).unwrap();
+        std::fs::write(dir.path().join("s_mut.sql"), mutating_sql).unwrap();
+        std::fs::write(dir.path().join("s_arc.sql"), scratch_sql).unwrap();
+        std::fs::write(
+            src_dir.path().join("c1.sql"),
+            "SELECT * FROM out_v WHERE false;",
+        )
+        .unwrap();
+        std::fs::write(
+            src_dir.path().join("c_arc.sql"),
+            "SELECT * FROM __arc_tmp WHERE false;",
+        )
+        .unwrap();
+
+        let mut s_ro = crate::manifest::Step::new("s_ro");
+        s_ro.sql = Some("s_ro.sql".to_string());
+        let mut s_mut = crate::manifest::Step::new("s_mut");
+        s_mut.sql = Some("s_mut.sql".to_string());
+        let mut s_arc = crate::manifest::Step::new("s_arc");
+        s_arc.sql = Some("s_arc.sql".to_string());
+        let mut s_missing = crate::manifest::Step::new("s_missing");
+        s_missing.sql = Some("missing.sql".to_string());
+        let mut chk_plain = crate::manifest::Step::new("c1");
+        chk_plain.check = Some("c1.sql".to_string());
+        let mut chk_scratch = crate::manifest::Step::new("c_arc");
+        chk_scratch.check = Some("c_arc.sql".to_string());
+        let mut cmd = crate::manifest::Step::new("gen");
+        cmd.command = Some("true".to_string());
+        let mut op = crate::manifest::Step::new("fetch");
+        op.op = Some("http_fetch@1".to_string());
+
+        let empty_manifest = Manifest::from_yaml_str("name: p\nsteps: []\n").unwrap();
+        let mut graph = AssetGraph::build(&empty_manifest, dir.path());
+        graph.steps.insert(
+            "s_ro".to_string(),
+            crate::asset::StepAssets {
+                sql_file_digest: Some(crate::asset::sha256_bytes(readonly_sql.as_bytes())),
+                mutates_local_database: false,
+                ..Default::default()
+            },
+        );
+        graph.steps.insert(
+            "s_arc".to_string(),
+            crate::asset::StepAssets {
+                sql_file_digest: Some(crate::asset::sha256_bytes(scratch_sql.as_bytes())),
+                mutates_local_database: false,
+                ..Default::default()
+            },
+        );
+
+        let mut runtime_assets = HashMap::new();
+        runtime_assets.insert(
+            "s_mut".to_string(),
+            crate::asset::StepAssets {
+                sql_file_digest: Some(crate::asset::sha256_bytes(mutating_sql.as_bytes())),
+                mutates_local_database: true,
+                ..Default::default()
+            },
+        );
+
+        let check = |steps: &[crate::manifest::Step]| {
+            later_step_sql_signals(steps, dir.path(), src_dir.path(), &runtime_assets, &graph)
+        };
+
+        assert_eq!(check(&[]), (false, false));
+        assert_eq!(check(std::slice::from_ref(&cmd)), (false, false));
+        assert_eq!(check(std::slice::from_ref(&s_ro)), (false, false));
+        assert_eq!(check(std::slice::from_ref(&s_mut)), (true, false));
+        assert_eq!(check(std::slice::from_ref(&chk_plain)), (false, false));
+        assert_eq!(check(std::slice::from_ref(&chk_scratch)), (false, true));
+        assert_eq!(check(&[s_arc.clone(), s_ro.clone()]), (false, true));
+        assert_eq!(check(&[cmd, s_ro.clone()]), (true, true));
+        assert_eq!(check(&[op, s_ro.clone()]), (true, true));
+        assert_eq!(check(std::slice::from_ref(&s_missing)), (true, true));
+
+        // Overwriting an existing read-only SQL file changes its digest (marking mutator)
+        // and adding `__arc_` is observed immediately.
+        std::fs::write(dir.path().join("s_ro.sql"), mutating_sql).unwrap();
+        assert_eq!(check(std::slice::from_ref(&s_ro)), (true, false));
+        std::fs::write(dir.path().join("s_ro.sql"), scratch_sql).unwrap();
+        assert_eq!(check(std::slice::from_ref(&s_ro)), (true, true));
     }
 }

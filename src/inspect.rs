@@ -1056,7 +1056,8 @@ fn find_table(
     let mut stmt = conn.prepare(
         "SELECT table_schema, table_name FROM information_schema.tables \
          WHERE table_catalog = current_database() \
-         AND table_schema NOT IN ('information_schema', 'pg_catalog')",
+         AND table_schema NOT IN ('information_schema', 'pg_catalog') \
+         AND NOT starts_with(table_schema, '_arcform_')",
     )?;
     let entries: Vec<(String, String)> = stmt
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?

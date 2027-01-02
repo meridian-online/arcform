@@ -1147,6 +1147,7 @@ fn test_alter_table_rename_to_records_new_name() {
         calls: Vec::new(),
         options: Vec::new(),
         explained: false,
+        prepared: false,
         is_create: false,
         or_replace: false,
         session_only: false,
@@ -1185,6 +1186,7 @@ fn test_alter_table_rename_to_records_new_name() {
         calls: Vec::new(),
         options: Vec::new(),
         explained: false,
+        prepared: false,
         is_create: false,
         or_replace: false,
         session_only: false,
@@ -1226,6 +1228,7 @@ fn test_create_index_tracks_indexed_table_creators() {
         calls: Vec::new(),
         options: Vec::new(),
         explained: false,
+        prepared: false,
         is_create: false,
         or_replace: false,
         session_only: false,
@@ -1593,6 +1596,7 @@ fn test_columnar_readers_lift_file_pattern_and_remote_paths() {
                 }],
                 options: Vec::new(),
                 explained: false,
+                prepared: false,
                 is_create: true,
                 or_replace: false,
                 session_only: false,
@@ -2936,6 +2940,7 @@ fn duckdbs_reading_keeps_a_connections_tables_apart_from_local_ones() {
         }],
         options: Vec::new(),
         explained: false,
+        prepared: false,
         is_create: true,
         or_replace: false,
         session_only: false,
@@ -3198,6 +3203,7 @@ fn a_passthrough_call_names_its_connection_by_position() {
         }],
         options: Vec::new(),
         explained: false,
+        prepared: false,
         is_create: false,
         or_replace: false,
         session_only: true,
@@ -3462,6 +3468,7 @@ fn guarded_parse_expression_subqueries_and_statement_forms_hold_under_sqlparser(
         calls: Vec::new(),
         options: Vec::new(),
         explained: false,
+        prepared: false,
         is_create: false,
         or_replace: false,
         session_only: false,
@@ -3887,5 +3894,28 @@ fn read_view_relations_refuses_projection_fallback_and_collects_function_names()
             "main".to_string(),
             "__arc_history".to_string(),
         )]))
+    );
+}
+
+#[test]
+fn qualified_scratch_writes_and_alter_view_rename_are_recorded() {
+    let scratch_create = read_sql("CREATE OR REPLACE TABLE main.__arc_work AS SELECT 1;").merged();
+    assert!(
+        scratch_create.qualified_writes.contains("main.__arc_work"),
+        "qualified scratch write must be recorded in qualified_writes: {:?}",
+        scratch_create.qualified_writes
+    );
+    let scratch_drop = read_sql("DROP TABLE main.__arc_work;").merged();
+    assert!(
+        scratch_drop.qualified_writes.contains("main.__arc_work"),
+        "qualified scratch drop must be recorded in qualified_writes: {:?}",
+        scratch_drop.qualified_writes
+    );
+    let view_rename = read_sql("ALTER VIEW stage_v RENAME TO shared_out;").merged();
+    assert!(
+        view_rename.changes.contains("stage_v") && view_rename.creates.contains("shared_out"),
+        "ALTER VIEW RENAME TO must record old name as changed and new name as created: creates={:?} changes={:?}",
+        view_rename.creates,
+        view_rename.changes
     );
 }

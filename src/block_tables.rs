@@ -1,7 +1,11 @@
 //! DuckDB table operations for `for_each` blocks: reading a list from a table or file,
 //! and writing the `<block>_items` table after a list runs.
 
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
 
 use indexmap::IndexMap;
 use serde_json::Value;
@@ -29,6 +33,1266 @@ pub(crate) struct ItemState {
 /// Quote a single SQL identifier with double quotes, doubling any internal `"`.
 fn quote_ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+/// DuckDB prelude prepended to every SQL and check step that runs for an item of a
+/// `for_each` list: creates the per-item scratch schema `_arcform_item` and puts it ahead
+/// of `main` on `search_path` so unqualified tables land in `_arcform_item` while earlier
+/// tables in `main` remain readable.
+pub(crate) fn item_prelude() -> &'static str {
+    "CREATE SCHEMA IF NOT EXISTS _arcform_item;\nSET search_path='_arcform_item,main';"
+}
+
+/// Drop the `_arcform_item` scratch schema (and every table or view inside it), called
+/// before each item's SQL runs and at the end of a list block so no half-finished item can
+/// leak into the next item or survive after the block.
+pub(crate) fn clear_item(db: &Path) -> Result<()> {
+    if !db.exists() {
+        return Ok(());
+    }
+    let conn = crate::scratch_duckdb::open(db).map_err(|e| {
+        Error::StateBackend(format!(
+            "could not open database {} to clear item scratch schema: {e}",
+            db.display()
+        ))
+    })?;
+    conn.execute_batch("DROP SCHEMA IF EXISTS _arcform_item CASCADE;")
+        .map_err(|e| {
+            Error::StateBackend(format!(
+                "could not clear item scratch schema in {}: {e}",
+                db.display()
+            ))
+        })?;
+    Ok(())
+}
+
+/// Deadline and per-producer remaining step budgets for interrupting in-process
+/// live-view evaluation inside [`keep_item`] when a producing step's timeout or the
+/// top-level pipeline deadline expires.
+#[derive(Debug, Clone)]
+pub(crate) struct KeepTimeouts {
+    pub(crate) pipeline_deadline: Option<Instant>,
+    pub(crate) pipeline_start: Instant,
+    /// Remaining `timeout_sec` budget per SQL step name, measured when that step finished
+    /// so later unrelated steps of the item do not consume an earlier SQL step's budget.
+    pub(crate) producer_budgets: HashMap<String, Duration>,
+}
+
+/// Run `work` on `conn`, interrupting `conn` if `deadline` elapses before `settling` is set.
+fn within_deadline<T, E>(
+    conn: &duckdb::Connection,
+    deadline: Option<Instant>,
+    settling: &Arc<AtomicBool>,
+    work: impl FnOnce() -> std::result::Result<T, E>,
+) -> std::result::Result<T, E> {
+    let Some(deadline) = deadline else {
+        return work();
+    };
+    let handle = conn.interrupt_handle();
+    let settling = Arc::clone(settling);
+    let (done, wait) = mpsc::channel::<()>();
+    let mut pause = deadline.saturating_duration_since(Instant::now());
+    let watcher = std::thread::spawn(move || {
+        while wait.recv_timeout(pause) == Err(mpsc::RecvTimeoutError::Timeout)
+            && !settling.load(Ordering::SeqCst)
+        {
+            handle.interrupt();
+            pause = Duration::from_millis(100);
+        }
+    });
+    let result = work();
+    drop(done);
+    let _ = watcher.join();
+    result
+}
+
+/// Ensure the `_arcform_blocks` schema and its metadata tables exist in `conn`.
+fn ensure_blocks_schema(conn: &duckdb::Connection, block_name: &str) -> Result<()> {
+    conn.execute_batch(
+        "CREATE SCHEMA IF NOT EXISTS _arcform_blocks;\n\
+         CREATE TABLE IF NOT EXISTS _arcform_blocks._arcform_block_tables (\n\
+             block VARCHAR NOT NULL,\n\
+             table_key VARCHAR NOT NULL,\n\
+             table_name VARCHAR NOT NULL,\n\
+             shape VARCHAR NOT NULL,\n\
+             storage_name VARCHAR NOT NULL,\n\
+             PRIMARY KEY (block, table_key, shape)\n\
+         );\n\
+         CREATE TABLE IF NOT EXISTS _arcform_blocks._arcform_block_items (\n\
+             block VARCHAR NOT NULL,\n\
+             table_key VARCHAR NOT NULL,\n\
+             item_key VARCHAR NOT NULL,\n\
+             shape VARCHAR NOT NULL,\n\
+             col_order VARCHAR DEFAULT '',\n\
+             PRIMARY KEY (block, table_key, item_key)\n\
+         );\n\
+         ALTER TABLE _arcform_blocks._arcform_block_items \
+             ADD COLUMN IF NOT EXISTS col_order VARCHAR DEFAULT '';",
+    )
+    .map_err(|e| Error::BlockFailed {
+        step: block_name.to_string(),
+        reason: format!("block '{block_name}': could not initialize block staging schema: {e}"),
+    })
+}
+
+/// Return `(column_name, column_type)` in ordinal order for `schema.table`.
+fn describe_relation(
+    conn: &duckdb::Connection,
+    schema: &str,
+    table: &str,
+    block_name: &str,
+) -> Result<Vec<(String, String)>> {
+    describe_relation_for(conn, schema, table, block_name, block_name)
+}
+
+/// Return `(column_name, column_type)` in ordinal order for `schema.table`, attributing
+/// any `BlockFailed` error to `step_name` while naming `block_name` in the reason text.
+fn describe_relation_for(
+    conn: &duckdb::Connection,
+    schema: &str,
+    table: &str,
+    block_name: &str,
+    step_name: &str,
+) -> Result<Vec<(String, String)>> {
+    let sql = format!(
+        "SELECT column_name, column_type FROM (DESCRIBE {}.{})",
+        quote_ident(schema),
+        quote_ident(table)
+    );
+    let mut stmt = conn.prepare(&sql).map_err(|e| Error::BlockFailed {
+        step: step_name.to_string(),
+        reason: format!("block '{block_name}': could not describe '{schema}.{table}': {e}"),
+    })?;
+    let mut rows = stmt.query([]).map_err(|e| Error::BlockFailed {
+        step: step_name.to_string(),
+        reason: format!("block '{block_name}': could not describe '{schema}.{table}': {e}"),
+    })?;
+    let mut cols = Vec::new();
+    while let Some(row) = rows.next().map_err(|e| Error::BlockFailed {
+        step: step_name.to_string(),
+        reason: format!("block '{block_name}': could not read schema of '{schema}.{table}': {e}"),
+    })? {
+        let name: String = row.get(0).map_err(|e| Error::BlockFailed {
+            step: step_name.to_string(),
+            reason: format!("block '{block_name}': could not read column name of '{table}': {e}"),
+        })?;
+        let ty: String = row.get(1).map_err(|e| Error::BlockFailed {
+            step: step_name.to_string(),
+            reason: format!("block '{block_name}': could not read column type of '{table}': {e}"),
+        })?;
+        cols.push((name, ty));
+    }
+    Ok(cols)
+}
+
+/// Short deterministic hash of a table's list key (encoded as a distinct leading entry so
+/// switching `for_each.key` to another column of the same type always produces a new shape)
+/// and sorted non-key column names (lowercased) and DuckDB types.
+fn shape_hash(list_key: &str, non_key_cols: &[(String, String)]) -> String {
+    let mut pairs: Vec<(String, String)> = Vec::with_capacity(non_key_cols.len());
+    for (name, ty) in non_key_cols {
+        pairs.push((name.to_lowercase(), ty.clone()));
+    }
+    pairs.sort();
+    let mut buf = format!("key\x1f{}\n", list_key.to_lowercase());
+    for (name, ty) in pairs {
+        buf.push_str(&name);
+        buf.push('\x1f');
+        buf.push_str(&ty);
+        buf.push('\n');
+    }
+    crate::state::content_hash(buf.as_bytes())[..16].to_string()
+}
+
+/// Return the lowercased names of persistent tables and views currently present in
+/// `_arcform_item`.
+pub(crate) fn item_relation_names(db: &Path, step_name: &str) -> Result<HashSet<String>> {
+    if !db.exists() {
+        return Ok(HashSet::new());
+    }
+    let conn = crate::scratch_duckdb::open(db).map_err(|e| Error::BlockFailed {
+        step: step_name.to_string(),
+        reason: format!(
+            "step '{step_name}': could not open database {} to inspect item relations: {e}",
+            db.display()
+        ),
+    })?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT table_name FROM duckdb_tables() \
+             WHERE database_name = current_database() AND schema_name = '_arcform_item' \
+               AND NOT internal AND NOT temporary \
+             UNION ALL \
+             SELECT view_name FROM duckdb_views() \
+             WHERE database_name = current_database() AND schema_name = '_arcform_item' \
+               AND NOT internal AND NOT temporary",
+        )
+        .map_err(|e| Error::BlockFailed {
+            step: step_name.to_string(),
+            reason: format!("step '{step_name}': could not list item relations: {e}"),
+        })?;
+    let mut rows = stmt.query([]).map_err(|e| Error::BlockFailed {
+        step: step_name.to_string(),
+        reason: format!("step '{step_name}': could not list item relations: {e}"),
+    })?;
+    let mut relations = HashSet::new();
+    while let Some(row) = rows.next().map_err(|e| Error::BlockFailed {
+        step: step_name.to_string(),
+        reason: format!("step '{step_name}': could not read item relation name: {e}"),
+    })? {
+        let name: String = row.get(0).map_err(|e| Error::BlockFailed {
+            step: step_name.to_string(),
+            reason: format!("step '{step_name}': could not read item relation name: {e}"),
+        })?;
+        relations.insert(name.to_lowercase());
+    }
+    Ok(relations)
+}
+
+/// Copy every non-scratch table and view that `item` created in `_arcform_item` into keyed
+/// shape tables under `_arcform_blocks`, replacing any rows `item` left from an earlier run
+/// in one transaction.
+///
+/// Returns `Ok(true)` if any tables were written or cleaned up in `_arcform_blocks`, and
+/// `Ok(false)` when neither `_arcform_item` nor `_arcform_blocks` held tables for `item`.
+pub(crate) fn keep_item(
+    db: &Path,
+    block: &Step,
+    item: &Item,
+    table_producers: &HashMap<String, String>,
+    forbidden_tables: &HashSet<String>,
+    timeouts: Option<&KeepTimeouts>,
+) -> Result<bool> {
+    if !db.exists() {
+        return Ok(false);
+    }
+    let conn = crate::scratch_duckdb::open(db).map_err(|e| Error::BlockFailed {
+        step: block.name.clone(),
+        reason: format!(
+            "block '{}': could not open database {} to keep item '{}': {e}",
+            block.name,
+            db.display(),
+            item.key
+        ),
+    })?;
+
+    // Discover non-scratch tables and views currently in `_arcform_item`.
+    let mut item_tables: Vec<String> = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT table_name FROM duckdb_tables() \
+                 WHERE database_name = current_database() AND schema_name = '_arcform_item' \
+                   AND NOT internal AND NOT temporary \
+                 UNION ALL \
+                 SELECT view_name FROM duckdb_views() \
+                 WHERE database_name = current_database() AND schema_name = '_arcform_item' \
+                   AND NOT internal AND NOT temporary \
+                 ORDER BY 1",
+            )
+            .map_err(|e| Error::BlockFailed {
+                step: block.name.clone(),
+                reason: format!(
+                    "block '{}': could not list item tables for '{}': {e}",
+                    block.name, item.key
+                ),
+            })?;
+        let mut rows = stmt.query([]).map_err(|e| Error::BlockFailed {
+            step: block.name.clone(),
+            reason: format!(
+                "block '{}': could not list item tables for '{}': {e}",
+                block.name, item.key
+            ),
+        })?;
+        while let Some(row) = rows.next().map_err(|e| Error::BlockFailed {
+            step: block.name.clone(),
+            reason: format!(
+                "block '{}': could not read item table name for '{}': {e}",
+                block.name, item.key
+            ),
+        })? {
+            let name: String = row.get(0).map_err(|e| Error::BlockFailed {
+                step: block.name.clone(),
+                reason: format!(
+                    "block '{}': could not read item table name for '{}': {e}",
+                    block.name, item.key
+                ),
+            })?;
+            if !name
+                .to_lowercase()
+                .starts_with(crate::introspect::SCRATCH_PREFIX)
+            {
+                item_tables.push(name);
+            }
+        }
+    }
+
+    let has_meta: bool = conn
+        .query_row(
+            "SELECT count(*) > 0 FROM information_schema.tables \
+             WHERE table_catalog = current_database() \
+               AND table_schema = '_arcform_blocks' \
+               AND table_name = '_arcform_block_items'",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| Error::BlockFailed {
+            step: block.name.clone(),
+            reason: format!(
+                "block '{}': could not check staging metadata for '{}': {e}",
+                block.name, item.key
+            ),
+        })?;
+    if item_tables.is_empty() && !has_meta {
+        return Ok(false);
+    }
+
+    // Match the execution search path so views inside `_arcform_item` resolve unqualified
+    // references to tables in `_arcform_item` before falling back to `main`.
+    if !item_tables.is_empty() {
+        conn.execute_batch("SET search_path='_arcform_item,main';")
+            .map_err(|e| Error::BlockFailed {
+                step: block.name.clone(),
+                reason: format!(
+                    "block '{}': could not set search_path to keep item '{}': {e}",
+                    block.name, item.key
+                ),
+            })?;
+    }
+
+    let list_key = block
+        .for_each
+        .as_ref()
+        .map(|f| f.key.as_str())
+        .unwrap_or("item");
+
+    struct PreparedTable {
+        table_name: String,
+        table_key: String,
+        shape: String,
+        non_key_cols: Vec<String>,
+    }
+
+    // Inspect and validate every table before modifying `_arcform_blocks`.
+    let mut prepared: Vec<PreparedTable> = Vec::with_capacity(item_tables.len());
+    let mut remaining_budgets: HashMap<String, Duration> = timeouts
+        .map(|t| t.producer_budgets.clone())
+        .unwrap_or_default();
+    let pipeline_deadline = timeouts.and_then(|t| t.pipeline_deadline);
+    let pipeline_start = timeouts.map_or_else(Instant::now, |t| t.pipeline_start);
+    let settling = Arc::new(AtomicBool::new(false));
+    let deadline_for =
+        |producer: &str, budgets: &HashMap<String, Duration>| -> (Option<Instant>, bool) {
+            let step_dl = budgets
+                .get(producer)
+                .and_then(|b| Instant::now().checked_add(*b));
+            match (pipeline_deadline, step_dl) {
+                (Some(p), Some(s)) if p <= s => (Some(p), true),
+                (Some(p), None) => (Some(p), true),
+                (_, Some(s)) => (Some(s), false),
+                (None, None) => (None, false),
+            }
+        };
+    let timeout_error = |producer: &str,
+                         dl: Option<Instant>,
+                         is_pipeline: bool,
+                         e: duckdb::Error,
+                         fallback_msg: String|
+     -> Error {
+        if let Some(limit) = dl
+            && Instant::now() >= limit
+        {
+            if is_pipeline {
+                return Error::PipelineTimeout {
+                    step: producer.to_string(),
+                    elapsed_sec: pipeline_start.elapsed().as_secs_f64(),
+                };
+            }
+            return Error::StepTimeout {
+                step: producer.to_string(),
+            };
+        }
+        Error::BlockFailed {
+            step: producer.to_string(),
+            reason: format!("{fallback_msg}: {e}"),
+        }
+    };
+    for tbl in &item_tables {
+        let lower = tbl.to_lowercase();
+        let producer = table_producers
+            .get(&lower)
+            .map(String::as_str)
+            .unwrap_or(&block.name);
+        if crate::block::is_reserved_internal_table(&lower) {
+            return Err(Error::BlockFailed {
+                step: producer.to_string(),
+                reason: format!("step '{producer}' writes reserved internal table '{tbl}'"),
+            });
+        }
+        if forbidden_tables.contains(&lower) {
+            return Err(Error::BlockFailed {
+                step: producer.to_string(),
+                reason: format!(
+                    "block '{}': step '{producer}' writes table '{tbl}', which collides with an \
+                     outside or reserved table",
+                    block.name
+                ),
+            });
+        }
+        let cols = describe_relation_for(&conn, "_arcform_item", tbl, &block.name, producer)?;
+        let mut existing_key_col: Option<String> = None;
+        let mut non_key_with_types: Vec<(String, String)> = Vec::with_capacity(cols.len());
+        let mut non_key_cols: Vec<String> = Vec::with_capacity(cols.len());
+        for (col_name, col_type) in cols {
+            if col_name.eq_ignore_ascii_case(list_key) {
+                existing_key_col = Some(col_name);
+            } else {
+                non_key_cols.push(col_name.clone());
+                non_key_with_types.push((col_name, col_type));
+            }
+        }
+        if let Some(ref key_col) = existing_key_col {
+            let check_sql = format!(
+                "SELECT count(*) FROM _arcform_item.{} \
+                 WHERE {} IS NULL OR CAST({} AS VARCHAR) <> ?1",
+                quote_ident(tbl),
+                quote_ident(key_col),
+                quote_ident(key_col)
+            );
+            let q_start = Instant::now();
+            let (q_dl, q_is_pipe) = deadline_for(producer, &remaining_budgets);
+            let bad: i64 = within_deadline(&conn, q_dl, &settling, || {
+                conn.query_row(&check_sql, [&item.key], |r| r.get(0))
+            })
+            .map_err(|e| {
+                timeout_error(
+                    producer,
+                    q_dl,
+                    q_is_pipe,
+                    e,
+                    format!(
+                        "block '{}': could not check key column '{key_col}' of '{tbl}'",
+                        block.name
+                    ),
+                )
+            })?;
+            if let Some(budget) = remaining_budgets.get_mut(producer) {
+                *budget = budget.saturating_sub(q_start.elapsed());
+            }
+            if bad > 0 {
+                return Err(Error::BlockFailed {
+                    step: producer.to_string(),
+                    reason: format!(
+                        "'{tbl}' already has a column '{key_col}' that doesn't hold the item's \
+                         key: rename it in {producer}"
+                    ),
+                });
+            }
+        }
+        let shape = shape_hash(list_key, &non_key_with_types);
+        prepared.push(PreparedTable {
+            table_name: tbl.clone(),
+            table_key: lower,
+            shape,
+            non_key_cols,
+        });
+    }
+
+    ensure_blocks_schema(&conn, &block.name)?;
+
+    // If the item created no tables and has no prior rows in `_arcform_blocks`, nothing to do.
+    let prior_item_tables: Vec<String> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT table_key FROM _arcform_blocks._arcform_block_items \
+                 WHERE block = ?1 AND item_key = ?2",
+            )
+            .map_err(|e| Error::BlockFailed {
+                step: block.name.clone(),
+                reason: format!(
+                    "block '{}': could not read prior item tables for '{}': {e}",
+                    block.name, item.key
+                ),
+            })?;
+        stmt.query_map([&block.name, &item.key], |r| r.get::<_, String>(0))
+            .map_err(|e| Error::BlockFailed {
+                step: block.name.clone(),
+                reason: format!(
+                    "block '{}': could not read prior item tables for '{}': {e}",
+                    block.name, item.key
+                ),
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| Error::BlockFailed {
+                step: block.name.clone(),
+                reason: format!(
+                    "block '{}': could not read prior item tables for '{}': {e}",
+                    block.name, item.key
+                ),
+            })?
+    };
+    if prepared.is_empty() && prior_item_tables.is_empty() {
+        return Ok(false);
+    }
+
+    let map_err_step = |step: &str, action: &str, e: duckdb::Error| Error::BlockFailed {
+        step: step.to_string(),
+        reason: format!(
+            "block '{}': failed to {action} for item '{}': {e}",
+            block.name, item.key
+        ),
+    };
+    let map_err = |action: &str, e: duckdb::Error| map_err_step(&block.name, action, e);
+
+    conn.execute_batch("BEGIN TRANSACTION;")
+        .map_err(|e| map_err("start transaction", e))?;
+
+    let keep_res = (|| -> Result<()> {
+        let list_key_q = quote_ident(list_key);
+
+        // Load all existing storage names across blocks so we never collide on storage_name.
+        let mut used_storage: HashSet<String> = HashSet::new();
+        let mut block_shapes: HashMap<(String, String), String> = HashMap::new();
+        let mut table_storages: HashMap<String, Vec<String>> = HashMap::new();
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT block, table_key, shape, storage_name \
+                     FROM _arcform_blocks._arcform_block_tables",
+                )
+                .map_err(|e| map_err("read staging metadata", e))?;
+            let mut rows = stmt
+                .query([])
+                .map_err(|e| map_err("read staging metadata", e))?;
+            while let Some(row) = rows
+                .next()
+                .map_err(|e| map_err("read staging metadata", e))?
+            {
+                let b: String = row.get(0).map_err(|e| map_err("read block", e))?;
+                let tk: String = row.get(1).map_err(|e| map_err("read table_key", e))?;
+                let sh: String = row.get(2).map_err(|e| map_err("read shape", e))?;
+                let st: String = row.get(3).map_err(|e| map_err("read storage_name", e))?;
+                used_storage.insert(st.to_lowercase());
+                if b == block.name {
+                    block_shapes.insert((tk.clone(), sh), st.clone());
+                    table_storages.entry(tk).or_default().push(st);
+                }
+            }
+        }
+
+        let current_table_keys: HashSet<&str> =
+            prepared.iter().map(|p| p.table_key.as_str()).collect();
+
+        // Remove this item from any table this block previously kept for it that it no
+        // longer creates.
+        for old_tk in &prior_item_tables {
+            if current_table_keys.contains(old_tk.as_str()) {
+                continue;
+            }
+            if let Some(storages) = table_storages.get(old_tk) {
+                for st in storages {
+                    let cols = describe_relation(&conn, "_arcform_blocks", st, &block.name)?;
+                    if let Some((key_col, _)) = cols.first() {
+                        conn.execute(
+                            &format!(
+                                "DELETE FROM _arcform_blocks.{} WHERE {} = ?1",
+                                quote_ident(st),
+                                quote_ident(key_col)
+                            ),
+                            [&item.key],
+                        )
+                        .map_err(|e| map_err("delete stale item rows", e))?;
+                    }
+                }
+            }
+            conn.execute(
+                "DELETE FROM _arcform_blocks._arcform_block_items \
+                 WHERE block = ?1 AND table_key = ?2 AND item_key = ?3",
+                [&block.name, old_tk, &item.key],
+            )
+            .map_err(|e| map_err("delete stale item metadata", e))?;
+        }
+
+        for tbl in &prepared {
+            // Delete this item's prior rows across every shape of this table.
+            if let Some(storages) = table_storages.get(&tbl.table_key) {
+                for st in storages {
+                    let cols = describe_relation(&conn, "_arcform_blocks", st, &block.name)?;
+                    if let Some((key_col, _)) = cols.first() {
+                        conn.execute(
+                            &format!(
+                                "DELETE FROM _arcform_blocks.{} WHERE {} = ?1",
+                                quote_ident(st),
+                                quote_ident(key_col)
+                            ),
+                            [&item.key],
+                        )
+                        .map_err(|e| map_err("delete old item rows", e))?;
+                    }
+                }
+            }
+
+            let non_key_select = if tbl.non_key_cols.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    ", {}",
+                    tbl.non_key_cols
+                        .iter()
+                        .map(|c| quote_ident(c))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            };
+
+            let producer = table_producers
+                .get(&tbl.table_key)
+                .map(String::as_str)
+                .unwrap_or(&block.name);
+            let storage = if let Some(existing) =
+                block_shapes.get(&(tbl.table_key.clone(), tbl.shape.clone()))
+            {
+                existing.clone()
+            } else {
+                let base = format!("{}__{}__{}", block.name, tbl.table_name, tbl.shape);
+                let candidate = if !used_storage.contains(&base.to_lowercase()) {
+                    base
+                } else {
+                    let disambig = &crate::state::content_hash(
+                        format!("{}\0{}", block.name, tbl.table_key).as_bytes(),
+                    )[..8];
+                    format!("{base}_{disambig}")
+                };
+                used_storage.insert(candidate.to_lowercase());
+                let create_sql = format!(
+                    "CREATE TABLE _arcform_blocks.{} AS \
+                     SELECT CAST('' AS VARCHAR) AS {list_key_q}{non_key_select} \
+                     FROM _arcform_item.{} WHERE false",
+                    quote_ident(&candidate),
+                    quote_ident(&tbl.table_name),
+                );
+                conn.execute(&create_sql, [])
+                    .map_err(|e| map_err_step(producer, "create staging shape table", e))?;
+                conn.execute(
+                    "INSERT INTO _arcform_blocks._arcform_block_tables \
+                     (block, table_key, table_name, shape, storage_name) \
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    [
+                        &block.name,
+                        &tbl.table_key,
+                        &tbl.table_name,
+                        &tbl.shape,
+                        &candidate,
+                    ],
+                )
+                .map_err(|e| map_err("record staging shape metadata", e))?;
+                block_shapes.insert(
+                    (tbl.table_key.clone(), tbl.shape.clone()),
+                    candidate.clone(),
+                );
+                table_storages
+                    .entry(tbl.table_key.clone())
+                    .or_default()
+                    .push(candidate.clone());
+                candidate
+            };
+
+            let insert_sql = format!(
+                "INSERT INTO _arcform_blocks.{} BY NAME \
+                 SELECT CAST(?1 AS VARCHAR) AS {list_key_q}{non_key_select} \
+                 FROM _arcform_item.{}",
+                quote_ident(&storage),
+                quote_ident(&tbl.table_name),
+            );
+            let q_start = Instant::now();
+            let (q_dl, q_is_pipe) = deadline_for(producer, &remaining_budgets);
+            within_deadline(&conn, q_dl, &settling, || {
+                conn.execute(&insert_sql, [&item.key])
+            })
+            .map_err(|e| {
+                timeout_error(
+                    producer,
+                    q_dl,
+                    q_is_pipe,
+                    e,
+                    format!(
+                        "block '{}': failed to insert item rows into staging table for item '{}'",
+                        block.name, item.key
+                    ),
+                )
+            })?;
+            if let Some(budget) = remaining_budgets.get_mut(producer) {
+                *budget = budget.saturating_sub(q_start.elapsed());
+            }
+
+            let col_order_json =
+                serde_json::to_string(&tbl.non_key_cols).unwrap_or_else(|_| "[]".to_string());
+            conn.execute(
+                "INSERT OR REPLACE INTO _arcform_blocks._arcform_block_items \
+                 (block, table_key, item_key, shape, col_order) VALUES (?1, ?2, ?3, ?4, ?5)",
+                [
+                    &block.name,
+                    &tbl.table_key,
+                    &item.key,
+                    &tbl.shape,
+                    &col_order_json,
+                ],
+            )
+            .map_err(|e| map_err("record item shape metadata", e))?;
+        }
+
+        Ok(())
+    })();
+
+    settling.store(true, Ordering::SeqCst);
+    match keep_res {
+        Ok(()) => {
+            conn.execute_batch("COMMIT;")
+                .map_err(|e| map_err("commit item rows", e))?;
+            Ok(true)
+        }
+        Err(err) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            Err(err)
+        }
+    }
+}
+
+/// Whether `_arcform_blocks._arcform_block_items` holds at least one staged table entry
+/// for `(block_name, item_key)`.
+pub(crate) fn item_has_staged_tables(db: &Path, block_name: &str, item_key: &str) -> Result<bool> {
+    if !db.exists() {
+        return Ok(false);
+    }
+    let conn = crate::scratch_duckdb::open(db).map_err(|e| Error::BlockFailed {
+        step: block_name.to_string(),
+        reason: format!(
+            "block '{block_name}': could not open database {} to check staged tables: {e}",
+            db.display()
+        ),
+    })?;
+    let has_meta: bool = conn
+        .query_row(
+            "SELECT count(*) > 0 FROM information_schema.tables \
+             WHERE table_catalog = current_database() \
+               AND table_schema = '_arcform_blocks' \
+               AND table_name = '_arcform_block_items'",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| Error::BlockFailed {
+            step: block_name.to_string(),
+            reason: format!("block '{block_name}': could not check staging metadata: {e}"),
+        })?;
+    if !has_meta {
+        return Ok(false);
+    }
+    conn.query_row(
+        "SELECT count(*) > 0 FROM _arcform_blocks._arcform_block_items \
+         WHERE block = ?1 AND item_key = ?2",
+        [block_name, item_key],
+        |r| r.get(0),
+    )
+    .map_err(|e| Error::BlockFailed {
+        step: block_name.to_string(),
+        reason: format!(
+            "block '{block_name}': could not check staged item rows for '{item_key}': {e}"
+        ),
+    })
+}
+
+/// Whether every `main.<table>` expected for `block_name`'s `done` items in
+/// `_arcform_blocks` currently exists in `main`.
+pub(crate) fn all_published_tables_exist(
+    db: &Path,
+    block_name: &str,
+    done: &[String],
+) -> Result<bool> {
+    if !db.exists() || done.is_empty() {
+        return Ok(true);
+    }
+    let conn = crate::scratch_duckdb::open(db).map_err(|e| Error::BlockFailed {
+        step: block_name.to_string(),
+        reason: format!(
+            "block '{block_name}': could not open database {} to verify published tables: {e}",
+            db.display()
+        ),
+    })?;
+    let has_meta: bool = conn
+        .query_row(
+            "SELECT count(*) > 0 FROM information_schema.tables \
+             WHERE table_catalog = current_database() \
+               AND table_schema = '_arcform_blocks' \
+               AND table_name = '_arcform_block_items'",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| Error::BlockFailed {
+            step: block_name.to_string(),
+            reason: format!("block '{block_name}': could not check staging metadata: {e}"),
+        })?;
+    if !has_meta {
+        return Ok(true);
+    }
+    let done_set: HashSet<&str> = done.iter().map(String::as_str).collect();
+    let mut expected: HashSet<String> = HashSet::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT DISTINCT t.table_name, i.item_key \
+                 FROM _arcform_blocks._arcform_block_items i \
+                 JOIN _arcform_blocks._arcform_block_tables t \
+                   ON t.block = i.block AND t.table_key = i.table_key AND t.shape = i.shape \
+                 WHERE i.block = ?1",
+            )
+            .map_err(|e| Error::BlockFailed {
+                step: block_name.to_string(),
+                reason: format!("block '{block_name}': could not list expected tables: {e}"),
+            })?;
+        let mut rows = stmt.query([block_name]).map_err(|e| Error::BlockFailed {
+            step: block_name.to_string(),
+            reason: format!("block '{block_name}': could not query expected tables: {e}"),
+        })?;
+        while let Some(row) = rows.next().map_err(|e| Error::BlockFailed {
+            step: block_name.to_string(),
+            reason: format!("block '{block_name}': could not read expected table row: {e}"),
+        })? {
+            let table_name: String = row.get(0).map_err(|e| Error::BlockFailed {
+                step: block_name.to_string(),
+                reason: format!("block '{block_name}': could not read expected table name: {e}"),
+            })?;
+            let item_key: String = row.get(1).map_err(|e| Error::BlockFailed {
+                step: block_name.to_string(),
+                reason: format!("block '{block_name}': could not read expected item key: {e}"),
+            })?;
+            if done_set.contains(item_key.as_str()) {
+                expected.insert(table_name.to_lowercase());
+            }
+        }
+    }
+    if expected.is_empty() {
+        return Ok(true);
+    }
+    let mut existing: HashSet<String> = HashSet::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT table_name FROM duckdb_tables() \
+                 WHERE database_name = current_database() AND schema_name = 'main' \
+                   AND NOT internal AND NOT temporary",
+            )
+            .map_err(|e| Error::BlockFailed {
+                step: block_name.to_string(),
+                reason: format!("block '{block_name}': could not list main tables: {e}"),
+            })?;
+        let mut rows = stmt.query([]).map_err(|e| Error::BlockFailed {
+            step: block_name.to_string(),
+            reason: format!("block '{block_name}': could not query main tables: {e}"),
+        })?;
+        while let Some(row) = rows.next().map_err(|e| Error::BlockFailed {
+            step: block_name.to_string(),
+            reason: format!("block '{block_name}': could not read main table name: {e}"),
+        })? {
+            let name: String = row.get(0).map_err(|e| Error::BlockFailed {
+                step: block_name.to_string(),
+                reason: format!("block '{block_name}': could not read main table name: {e}"),
+            })?;
+            existing.insert(name.to_lowercase());
+        }
+    }
+    Ok(expected.iter().all(|tbl| existing.contains(tbl)))
+}
+
+/// Replace each stacked `main.<table>` for `block` from the `_arcform_blocks` shape tables
+/// that hold `done` items' rows, in one transaction. Compares column types across active
+/// shapes before modifying `main`, failing with a message naming the column, table, both
+/// items, and the producing step on any type clash. Drops rows of items not in `done` and
+/// drops any staging shape tables left empty.
+///
+/// Returns the names of the `main` tables published (empty when the block staged no tables).
+pub(crate) fn publish_tables(
+    db: &Path,
+    block: &Step,
+    done: &[String],
+    table_producers: &HashMap<String, String>,
+    forbidden_tables: &HashSet<String>,
+) -> Result<Vec<String>> {
+    if !db.exists() {
+        return Ok(Vec::new());
+    }
+    let conn = crate::scratch_duckdb::open(db).map_err(|e| Error::BlockFailed {
+        step: block.name.clone(),
+        reason: format!(
+            "block '{}': could not open database {} to publish stacked tables: {e}",
+            block.name,
+            db.display()
+        ),
+    })?;
+
+    let has_meta: bool = conn
+        .query_row(
+            "SELECT count(*) > 0 FROM information_schema.tables \
+             WHERE table_catalog = current_database() \
+               AND table_schema = '_arcform_blocks' \
+               AND table_name = '_arcform_block_tables'",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| Error::BlockFailed {
+            step: block.name.clone(),
+            reason: format!(
+                "block '{}': could not check staging metadata: {e}",
+                block.name
+            ),
+        })?;
+    if !has_meta {
+        return Ok(Vec::new());
+    }
+
+    let map_err = |action: &str, e: duckdb::Error| Error::BlockFailed {
+        step: block.name.clone(),
+        reason: format!("block '{}': failed to {action}: {e}", block.name),
+    };
+
+    // Load all registered shape tables for this block.
+    // table_key -> (display_name, shape -> storage_name)
+    let mut all_tables: BTreeMap<String, (String, BTreeMap<String, String>)> = BTreeMap::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT table_key, table_name, shape, storage_name \
+                 FROM _arcform_blocks._arcform_block_tables \
+                 WHERE block = ?1",
+            )
+            .map_err(|e| map_err("read staging table metadata", e))?;
+        let mut rows = stmt
+            .query([&block.name])
+            .map_err(|e| map_err("read staging table metadata", e))?;
+        while let Some(row) = rows
+            .next()
+            .map_err(|e| map_err("read staging table metadata", e))?
+        {
+            let tk: String = row.get(0).map_err(|e| map_err("read table_key", e))?;
+            let tn: String = row.get(1).map_err(|e| map_err("read table_name", e))?;
+            let sh: String = row.get(2).map_err(|e| map_err("read shape", e))?;
+            let st: String = row.get(3).map_err(|e| map_err("read storage_name", e))?;
+            let entry = all_tables
+                .entry(tk)
+                .or_insert_with(|| (tn, BTreeMap::new()));
+            entry.1.insert(sh, st);
+        }
+    }
+    if all_tables.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    ensure_blocks_schema(&conn, &block.name)?;
+
+    // Load item -> (shape, ordered non-key column names) mapping for this block.
+    let mut item_shapes: HashMap<String, HashMap<String, (String, Vec<String>)>> = HashMap::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT table_key, item_key, shape, coalesce(col_order, '') \
+                 FROM _arcform_blocks._arcform_block_items \
+                 WHERE block = ?1",
+            )
+            .map_err(|e| map_err("read item shape metadata", e))?;
+        let mut rows = stmt
+            .query([&block.name])
+            .map_err(|e| map_err("read item shape metadata", e))?;
+        while let Some(row) = rows
+            .next()
+            .map_err(|e| map_err("read item shape metadata", e))?
+        {
+            let tk: String = row.get(0).map_err(|e| map_err("read table_key", e))?;
+            let ik: String = row.get(1).map_err(|e| map_err("read item_key", e))?;
+            let sh: String = row.get(2).map_err(|e| map_err("read shape", e))?;
+            let co_raw: String = row.get(3).map_err(|e| map_err("read col_order", e))?;
+            let col_order: Vec<String> = if co_raw.is_empty() {
+                Vec::new()
+            } else {
+                serde_json::from_str(&co_raw).unwrap_or_default()
+            };
+            item_shapes
+                .entry(tk)
+                .or_default()
+                .insert(ik, (sh, col_order));
+        }
+    }
+
+    let list_key = block
+        .for_each
+        .as_ref()
+        .map(|f| f.key.as_str())
+        .unwrap_or("item");
+    let list_key_lower = list_key.to_lowercase();
+
+    struct TablePlan {
+        table_name: String,
+        ordered_cols: Vec<String>,
+        active_storages: Vec<String>,
+    }
+
+    // Phase 1: check column types across active shapes for every table BEFORE changing `main`.
+    let mut plans: Vec<TablePlan> = Vec::new();
+    let mut active_shape_keys: BTreeSet<(String, String)> = BTreeSet::new();
+
+    for (table_key, (display_name, shapes)) in &all_tables {
+        let Some(by_item) = item_shapes.get(table_key) else {
+            continue;
+        };
+        // Collect active shapes in the order of the first `done` item that uses each shape.
+        let mut seen_shapes: HashSet<&str> = HashSet::new();
+        let mut active: Vec<(&str, &str, &str)> = Vec::new(); // (shape, storage, first_item_key)
+        for item_key in done {
+            if let Some((shape, _)) = by_item.get(item_key)
+                && let Some(storage) = shapes.get(shape)
+                && seen_shapes.insert(shape.as_str())
+            {
+                active.push((shape.as_str(), storage.as_str(), item_key.as_str()));
+                active_shape_keys.insert((table_key.clone(), shape.clone()));
+            }
+        }
+        if active.is_empty() {
+            continue;
+        }
+        // Only refuse reserved or forbidden table names when at least one current `done`
+        // item will actually publish into that table; stale entries belonging only to
+        // removed or `not_found` items are pruned in Phase 2 instead of blocking publish.
+        if crate::block::is_reserved_internal_table(table_key) {
+            return Err(Error::BlockFailed {
+                step: block.name.clone(),
+                reason: format!(
+                    "block '{}': refuses to overwrite reserved internal table '{display_name}'",
+                    block.name
+                ),
+            });
+        }
+        if forbidden_tables.contains(table_key) {
+            return Err(Error::BlockFailed {
+                step: block.name.clone(),
+                reason: format!(
+                    "block '{}': refuses to overwrite outside or reserved table '{display_name}'",
+                    block.name
+                ),
+            });
+        }
+
+        // Compare column types across active shapes, then project columns using the
+        // current `done` items' ordered `col_order` metadata (with the key column first).
+        let mut col_types: IndexMap<String, (String, String, String)> = IndexMap::new();
+        let mut key_display: Option<String> = None;
+        for &(_, storage, item_key) in &active {
+            let cols = describe_relation(&conn, "_arcform_blocks", storage, &block.name)?;
+            for (col_name, col_type) in cols {
+                let lower = col_name.to_lowercase();
+                if lower == list_key_lower && key_display.is_none() {
+                    key_display = Some(col_name.clone());
+                }
+                if let Some((prev_name, prev_type, prev_item)) = col_types.get(&lower) {
+                    if prev_type != &col_type {
+                        let producer = table_producers
+                            .get(table_key)
+                            .map(String::as_str)
+                            .unwrap_or(&block.name);
+                        return Err(Error::BlockFailed {
+                            step: block.name.clone(),
+                            reason: format!(
+                                "block '{}': column '{prev_name}' of '{display_name}' is \
+                                 {prev_type} for {prev_item} and {col_type} for {item_key}; cast \
+                                 it in {producer} so each item gives one type",
+                                block.name
+                            ),
+                        });
+                    }
+                } else {
+                    col_types.insert(lower, (col_name, col_type, item_key.to_string()));
+                }
+            }
+        }
+
+        let mut ordered_cols: Vec<String> = Vec::with_capacity(col_types.len());
+        let mut emitted: HashSet<String> = HashSet::with_capacity(col_types.len());
+        if let Some(kd) = key_display {
+            emitted.insert(list_key_lower.clone());
+            ordered_cols.push(kd);
+        }
+        for item_key in done {
+            if let Some((_, item_cols)) = by_item.get(item_key) {
+                for raw_col in item_cols {
+                    let lower = raw_col.to_lowercase();
+                    if lower != list_key_lower
+                        && let Some((canonical_name, _, _)) = col_types.get(&lower)
+                        && emitted.insert(lower)
+                    {
+                        ordered_cols.push(canonical_name.clone());
+                    }
+                }
+            }
+        }
+        for (lower, (col_name, _, _)) in col_types {
+            if emitted.insert(lower) {
+                ordered_cols.push(col_name);
+            }
+        }
+        plans.push(TablePlan {
+            table_name: display_name.clone(),
+            ordered_cols,
+            active_storages: active
+                .into_iter()
+                .map(|(_, st, _)| st.to_string())
+                .collect(),
+        });
+    }
+
+    // Phase 2: prune non-done items, replace every `main.<table>`, and drop empty staging tables
+    // inside one transaction.
+    conn.execute_batch("BEGIN TRANSACTION;")
+        .map_err(|e| map_err("start publish transaction", e))?;
+
+    let publish_res = (|| -> Result<Vec<String>> {
+        conn.execute_batch(
+            "DROP TABLE IF EXISTS temp.__arc_done_keys;\n\
+             CREATE TEMP TABLE __arc_done_keys (k VARCHAR PRIMARY KEY);",
+        )
+        .map_err(|e| map_err("create done keys temp table", e))?;
+        {
+            let mut ins = conn
+                .prepare("INSERT OR IGNORE INTO temp.__arc_done_keys VALUES (?1)")
+                .map_err(|e| map_err("prepare done keys insert", e))?;
+            for k in done {
+                ins.execute([k])
+                    .map_err(|e| map_err("insert done key", e))?;
+            }
+        }
+
+        conn.execute(
+            "DELETE FROM _arcform_blocks._arcform_block_items \
+             WHERE block = ?1 AND item_key NOT IN (SELECT k FROM temp.__arc_done_keys)",
+            [&block.name],
+        )
+        .map_err(|e| map_err("prune non-done item metadata", e))?;
+
+        for shapes in all_tables.values().map(|(_, s)| s) {
+            for storage in shapes.values() {
+                let cols = describe_relation(&conn, "_arcform_blocks", storage, &block.name)?;
+                if let Some((key_col, _)) = cols.first() {
+                    conn.execute(
+                        &format!(
+                            "DELETE FROM _arcform_blocks.{} \
+                             WHERE {} NOT IN (SELECT k FROM temp.__arc_done_keys)",
+                            quote_ident(storage),
+                            quote_ident(key_col)
+                        ),
+                        [],
+                    )
+                    .map_err(|e| map_err("prune non-done rows from staging table", e))?;
+                }
+            }
+        }
+
+        let mut published = Vec::with_capacity(plans.len());
+        for plan in &plans {
+            let select_cols = plan
+                .ordered_cols
+                .iter()
+                .map(|c| quote_ident(c))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let union_sql = plan
+                .active_storages
+                .iter()
+                .map(|st| format!("SELECT * FROM _arcform_blocks.{}", quote_ident(st)))
+                .collect::<Vec<_>>()
+                .join("\nUNION ALL BY NAME\n");
+            let create_sql = format!(
+                "CREATE OR REPLACE TABLE main.{} AS SELECT {select_cols} FROM (\n{union_sql}\n)",
+                quote_ident(&plan.table_name)
+            );
+            conn.execute(&create_sql, [])
+                .map_err(|e| map_err("publish stacked table", e))?;
+            published.push(plan.table_name.clone());
+        }
+
+        // Drop staging tables that no `done` item uses anymore.
+        for (table_key, (_, shapes)) in &all_tables {
+            for (shape, storage) in shapes {
+                if !active_shape_keys.contains(&(table_key.clone(), shape.clone())) {
+                    conn.execute(
+                        &format!(
+                            "DROP TABLE IF EXISTS _arcform_blocks.{}",
+                            quote_ident(storage)
+                        ),
+                        [],
+                    )
+                    .map_err(|e| map_err("drop empty staging table", e))?;
+                    conn.execute(
+                        "DELETE FROM _arcform_blocks._arcform_block_tables \
+                         WHERE block = ?1 AND table_key = ?2 AND shape = ?3",
+                        [&block.name, table_key, shape],
+                    )
+                    .map_err(|e| map_err("delete empty staging metadata", e))?;
+                }
+            }
+        }
+
+        conn.execute_batch("DROP TABLE IF EXISTS temp.__arc_done_keys;")
+            .map_err(|e| map_err("drop done keys temp table", e))?;
+        Ok(published)
+    })();
+
+    match publish_res {
+        Ok(published) => {
+            conn.execute_batch("COMMIT;")
+                .map_err(|e| map_err("commit stacked tables", e))?;
+            Ok(published)
+        }
+        Err(err) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            Err(err)
+        }
+    }
+}
+
+/// Whether `block` has any staged tables in `_arcform_blocks` (so a run knows if stacked
+/// tables exist to publish or prune even when no SQL step ran on a re-run).
+pub(crate) fn block_has_staged_tables(db: &Path, block_name: &str) -> Result<bool> {
+    if !db.exists() {
+        return Ok(false);
+    }
+    let conn = crate::scratch_duckdb::open(db).map_err(|e| Error::BlockFailed {
+        step: block_name.to_string(),
+        reason: format!(
+            "block '{block_name}': could not open database {} to check staged tables: {e}",
+            db.display()
+        ),
+    })?;
+    let has_meta: bool = conn
+        .query_row(
+            "SELECT count(*) > 0 FROM information_schema.tables \
+             WHERE table_catalog = current_database() \
+               AND table_schema = '_arcform_blocks' \
+               AND table_name = '_arcform_block_tables'",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| Error::BlockFailed {
+            step: block_name.to_string(),
+            reason: format!("block '{block_name}': could not check staging metadata: {e}"),
+        })?;
+    if !has_meta {
+        return Ok(false);
+    }
+    conn.query_row(
+        "SELECT count(*) > 0 FROM _arcform_blocks._arcform_block_tables WHERE block = ?1",
+        [block_name],
+        |r| r.get(0),
+    )
+    .map_err(|e| Error::BlockFailed {
+        step: block_name.to_string(),
+        reason: format!("block '{block_name}': could not count staged tables: {e}"),
+    })
 }
 
 /// Write (or replace) `main."<block>_items"` with one row per item in `items`:
@@ -823,5 +2087,355 @@ steps:
                 "table {tbl} must fail naming column {col}: {msg}"
             );
         }
+    }
+
+    #[test]
+    fn staged_table_helpers_fail_closed_on_unreadable_db_or_missing_storage() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Missing DB is legitimately empty.
+        let absent = dir.path().join("absent.duckdb");
+        assert!(!block_has_staged_tables(&absent, "items").unwrap());
+
+        // Corrupt/unreadable DB file fails closed instead of returning false.
+        let corrupt = dir.path().join("corrupt.duckdb");
+        std::fs::write(&corrupt, b"not a duckdb database").unwrap();
+        assert!(block_has_staged_tables(&corrupt, "items").is_err());
+
+        // Missing registered staging storage table fails closed during publish_tables.
+        let db = dir.path().join("staged.duckdb");
+        let conn = duckdb::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE SCHEMA _arcform_blocks;
+             CREATE TABLE _arcform_blocks._arcform_block_tables (
+                 block VARCHAR, table_key VARCHAR, table_name VARCHAR,
+                 shape VARCHAR, storage_name VARCHAR
+             );
+             CREATE TABLE _arcform_blocks._arcform_block_items (
+                 block VARCHAR, table_key VARCHAR, item_key VARCHAR, shape VARCHAR
+             );
+             INSERT INTO _arcform_blocks._arcform_block_tables
+             VALUES ('items', 'prices', 'prices', 's1', 'missing_storage');
+             INSERT INTO _arcform_blocks._arcform_block_items
+             VALUES ('items', 'prices', 'ACME', 's1');",
+        )
+        .unwrap();
+        drop(conn);
+
+        assert!(block_has_staged_tables(&db, "items").unwrap());
+        let block = crate::manifest::Manifest::from_yaml_str(
+            r#"name: p
+steps:
+  - name: items
+    for_each: { values: [ACME], key: ticker }
+    steps:
+      - name: s
+        command: "true"
+"#,
+        )
+        .unwrap()
+        .top_level_steps()[0]
+            .clone();
+        let err = publish_tables(
+            &db,
+            &block,
+            &["ACME".to_string()],
+            &HashMap::new(),
+            &HashSet::new(),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("missing_storage"),
+            "missing staging table must fail closed: {err}"
+        );
+    }
+
+    #[test]
+    fn item_relation_names_lists_scratch_relations_and_handles_missing_or_corrupt_db() {
+        let dir = tempfile::tempdir().unwrap();
+        let absent = dir.path().join("absent.duckdb");
+        assert!(item_relation_names(&absent, "s").unwrap().is_empty());
+
+        let corrupt = dir.path().join("corrupt.duckdb");
+        std::fs::write(&corrupt, b"not a duckdb database").unwrap();
+        assert!(item_relation_names(&corrupt, "s").is_err());
+
+        let db = dir.path().join("ok.duckdb");
+        let conn = duckdb::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE SCHEMA _arcform_item;
+             CREATE TABLE _arcform_item.\"MixedCase\" AS SELECT 1 AS x;
+             CREATE VIEW _arcform_item.v_only AS SELECT 1 AS x;",
+        )
+        .unwrap();
+        drop(conn);
+        assert_eq!(
+            item_relation_names(&db, "s").unwrap(),
+            HashSet::from(["mixedcase".to_string(), "v_only".to_string()])
+        );
+    }
+
+    #[test]
+    fn staged_and_published_table_guards_and_column_order_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("p.duckdb");
+        let block = crate::manifest::Manifest::from_yaml_str(
+            r#"name: p
+steps:
+  - name: items
+    for_each: { values: [ACME, APEX], key: ticker }
+    steps:
+      - name: s
+        command: "true"
+"#,
+        )
+        .unwrap()
+        .top_level_steps()[0]
+            .clone();
+        let acme = Item {
+            key: "ACME".to_string(),
+            values: IndexMap::from([("ticker".to_string(), serde_json::json!("ACME"))]),
+        };
+        let apex = Item {
+            key: "APEX".to_string(),
+            values: IndexMap::from([("ticker".to_string(), serde_json::json!("APEX"))]),
+        };
+
+        assert!(!item_has_staged_tables(&db, "items", "ACME").unwrap());
+        assert!(all_published_tables_exist(&db, "items", &["ACME".to_string()]).unwrap());
+
+        // Refuses reserved internal tables and forbidden outside tables in keep_item.
+        let conn = duckdb::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE SCHEMA _arcform_item;
+             CREATE TABLE _arcform_item._arcform_state AS SELECT 1 AS x;",
+        )
+        .unwrap();
+        drop(conn);
+        assert!(keep_item(&db, &block, &acme, &HashMap::new(), &HashSet::new(), None,).is_err());
+
+        let conn = duckdb::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "DROP SCHEMA _arcform_item CASCADE;
+             CREATE SCHEMA _arcform_item;
+             CREATE TABLE _arcform_item.prices AS SELECT 1 AS a, 2 AS b;",
+        )
+        .unwrap();
+        drop(conn);
+        let forbidden = HashSet::from(["prices".to_string()]);
+        assert!(
+            keep_item(&db, &block, &acme, &HashMap::new(), &forbidden, None).is_err(),
+            "forbidden table must be refused in keep_item"
+        );
+
+        // Keep ACME (`a, b`), then APEX (`b, a`), publish in `[APEX, ACME]` order, and verify
+        // `all_published_tables_exist` detects dropping `main.prices`.
+        assert!(keep_item(&db, &block, &acme, &HashMap::new(), &HashSet::new(), None).unwrap());
+        assert!(item_has_staged_tables(&db, "items", "ACME").unwrap());
+        assert!(!item_has_staged_tables(&db, "other_block", "ACME").unwrap());
+
+        let conn = duckdb::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "DROP SCHEMA _arcform_item CASCADE;
+             CREATE SCHEMA _arcform_item;
+             CREATE TABLE _arcform_item.prices AS SELECT 20 AS b, 10 AS a;",
+        )
+        .unwrap();
+        drop(conn);
+        assert!(keep_item(&db, &block, &apex, &HashMap::new(), &HashSet::new(), None).unwrap());
+
+        let done = vec!["APEX".to_string(), "ACME".to_string()];
+        assert!(
+            publish_tables(&db, &block, &done, &HashMap::new(), &forbidden).is_err(),
+            "forbidden table must be refused in publish_tables"
+        );
+        assert!(!all_published_tables_exist(&db, "items", &done).unwrap());
+        publish_tables(&db, &block, &done, &HashMap::new(), &HashSet::new()).unwrap();
+        assert!(all_published_tables_exist(&db, "items", &done).unwrap());
+
+        let conn = duckdb::Connection::open(&db).unwrap();
+        let cols: Vec<String> = conn
+            .prepare("SELECT column_name FROM (DESCRIBE main.prices)")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(cols, vec!["ticker", "b", "a"]);
+
+        conn.execute_batch("DROP TABLE main.prices;").unwrap();
+        drop(conn);
+        assert!(!all_published_tables_exist(&db, "items", &done).unwrap());
+
+        // Stale staging metadata belonging only to a removed/not_found item under a now-forbidden
+        // table name must not block publishing active `done` items and must be pruned.
+        let conn = duckdb::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE _arcform_blocks.items__old_outside__s1 (ticker VARCHAR, v BIGINT);
+             INSERT INTO _arcform_blocks.items__old_outside__s1 VALUES ('DROPPED', 99);
+             INSERT INTO _arcform_blocks._arcform_block_tables
+             VALUES ('items', 'old_outside', 'old_outside', 's1', 'items__old_outside__s1');
+             INSERT INTO _arcform_blocks._arcform_block_items
+             VALUES ('items', 'old_outside', 'DROPPED', 's1', '[\"v\"]');",
+        )
+        .unwrap();
+        drop(conn);
+        let forbidden_old = HashSet::from(["old_outside".to_string()]);
+        publish_tables(&db, &block, &done, &HashMap::new(), &forbidden_old).unwrap();
+        let conn = duckdb::Connection::open(&db).unwrap();
+        let leftover: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM _arcform_blocks._arcform_block_items \
+                 WHERE table_key = 'old_outside'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            leftover, 0,
+            "stale non-done forbidden table should be pruned"
+        );
+    }
+
+    #[test]
+    fn keep_item_attributes_view_evaluation_and_describe_errors_to_producer_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("p.duckdb");
+        let block = crate::manifest::Manifest::from_yaml_str(
+            "name: p\nsteps:\n  - name: items\n    for_each: { values: [ACME], key: ticker }\n    steps:\n      - name: s1\n        sql: s1.sql\n",
+        )
+        .unwrap()
+        .top_level_steps()[0]
+            .clone();
+        let acme = Item {
+            key: "ACME".to_string(),
+            values: IndexMap::from([("ticker".to_string(), serde_json::json!("ACME"))]),
+        };
+
+        // 1. View fails at evaluation time during staging INSERT -> attributed to producer `s1`.
+        let conn = duckdb::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE SCHEMA _arcform_item;
+             CREATE VIEW _arcform_item.bad_eval AS SELECT CAST('nope' AS INT) AS n;",
+        )
+        .unwrap();
+        drop(conn);
+        let producers = HashMap::from([("bad_eval".to_string(), "s1".to_string())]);
+        let err = keep_item(&db, &block, &acme, &producers, &HashSet::new(), None)
+            .expect_err("bad cast view must fail in keep_item");
+        match err {
+            Error::BlockFailed { step, reason } => {
+                assert_eq!(step, "s1", "error must be attributed to producer step");
+                assert!(reason.contains("block 'items'"), "{reason}");
+            }
+            other => panic!("expected BlockFailed, got {other:?}"),
+        }
+
+        // 2. View fails at DESCRIBE time (underlying table dropped) -> attributed to producer `s1`,
+        //    and falls back to block name when no producer entry exists.
+        let conn = duckdb::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "DROP SCHEMA _arcform_item CASCADE;
+             CREATE SCHEMA _arcform_item;
+             CREATE TABLE _arcform_item.gone AS SELECT 1 AS v;
+             CREATE VIEW _arcform_item.dangling AS SELECT v FROM _arcform_item.gone;
+             DROP TABLE _arcform_item.gone;",
+        )
+        .unwrap();
+        drop(conn);
+        let producers = HashMap::from([("dangling".to_string(), "s1".to_string())]);
+        let err = keep_item(&db, &block, &acme, &producers, &HashSet::new(), None)
+            .expect_err("dangling view must fail DESCRIBE in keep_item");
+        match err {
+            Error::BlockFailed { step, reason } => {
+                assert_eq!(step, "s1", "describe error must be attributed to producer");
+                assert!(reason.contains("block 'items'"), "{reason}");
+            }
+            other => panic!("expected BlockFailed, got {other:?}"),
+        }
+        let err_fallback = keep_item(&db, &block, &acme, &HashMap::new(), &HashSet::new(), None)
+            .expect_err("dangling view without producer must still fail");
+        match err_fallback {
+            Error::BlockFailed { step, .. } => assert_eq!(step, "items"),
+            other => panic!("expected BlockFailed, got {other:?}"),
+        }
+
+        // 3. Staging shape `CREATE TABLE` failure -> attributed to producer `s1`.
+        let conn = duckdb::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "DROP SCHEMA _arcform_item CASCADE;
+             CREATE SCHEMA _arcform_item;
+             CREATE TABLE _arcform_item.dup AS SELECT 1 AS v;",
+        )
+        .unwrap();
+        drop(conn);
+        // First keep succeeds and reveals the exact staging storage table name; then
+        // delete only its metadata row so a subsequent `create_sql` collides with the
+        // existing `_arcform_blocks` storage table.
+        assert!(keep_item(&db, &block, &acme, &HashMap::new(), &HashSet::new(), None).unwrap());
+        let conn = duckdb::Connection::open(&db).unwrap();
+        conn.execute_batch("DELETE FROM _arcform_blocks._arcform_block_tables;")
+            .unwrap();
+        drop(conn);
+        let producers = HashMap::from([("dup".to_string(), "s1".to_string())]);
+        let err_create = keep_item(&db, &block, &acme, &producers, &HashSet::new(), None)
+            .expect_err("colliding staging table create must fail");
+        match err_create {
+            Error::BlockFailed { step, reason } => {
+                assert_eq!(
+                    step, "s1",
+                    "create_sql error must be attributed to producer"
+                );
+                assert!(reason.contains("create staging shape table"), "{reason}");
+            }
+            other => panic!("expected BlockFailed, got {other:?}"),
+        }
+
+        // 4. Uppercase `__ARC_*` scratch tables and dangling `__ARC_*` views are skipped
+        //    case-insensitively in `keep_item`, while non-scratch `out` is published.
+        let scratch_dir = tempfile::tempdir().unwrap();
+        let scratch_db = scratch_dir.path().join("p.duckdb");
+        let conn = duckdb::Connection::open(&scratch_db).unwrap();
+        conn.execute_batch(
+            "CREATE SCHEMA _arcform_item;
+             CREATE TABLE _arcform_item.raw AS SELECT 1 AS x;
+             CREATE TABLE _arcform_item.\"__ARC_WORK\" AS SELECT 1 AS x;
+             CREATE VIEW _arcform_item.\"__ARC_V\" AS SELECT x FROM _arcform_item.raw;
+             CREATE TABLE _arcform_item.out AS SELECT x FROM _arcform_item.\"__ARC_WORK\";
+             DROP TABLE _arcform_item.raw;",
+        )
+        .unwrap();
+        drop(conn);
+        assert!(
+            keep_item(
+                &scratch_db,
+                &block,
+                &acme,
+                &HashMap::new(),
+                &HashSet::new(),
+                None
+            )
+            .unwrap()
+        );
+        publish_tables(
+            &scratch_db,
+            &block,
+            &["ACME".to_string()],
+            &HashMap::new(),
+            &HashSet::new(),
+        )
+        .unwrap();
+        let conn = duckdb::Connection::open(&scratch_db).unwrap();
+        let published_names: Vec<String> = conn
+            .prepare(
+                "SELECT table_name FROM duckdb_tables() \
+                 WHERE schema_name = 'main' ORDER BY table_name",
+            )
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(published_names, vec!["out"]);
     }
 }

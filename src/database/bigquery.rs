@@ -46,14 +46,19 @@ pub(crate) fn bq_table(project: &str, dataset: &str, table: &str) -> String {
     )
 }
 
-/// A single-quoted BigQuery Standard SQL string literal.
-pub(crate) fn bq_literal(value: &str) -> String {
-    let escaped = value
+/// Escape the body of a backslash-escaping SQL string literal (`\` -> `\\`, `'` -> `\'`,
+/// `\n` -> `\n`, `\r` -> `\r`) for BigQuery and Databricks.
+pub(crate) fn bq_escape(value: &str) -> String {
+    value
         .replace('\\', "\\\\")
         .replace('\'', "\\'")
         .replace('\n', "\\n")
-        .replace('\r', "\\r");
-    format!("'{escaped}'")
+        .replace('\r', "\\r")
+}
+
+/// A single-quoted BigQuery Standard SQL string literal.
+pub(crate) fn bq_literal(value: &str) -> String {
+    format!("'{}'", bq_escape(value))
 }
 
 /// Format a parent-lookup key literal for a BigQuery `WHERE ... IN (...)` predicate

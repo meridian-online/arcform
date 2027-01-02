@@ -178,6 +178,8 @@ pub(crate) struct Statement {
     pub(crate) options: Vec<CopyOption>,
     /// Whether this statement was wrapped in `EXPLAIN [ANALYZE]`.
     pub(crate) explained: bool,
+    /// Whether this statement was wrapped in `PREPARE <name> [(types)] AS`.
+    pub(crate) prepared: bool,
     /// Whether this statement is a `CREATE` (other than `CREATE INDEX`).
     pub(crate) is_create: bool,
     /// Whether this `CREATE` statement carried `OR REPLACE`.
@@ -496,6 +498,7 @@ struct Frame {
     recursive: bool,
     options: Vec<CopyOption>,
     explained: bool,
+    prepared: bool,
     is_create: bool,
     or_replace: bool,
     session_only: bool,
@@ -549,6 +552,8 @@ fn frame_from(w: &mut Words) -> Option<Frame> {
         export(w)
     } else if w.eat("explain") {
         explain(w)
+    } else if w.eat("prepare") {
+        prepare(w)
     } else if w.is(0, "with") {
         with_pivot(w)
     } else if eat_pivot(w) {
@@ -599,6 +604,7 @@ impl Frame {
             recursive: false,
             options: Vec::new(),
             explained: false,
+            prepared: false,
             is_create: false,
             or_replace: false,
             session_only: false,
@@ -1330,6 +1336,40 @@ fn explain(w: &mut Words) -> Option<Frame> {
     })
 }
 
+/// `PREPARE <name> [(type, ...)] AS <stmt>`. Frames the inner statement so writes,
+/// qualified targets, and non-literal `COPY`/`EXPORT` destinations are visible to
+/// lineage and list-SQL containment checks. Consumes repeated `PREPARE` prefixes
+/// iteratively so nested prefixes cannot overflow the stack.
+fn prepare(w: &mut Words) -> Option<Frame> {
+    loop {
+        w.ident()?;
+        if w.is(0, "(") {
+            w.group()?;
+        }
+        if !w.eat("as") {
+            return None;
+        }
+        if !w.eat("prepare") {
+            break;
+        }
+    }
+    w.word(0)?;
+    let inner_at = w.at;
+    if let Some(mut inner) = frame_from(w) {
+        inner.prepared = true;
+        return Some(inner);
+    }
+    w.at = inner_at;
+    let query = w
+        .rest_without_nested_pivots()
+        .unwrap_or_else(|| w.rest().to_string());
+    Some(Frame {
+        queries: vec![query],
+        prepared: true,
+        ..Frame::empty(Form::Query)
+    })
+}
+
 /// `[WITH] (name [value], …)` after a `COPY … TO`'s file. A value is one word, a
 /// parenthesised list, or an expression running to the next `,` or `)`.
 fn copy_options(w: &mut Words) -> Vec<CopyOption> {
@@ -1779,6 +1819,7 @@ fn read_statement(
         with: Vec::new(),
         options: frame.options,
         explained: frame.explained,
+        prepared: frame.prepared,
         is_create: frame.is_create,
         or_replace: frame.or_replace,
         session_only: frame.session_only,
