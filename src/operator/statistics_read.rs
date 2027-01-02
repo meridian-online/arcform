@@ -257,11 +257,22 @@ mod read {
         if rem == 0 {
             return Ok(());
         }
+        if rem >= 80 {
+            return Err(failed(
+                NAME,
+                format!(
+                    "read {}: file ends in a partial row ({rem} trailing bytes after the last \
+                     complete row)",
+                    path.display()
+                ),
+            ));
+        }
         file.seek(SeekFrom::Start(file_len - rem as u64))
             .map_err(|e| unreadable(&e))?;
-        let mut tail = vec![0u8; rem];
-        file.read_exact(&mut tail).map_err(|e| unreadable(&e))?;
-        if tail.iter().any(|&b| b != b' ') {
+        let mut tail = [0u8; 80];
+        file.read_exact(&mut tail[..rem])
+            .map_err(|e| unreadable(&e))?;
+        if tail[..rem].iter().any(|&b| b != b' ') {
             return Err(failed(
                 NAME,
                 format!(
@@ -1130,6 +1141,22 @@ mod read {
 
             // Cut on an 80-byte boundary mid-row (trailing bytes are not space padding).
             std::fs::write(&path, &xpt[..1520]).unwrap();
+            check_transport(&path).unwrap();
+            let error = check_transport_tail(&path).unwrap_err().to_string();
+            assert!(error.contains("partial row"), "{error}");
+
+            // A wide row (> 80 bytes) cut on an 80-byte boundary inside >= 80 bytes of
+            // leading ASCII spaces still leaves rem >= 80 and must be refused.
+            let mut wide = xpt[..1440].to_vec();
+            // Widen the second variable (NAME, namestr at 640 + 140) from 3 to 168 bytes
+            // so row_length becomes 200.
+            wide[640 + 140 + 4..640 + 140 + 6].copy_from_slice(&168u16.to_be_bytes());
+            let valid_wide = [&wide[..], &[b' '; 240]].concat();
+            std::fs::write(&path, &valid_wide).unwrap();
+            check_transport(&path).unwrap();
+            check_transport_tail(&path).unwrap();
+            let cut_wide = [&wide[..], &[b' '; 320]].concat();
+            std::fs::write(&path, &cut_wide).unwrap();
             check_transport(&path).unwrap();
             let error = check_transport_tail(&path).unwrap_err().to_string();
             assert!(error.contains("partial row"), "{error}");
