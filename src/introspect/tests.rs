@@ -3889,3 +3889,26 @@ fn read_view_relations_refuses_projection_fallback_and_collects_function_names()
         )]))
     );
 }
+
+#[test]
+fn qualified_scratch_writes_and_alter_view_rename_are_recorded() {
+    let scratch_create = read_sql("CREATE OR REPLACE TABLE main.__arc_work AS SELECT 1;").merged();
+    assert!(
+        scratch_create.qualified_writes.contains("main.__arc_work"),
+        "qualified scratch write must be recorded in qualified_writes: {:?}",
+        scratch_create.qualified_writes
+    );
+    let scratch_drop = read_sql("DROP TABLE main.__arc_work;").merged();
+    assert!(
+        scratch_drop.qualified_writes.contains("main.__arc_work"),
+        "qualified scratch drop must be recorded in qualified_writes: {:?}",
+        scratch_drop.qualified_writes
+    );
+    let view_rename = read_sql("ALTER VIEW stage_v RENAME TO shared_out;").merged();
+    assert!(
+        view_rename.changes.contains("stage_v") && view_rename.creates.contains("shared_out"),
+        "ALTER VIEW RENAME TO must record old name as changed and new name as created: creates={:?} changes={:?}",
+        view_rename.creates,
+        view_rename.changes
+    );
+}

@@ -335,7 +335,7 @@ fn named_mongodb_connection(
 }
 
 /// The complete asset graph for a pipeline.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct AssetGraph {
     /// Per-step asset information, keyed by step name.
     pub steps: BTreeMap<String, StepAssets>,
@@ -390,6 +390,224 @@ impl UnreadableStep {
     pub fn refusal(&self) -> String {
         introspect::unreadable_refusal(&self.step, &self.file, &self.reason)
     }
+}
+
+/// SHA-256 digest of `bytes` matching [`StepAssets::sql_file_digest`].
+pub(crate) fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
+}
+
+/// Re-parse a list SQL or check step from its current on-disk SQL text at runtime, returning
+/// both the fresh [`introspect::StepSql`] reading and a populated [`StepAssets`] (with
+/// `sql_file_digest`, `sql_read_templates`, `sql_write_templates`, `creates`, `changes`,
+/// `reads`, and `mutates_local_database`). Used when a SQL file was generated or modified
+/// after [`AssetGraph::build`].
+pub(crate) fn refresh_list_sql_step_assets(
+    manifest: &Manifest,
+    step: &Step,
+    raw_sql: &str,
+    duckdb: Option<&Path>,
+    connections: &ConnectionCatalog,
+) -> Result<(introspect::StepSql, StepAssets)> {
+    let mut step_assets = StepAssets {
+        sql_file_digest: Some(sha256_bytes(raw_sql.as_bytes())),
+        ..StepAssets::default()
+    };
+    let step_sql = read_step_sql(manifest, step, raw_sql, duckdb, connections).map_err(|e| {
+        Error::BlockFailed {
+            step: step.name.clone(),
+            reason: e.to_string(),
+        }
+    })?;
+    if let Some(reason) = &step_sql.unreadable {
+        return Err(Error::BlockFailed {
+            step: step.name.clone(),
+            reason: format!("step '{}': unreadable SQL: {reason}", step.name),
+        });
+    }
+    let declared_input_kinds: HashMap<String, AssetKind> = manifest
+        .inputs
+        .values()
+        .map(|spec| {
+            let key = crate::manifest::normalize_declared_path(&spec.path).to_lowercase();
+            let kind = match spec.kind {
+                crate::manifest::InputKind::File => AssetKind::File,
+                crate::manifest::InputKind::Directory => AssetKind::Directory,
+            };
+            (key, kind)
+        })
+        .collect();
+    let resolve_read_kind = |raw: &str, base_kind: AssetKind| -> AssetKind {
+        if base_kind == AssetKind::File {
+            let key = crate::manifest::normalize_declared_path(raw).to_lowercase();
+            declared_input_kinds.get(&key).copied().unwrap_or(base_kind)
+        } else {
+            base_kind
+        }
+    };
+    let over_items = |raw: &str, kind: AssetKind| -> (String, AssetKind) {
+        if crate::block::holds_item_value(raw) {
+            let pattern = crate::block::as_pattern(raw, kind);
+            match kind {
+                AssetKind::File | AssetKind::Directory => (pattern, AssetKind::Pattern),
+                other => (pattern, other),
+            }
+        } else {
+            (raw.to_string(), kind)
+        }
+    };
+
+    let sql_assets = step_sql.merged();
+    if let Some((alias, _)) = resolved_step_connection(manifest, step) {
+        step_assets.connection_reads = Some((alias.to_string(), tables_on(alias, &sql_assets)));
+    }
+    for asset in &sql_assets.creates {
+        let kind = sql_assets
+            .kinds
+            .get(asset)
+            .copied()
+            .unwrap_or(AssetKind::Table);
+        if matches!(
+            kind,
+            AssetKind::File | AssetKind::Directory | AssetKind::Pattern
+        ) && !crate::asset_kind::is_remote(asset)
+        {
+            step_assets
+                .sql_write_templates
+                .insert(crate::manifest::normalize_declared_path(asset), kind);
+        }
+        let (asset, kind) = over_items(asset, kind);
+        step_assets.record_created(&asset, kind);
+    }
+    for asset in &sql_assets.changes {
+        let kind = sql_assets
+            .kinds
+            .get(asset)
+            .copied()
+            .unwrap_or(AssetKind::Table);
+        if matches!(
+            kind,
+            AssetKind::File | AssetKind::Directory | AssetKind::Pattern
+        ) && !crate::asset_kind::is_remote(asset)
+        {
+            step_assets
+                .sql_write_templates
+                .insert(crate::manifest::normalize_declared_path(asset), kind);
+        }
+        let (asset, kind) = over_items(asset, kind);
+        step_assets.record_changed(&asset, kind);
+    }
+    for asset in &sql_assets.inputs {
+        if (step.is_check() || step.is_measure()) && crate::check::is_reserved_table(asset) {
+            step_assets.reads_measures = true;
+            continue;
+        }
+        let base_kind = sql_assets
+            .kinds
+            .get(asset)
+            .copied()
+            .unwrap_or(AssetKind::Table);
+        let resolved_kind = resolve_read_kind(asset, base_kind);
+        if matches!(
+            resolved_kind,
+            AssetKind::File | AssetKind::Directory | AssetKind::Pattern
+        ) && !crate::asset_kind::is_remote(asset)
+        {
+            step_assets.sql_read_templates.insert(
+                crate::manifest::normalize_declared_path(asset),
+                resolved_kind,
+            );
+        }
+        let (asset, kind) = over_items(asset, resolved_kind);
+        StepAssets::record(
+            &mut step_assets.reads,
+            &mut step_assets.declared_case,
+            &mut step_assets.declared_kind,
+            &asset,
+            kind,
+        );
+    }
+    for (file, tables) in &sql_assets.through_reads {
+        if !crate::asset_kind::is_remote(file) {
+            step_assets
+                .sql_read_templates
+                .entry(crate::manifest::normalize_declared_path(file))
+                .or_insert(AssetKind::File);
+        }
+        step_assets
+            .through_reads
+            .entry(file.to_lowercase())
+            .or_default()
+            .extend(tables.iter().cloned());
+    }
+    step_assets
+        .through_creates
+        .extend(sql_assets.through_creates.values().flatten().cloned());
+    for stmt in &step_sql.statements {
+        if stmt.form == crate::protocol_reading::StatementForm::CreateOrReplace {
+            step_assets
+                .through_replaces
+                .extend(stmt.through_creates.values().flatten().cloned());
+        }
+    }
+    step_assets
+        .through_changes
+        .extend(sql_assets.through_changes.values().flatten().cloned());
+    step_assets
+        .through_destroys
+        .extend(sql_assets.through_destroys.values().flatten().cloned());
+    for (file, keys) in &sql_assets.through_read_keys {
+        step_assets
+            .through_read_keys
+            .entry(file.to_lowercase())
+            .or_default()
+            .extend(keys.iter().cloned());
+    }
+    step_assets
+        .through_write_keys
+        .extend(sql_assets.through_write_keys.iter().cloned());
+    step_assets.internal.extend(sql_assets.internal);
+    step_assets.destroys.extend(sql_assets.destroys);
+    step_assets.tracks_creates.extend(sql_assets.tracks_creates);
+    step_assets.reads_whole_database |= sql_assets.reads_whole_database;
+    step_assets.has_unresolved_file_write |= sql_assets.has_unresolved_file_write;
+    step_assets.has_opaque_sql |= !step_sql.unread.is_empty()
+        || !sql_assets.unread_table_functions.is_empty()
+        || sql_assets.has_unread_table_functions
+        || sql_assets.has_ambiguous_through_table
+        || sql_assets.touches_session_or_catalog
+        || sql_assets.has_unhandled_query_node
+        || step_sql.statements.iter().any(|stmt| {
+            stmt.dynamic_table_calls || stmt.form == crate::protocol_reading::StatementForm::Other
+        });
+    step_assets.mutates_local_database |= !step_sql.unread.is_empty()
+        || step_sql.statements.iter().any(|stmt| {
+            stmt.dynamic_table_calls
+                || matches!(
+                    stmt.form,
+                    crate::protocol_reading::StatementForm::Create
+                        | crate::protocol_reading::StatementForm::CreateOrReplace
+                        | crate::protocol_reading::StatementForm::Mutate
+                        | crate::protocol_reading::StatementForm::Other
+                )
+        });
+    for p in &step.produces {
+        let base_kind = default_kind_for_declared_name(p);
+        let (asset, kind) = over_items(p, base_kind);
+        step_assets.record_created(&asset, kind);
+    }
+    for d in &step.depends_on {
+        let base_kind = resolve_read_kind(d, default_kind_for_declared_name(d));
+        let (asset, kind) = over_items(d, base_kind);
+        StepAssets::record(
+            &mut step_assets.reads,
+            &mut step_assets.declared_case,
+            &mut step_assets.declared_kind,
+            &asset,
+            kind,
+        );
+    }
+    Ok((step_sql, step_assets))
 }
 
 /// Read a query written in the Protocol itself, a block's `only_if` or a wait's `query`,

@@ -518,9 +518,9 @@ impl StepRun<'_> {
                 {
                     return false;
                 }
-                let hashes = self.item_step_hashes(step, item, progress);
+                let hashes = self.item_step_hashes(step, item, None, progress);
                 let ItemFreshness::Fresh(made) =
-                    self.item_freshness(step, item, &hashes, &owned, progress)
+                    self.item_freshness(step, item, &hashes, None, &owned, progress)
                 else {
                     return true;
                 };
@@ -2035,15 +2035,20 @@ impl StepRun<'_> {
     }
 
     /// Whether any SQL or check step in `remaining` (or any non-SQL step before the last
-    /// SQL or check step in `remaining`) is due for `item`. When true, every SQL and check
-    /// step of `item` runs so `_arcform_item` holds every table a later SQL step or check
-    /// reads without needing to reconstruct the scratch schema.
+    /// SQL or check step in `remaining`) is due for `item`, or staged tables for `item` are
+    /// absent from `_arcform_blocks`. When true, every SQL and check step of `item` runs so
+    /// `_arcform_item` holds every table a later SQL step or check reads without needing to
+    /// reconstruct the scratch schema.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn item_sql_chain_due(
         &self,
+        block_name: &str,
+        expect_staged_tables: bool,
         item: &crate::block::Item,
         remaining: &[crate::manifest::Step],
         owned: &ItemOwned<'_>,
         question: &ItemQuestion<'_>,
+        runtime_step_assets: &HashMap<String, crate::asset::StepAssets>,
         progress: &Progress,
     ) -> (bool, Option<ItemFreshness>) {
         let Some(last_sql_idx) = remaining.iter().rposition(|s| s.sql_file().is_some()) else {
@@ -2071,8 +2076,9 @@ impl StepRun<'_> {
                     return (true, first_freshness);
                 }
             } else {
-                let hashes = self.item_step_hashes(step, item, progress);
-                match self.item_freshness(step, item, &hashes, &owned, progress) {
+                let sa_override = runtime_step_assets.get(&step.name);
+                let hashes = self.item_step_hashes(step, item, sa_override, progress);
+                match self.item_freshness(step, item, &hashes, sa_override, &owned, progress) {
                     ItemFreshness::Fresh(made) => {
                         files.extend(
                             made.iter()
@@ -2105,6 +2111,13 @@ impl StepRun<'_> {
             left.push(ran);
             given.push(asked);
         }
+        if expect_staged_tables {
+            match crate::block_tables::item_has_staged_tables(self.db_path, block_name, &item.key) {
+                Ok(true) => {}
+                Ok(false) => return (true, Some(ItemFreshness::Due)),
+                Err(err) => return (false, Some(ItemFreshness::Unread(err))),
+            }
+        }
         (false, first_freshness)
     }
 
@@ -2115,12 +2128,11 @@ impl StepRun<'_> {
         step: &crate::manifest::Step,
         item: &crate::block::Item,
         sql_text: &str,
+        step_assets_override: Option<&crate::asset::StepAssets>,
     ) -> Result<crate::block::FilledSql> {
         let default_sa = crate::asset::StepAssets::default();
-        let sa = self
-            .asset_graph
-            .steps
-            .get(&step.name)
+        let sa = step_assets_override
+            .or_else(|| self.asset_graph.steps.get(&step.name))
             .unwrap_or(&default_sa);
         let conn_type =
             crate::connection::resolved_step_connection(self.manifest, step).map(|(_, kind)| kind);
@@ -2141,13 +2153,239 @@ impl StepRun<'_> {
         &self,
         step: &crate::manifest::Step,
         item: &crate::block::Item,
+        step_assets_override: Option<&crate::asset::StepAssets>,
     ) -> Option<crate::block::FilledSql> {
         let sql_file = step.sql_file()?;
         let path = self.dir.join(sql_file);
         let text = std::fs::read_to_string(&path)
             .or_else(|_| std::fs::read_to_string(self.effective_source_dir.join(sql_file)))
             .ok()?;
-        self.fill_item_sql(step, item, &text).ok()
+        self.fill_item_sql(step, item, &text, step_assets_override)
+            .ok()
+    }
+
+    /// Re-validate a list SQL or check file right before execution when its on-disk bytes
+    /// differ from the digest validated in `AssetGraph::build` / block preflight (for
+    /// example when an earlier step of the same item generated or rewrote the SQL file).
+    #[allow(clippy::too_many_arguments)]
+    fn validate_runtime_list_sql(
+        manifest: &Manifest,
+        dir: &Path,
+        effective_source_dir: &Path,
+        engine: &dyn Engine,
+        asset_graph: &AssetGraph,
+        step: &crate::manifest::Step,
+        item: &crate::block::Item,
+        raw_sql: &str,
+        conn_type: Option<crate::connection::ConnectionType>,
+        runtime_step_assets: &mut HashMap<String, crate::asset::StepAssets>,
+        sql_table_producers: &mut HashMap<String, String>,
+        forbidden_tables: &std::collections::HashSet<String>,
+    ) -> Result<(crate::asset::StepAssets, crate::block::FilledSql)> {
+        let current_digest = crate::asset::sha256_bytes(raw_sql.as_bytes());
+        let existing_sa = runtime_step_assets
+            .get(&step.name)
+            .or_else(|| asset_graph.steps.get(&step.name));
+        if let Some(sa) = existing_sa
+            && sa.sql_file_digest == Some(current_digest)
+        {
+            let filled = crate::block::fill_sql_detailed(
+                &step.name,
+                raw_sql,
+                item,
+                sa,
+                Some(engine),
+                conn_type,
+            )?;
+            return Ok((sa.clone(), filled));
+        }
+
+        crate::block::refuse_list_sql_isolation_escape(&step.name, raw_sql, false)?;
+        crate::block::refuse_sql_placeholders_outside_quotes(
+            &step.name,
+            raw_sql,
+            Some(engine),
+            conn_type,
+        )?;
+        let conn_catalog = crate::connection::connection_catalog(manifest);
+        let (step_sql, fresh_sa) = crate::asset::refresh_list_sql_step_assets(
+            manifest,
+            step,
+            raw_sql,
+            None,
+            &conn_catalog,
+        )?;
+        if step.sql.is_some() && crate::check::creates_remote_url(&fresh_sa) {
+            return Err(Error::BlockFailed {
+                step: step.name.clone(),
+                reason: format!(
+                    "step '{}' publishes, so it can't be inside a list: put it after the block",
+                    step.name
+                ),
+            });
+        }
+        let list_key = manifest
+            .block_of(&step.name)
+            .and_then(|b| b.for_each.as_ref())
+            .map_or("item", |f| f.key.as_str());
+        for created in &fresh_sa.creates {
+            let kind = fresh_sa
+                .declared_kind
+                .get(created)
+                .copied()
+                .unwrap_or(AssetKind::Table);
+            if matches!(kind, AssetKind::File | AssetKind::Directory) {
+                let written = fresh_sa.as_written(created);
+                return Err(Error::BlockFailed {
+                    step: step.name.clone(),
+                    reason: format!(
+                        "step '{}' writes {written} for each item: use a column in its path, \
+                         such as {{{{{list_key}}}}}",
+                        step.name
+                    ),
+                });
+            }
+            if kind == AssetKind::Table {
+                let norm = crate::block::normalize_local_table_ident(created);
+                if crate::block::is_reserved_internal_table(&norm)
+                    || forbidden_tables.contains(&norm)
+                {
+                    return Err(Error::BlockFailed {
+                        step: step.name.clone(),
+                        reason: format!(
+                            "step '{}' writes table '{norm}', which is reserved or collides with \
+                             another step or block",
+                            step.name
+                        ),
+                    });
+                }
+            }
+        }
+        if let Some(block) = manifest.block_of(&step.name) {
+            let mut effective_graph = asset_graph.clone();
+            for (k, v) in runtime_step_assets.iter() {
+                effective_graph.steps.insert(k.clone(), v.clone());
+            }
+            effective_graph
+                .steps
+                .insert(step.name.clone(), fresh_sa.clone());
+            let mut raw_overrides: HashMap<String, String> = HashMap::new();
+            let mut block_sqls: std::collections::BTreeMap<String, crate::introspect::StepSql> =
+                std::collections::BTreeMap::new();
+            for inner in block.steps.as_deref().unwrap_or_default() {
+                if inner.name == step.name {
+                    raw_overrides.insert(inner.name.clone(), raw_sql.to_string());
+                    block_sqls.insert(inner.name.clone(), step_sql.clone());
+                } else if let Some(sf) = inner.sql_file()
+                    && let Ok(text) = std::fs::read_to_string(dir.join(sf))
+                        .or_else(|_| std::fs::read_to_string(effective_source_dir.join(sf)))
+                {
+                    if let Ok((parsed, parsed_sa)) = crate::asset::refresh_list_sql_step_assets(
+                        manifest,
+                        inner,
+                        &text,
+                        None,
+                        &conn_catalog,
+                    ) {
+                        effective_graph.steps.insert(inner.name.clone(), parsed_sa);
+                        block_sqls.insert(inner.name.clone(), parsed);
+                    }
+                    raw_overrides.insert(inner.name.clone(), text);
+                }
+            }
+            crate::block::refuse_list_block_sql_rules(
+                manifest,
+                block,
+                dir,
+                &effective_graph,
+                &block_sqls,
+                &raw_overrides,
+                false,
+            )?;
+        }
+        let filled = crate::block::fill_sql_detailed(
+            &step.name,
+            raw_sql,
+            item,
+            &fresh_sa,
+            Some(engine),
+            conn_type,
+        )?;
+        let block_name = manifest
+            .block_of(&step.name)
+            .map_or(step.name.as_str(), |b| b.name.as_str());
+        for (path, kind) in &filled.local_read_paths {
+            super::block_run::verify_list_local_path(
+                dir,
+                &manifest.inputs,
+                block_name,
+                &item.key,
+                &step.name,
+                path,
+                true,
+                false,
+                *kind == AssetKind::Pattern,
+            )?;
+        }
+        for (path, kind) in &filled.local_write_paths {
+            super::block_run::verify_list_local_path(
+                dir,
+                &manifest.inputs,
+                block_name,
+                &item.key,
+                &step.name,
+                path,
+                false,
+                false,
+                *kind == AssetKind::Pattern,
+            )?;
+        }
+        for (tpl, kind) in &fresh_sa.sql_read_templates {
+            if crate::block::placeholders(tpl).is_empty() {
+                super::block_run::verify_list_local_path(
+                    dir,
+                    &manifest.inputs,
+                    block_name,
+                    &item.key,
+                    &step.name,
+                    tpl,
+                    true,
+                    false,
+                    *kind == AssetKind::Pattern,
+                )?;
+            }
+        }
+        for (tpl, kind) in &fresh_sa.sql_write_templates {
+            if crate::block::placeholders(tpl).is_empty() {
+                super::block_run::verify_list_local_path(
+                    dir,
+                    &manifest.inputs,
+                    block_name,
+                    &item.key,
+                    &step.name,
+                    tpl,
+                    false,
+                    false,
+                    *kind == AssetKind::Pattern,
+                )?;
+            }
+        }
+        if step.sql.is_some() {
+            for created in &fresh_sa.creates {
+                if fresh_sa
+                    .declared_kind
+                    .get(created)
+                    .copied()
+                    .unwrap_or(AssetKind::Table)
+                    == AssetKind::Table
+                {
+                    let norm = crate::block::normalize_local_table_ident(created);
+                    sql_table_producers.insert(norm, step.name.clone());
+                }
+            }
+        }
+        runtime_step_assets.insert(step.name.clone(), fresh_sa.clone());
+        Ok((fresh_sa, filled))
     }
 
     /// What `step`, filled for `item`, is checked against to see whether it may be passed
@@ -2157,9 +2395,10 @@ impl StepRun<'_> {
         &self,
         step: &crate::manifest::Step,
         item: &crate::block::Item,
+        step_assets_override: Option<&crate::asset::StepAssets>,
         progress: &Progress,
     ) -> ItemStepHashes {
-        let filled_sql = self.filled_item_sql_for_step(step, item);
+        let filled_sql = self.filled_item_sql_for_step(step, item, step_assets_override);
         let config = if step.sql_file().is_some() {
             filled_sql.as_ref().map(|filled| {
                 item_sql_config_hash(
@@ -2167,7 +2406,9 @@ impl StepRun<'_> {
                     step,
                     item,
                     &filled.sql,
-                    self.asset_graph.steps.get(&step.name),
+                    self.dir,
+                    self.effective_source_dir,
+                    step_assets_override.or_else(|| self.asset_graph.steps.get(&step.name)),
                     self.descriptors,
                     self.step_needs.get(&step.name),
                 )
@@ -2195,6 +2436,7 @@ impl StepRun<'_> {
         step: &crate::manifest::Step,
         item: &crate::block::Item,
         hashes: &ItemStepHashes,
+        step_assets_override: Option<&crate::asset::StepAssets>,
         owned: &ItemOwned<'_>,
         progress: &Progress,
     ) -> ItemFreshness {
@@ -2234,6 +2476,7 @@ impl StepRun<'_> {
                             &item.key,
                             self.dir,
                             self.asset_graph,
+                            step_assets_override,
                             self.state,
                             self.scrubber,
                             same_list_table_producers,
@@ -2327,6 +2570,9 @@ impl StepRun<'_> {
             preflight_freshness,
             has_later_table_mutator,
             session_catalog,
+            runtime_step_assets,
+            sql_table_producers,
+            forbidden_tables,
         } = sql_mode;
         let preexisting_unowned_dirs = owned.preexisting_dirs;
         let same_list_table_producers = owned.table_producers;
@@ -2367,7 +2613,8 @@ impl StepRun<'_> {
             }
         }
 
-        let hashes = self.item_step_hashes(step, item, progress);
+        let initial_sa_override = runtime_step_assets.get(&step.name).cloned();
+        let hashes = self.item_step_hashes(step, item, initial_sa_override.as_ref(), progress);
         let sql_hash = hashes.config.as_deref().unwrap_or_default();
         let param_hash = hashes.param.as_str();
 
@@ -2410,8 +2657,16 @@ impl StepRun<'_> {
                 }
             };
         let force_this_sql = force_run_sql && step.sql_file().is_some();
-        let freshness = preflight_freshness
-            .unwrap_or_else(|| self.item_freshness(step, item, &hashes, owned, progress));
+        let freshness = preflight_freshness.unwrap_or_else(|| {
+            self.item_freshness(
+                step,
+                item,
+                &hashes,
+                initial_sa_override.as_ref(),
+                owned,
+                progress,
+            )
+        });
         match freshness {
             ItemFreshness::Due => {}
             ItemFreshness::Fresh(_) if force_this_sql => {}
@@ -2608,14 +2863,9 @@ impl StepRun<'_> {
                 strip_env: self.all_declared_secret_vars,
                 scrubber: self.scrubber,
             };
-            let default_sa = crate::asset::StepAssets::default();
-            let step_assets = self
-                .asset_graph
-                .steps
-                .get(&step.name)
-                .unwrap_or(&default_sa);
             let mut check_section: Option<contract::CheckSection> = None;
             let mut executed_filled_sql: Option<crate::block::FilledSql> = None;
+            let mut executed_step_assets: Option<crate::asset::StepAssets> = None;
             let mut next_session_catalog: Option<crate::connection::SessionCatalog> = None;
             let result: Result<(StepOutput, bool)> = if step.is_check()
                 && let Some(source) = ProtocolSql::step(step, self.dir)
@@ -2630,13 +2880,19 @@ impl StepRun<'_> {
                         let conn_type =
                             crate::connection::resolved_step_connection(self.manifest, step)
                                 .map(|(_, kind)| kind);
-                        let filled = crate::block::fill_sql_detailed(
-                            &step.name,
-                            &raw_sql,
+                        let (sa, filled) = Self::validate_runtime_list_sql(
+                            self.manifest,
+                            self.dir,
+                            self.effective_source_dir,
+                            self.engine,
+                            self.asset_graph,
+                            step,
                             item,
-                            step_assets,
-                            Some(self.engine),
+                            &raw_sql,
                             conn_type,
+                            runtime_step_assets,
+                            sql_table_producers,
+                            forbidden_tables,
                         )?;
                         let query = check::check_query_from_text(
                             self.manifest,
@@ -2644,6 +2900,7 @@ impl StepRun<'_> {
                             &filled.sql,
                             self.local_catalog,
                         )?;
+                        executed_step_assets = Some(sa);
                         executed_filled_sql = Some(filled);
                         let step_session = StepSqlSession::for_step(
                             step,
@@ -2722,13 +2979,19 @@ impl StepRun<'_> {
                     let conn_type =
                         crate::connection::resolved_step_connection(self.manifest, step)
                             .map(|(_, kind)| kind);
-                    let filled = crate::block::fill_sql_detailed(
-                        &step.name,
-                        &raw_sql,
+                    let (sa, filled) = Self::validate_runtime_list_sql(
+                        self.manifest,
+                        self.dir,
+                        self.effective_source_dir,
+                        self.engine,
+                        self.asset_graph,
+                        step,
                         item,
-                        step_assets,
-                        Some(self.engine),
+                        &raw_sql,
                         conn_type,
+                        runtime_step_assets,
+                        sql_table_producers,
+                        forbidden_tables,
                     )?;
                     let step_session = StepSqlSession::for_step(
                         step,
@@ -2749,6 +3012,7 @@ impl StepRun<'_> {
                     };
                     let write_paths = filled.local_write_paths.clone();
                     let filled_sql_text = filled.sql.clone();
+                    executed_step_assets = Some(sa);
                     executed_filled_sql = Some(filled);
                     if let Some((alias, kind)) =
                         crate::connection::resolved_step_connection(self.manifest, step)
@@ -2919,12 +3183,16 @@ impl StepRun<'_> {
                     let raw_files =
                         collect_item_produced_files_with_sql(step, self.dir, effective_filled);
                     let files = classify_outputs(raw_files.clone(), true);
+                    let effective_sa = executed_step_assets
+                        .as_ref()
+                        .or(initial_sa_override.as_ref());
                     let (mut reads, _) = match collect_item_read_fingerprint_with_sql(
                         self.manifest,
                         step,
                         item_key,
                         self.dir,
                         self.asset_graph,
+                        effective_sa,
                         self.state,
                         self.scrubber,
                         same_list_table_producers,
@@ -2966,6 +3234,19 @@ impl StepRun<'_> {
                             .captured_hashes
                             .insert(step.name.clone(), captured_hash(value, self.scrubber));
                     }
+                    let effective_sql_hash_owned = executed_filled_sql.as_ref().map(|filled| {
+                        item_sql_config_hash(
+                            self.manifest,
+                            step,
+                            item,
+                            &filled.sql,
+                            self.dir,
+                            self.effective_source_dir,
+                            effective_sa.or_else(|| self.asset_graph.steps.get(&step.name)),
+                            self.descriptors,
+                            self.step_needs.get(&step.name),
+                        )
+                    });
                     let check_warned = check_section.as_ref().is_some_and(|c| !c.success);
                     let recorded_sql_hash = if check_warned
                         || output
@@ -2975,7 +3256,7 @@ impl StepRun<'_> {
                     {
                         ""
                     } else {
-                        sql_hash
+                        effective_sql_hash_owned.as_deref().unwrap_or(sql_hash)
                     };
                     if let Err(err) = self.state.record_step(
                         &state_key,
@@ -3318,7 +3599,7 @@ impl StepRun<'_> {
         earlier_steps: &[(String, String)],
         progress: &Progress,
     ) -> Option<String> {
-        let hashes = self.item_step_hashes(step, item, progress);
+        let hashes = self.item_step_hashes(step, item, None, progress);
         let config = hashes.config?;
         let params = hashes.param;
         let (mut reads, uncacheable) = collect_item_read_fingerprint_with_sql(
@@ -3327,6 +3608,7 @@ impl StepRun<'_> {
             &item.key,
             self.dir,
             self.asset_graph,
+            None,
             self.state,
             self.scrubber,
             same_list_table_producers,
@@ -3605,6 +3887,9 @@ pub(super) struct ItemSqlMode<'a> {
     pub(super) preflight_freshness: Option<ItemFreshness>,
     pub(super) has_later_table_mutator: bool,
     pub(super) session_catalog: &'a mut crate::connection::SessionCatalog,
+    pub(super) runtime_step_assets: &'a mut HashMap<String, crate::asset::StepAssets>,
+    pub(super) sql_table_producers: &'a mut HashMap<String, String>,
+    pub(super) forbidden_tables: &'a std::collections::HashSet<String>,
 }
 
 pub(super) enum ItemFreshness {
@@ -4170,13 +4455,18 @@ pub(super) fn item_state_key(
 }
 
 /// Config hash for a filled SQL or check step inside a list, covering the filled SQL text,
-/// check severity, connection/extension/secret configuration, and item values whenever the
-/// SQL references `getenv`.
+/// the owning block name, the block's ordered SQL chain (so removing, adding, or reordering
+/// SQL steps invalidates cached per-item rows), check severity, connection/extension/secret
+/// configuration, and every item column value (covering both direct and indirect `getenv`
+/// reads through views or macros).
+#[allow(clippy::too_many_arguments)]
 fn item_sql_config_hash(
     manifest: &Manifest,
     step: &crate::manifest::Step,
     item: &crate::block::Item,
     filled_sql: &str,
+    dir: &Path,
+    effective_source_dir: &Path,
     step_assets: Option<&crate::asset::StepAssets>,
     descriptors: &[crate::connection::ConnectionDescriptor],
     needs: Option<&crate::connection::Needs>,
@@ -4190,28 +4480,39 @@ fn item_sql_config_hash(
         needs,
     );
     let mut extra = String::new();
-    if let Some(key) = manifest
-        .block_of(&step.name)
-        .and_then(|b| b.for_each.as_ref())
-        .map(|f| f.key.as_str())
-    {
-        extra.push_str(":list_key=");
-        extra.push_str(key);
+    if let Some(block) = manifest.block_of(&step.name) {
+        extra.push_str(":block=");
+        extra.push_str(&block.name);
+        if let Some(key) = block.for_each.as_ref().map(|f| f.key.as_str()) {
+            extra.push_str(":list_key=");
+            extra.push_str(key);
+        }
+        let mut chain_buf = String::new();
+        for inner in block.steps.as_deref().unwrap_or_default() {
+            if let Some(sql_file) = inner.sql.as_deref() {
+                chain_buf.push_str(&inner.name);
+                chain_buf.push('\x1f');
+                chain_buf.push_str(sql_file);
+                chain_buf.push('\x1f');
+                if let Ok(bytes) = std::fs::read(dir.join(sql_file))
+                    .or_else(|_| std::fs::read(effective_source_dir.join(sql_file)))
+                {
+                    chain_buf.push_str(&crate::state::content_hash(&bytes));
+                }
+                chain_buf.push('\n');
+            }
+        }
+        extra.push_str(":chain=");
+        extra.push_str(&crate::state::content_hash(chain_buf.as_bytes()));
     }
     if step.is_check() {
         extra.push_str(":severity=");
         extra.push_str(step.severity_or_default().as_str());
     }
-    if filled_sql.to_ascii_lowercase().contains("getenv") {
-        let bytes = serde_json::to_vec(&item.values).unwrap_or_default();
-        extra.push_str(":item=");
-        extra.push_str(&crate::state::content_hash(&bytes));
-    }
-    if extra.is_empty() {
-        base
-    } else {
-        crate::state::content_hash(format!("{base}{extra}").as_bytes())
-    }
+    let bytes = serde_json::to_vec(&item.values).unwrap_or_default();
+    extra.push_str(":item=");
+    extra.push_str(&crate::state::content_hash(&bytes));
+    crate::state::content_hash(format!("{base}{extra}").as_bytes())
 }
 
 /// Config hash for one filled item step. Folds a SHA-256 hash of `item.values` (never
@@ -4272,6 +4573,7 @@ fn collect_item_read_fingerprint(
         "",
         dir,
         asset_graph,
+        None,
         state,
         scrubber,
         same_list_table_producers,
@@ -4281,7 +4583,7 @@ fn collect_item_read_fingerprint(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "item read fingerprinting requires manifest, step, item key, paths, graph, state, scrubber, table producers, and filled SQL"
+    reason = "item read fingerprinting requires manifest, step, item key, paths, graph, step assets override, state, scrubber, table producers, and filled SQL"
 )]
 fn collect_item_read_fingerprint_with_sql(
     manifest: &Manifest,
@@ -4289,6 +4591,7 @@ fn collect_item_read_fingerprint_with_sql(
     item_key: &str,
     dir: &Path,
     asset_graph: &AssetGraph,
+    step_assets_override: Option<&crate::asset::StepAssets>,
     state: &dyn StateBackend,
     scrubber: &crate::secrets::SecretScrubber,
     same_list_table_producers: &HashMap<String, (String, String)>,
@@ -4355,7 +4658,7 @@ fn collect_item_read_fingerprint_with_sql(
     }
     let mut has_uncacheable_read = false;
     if step.sql_file().is_some()
-        && let Some(sa) = asset_graph.steps.get(&step.name)
+        && let Some(sa) = step_assets_override.or_else(|| asset_graph.steps.get(&step.name))
     {
         if sa.reads_whole_database || sa.reads_measures {
             has_uncacheable_read = true;
@@ -4948,6 +5251,9 @@ mod tests {
                 std::collections::HashSet::new()
             };
         let mut session_catalog = crate::connection::SessionCatalog::default();
+        let mut runtime_step_assets = HashMap::new();
+        let mut sql_table_producers = HashMap::new();
+        let forbidden_tables = std::collections::HashSet::new();
         step_run.run_item_step(
             filled,
             item,
@@ -4963,6 +5269,9 @@ mod tests {
                 preflight_freshness: None,
                 has_later_table_mutator: false,
                 session_catalog: &mut session_catalog,
+                runtime_step_assets: &mut runtime_step_assets,
+                sql_table_producers: &mut sql_table_producers,
+                forbidden_tables: &forbidden_tables,
             },
             &mut progress,
         )

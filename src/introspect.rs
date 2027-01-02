@@ -430,12 +430,12 @@ impl SqlAssets {
     /// preserving whether the statement created or changed the table for statement-level
     /// readings.
     fn record_table_output(&mut self, table: TableAsset, verb: OutputVerb) {
+        if table.parts.len() >= 2 {
+            self.qualified_writes.insert(table.parts.join("."));
+        }
         if table.is_scratch() {
             self.internal.insert(table.name);
             return;
-        }
-        if table.parts.len() >= 2 {
-            self.qualified_writes.insert(table.parts.join("."));
         }
         if let Some(key) = &table.through_key {
             self.through_write_keys.insert(key.clone());
@@ -458,12 +458,12 @@ impl SqlAssets {
     /// file changes that file at the graph level while remaining a destroy at the
     /// statement level.
     fn record_table_destroyed(&mut self, table: TableAsset) {
+        if table.parts.len() >= 2 {
+            self.qualified_writes.insert(table.parts.join("."));
+        }
         if table.is_scratch() {
             self.internal.insert(table.name);
         } else {
-            if table.parts.len() >= 2 {
-                self.qualified_writes.insert(table.parts.join("."));
-            }
             if table.kind == AssetKind::File {
                 if let Some(key) = &table.through_key {
                     self.through_write_keys.insert(key.clone());
@@ -2957,14 +2957,21 @@ fn extract_from_statement_in_scope(
             }
         }
 
-        // ALTER VIEW — modifies the view (change), new query reads from tables (inputs)
+        // ALTER VIEW — modifies the view (change), new query reads from tables (inputs),
+        // and RENAME TO creates the destination view name.
         Statement::AlterView(AlterView {
             name, operation, ..
         }) => {
             assets.form = StatementForm::Mutate;
             assets.record_table_output(naming.object(name), OutputVerb::Change);
-            if let AlterViewOperation::As { query, .. } = operation {
-                extract_inputs_from_query(query, assets, naming, scope);
+            match operation {
+                AlterViewOperation::As { query, .. } => {
+                    extract_inputs_from_query(query, assets, naming, scope);
+                }
+                AlterViewOperation::RenameTo { new_name } => {
+                    assets.record_table_output(naming.object(new_name), OutputVerb::Create);
+                }
+                _ => {}
             }
         }
 

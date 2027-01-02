@@ -15,7 +15,7 @@
 //! [`refuse_unbuilt`] stops a run that holds an unbuilt setting (block `retry:`, or
 //! `{{column}}` inside a wait's `query`), naming the setting it can't run yet.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use indexmap::IndexMap;
@@ -184,7 +184,7 @@ fn token(column: &str) -> String {
 
 /// Each `{{column}}` in `text`: where it is and the column it names. A column's name is a
 /// letter or `_`, then letters, digits and `_`; spaces may sit inside the braces.
-fn placeholders(text: &str) -> Vec<(std::ops::Range<usize>, &str)> {
+pub(crate) fn placeholders(text: &str) -> Vec<(std::ops::Range<usize>, &str)> {
     let mut found = Vec::new();
     let mut from = 0;
     while let Some(open) = text[from..].find("{{").map(|at| from + at) {
@@ -753,6 +753,12 @@ fn match_local_sql_asset(
     if read.is_none() && write.is_none() {
         return (None, None, Vec::new());
     }
+    let static_read_norms: std::collections::HashSet<String> = assets
+        .sql_read_templates
+        .keys()
+        .filter(|tpl| placeholders(tpl).is_empty())
+        .map(|tpl| crate::manifest::normalize_declared_path(tpl).to_lowercase())
+        .collect();
     let matched_reads = if let Some(rk) = read {
         let pat = crate::manifest::normalize_declared_path(&as_pattern(decoded, rk)).to_lowercase();
         let pat_file =
@@ -772,6 +778,12 @@ fn match_local_sql_asset(
                 continue;
             }
             let norm = crate::manifest::normalize_declared_path(name).to_lowercase();
+            // Do not suppress a wildcarded graph read when the same SQL step also has a
+            // static (placeholder-free) read template that resolves to that exact key
+            // (for example `read_csv('data/{{ticker}}.csv')` alongside `read_csv('data/*.csv')`).
+            if static_read_norms.contains(&norm) {
+                continue;
+            }
             if norm == pat || norm == pat_file {
                 matched.push(name.clone());
                 continue;
@@ -1651,6 +1663,172 @@ fn fill_sql_literal(
     Ok(quote_sql_string_literal(filled_decoded, connection))
 }
 
+/// Whether the DuckDB string literal at `lit_idx` appears in a file-path SQL position
+/// (inside a file reader call, after `COPY ... TO`/`FROM`, `EXPORT`/`IMPORT DATABASE`,
+/// `ATTACH`, or in a `FROM`/`JOIN` table reference) rather than an ordinary SQL data
+/// expression such as `SELECT '{{src_file}}' AS source_name`.
+fn duckdb_literal_is_path_position(tokens: &[crate::duckdb_tokens::Token], lit_idx: usize) -> bool {
+    let prev_non_comment = |mut idx: usize| -> Option<(usize, &str)> {
+        while idx > 0 {
+            idx -= 1;
+            if !tokens[idx].is_comment() {
+                return Some((idx, tokens[idx].word.as_str()));
+            }
+        }
+        None
+    };
+
+    let Some((prev_idx, prev_word)) = prev_non_comment(lit_idx) else {
+        return false;
+    };
+    let prev_lc = prev_word.to_ascii_lowercase();
+    if matches!(prev_lc.as_str(), "to" | "join" | "attach" | "database") {
+        return true;
+    }
+    if prev_lc == "exists"
+        && let Some((ni, nw)) = prev_non_comment(prev_idx)
+        && nw.eq_ignore_ascii_case("not")
+        && let Some((ii, iw)) = prev_non_comment(ni)
+        && iw.eq_ignore_ascii_case("if")
+        && let Some((_, aw)) = prev_non_comment(ii)
+        && (aw.eq_ignore_ascii_case("attach") || aw.eq_ignore_ascii_case("database"))
+    {
+        return true;
+    }
+    // `FROM '...'` is a table/file path unless it is `IS [NOT] DISTINCT FROM` or inside
+    // `EXTRACT`/`TRIM`/`SUBSTRING`/`OVERLAY`.
+    if prev_lc == "from" {
+        if let Some((di, dw)) = prev_non_comment(prev_idx)
+            && dw.eq_ignore_ascii_case("distinct")
+            && let Some((bi, bw)) = prev_non_comment(di)
+            && (bw.eq_ignore_ascii_case("is")
+                || (bw.eq_ignore_ascii_case("not")
+                    && prev_non_comment(bi).is_some_and(|(_, w)| w.eq_ignore_ascii_case("is"))))
+        {
+            return false;
+        }
+        // Check whether immediately enclosed in `TRIM(...)`/`EXTRACT(...)`/`SUBSTRING(...)`/`OVERLAY(...)`.
+        let mut pdepth = 0usize;
+        let mut scan = prev_idx;
+        while let Some((si, sw)) = prev_non_comment(scan) {
+            scan = si;
+            if sw == ")" {
+                pdepth += 1;
+            } else if sw == "(" {
+                if pdepth == 0 {
+                    if let Some((_, fn_word)) = prev_non_comment(si) {
+                        let fn_lc = fn_word.to_ascii_lowercase();
+                        if matches!(
+                            fn_lc.as_str(),
+                            "extract"
+                                | "trim"
+                                | "btrim"
+                                | "ltrim"
+                                | "rtrim"
+                                | "substring"
+                                | "overlay"
+                        ) {
+                            return false;
+                        }
+                    }
+                    break;
+                }
+                pdepth -= 1;
+            } else if sw == ";" && pdepth == 0 {
+                break;
+            }
+        }
+        return true;
+    }
+
+    // Walk backward across balanced brackets/parens to check enclosing file-reader calls
+    // (such as `read_csv('{{src}}')`, `read_csv(['{{src}}'])`, `read_csv(files='{{src}}')`)
+    // and `FROM t, '{{src}}'` / `FROM ('{{src}}' JOIN ...)` table lists.
+    let named_arg_non_file = (prev_word == "=" || prev_word == ":=")
+        && prev_non_comment(prev_idx).is_some_and(|(_, param)| {
+            let p = param.to_ascii_lowercase();
+            !matches!(p.as_str(), "files" | "file" | "path" | "paths" | "filename")
+        });
+    if named_arg_non_file {
+        return false;
+    }
+    let mut pdepth = 0usize;
+    let mut bdepth = 0usize;
+    let mut saw_comma_at_top = false;
+    let mut scan = lit_idx;
+    while let Some((si, sw)) = prev_non_comment(scan) {
+        scan = si;
+        match sw {
+            ")" => pdepth += 1,
+            "]" => bdepth += 1,
+            "[" => {
+                bdepth = bdepth.saturating_sub(1);
+            }
+            "(" => {
+                if pdepth == 0 {
+                    if let Some((_, fn_word)) = prev_non_comment(si) {
+                        let fn_lc = fn_word.to_ascii_lowercase();
+                        if fn_lc.starts_with("read_")
+                            || fn_lc.ends_with("_scan")
+                            || matches!(fn_lc.as_str(), "glob" | "st_read" | "load_aws_credentials")
+                        {
+                            return true;
+                        }
+                        if matches!(fn_lc.as_str(), "from" | "join" | ",") {
+                            return true;
+                        }
+                        return false;
+                    }
+                    return false;
+                }
+                pdepth -= 1;
+            }
+            "," if pdepth == 0 && bdepth == 0 => {
+                saw_comma_at_top = true;
+            }
+            ";" if pdepth == 0 => return false,
+            _ if pdepth == 0 && bdepth == 0 => {
+                let lc = sw.to_ascii_lowercase();
+                if saw_comma_at_top {
+                    if matches!(lc.as_str(), "from" | "join") {
+                        return true;
+                    }
+                    if matches!(
+                        lc.as_str(),
+                        "select"
+                            | "where"
+                            | "having"
+                            | "group"
+                            | "order"
+                            | "set"
+                            | "values"
+                            | "returning"
+                    ) {
+                        return false;
+                    }
+                } else if matches!(
+                    lc.as_str(),
+                    "select"
+                        | "where"
+                        | "having"
+                        | "group"
+                        | "order"
+                        | "set"
+                        | "values"
+                        | "returning"
+                        | "as"
+                        | "="
+                        | ":="
+                ) {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Like [`fill_sql`], also returning the concrete local paths filled into string literals,
 /// accepting an explicit engine for tokenization and an optional target connection dialect
 /// for SQL string-literal escaping.
@@ -1752,8 +1930,12 @@ pub(crate) fn fill_sql_detailed(
                     run_start = None;
                     let decoded_placeholders = placeholders(&decoded);
                     if !decoded_placeholders.is_empty() {
-                        let (read_kind, write_kind, matched_reads) =
-                            match_local_sql_asset(&decoded, assets);
+                        let is_path_pos = duckdb_literal_is_path_position(tokens, i);
+                        let (read_kind, write_kind, matched_reads) = if is_path_pos {
+                            match_local_sql_asset(&decoded, assets)
+                        } else {
+                            (None, None, Vec::new())
+                        };
                         let safe_path = read_kind.is_some() || write_kind.is_some();
                         let filled = fill_string(step_name, &decoded, item, safe_path)?;
                         if filled.contains('\0') {
@@ -3374,64 +3556,269 @@ pub(crate) fn refuse_list_sql_placeholders_outside_quotes(
     Ok(())
 }
 
-/// Refuse SQL and operator patterns inside a `for_each` list that would write a shared
-/// table, reach last run's published table in `main` before the item has made its own copy,
-/// or read an item's private table through an operator that opens the database directly.
-pub(crate) fn refuse_list_sql_rules(
+/// Internal state tables managed by arc in `main` that list SQL steps may never write
+/// or replace.
+pub(crate) const RESERVED_INTERNAL_TABLES: &[&str] = &["_arcform_state", "_arcform_runs"];
+
+/// Whether `name` (normalised or raw) matches one of arc's reserved internal tables.
+pub(crate) fn is_reserved_internal_table(name: &str) -> bool {
+    let norm = normalize_local_table_ident(name);
+    RESERVED_INTERNAL_TABLES.contains(&norm.as_str())
+}
+
+/// Refuse statements in a list SQL step that would redirect DuckDB's active database,
+/// schema, or `search_path` out of `_arcform_item` (`USE`, `SET`/`RESET` of
+/// `search_path`/`schema`/`current_schema`/`default_schema`, `PRAGMA search_path`/`schema`,
+/// `ALTER ... SET SCHEMA`, or `CALL set_search_path(...)`).
+pub(crate) fn refuse_list_sql_isolation_escape(
+    step_name: &str,
+    sql: &str,
+    for_validation: bool,
+) -> Result<()> {
+    let make_err = |msg: String| {
+        if for_validation {
+            Error::ManifestValidation(msg)
+        } else {
+            Error::BlockFailed {
+                step: step_name.to_string(),
+                reason: msg,
+            }
+        }
+    };
+    let (batches, _) = crate::engine::cli_batches_and_commands(sql.as_bytes());
+    for batch in &batches {
+        let normalized = crate::engine::strip_unicode_spaces(&batch.text);
+        let batch_sql = String::from_utf8_lossy(&normalized);
+        for (start, end) in crate::introspect::statement_byte_ranges(&batch_sql) {
+            let Some(stmt) = batch_sql.get(start..end) else {
+                continue;
+            };
+            let words = sql_statement_words(stmt);
+            let Some(first) = words.first() else {
+                continue;
+            };
+            let f = first.as_str();
+            if f == "use" {
+                return Err(make_err(format!(
+                    "step '{step_name}' uses USE inside a list, which would redirect writes out \
+                     of the item's private schema"
+                )));
+            }
+            if f == "set" || f == "reset" {
+                let mut idx = 1;
+                if words
+                    .get(idx)
+                    .is_some_and(|w| matches!(w.as_str(), "local" | "global" | "session"))
+                {
+                    idx += 1;
+                }
+                if words.get(idx).is_some_and(|w| {
+                    matches!(
+                        w.as_str(),
+                        "search_path" | "schema" | "current_schema" | "default_schema"
+                    )
+                }) {
+                    return Err(make_err(format!(
+                        "step '{step_name}' changes the schema or search_path inside a list, \
+                         which would redirect writes out of the item's private schema"
+                    )));
+                }
+            }
+            if f == "pragma"
+                && words.get(1).is_some_and(|w| {
+                    matches!(
+                        w.as_str(),
+                        "search_path" | "schema" | "current_schema" | "default_schema"
+                    )
+                })
+            {
+                return Err(make_err(format!(
+                    "step '{step_name}' changes the schema or search_path inside a list, which \
+                     would redirect writes out of the item's private schema"
+                )));
+            }
+            if f == "call"
+                && words
+                    .get(1)
+                    .is_some_and(|w| w == "set_search_path" || w == "set_schema")
+            {
+                return Err(make_err(format!(
+                    "step '{step_name}' changes the schema or search_path inside a list, which \
+                     would redirect writes out of the item's private schema"
+                )));
+            }
+            if f == "alter"
+                && words
+                    .windows(2)
+                    .any(|pair| pair[0] == "set" && pair[1] == "schema")
+            {
+                return Err(make_err(format!(
+                    "step '{step_name}' uses ALTER ... SET SCHEMA inside a list, which would \
+                     move an item's private relation into a shared schema"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Extract lowercased SQL word tokens (skipping comments and string literals) from a single
+/// statement for list-SQL lifetime and isolation checks.
+fn sql_statement_words(stmt: &str) -> Vec<String> {
+    let bytes = stmt.as_bytes();
+    let mut words = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        let (end, is_comment) = crate::introspect::next_piece(bytes, i);
+        if is_comment {
+            i = end;
+            continue;
+        }
+        match bytes[i] {
+            b'"' | b'`' => {
+                let inner = stmt.get(i + 1..end.saturating_sub(1)).unwrap_or("");
+                words.push(inner.to_lowercase());
+            }
+            b if crate::engine::is_tag_byte(b, true) => {
+                words.push(stmt[i..end].to_lowercase());
+            }
+            _ => {}
+        }
+        i = end;
+    }
+    words
+}
+
+/// Classify a statement's DDL lifetime effect for `refuse_list_block_sql_rules`:
+/// whether it creates a `TEMP`/`TEMPORARY` relation, or renames `old -> new`.
+fn classify_stmt_lifetime(stmt: &str) -> (bool, Option<(String, String)>) {
+    let words = sql_statement_words(stmt);
+    let Some(first) = words.first().map(String::as_str) else {
+        return (false, None);
+    };
+    if first == "create" {
+        let mut idx = 1;
+        if words.get(idx).map(String::as_str) == Some("or")
+            && words.get(idx + 1).map(String::as_str) == Some("replace")
+        {
+            idx += 2;
+        }
+        let is_temp = matches!(
+            words.get(idx).map(String::as_str),
+            Some("temp" | "temporary")
+        );
+        return (is_temp, None);
+    }
+    if first == "alter" && matches!(words.get(1).map(String::as_str), Some("table" | "view")) {
+        let mut idx = 2;
+        if words.get(idx).map(String::as_str) == Some("if")
+            && words.get(idx + 1).map(String::as_str) == Some("exists")
+        {
+            idx += 2;
+        }
+        if let Some(old_name) = words.get(idx)
+            && words.get(idx + 1).map(String::as_str) == Some("rename")
+            && words.get(idx + 2).map(String::as_str) == Some("to")
+            && let Some(new_name) = words.get(idx + 3)
+        {
+            return (
+                false,
+                Some((
+                    normalize_local_table_ident(old_name),
+                    normalize_local_table_ident(new_name),
+                )),
+            );
+        }
+    }
+    (false, None)
+}
+
+/// Refuse SQL, wait, and operator patterns inside a single `for_each` block that would
+/// escape `_arcform_item`, write a shared or reserved internal table, reach last run's
+/// published table in `main` before the item has made its own copy (accounting for
+/// `TEMP` session expiration and `ALTER ... RENAME TO` retirement), or read an item's
+/// private table through an operator or wait query.
+pub(crate) fn refuse_list_block_sql_rules(
     manifest: &Manifest,
+    block: &Step,
+    dir: &Path,
     graph: &crate::asset::AssetGraph,
     step_sqls: &std::collections::BTreeMap<String, crate::introspect::StepSql>,
+    raw_sql_overrides: &HashMap<String, String>,
+    for_validation: bool,
 ) -> Result<()> {
-    for block in manifest.blocks() {
-        let Some(list) = block.for_each.as_ref() else {
-            continue;
-        };
-        let inner_steps = block.steps.as_deref().unwrap_or_default();
-        if inner_steps.is_empty() {
-            continue;
-        }
-
-        // Tables made by any step outside this block, plus this block's own `for_each.table`.
-        let mut outside_tables: BTreeSet<String> = BTreeSet::new();
-        let mut outside_create_tables: BTreeSet<String> = BTreeSet::new();
-        if let Some(src) = list.table.as_deref() {
-            let norm = normalize_local_table_ident(src);
-            outside_tables.insert(norm.clone());
-            outside_create_tables.insert(norm);
-        }
-        for (step_name, sa) in &graph.steps {
-            let owner_block = manifest.block_of(step_name);
-            if owner_block.map(|b| b.name.as_str()) == Some(block.name.as_str()) {
-                continue;
+    let Some(list) = block.for_each.as_ref() else {
+        return Ok(());
+    };
+    let inner_steps = block.steps.as_deref().unwrap_or_default();
+    if inner_steps.is_empty() {
+        return Ok(());
+    }
+    let make_err = |step_name: &str, msg: String| {
+        if for_validation {
+            Error::ManifestValidation(msg)
+        } else {
+            Error::BlockFailed {
+                step: step_name.to_string(),
+                reason: msg,
             }
-            let other_conditional =
-                block.only_if.is_some() && owner_block.is_some_and(|b| b.only_if.is_some());
-            for p in &sa.produces {
-                if sa.declared_kind.get(p).copied().unwrap_or(AssetKind::Table) == AssetKind::Table
-                {
-                    let norm = normalize_local_table_ident(p);
-                    outside_tables.insert(norm.clone());
-                    if !other_conditional {
-                        outside_create_tables.insert(norm);
-                    }
+        }
+    };
+
+    // Tables made by any step outside this block, plus this block's own `for_each.table`.
+    let mut outside_tables: BTreeSet<String> = BTreeSet::new();
+    let mut outside_create_tables: BTreeSet<String> = BTreeSet::new();
+    if let Some(src) = list.table.as_deref() {
+        let norm = normalize_local_table_ident(src);
+        outside_tables.insert(norm.clone());
+        outside_create_tables.insert(norm);
+    }
+    for (step_name, sa) in &graph.steps {
+        let owner_block = manifest.block_of(step_name);
+        if owner_block.map(|b| b.name.as_str()) == Some(block.name.as_str()) {
+            continue;
+        }
+        let other_conditional =
+            block.only_if.is_some() && owner_block.is_some_and(|b| b.only_if.is_some());
+        for p in &sa.produces {
+            if sa.declared_kind.get(p).copied().unwrap_or(AssetKind::Table) == AssetKind::Table {
+                let norm = normalize_local_table_ident(p);
+                outside_tables.insert(norm.clone());
+                if !other_conditional {
+                    outside_create_tables.insert(norm);
                 }
             }
         }
+    }
 
-        // Unqualified local tables created by SQL steps inside this block (which live in
-        // `_arcform_item` while an item runs and are stacked into `main` only at the end).
-        let mut block_sql_tables: BTreeSet<String> = BTreeSet::new();
-        for inner in inner_steps {
-            if inner.sql.is_none() {
-                continue;
+    // Unqualified local tables created by SQL steps inside this block (which live in
+    // `_arcform_item` while an item runs and are stacked into `main` only at the end).
+    let mut block_sql_tables: BTreeSet<String> = BTreeSet::new();
+    for inner in inner_steps {
+        if inner.sql.is_none() {
+            continue;
+        }
+        if let Some(sa) = graph.steps.get(&inner.name) {
+            for created in &sa.creates {
+                if sa
+                    .declared_kind
+                    .get(created)
+                    .copied()
+                    .unwrap_or(AssetKind::Table)
+                    == AssetKind::Table
+                {
+                    block_sql_tables.insert(normalize_local_table_ident(created));
+                }
             }
-            if let Some(sa) = graph.steps.get(&inner.name) {
-                for created in &sa.creates {
-                    if sa
-                        .declared_kind
-                        .get(created)
-                        .copied()
-                        .unwrap_or(AssetKind::Table)
+        }
+        if let Some(step_sql) = step_sqls.get(&inner.name) {
+            for stmt in &step_sql.statements {
+                for created in &stmt.creates {
+                    if stmt.kinds.get(created).copied().unwrap_or(AssetKind::Table)
                         == AssetKind::Table
                     {
                         block_sql_tables.insert(normalize_local_table_ident(created));
@@ -3439,17 +3826,15 @@ pub(crate) fn refuse_list_sql_rules(
                 }
             }
         }
+    }
 
-        // Operators open the Protocol database directly without `_arcform_item` in their
-        // `search_path`, so an operator inside a list cannot read an item's private table.
-        if !block_sql_tables.is_empty() {
-            for inner in inner_steps {
-                let Some(op_ref) = inner.op.as_deref() else {
-                    continue;
-                };
-                let Some(sa) = graph.steps.get(&inner.name) else {
-                    continue;
-                };
+    // Operators and wait queries open the database without `_arcform_item` on their
+    // `search_path`, so neither can read an item's private tables.
+    if !block_sql_tables.is_empty() {
+        for inner in inner_steps {
+            if let Some(op_ref) = inner.op.as_deref()
+                && let Some(sa) = graph.steps.get(&inner.name)
+            {
                 for read in &sa.reads {
                     if sa
                         .declared_kind
@@ -3461,123 +3846,289 @@ pub(crate) fn refuse_list_sql_rules(
                         let norm = normalize_local_table_ident(read);
                         if block_sql_tables.contains(&norm) {
                             let display = sa.as_written(read);
-                            return Err(Error::ManifestValidation(format!(
-                                "step '{}' ({op_ref}) reads '{display}', which is an item's \
-                                 private table in block '{}': operators inside a list can't read \
-                                 tables made by SQL steps in the same list; move '{}' after the \
-                                 block or use SQL",
-                                inner.name, block.name, inner.name
-                            )));
+                            return Err(make_err(
+                                &inner.name,
+                                format!(
+                                    "step '{}' ({op_ref}) reads '{display}', which is an item's \
+                                     private table in block '{}': operators inside a list can't \
+                                     read tables made by SQL steps in the same list; move '{}' \
+                                     after the block or use SQL",
+                                    inner.name, block.name, inner.name
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+            if inner
+                .wait
+                .as_ref()
+                .and_then(|w| w.r#for.query.as_ref())
+                .is_some()
+                && let Some(sa) = graph.steps.get(&inner.name)
+            {
+                for read in &sa.reads {
+                    if sa
+                        .declared_kind
+                        .get(read)
+                        .copied()
+                        .unwrap_or(AssetKind::Table)
+                        == AssetKind::Table
+                    {
+                        let norm = normalize_local_table_ident(read);
+                        if block_sql_tables.contains(&norm) {
+                            let display = sa.as_written(read);
+                            return Err(make_err(
+                                &inner.name,
+                                format!(
+                                    "wait step '{}' in block '{}' reads '{display}', which is an \
+                                     item's private table made by SQL inside the same list: waits \
+                                     poll shared state, not an item's scratch tables",
+                                    inner.name, block.name
+                                ),
+                            ));
                         }
                     }
                 }
             }
         }
+    }
 
-        // Statement-by-statement check across the block's SQL and check steps in run order.
-        let mut item_created_tables: BTreeSet<String> = BTreeSet::new();
-        for inner in inner_steps {
-            if inner.sql_file().is_none() {
-                continue;
-            }
-            let Some(step_sql) = step_sqls.get(&inner.name) else {
-                continue;
-            };
-            for stmt in &step_sql.statements {
-                if let Some(target) = stmt.qualified_writes.iter().next() {
-                    return Err(Error::ManifestValidation(format!(
+    // Statement-by-statement check across the block's SQL and check steps in run order.
+    let mut item_created_tables: BTreeSet<String> = BTreeSet::new();
+    for inner in inner_steps {
+        let Some(sql_file) = inner.sql_file() else {
+            continue;
+        };
+        let raw_sql = raw_sql_overrides
+            .get(&inner.name)
+            .cloned()
+            .or_else(|| std::fs::read_to_string(dir.join(sql_file)).ok());
+        if let Some(ref sql_text) = raw_sql
+            && crate::connection::resolved_step_connection(manifest, inner).is_none()
+        {
+            refuse_list_sql_isolation_escape(&inner.name, sql_text, for_validation)?;
+        }
+        let Some(step_sql) = step_sqls.get(&inner.name) else {
+            continue;
+        };
+        // Temporary tables/views expire when each SQL step's DuckDB process exits.
+        let mut step_temp_tables: BTreeSet<String> = BTreeSet::new();
+        for (stmt_idx, stmt) in step_sql.statements.iter().enumerate() {
+            if let Some(target) = stmt.qualified_writes.iter().next() {
+                return Err(make_err(
+                    &inner.name,
+                    format!(
                         "step '{}' writes '{target}', which each item shares: write a table \
                          without a schema, and arc stacks them",
                         inner.name
-                    )));
-                }
-                for parts in &stmt.table_input_parts {
-                    if parts.len() >= 2
-                        && parts[parts.len() - 2] == "main"
-                        && let Some(tbl) = parts.last()
-                        && block_sql_tables.contains(tbl)
-                    {
-                        return Err(Error::ManifestValidation(format!(
+                    ),
+                ));
+            }
+            for parts in &stmt.table_input_parts {
+                if parts.len() >= 2
+                    && parts[parts.len() - 2] == "main"
+                    && let Some(tbl) = parts.last()
+                    && block_sql_tables.contains(tbl)
+                {
+                    return Err(make_err(
+                        &inner.name,
+                        format!(
                             "step '{}' reads '{}' before the item has made it (DuckDB would read \
                              last run's published table)",
                             inner.name,
                             parts.join(".")
-                        )));
-                    }
+                        ),
+                    ));
                 }
-                for input in &stmt.inputs {
-                    if stmt.kinds.get(input).copied().unwrap_or(AssetKind::Table)
-                        == AssetKind::Table
+            }
+            let stmt_slice = raw_sql.as_deref().and_then(|src| {
+                step_sql
+                    .byte_ranges
+                    .get(stmt_idx)
+                    .and_then(|r| *r)
+                    .and_then(|(s, e)| src.get(s..e))
+            });
+            let (is_temp_create, rename_pair) = stmt_slice
+                .map(classify_stmt_lifetime)
+                .unwrap_or((false, None));
+            let is_live =
+                |norm: &str, persistent: &BTreeSet<String>, temps: &BTreeSet<String>| -> bool {
+                    persistent.contains(norm) || temps.contains(norm)
+                };
+
+            for input in &stmt.inputs {
+                if stmt.kinds.get(input).copied().unwrap_or(AssetKind::Table) == AssetKind::Table {
+                    let norm = normalize_local_table_ident(input);
+                    if block_sql_tables.contains(&norm)
+                        && !is_live(&norm, &item_created_tables, &step_temp_tables)
                     {
-                        let norm = normalize_local_table_ident(input);
-                        if block_sql_tables.contains(&norm) && !item_created_tables.contains(&norm)
-                        {
-                            return Err(Error::ManifestValidation(format!(
+                        return Err(make_err(
+                            &inner.name,
+                            format!(
                                 "step '{}' reads '{input}' before the item has made it (DuckDB \
                                  would read last run's published table)",
                                 inner.name
-                            )));
-                        }
+                            ),
+                        ));
                     }
                 }
-                for target in &stmt.destroys {
-                    let norm = normalize_local_table_ident(target);
-                    if !item_created_tables.contains(&norm) {
-                        if outside_tables.contains(&norm) {
-                            return Err(Error::ManifestValidation(format!(
+            }
+            for target in &stmt.destroys {
+                let norm = normalize_local_table_ident(target);
+                if is_reserved_internal_table(&norm) {
+                    return Err(make_err(
+                        &inner.name,
+                        format!(
+                            "step '{}' writes reserved internal table '{target}'",
+                            inner.name
+                        ),
+                    ));
+                }
+                if !is_live(&norm, &item_created_tables, &step_temp_tables) {
+                    if outside_tables.contains(&norm) {
+                        return Err(make_err(
+                            &inner.name,
+                            format!(
                                 "step '{}' writes '{target}', which each item shares: write a \
                                  table without a schema, and arc stacks them",
                                 inner.name
-                            )));
-                        }
-                        return Err(Error::ManifestValidation(format!(
+                            ),
+                        ));
+                    }
+                    return Err(make_err(
+                        &inner.name,
+                        format!(
                             "step '{}' drops '{target}', which no earlier statement of the item \
                              made: use CREATE OR REPLACE TABLE",
                             inner.name
-                        )));
-                    }
+                        ),
+                    ));
                 }
-                for target in &stmt.changes {
-                    if stmt.kinds.get(target).copied().unwrap_or(AssetKind::Table)
-                        == AssetKind::Table
-                    {
-                        let norm = normalize_local_table_ident(target);
-                        if !item_created_tables.contains(&norm) {
-                            if outside_tables.contains(&norm) {
-                                return Err(Error::ManifestValidation(format!(
+            }
+            for target in &stmt.changes {
+                if stmt.kinds.get(target).copied().unwrap_or(AssetKind::Table) == AssetKind::Table {
+                    let norm = normalize_local_table_ident(target);
+                    if is_reserved_internal_table(&norm) {
+                        return Err(make_err(
+                            &inner.name,
+                            format!(
+                                "step '{}' writes reserved internal table '{target}'",
+                                inner.name
+                            ),
+                        ));
+                    }
+                    if !is_live(&norm, &item_created_tables, &step_temp_tables) {
+                        if outside_tables.contains(&norm) {
+                            return Err(make_err(
+                                &inner.name,
+                                format!(
                                     "step '{}' writes '{target}', which each item shares: write a \
                                      table without a schema, and arc stacks them",
                                     inner.name
-                                )));
-                            }
-                            return Err(Error::ManifestValidation(format!(
+                                ),
+                            ));
+                        }
+                        return Err(make_err(
+                            &inner.name,
+                            format!(
                                 "step '{}' changes '{target}', which no earlier statement of the \
                                  item made: create '{target}' in the item first",
                                 inner.name
-                            )));
-                        }
+                            ),
+                        ));
                     }
                 }
-                for destroyed in &stmt.destroys {
-                    item_created_tables.remove(&normalize_local_table_ident(destroyed));
+            }
+            for destroyed in &stmt.destroys {
+                let norm = normalize_local_table_ident(destroyed);
+                item_created_tables.remove(&norm);
+                step_temp_tables.remove(&norm);
+            }
+            if let Some((old_norm, new_norm)) = rename_pair {
+                if is_reserved_internal_table(&new_norm) {
+                    return Err(make_err(
+                        &inner.name,
+                        format!(
+                            "step '{}' writes reserved internal table '{new_norm}'",
+                            inner.name
+                        ),
+                    ));
                 }
-                for created in &stmt.creates {
-                    if stmt.kinds.get(created).copied().unwrap_or(AssetKind::Table)
-                        == AssetKind::Table
-                    {
-                        let norm = normalize_local_table_ident(created);
-                        if outside_create_tables.contains(&norm) {
-                            return Err(Error::ManifestValidation(format!(
+                if outside_create_tables.contains(&new_norm) {
+                    return Err(make_err(
+                        &inner.name,
+                        format!(
+                            "step '{}' writes '{new_norm}', which each item shares: write a \
+                             table without a schema, and arc stacks them",
+                            inner.name
+                        ),
+                    ));
+                }
+                let was_persistent = item_created_tables.remove(&old_norm);
+                let was_temp = step_temp_tables.remove(&old_norm);
+                if was_persistent {
+                    item_created_tables.insert(new_norm);
+                } else if was_temp {
+                    step_temp_tables.insert(new_norm);
+                }
+            }
+            for created in &stmt.creates {
+                if stmt.kinds.get(created).copied().unwrap_or(AssetKind::Table) == AssetKind::Table
+                {
+                    let norm = normalize_local_table_ident(created);
+                    if is_reserved_internal_table(&norm) {
+                        return Err(make_err(
+                            &inner.name,
+                            format!(
+                                "step '{}' writes reserved internal table '{created}'",
+                                inner.name
+                            ),
+                        ));
+                    }
+                    if !is_temp_create && outside_create_tables.contains(&norm) {
+                        return Err(make_err(
+                            &inner.name,
+                            format!(
                                 "step '{}' writes '{created}', which each item shares: write a \
                                  table without a schema, and arc stacks them",
                                 inner.name
-                            )));
-                        }
+                            ),
+                        ));
+                    }
+                    if is_temp_create {
+                        step_temp_tables.insert(norm);
+                    } else {
                         item_created_tables.insert(norm);
                     }
                 }
             }
         }
+    }
+    Ok(())
+}
+
+/// Refuse SQL, wait, and operator patterns inside `for_each` lists that would write a
+/// shared or reserved internal table, escape `_arcform_item`, reach last run's published
+/// table in `main` before the item has made its own copy, or read an item's private table
+/// through an operator or wait query.
+pub(crate) fn refuse_list_sql_rules(
+    manifest: &Manifest,
+    dir: &Path,
+    graph: &crate::asset::AssetGraph,
+    step_sqls: &std::collections::BTreeMap<String, crate::introspect::StepSql>,
+) -> Result<()> {
+    let empty_overrides = HashMap::new();
+    for block in manifest.blocks() {
+        refuse_list_block_sql_rules(
+            manifest,
+            block,
+            dir,
+            graph,
+            step_sqls,
+            &empty_overrides,
+            true,
+        )?;
     }
     Ok(())
 }
@@ -5907,6 +6458,90 @@ steps:
         assert!(
             matches!(fill_err, Error::BlockFailed { .. }),
             "expected BlockFailed, got {fill_err:?}"
+        );
+    }
+
+    #[test]
+    fn list_sql_isolation_escape_lifetime_and_path_position_helpers() {
+        // Isolation escape checks refuse schema/search_path redirects and allow SET VARIABLE.
+        for bad in [
+            "USE main;",
+            "SET search_path = 'main';",
+            "SET LOCAL schema = 'main';",
+            "RESET search_path;",
+            "PRAGMA search_path = 'main';",
+            "CALL set_search_path('main');",
+            "ALTER TABLE prices SET SCHEMA main;",
+        ] {
+            assert!(
+                refuse_list_sql_isolation_escape("s", bad, true).is_err(),
+                "expected refusal for: {bad}"
+            );
+            assert!(
+                matches!(
+                    refuse_list_sql_isolation_escape("s", bad, false),
+                    Err(Error::BlockFailed { .. })
+                ),
+                "expected BlockFailed for: {bad}"
+            );
+        }
+        assert!(refuse_list_sql_isolation_escape("s", "SET VARIABLE x = 1;", true).is_ok());
+
+        // Reserved internal tables.
+        assert!(is_reserved_internal_table("_arcform_state"));
+        assert!(is_reserved_internal_table("main._ARCFORM_RUNS"));
+        assert!(!is_reserved_internal_table("prices"));
+
+        // Statement lifetime classification: TEMP vs persistent vs ALTER RENAME.
+        assert_eq!(
+            classify_stmt_lifetime("CREATE OR REPLACE TEMP TABLE t AS SELECT 1"),
+            (true, None)
+        );
+        assert_eq!(
+            classify_stmt_lifetime("CREATE TABLE t AS SELECT 1"),
+            (false, None)
+        );
+        assert_eq!(
+            classify_stmt_lifetime("ALTER VIEW IF EXISTS old_v RENAME TO new_v"),
+            (false, Some(("old_v".to_string(), "new_v".to_string())))
+        );
+
+        // Path-position matching: static glob is not suppressed when coexisting with item read,
+        // and non-path SELECT literal keeps raw value without path encoding.
+        let mut assets = crate::asset::StepAssets::default();
+        assets
+            .sql_read_templates
+            .insert("data/{{src}}.csv".to_string(), AssetKind::File);
+        assets
+            .sql_read_templates
+            .insert("data/*.csv".to_string(), AssetKind::Pattern);
+        assets.reads.insert("data/*.csv".to_string());
+        assets
+            .declared_kind
+            .insert("data/*.csv".to_string(), AssetKind::Pattern);
+        let item = Item {
+            key: "k1".to_string(),
+            values: IndexMap::from([("src".to_string(), serde_json::json!("A*B"))]),
+        };
+        let filled = fill_sql_detailed(
+            "s",
+            "SELECT '{{src}}' AS raw_name, * FROM read_csv('data/{{src}}.csv')",
+            &item,
+            &assets,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(filled.sql.contains("'A*B' AS raw_name"), "{}", filled.sql);
+        assert!(
+            filled.sql.contains("read_csv('data/A%2AB.csv')"),
+            "{}",
+            filled.sql
+        );
+        assert!(
+            !filled.replaced_graph_reads.contains("data/*.csv"),
+            "static glob must stay in graph reads: {:?}",
+            filled.replaced_graph_reads
         );
     }
 }

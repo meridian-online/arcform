@@ -2372,7 +2372,7 @@ pub(crate) fn run_with_request(
     crate::block::refuse_conditional_outer_asset_writes(&manifest, &base_asset_graph)?;
     crate::block::refuse_publishing_sql(&manifest, &base_asset_graph)?;
     crate::block::refuse_list_table_clashes(&manifest, &base_asset_graph)?;
-    crate::block::refuse_list_sql_rules(&manifest, &base_asset_graph, &step_sqls)?;
+    crate::block::refuse_list_sql_rules(&manifest, dir, &base_asset_graph, &step_sqls)?;
     base_asset_graph.validate_no_input_writes(&manifest, dir, None)?;
 
     // Resolve parameters: dotenv files → manifest defaults → CLI overrides.
