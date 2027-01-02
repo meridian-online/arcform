@@ -4255,7 +4255,7 @@ pub(crate) fn preflight_assets(
     packs.add_connection_packs(&manifest, &planned.steps, &planned.hooks)?;
     let mut steps: std::collections::HashSet<String> = std::collections::HashSet::new();
     if force {
-        steps.extend(manifest.leaves().into_iter().map(|s| s.name.clone()));
+        steps.extend(manifest.in_run_order().into_iter().map(|s| s.name.clone()));
     } else if !packs.is_empty() {
         let would = would_run_with(&manifest, dir, &built.graph, &packs, cli_params)?;
         steps.extend(would.stale);

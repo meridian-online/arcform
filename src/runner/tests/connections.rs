@@ -3964,3 +3964,44 @@ fn host_without_snowflake_driver_pack_refuses_before_step_1_and_oauth() {
         "expected ConnectionUnavailable for _engine, got: {implicit_err:?}"
     );
 }
+
+#[test]
+fn preflight_assets_force_includes_block_only_snowflake_driver_pack() {
+    let Some((pack_id, _)) = crate::local_assets::catalogue::snowflake_driver_pack_for_host()
+    else {
+        return;
+    };
+    if crate::local_assets::run_plan::process_snowflake_driver_path().is_some() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    setup_project(
+        dir.path(),
+        "name: sf_block_preflight\n\
+         connections:\n\
+         \x20 warehouse:\n\
+         \x20   type: snowflake\n\
+         \x20   host: acme-prod\n\
+         \x20   database: ANALYTICS\n\
+         steps:\n\
+         \x20 - name: sf_gate\n\
+         \x20   only_if: \"SELECT count(*) > 0 FROM warehouse.public.orders\"\n\
+         \x20   steps:\n\
+         \x20     - name: child\n\
+         \x20       command: echo hi\n",
+        &[],
+    );
+    let report = preflight_assets(dir.path(), true, &[], None, &[]).unwrap();
+    let entries: Vec<&crate::local_assets::run_plan::PreflightPack> = report
+        .satisfied
+        .iter()
+        .chain(&report.auto_download)
+        .chain(&report.confirm_required)
+        .chain(&report.corrupt)
+        .collect();
+    let sf = entries
+        .into_iter()
+        .find(|p| p.pack_id == pack_id)
+        .expect("preflight_assets --force must include Snowflake driver pack for only_if block");
+    assert_eq!(sf.steps, vec!["sf_gate".to_string()]);
+}
