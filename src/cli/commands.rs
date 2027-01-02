@@ -1832,6 +1832,65 @@ pub enum LakeCmd {
         #[arg(long)]
         write: bool,
     },
+    /// Check that a published lake's edge cache serves what origin holds, and that
+    /// origin sends a short `Cache-Control` `max-age` on stable addresses.
+    ///
+    /// For each address, sends two ranged GETs (`Range: bytes=0-1023`), following no
+    /// redirect: one with a one-off query parameter to reach origin, and one at the
+    /// plain address as a reader requests it. Repeats until every edge ETag matches
+    /// origin's or `--within` seconds pass. Also refuses a stable address whose
+    /// origin sends no `max-age`, a `max-age` above `--max-age` (default 60 s), or
+    /// an `s-maxage` above `--max-age`. Content-addressed objects whose file stem
+    /// ends with at least 16 lowercase hex characters (alone or after `-`) are
+    /// exempt from the `max-age` rule.
+    ///
+    /// Positional arguments are dataset addresses (`<namespace>/<name>`, resolved
+    /// under `--lake` alongside the catalogue) or `http(s)` URLs (checked on their
+    /// own). With no positional arguments, reads every table's readable-copy URL
+    /// from the catalogue's `meta.descriptors` and checks them alongside the
+    /// catalogue. Pass `--reference-index` to include
+    /// `catalog/reference-index.json.gz`.
+    ///
+    /// Exits 0 when every address hands over and passes `Cache-Control`, 1 when an
+    /// address stays behind or fails `Cache-Control`, and 2 on a request, redirect,
+    /// catalogue or argument error.
+    EdgeCheck {
+        /// Dataset addresses (`<namespace>/<name>`) or `http(s)` URLs; omit to
+        /// check the catalogue and every readable copy in `meta.descriptors`.
+        addresses: Vec<String>,
+
+        /// The lake's public base `http(s)` URL (e.g. `https://lake.example/`).
+        /// Required for `<namespace>/<name>` addresses, and used to derive
+        /// `catalog/open.ducklake` when `--catalog` is omitted.
+        #[arg(long)]
+        lake: Option<String>,
+
+        /// The stable catalogue `http(s)` URL (with or without `ducklake:`).
+        /// Defaults to `<lake>/catalog/open.ducklake` when `--lake` is given.
+        #[arg(long)]
+        catalog: Option<String>,
+
+        /// Also check `catalog/reference-index.json.gz` beside the catalogue.
+        #[arg(long = "reference-index")]
+        reference_index: bool,
+
+        /// Seconds the edge has to hand over.
+        #[arg(long, default_value_t = 120.0)]
+        within: f64,
+
+        /// Seconds between polling rounds.
+        #[arg(long, default_value_t = 10.0)]
+        interval: f64,
+
+        /// Seconds allowed per HTTP request.
+        #[arg(long, default_value_t = 30.0)]
+        timeout: f64,
+
+        /// Maximum origin `Cache-Control` `max-age` (and `s-maxage`) in seconds
+        /// for stable addresses.
+        #[arg(long = "max-age", default_value_t = 60)]
+        max_age: u64,
+    },
 }
 
 #[derive(Subcommand)]

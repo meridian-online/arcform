@@ -677,12 +677,14 @@ pub enum Error {
     #[error("{0}")]
     ObjectCheckFault(String),
 
-    /// `arc lake check` found the lake contradicting itself: drift. Exits 1.
+    /// `arc lake check`, `arc lake row-counts` or `arc lake edge-check` found drift,
+    /// a stale edge, or an invalid `Cache-Control` header. Exits 1.
     #[error("{0}")]
     LakeCheckDrift(String),
 
-    /// `arc lake check` or `arc lake row-counts` could not run: no catalogue, no git
-    /// history, a README with no catalogue table. Exits 2.
+    /// `arc lake check`, `arc lake row-counts` or `arc lake edge-check` could not run:
+    /// no catalogue, no git history, a README with no catalogue table, or a failed
+    /// request. Exits 2.
     #[error("{0}")]
     LakeCheckFault(String),
 
