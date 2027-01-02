@@ -815,3 +815,82 @@ fn chained_precondition_gated_captures_run_for_an_always_running_reader() {
                 && env.get("ARC_PARAM_B").map(String::as_str) == Some("val")
     )));
 }
+
+/// A precondition-gated capture feeding an ungated command that captures its own value for a
+/// SQL step still runs on unchanged re-runs: `get_b` receives `ARC_PARAM_A`, captures the
+/// same `tag`, and `label` stays skipped until `tag` changes.
+#[test]
+fn an_ungated_capturing_command_carries_a_skipped_capture_to_a_sql_reader() {
+    let dir = tempfile::tempdir().unwrap();
+    setup_project(
+        dir.path(),
+        "name: t\nengine: duckdb\nsteps:\n\
+         \x20 - name: get_a\n    command: \"echo a\"\n    output: a\n\
+         \x20   preconditions:\n      - modified_after: { path: fresh.txt, period: 24h }\n\
+         \x20 - name: get_b\n    command: \"echo $ARC_PARAM_A\"\n    output: tag\n\
+         \x20 - name: label\n    sql: label.sql\n",
+        &[("label.sql", LABEL)],
+    );
+    let state = MockStateBackend::new();
+    let param_a_seen = |engine: &MockEngine| {
+        engine.calls.borrow().iter().find_map(|c| match c {
+            MockCall::Command { command, env, .. } if command == "echo $ARC_PARAM_A" => {
+                env.get("ARC_PARAM_A").cloned()
+            }
+            _ => None,
+        })
+    };
+    let param_tag_seen = |engine: &MockEngine| {
+        engine.calls.borrow().iter().find_map(|c| match c {
+            MockCall::Sql {
+                sql_content, env, ..
+            } if sql_content == LABEL => env.get("ARC_PARAM_TAG").cloned(),
+            _ => None,
+        })
+    };
+
+    // Run 1: fresh.txt is absent, so get_a runs and writes fresh.txt; all three steps run.
+    let run1 = MockEngine::new();
+    run1.set_simulated_stdout("one");
+    run1.set_command_writes("echo a", &dir.path().join("fresh.txt"), b"ok");
+    run(dir.path(), &run1, &state, false).unwrap();
+    assert_eq!(executed(dir.path()), ["get_a", "get_b", "label"]);
+    assert_eq!(param_a_seen(&run1).as_deref(), Some("one"));
+    assert_eq!(param_tag_seen(&run1).as_deref(), Some("one"));
+
+    // Run 2: fresh.txt is now fresh and the value is unchanged. get_a still runs for get_b,
+    // get_b sees ARC_PARAM_A, and label stays skipped.
+    let run2 = MockEngine::new();
+    run2.set_simulated_stdout("one");
+    run(dir.path(), &run2, &state, false).unwrap();
+    assert_eq!(executed(dir.path()), ["get_a", "get_b"]);
+    assert_eq!(param_a_seen(&run2).as_deref(), Some("one"));
+    assert_eq!(param_tag_seen(&run2), None);
+
+    // Run 3: fresh.txt is still fresh, but the captured value changes; label reruns with it.
+    let run3 = MockEngine::new();
+    run3.set_simulated_stdout("two");
+    run(dir.path(), &run3, &state, false).unwrap();
+    assert_eq!(executed(dir.path()), ["get_a", "get_b", "label"]);
+    assert_eq!(param_a_seen(&run3).as_deref(), Some("two"));
+    assert_eq!(param_tag_seen(&run3).as_deref(), Some("two"));
+
+    // Run 4: unchanged again; label returns to skipped.
+    let run4 = MockEngine::new();
+    run4.set_simulated_stdout("two");
+    run(dir.path(), &run4, &state, false).unwrap();
+    assert_eq!(executed(dir.path()), ["get_a", "get_b"]);
+    assert_eq!(param_a_seen(&run4).as_deref(), Some("two"));
+    assert_eq!(param_tag_seen(&run4), None);
+
+    // Read-only would_run agrees: get_a is stale (not undecided), because get_b always runs.
+    let manifest = Manifest::load(dir.path()).unwrap();
+    let graph = AssetGraph::build(&manifest, dir.path());
+    let plan = would_run(&manifest, dir.path(), &graph).unwrap();
+    assert!(plan.stale.contains("get_a"), "stale={:?}", plan.stale);
+    assert!(
+        !plan.undecided.contains("get_a"),
+        "undecided={:?}",
+        plan.undecided
+    );
+}
