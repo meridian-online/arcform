@@ -356,22 +356,29 @@ fn attach_connections_with(
         }
         // Snowflake needs its pinned ADBC driver path (which inspection must neither
         // download nor set in the process environment) and OAuth refresh-token exchange
-        // (whose rotated token inspection has no channel to save). Skip it up front in
-        // `arc sql query` / `arc table describe`, while `attach_one_read_only` (called by
-        // `arc database`, which prepares both) passes `allow_snowflake = true`.
-        if !allow_snowflake
-            && one
-                .connections
-                .get(&name)
-                .is_some_and(|c| c.r#type == crate::connection::ConnectionType::Snowflake)
-        {
+        // (whose rotated token inspection has no channel to save). Skip both declared
+        // Snowflake connections and an implicit `engine: snowflake` connection up front
+        // in `arc sql query` / `arc table describe`, while `attach_one_read_only`
+        // (called by `arc database`, which prepares both) passes `allow_snowflake = true`.
+        let is_declared_snowflake = one
+            .connections
+            .get(&name)
+            .is_some_and(|c| c.r#type == crate::connection::ConnectionType::Snowflake);
+        let is_implicit_snowflake = name == crate::connection::IMPLICIT_ENGINE_ALIAS
+            && crate::connection::ConnectionType::from_engine_name(&one.engine)
+                == Some(crate::connection::ConnectionType::Snowflake);
+        if !allow_snowflake && (is_declared_snowflake || is_implicit_snowflake) {
+            let suggestion = if is_implicit_snowflake {
+                "a Protocol step or a declared connection with `arc database query`".to_string()
+            } else {
+                format!("`arc database query --connection {name}` or a Protocol step")
+            };
             skip(
                 &name,
                 format!(
                     "connection '{name}' is Snowflake, which arc sql query and arc table \
                      describe do not attach (it requires the pinned ADBC driver and OAuth \
-                     token handling); use `arc database query --connection {name}` or a \
-                     Protocol step"
+                     token handling); use {suggestion}"
                 ),
             );
             continue;
@@ -2836,6 +2843,51 @@ mod tests {
         assert!(
             err.contains("arc database query"),
             "expected actionable Snowflake skip message: {err}"
+        );
+    }
+
+    #[test]
+    fn inspection_skips_implicit_engine_snowflake_without_attaching() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("arcform.yaml"),
+            "name: sf_engine_test\nengine: snowflake\nsteps:\n  - name: pull\n    sql: pull.sql\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("pull.sql"), "SELECT 1 AS n;").unwrap();
+        let manifest = crate::manifest::Manifest::load(dir.path()).unwrap();
+        let env: HashMap<String, String> = [
+            ("SNOWFLAKE_ACCOUNT".to_string(), "acme-acct".to_string()),
+            (
+                "SNOWFLAKE_TOKEN".to_string(),
+                "tok_secret_12345".to_string(),
+            ),
+        ]
+        .into();
+        let conn = crate::scratch_duckdb::open_in_memory().unwrap();
+        let on_hand = ExtensionsOnHand::read(&conn);
+        let attached = attach_connections(
+            &conn,
+            &manifest,
+            dir.path(),
+            &env,
+            &|_| None,
+            &on_hand,
+            PostgresSession::default(),
+        );
+        assert_eq!(attached.skipped.len(), 1, "{:?}", attached.skipped);
+        assert_eq!(
+            attached.skipped[0].name,
+            crate::connection::IMPLICIT_ENGINE_ALIAS
+        );
+        assert!(
+            attached.skipped[0].reason.contains("Snowflake"),
+            "{}",
+            attached.skipped[0].reason
+        );
+        assert!(
+            attached.secrets.is_empty(),
+            "implicit engine: snowflake must not attach or collect secrets during inspection"
         );
     }
 }
