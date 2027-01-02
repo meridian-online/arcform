@@ -669,7 +669,7 @@ def execute_write(
         #    temp table (catches coercion collisions such as 1.2 and 1.4 in a NUMBER(38,0) key).
         if mode == "add_new" and not create and offered_rows > 0:
             null_pred = " OR ".join(f"{sf_ident(k)} IS NULL" for k in src_keys)
-            cursor.execute(f"SELECT COUNT(*) FROM {temp_full} WHERE {null_pred}")
+            execute_bounded(f"SELECT COUNT(*) FROM {temp_full} WHERE {null_pred}")
             null_count = _affected_count(cursor, 0)
             if null_count > 0:
                 raise WriteError(
@@ -677,7 +677,7 @@ def execute_write(
                     f"{null_count} rows of {step_name} have no {_list_names(keys)}",
                 )
             group_cols = ", ".join(sf_ident(k) for k in src_keys)
-            cursor.execute(
+            execute_bounded(
                 f"SELECT COUNT(*) FROM (SELECT 1 FROM {temp_full} GROUP BY {group_cols} HAVING COUNT(*) > 1)"
             )
             dup_count = _affected_count(cursor, 0)

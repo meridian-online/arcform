@@ -1034,6 +1034,130 @@ class SnowflakeWriteTests(unittest.TestCase):
         self.assertIn("ROLLBACK", exp_upper)
         self.assertFalse(any(s.startswith("INSERT INTO") for s in exp_upper))
 
+    def test_add_new_key_checks_use_remaining_deadline_after_copy(self) -> None:
+        now = [1000.0]
+
+        class SlowCopyCursor(FakeCursor):
+            def execute(
+                self, sql: str, params: Any = None, **kwargs: Any
+            ) -> "SlowCopyCursor":
+                res = super().execute(sql, params, **kwargs)
+                if sql.strip().upper().startswith("COPY INTO"):
+                    now[0] += 40.0
+                return res
+
+        cur = SlowCopyCursor(
+            tables=[("PUBLIC", "region_summary")],
+            columns=_existing_columns(),
+            existing_rows=2,
+            merged_rows=1,
+        )
+        sw.execute_write(
+            cur,
+            _base_request(
+                mode="add_new",
+                existing=True,
+                key=["region"],
+                deadline_epoch=1060.0,
+            ),
+            clock=lambda: now[0],
+        )
+        select_timeouts = [
+            t for s, t in cur.timeouts if s.strip().upper().startswith("SELECT COUNT(*)")
+        ]
+        # 60s budget - 40s COPY INTO - 2s headroom = 18s on both key-check SELECTs.
+        self.assertEqual(select_timeouts, [18, 18])
+
+    def test_run_cli_enforces_deadline_epoch_before_connect_and_bounds_connect_timeouts(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            req_path = Path(tmp) / "req.json"
+            auth_path = Path(tmp) / "auth.json"
+            auth_path.write_text(
+                json.dumps(
+                    {
+                        "account": "xy12345.ap-southeast-2",
+                        "auth_type": "oauth",
+                        "token": "tok-deadline",
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # 1. Past deadline_epoch refuses with kind="timeout" without calling connector.
+            req_path.write_text(
+                json.dumps(
+                    _base_request(
+                        mode="replace",
+                        existing=True,
+                        timeout_seconds=120,
+                        deadline_epoch=1.0,
+                    )
+                ),
+                encoding="utf-8",
+            )
+            called: list[dict[str, Any]] = []
+            out_buf = io.StringIO()
+            err_buf = io.StringIO()
+            with redirect_stdout(out_buf), redirect_stderr(err_buf):
+                rc = sw.run_cli(
+                    ["--request-file", str(req_path), "--auth-file", str(auth_path)],
+                    connector=lambda p: called.append(p) or FakeConnection(FakeCursor()),
+                )
+            self.assertEqual(rc, 1)
+            self.assertEqual(called, [])
+            trailer_lines = [
+                line[len(sw.ERROR_TRAILER_PREFIX) :]
+                for line in err_buf.getvalue().splitlines()
+                if line.startswith(sw.ERROR_TRAILER_PREFIX)
+            ]
+            self.assertEqual(len(trailer_lines), 1)
+            self.assertEqual(json.loads(trailer_lines[0])["kind"], "timeout")
+
+            # 2. Near future deadline_epoch bounds connect timeouts below larger timeout_seconds.
+            import time as _time
+
+            near_deadline = _time.time() + 12.0
+            req_path.write_text(
+                json.dumps(
+                    _base_request(
+                        mode="replace",
+                        existing=True,
+                        timeout_seconds=300,
+                        deadline_epoch=near_deadline,
+                    )
+                ),
+                encoding="utf-8",
+            )
+            seen_params: list[dict[str, Any]] = []
+
+            def fake_connector(params: dict[str, Any]) -> FakeConnection:
+                seen_params.append(params)
+                return FakeConnection(
+                    FakeCursor(
+                        tables=[("PUBLIC", "region_summary")],
+                        columns=_existing_columns(),
+                        existing_rows=2,
+                    )
+                )
+
+            out_buf2 = io.StringIO()
+            err_buf2 = io.StringIO()
+            with redirect_stdout(out_buf2), redirect_stderr(err_buf2):
+                rc2 = sw.run_cli(
+                    ["--request-file", str(req_path), "--auth-file", str(auth_path)],
+                    connector=fake_connector,
+                )
+            self.assertEqual(rc2, 0, err_buf2.getvalue())
+            self.assertEqual(len(seen_params), 1)
+            self.assertLessEqual(seen_params[0]["network_timeout"], 12)
+            self.assertLessEqual(seen_params[0]["login_timeout"], 12)
+            self.assertLessEqual(
+                seen_params[0]["session_parameters"]["STATEMENT_TIMEOUT_IN_SECONDS"],
+                12,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
