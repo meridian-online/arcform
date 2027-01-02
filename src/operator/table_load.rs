@@ -313,4 +313,24 @@ mod tests {
             .unwrap();
         assert_eq!(n, 1);
     }
+
+    #[test]
+    fn staged_table_error_names_the_operator_and_destination_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("w.duckdb");
+        let conn = crate::scratch_duckdb::open(&db).unwrap();
+        conn.execute_batch("CREATE VIEW blocked AS SELECT 1 AS n;")
+            .unwrap();
+        drop(conn);
+
+        let columns = [Column::new("n", "BIGINT")];
+        let loader = Loader::open("probe", &db).unwrap();
+        let mut staged = loader.stage("blocked", &columns).unwrap();
+        staged.push(vec![Value::BigInt(1)]).unwrap();
+        let err = staged.commit().unwrap_err().to_string();
+        assert!(
+            err.contains("probe: write table 'blocked'"),
+            "unexpected error: {err}"
+        );
+    }
 }

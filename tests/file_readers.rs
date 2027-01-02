@@ -895,7 +895,7 @@ fn pdf_read_keeps_earlier_words_and_lines_tables_when_a_later_run_fails() {
     drop(conn);
 
     let said = protocol.failing_run();
-    assert!(said.contains("write table 'lines'"), "{said}");
+    assert!(said.contains("pdf_read: write table 'lines'"), "{said}");
     assert_eq!(protocol.query("SELECT count(*) FROM pages"), ["3"]);
     assert_eq!(
         protocol.query("SELECT page, text FROM words ORDER BY page, line, word"),
@@ -908,7 +908,7 @@ fn pdf_read_keeps_earlier_words_and_lines_tables_when_a_later_run_fails() {
         .unwrap();
     drop(conn);
     let said = protocol.failing_run();
-    assert!(said.contains("write table 'words'"), "{said}");
+    assert!(said.contains("pdf_read: write table 'words'"), "{said}");
     assert_eq!(protocol.query("SELECT count(*) FROM pages"), ["3"]);
 
     let conn = duckdb::Connection::open(protocol.dir().join("readers.duckdb")).unwrap();
@@ -916,7 +916,7 @@ fn pdf_read_keeps_earlier_words_and_lines_tables_when_a_later_run_fails() {
         .unwrap();
     drop(conn);
     let said = protocol.failing_run();
-    assert!(said.contains("write table 'pages'"), "{said}");
+    assert!(said.contains("pdf_read: write table 'pages'"), "{said}");
 }
 
 // ---------------------------------------------------------------- evtx_read
