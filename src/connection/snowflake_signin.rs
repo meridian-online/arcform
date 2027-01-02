@@ -29,8 +29,9 @@ use crate::error::Error;
 /// Snowflake's built-in desktop OAuth client identifier (`SNOWFLAKE$LOCAL_APPLICATION`).
 const CLIENT_ID: &str = "LOCAL_APPLICATION";
 
-/// Path on `127.0.0.1:<port>` where Snowflake returns the authorisation code.
-const CALLBACK_PATH: &str = "/callback";
+/// Path on `127.0.0.1:<port>` where Snowflake's `SNOWFLAKE$LOCAL_APPLICATION`
+/// integration returns the authorisation code (`http://127.0.0.1:<port>` -> `GET /?...`).
+const CALLBACK_PATH: &str = "/";
 
 /// Default lifetime when Snowflake's token response omits `expires_in` (ten minutes).
 const DEFAULT_EXPIRES_IN: Duration = Duration::from_secs(600);
@@ -261,7 +262,7 @@ pub(crate) fn begin_at(
             )
         })?
         .port();
-    let redirect_uri = format!("http://127.0.0.1:{port}{CALLBACK_PATH}");
+    let redirect_uri = format!("http://127.0.0.1:{port}");
 
     let code_verifier = random_token_32()?;
     let code_challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(code_verifier.as_bytes()));
@@ -1267,8 +1268,13 @@ mod tests {
         let redirect = url::Url::parse(params.get("redirect_uri").unwrap()).unwrap();
         assert_eq!(redirect.scheme(), "http");
         assert_eq!(redirect.host_str(), Some("127.0.0.1"));
-        assert_eq!(redirect.path(), "/callback");
+        assert_eq!(redirect.path(), "/");
         assert!(redirect.port().unwrap() > 0);
+        assert!(
+            !params["redirect_uri"].ends_with("/callback"),
+            "SNOWFLAKE$LOCAL_APPLICATION expects http://127.0.0.1:<port>, got {}",
+            params["redirect_uri"]
+        );
 
         // Without a role, scope omits `session:role:`.
         let (no_role, _pending2) = begin("acme-prod", None).unwrap();
@@ -1300,12 +1306,12 @@ mod tests {
         let sent_state = si_params["state"].clone();
 
         let callback_thread = std::thread::spawn(move || {
-            // Simulate a browser requesting /favicon.ico before /callback.
-            let favicon = redirect_uri.replace("/callback", "/favicon.ico");
+            // Simulate a browser requesting /favicon.ico before the OAuth redirect to `/`.
+            let favicon = format!("{redirect_uri}/favicon.ico");
             let fav_resp = send_get(&favicon);
             assert!(fav_resp.starts_with("HTTP/1.1 404"), "{fav_resp}");
 
-            let cb = format!("{redirect_uri}?code=auth_code_99&state={sent_state}");
+            let cb = format!("{redirect_uri}/?code=auth_code_99&state={sent_state}");
             let cb_resp = send_get(&cb);
             assert!(cb_resp.starts_with("HTTP/1.1 200"), "{cb_resp}");
         });
@@ -1348,7 +1354,7 @@ mod tests {
 
         let cb_thread = std::thread::spawn(move || {
             let resp = send_get(&format!(
-                "{redirect_uri}?code=secret_code_12345&state=wrong_state_99999"
+                "{redirect_uri}/?code=secret_code_12345&state=wrong_state_99999"
             ));
             assert!(resp.starts_with("HTTP/1.1 400"), "{resp}");
         });
@@ -1553,7 +1559,7 @@ mod tests {
         let redirect_uri = params["redirect_uri"].clone();
         let state = params["state"].clone();
         let cb = std::thread::spawn(move || {
-            let _ = send_get(&format!("{redirect_uri}?code={code_secret}&state={state}"));
+            let _ = send_get(&format!("{redirect_uri}/?code={code_secret}&state={state}"));
         });
         let err = pending.finish(Duration::from_secs(5)).unwrap_err();
         cb.join().unwrap();
