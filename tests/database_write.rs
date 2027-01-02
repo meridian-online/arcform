@@ -1002,6 +1002,109 @@ fn snowflake_subprocess_timeout_open_pipe_and_missing_auth_behave_safely() {
         2,
         "kind=timeout trailer must be retried by retry.on: [timeout]: {calls3_text:?}"
     );
+
+    // 5. Fake `uv` emits a `failed` trailer (e.g. an earlier Snowflake warehouse timeout):
+    //    arc must map it to `Stop::Failed` (not `Stop::TimedOut`), preserving the Snowflake
+    //    message and NOT retrying under `retry: { on: [timeout] }`.
+    let td4 = tempfile::tempdir().unwrap();
+    let bin4 = td4.path().join("fake_bin");
+    std::fs::create_dir_all(&bin4).unwrap();
+    let calls4 = td4.path().join("uv_calls");
+    let fake_uv4 = bin4.join("uv");
+    std::fs::write(
+        &fake_uv4,
+        format!(
+            "#!/bin/sh\n\
+             echo x >> '{}'\n\
+             echo 'warehouse timeout of 60 second(s)' >&2\n\
+             echo 'arc-snowflake-error: {{\"kind\":\"failed\",\"message\":\"warehouse timeout of 60 second(s)\",\"added_columns\":[]}}' >&2\n\
+             exit 1\n",
+            calls4.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_uv4, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        td4.path().join("arcform.yaml"),
+        std::fs::read_to_string(td3.path().join("arcform.yaml")).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        td4.path().join("summary.sql"),
+        "CREATE OR REPLACE TABLE summary AS SELECT 1 AS id;\n",
+    )
+    .unwrap();
+    let trapped_path4 = format!("{}:{orig_path}", bin4.display());
+    let out4 = std::process::Command::new(env!("CARGO_BIN_EXE_arc"))
+        .current_dir(td4.path())
+        .args(["run"])
+        .env("PATH", &trapped_path4)
+        .env("SF_TEST_TOK", "tok-test-value")
+        .output()
+        .expect("run arc");
+    let said4 = common::strip_ansi(&String::from_utf8_lossy(&out4.stdout))
+        + &common::strip_ansi(&String::from_utf8_lossy(&out4.stderr));
+    assert!(!out4.status.success(), "{said4}");
+    assert!(
+        said4.contains("warehouse timeout of 60 second(s)"),
+        "expected preserved Snowflake message for kind=failed trailer:\n{said4}"
+    );
+    let calls4_text = std::fs::read_to_string(&calls4).unwrap_or_default();
+    assert_eq!(
+        calls4_text.lines().count(),
+        1,
+        "kind=failed trailer must not be retried by retry.on: [timeout]: {calls4_text:?}"
+    );
+
+    // 6. Fake `uv` emits a mutating milestone (`creating`) before a `timeout` trailer:
+    //    once a mutating milestone has been emitted, arc must not map it to retryable
+    //    `Stop::TimedOut` under `retry: { on: [timeout] }`.
+    let td5 = tempfile::tempdir().unwrap();
+    let bin5 = td5.path().join("fake_bin");
+    std::fs::create_dir_all(&bin5).unwrap();
+    let calls5 = td5.path().join("uv_calls");
+    let fake_uv5 = bin5.join("uv");
+    std::fs::write(
+        &fake_uv5,
+        format!(
+            "#!/bin/sh\n\
+             echo x >> '{}'\n\
+             echo '{{\"progress\":\"creating\"}}'\n\
+             echo 'the step time limit ran out' >&2\n\
+             echo 'arc-snowflake-error: {{\"kind\":\"timeout\",\"message\":\"the step time limit ran out\",\"added_columns\":[]}}' >&2\n\
+             exit 1\n",
+            calls5.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_uv5, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        td5.path().join("arcform.yaml"),
+        std::fs::read_to_string(td3.path().join("arcform.yaml")).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        td5.path().join("summary.sql"),
+        "CREATE OR REPLACE TABLE summary AS SELECT 1 AS id;\n",
+    )
+    .unwrap();
+    let trapped_path5 = format!("{}:{orig_path}", bin5.display());
+    let out5 = std::process::Command::new(env!("CARGO_BIN_EXE_arc"))
+        .current_dir(td5.path())
+        .args(["run"])
+        .env("PATH", &trapped_path5)
+        .env("SF_TEST_TOK", "tok-test-value")
+        .output()
+        .expect("run arc");
+    let said5 = common::strip_ansi(&String::from_utf8_lossy(&out5.stdout))
+        + &common::strip_ansi(&String::from_utf8_lossy(&out5.stderr));
+    assert!(!out5.status.success(), "{said5}");
+    let calls5_text = std::fs::read_to_string(&calls5).unwrap_or_default();
+    assert_eq!(
+        calls5_text.lines().count(),
+        1,
+        "kind=timeout after a mutating milestone must not retry under retry.on: [timeout]: {calls5_text:?}"
+    );
 }
 
 #[test]
