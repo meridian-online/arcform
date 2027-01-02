@@ -8,7 +8,9 @@
 
 use std::path::{Path, PathBuf};
 
-use arcform::spec::{Error, MANIFEST_FILENAME, Manifest, Precondition};
+use arcform::spec::{
+    CommandFault, Error, MANIFEST_FILENAME, Manifest, Precondition, check_step_commands,
+};
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf()
@@ -179,4 +181,51 @@ fn a_missing_manifest_is_reported_as_missing() {
         Err(Error::ManifestNotFound) => {}
         other => panic!("expected ManifestNotFound, got {other:?}"),
     }
+}
+
+/// The library exposes the same command-line parse and allowed-programs check `arc run`
+/// applies before step 1: core utilities pass, while an undeclared program and an
+/// unclosed quote are each returned as a `CommandFault` naming the step's slot.
+#[test]
+fn step_command_check_is_available_through_the_spec_surface() {
+    let manifest = Manifest::from_yaml_str(
+        r#"name: command_check_contract
+steps:
+  - name: core_only
+    command: "mkdir -p out && cp a.csv out/b.csv && cat out/b.csv"
+  - name: declared_tool
+    command: "jq '.items' data.json"
+    preconditions:
+      - tool:
+          name: jq
+          version: "\"$ARC_TOOL\" --version"
+  - name: undeclared
+    command: "curl https://example.com"
+  - name: unclosed_quote
+    command: "echo 'unterminated"
+"#,
+    )
+    .expect("valid manifest shape");
+
+    let steps = manifest.top_level_steps();
+    assert_eq!(check_step_commands(&steps[0]), Vec::<CommandFault>::new());
+    assert_eq!(check_step_commands(&steps[1]), Vec::<CommandFault>::new());
+
+    let undeclared_faults = check_step_commands(&steps[2]);
+    assert_eq!(undeclared_faults.len(), 1, "{undeclared_faults:?}");
+    assert_eq!(undeclared_faults[0].place, "step 'undeclared', command");
+    assert!(
+        undeclared_faults[0].reason.contains("curl"),
+        "{undeclared_faults:?}"
+    );
+
+    let unclosed_faults = check_step_commands(&steps[3]);
+    assert_eq!(unclosed_faults.len(), 1, "{unclosed_faults:?}");
+    assert_eq!(unclosed_faults[0].place, "step 'unclosed_quote', command");
+    assert!(
+        unclosed_faults[0]
+            .reason
+            .starts_with("cannot parse command line:"),
+        "{unclosed_faults:?}"
+    );
 }
