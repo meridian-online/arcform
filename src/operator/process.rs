@@ -4,6 +4,7 @@
 //! each op doesn't hand-roll a Command block with divergent error handling.
 //! (Wired by those operators in later increments — allow(dead_code) until then.)
 
+use std::ffi::OsStr;
 use std::time::Duration;
 
 use crate::engine::StepOutput;
@@ -50,11 +51,47 @@ pub(super) fn run_process_within(
     mode: OutputMode,
     name: &str,
 ) -> Result<StepOutput> {
+    run_process_with::<&str, &str>(program, args, ctx, &[], timeout, mode, name)
+}
+
+/// [`run_process`] with operator-supplied environment variables applied on top of
+/// `ctx.env` (and any inherited environment).
+pub(super) fn run_process_with_env<K, V>(
+    program: &str,
+    args: &[String],
+    ctx: &OpContext,
+    extra_env: &[(K, V)],
+    mode: OutputMode,
+    name: &str,
+) -> Result<StepOutput>
+where
+    K: AsRef<OsStr>,
+    V: AsRef<OsStr>,
+{
+    run_process_with(program, args, ctx, extra_env, ctx.timeout, mode, name)
+}
+
+fn run_process_with<K, V>(
+    program: &str,
+    args: &[String],
+    ctx: &OpContext,
+    extra_env: &[(K, V)],
+    timeout: Option<Duration>,
+    mode: OutputMode,
+    name: &str,
+) -> Result<StepOutput>
+where
+    K: AsRef<OsStr>,
+    V: AsRef<OsStr>,
+{
     use std::process::{Command, Stdio};
 
     let mut cmd = Command::new(program);
     crate::secrets::strip_secret_vars(&mut cmd, ctx.strip_env);
     cmd.args(args).current_dir(ctx.dir).envs(ctx.env);
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
 
     match mode {
         OutputMode::Inherit => {

@@ -52,6 +52,24 @@ fn run_process_success_and_capture() {
     assert!(out.stdout.unwrap().contains("hi"));
 }
 
+#[test]
+fn run_process_with_env_overrides_ctx_env() {
+    let dir = std::env::temp_dir();
+    let mut env = HashMap::new();
+    env.insert("ARC_TEST_OVERRIDE".to_string(), "from_ctx".to_string());
+    let ctx = test_ctx(&dir, &env);
+    let args = [
+        "-c".to_string(),
+        "printf '%s|%s' \"$ARC_TEST_OVERRIDE\" \"$ARC_TEST_EXTRA\"".to_string(),
+    ];
+    let extra = [
+        ("ARC_TEST_OVERRIDE", "from_extra"),
+        ("ARC_TEST_EXTRA", "only_extra"),
+    ];
+    let out = run_process_with_env("sh", &args, &ctx, &extra, OutputMode::Capture, "t").unwrap();
+    assert_eq!(out.stdout.as_deref(), Some("from_extra|only_extra"));
+}
+
 fn capture_sh(script: &str, timeout: Option<Duration>) -> Result<StepOutput> {
     let dir = std::env::temp_dir();
     let env = HashMap::new();

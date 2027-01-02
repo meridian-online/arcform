@@ -167,6 +167,62 @@ fn a_timed_out_uvr_step_stops_the_r_it_started() {
     }
 }
 
+/// Even when the caller opts into user startup files and points R at `.Rprofile` and
+/// `.Renviron` in the Protocol's folder, `uvr@1` turns the uvr opt-ins off and points R
+/// at empty files in its own temporary directory, which is removed once the step ends.
+#[cfg(unix)]
+#[test]
+fn a_uvr_step_isolates_r_startup_files_and_uvr_opt_ins() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    protocol(dir, "uvr", "s.R", "# one\n", "      r: 4.5.1\n", "");
+    std::fs::write(dir.join(".Rprofile"), "options(arc.leaked = 'profile')\n").unwrap();
+    std::fs::write(dir.join(".Renviron"), "FROM_RENVIRON=leaked\n").unwrap();
+    let body = r#"
+printf 'UVR_USER_PROFILE=%s\n' "$UVR_USER_PROFILE" > build/out.txt
+printf 'UVR_USER_ENVIRON=%s\n' "$UVR_USER_ENVIRON" >> build/out.txt
+printf 'R_PROFILE_USER=%s\n' "$R_PROFILE_USER" >> build/out.txt
+printf 'R_PROFILE_BYTES=%s\n' "$([ -f "$R_PROFILE_USER" ] && wc -c < "$R_PROFILE_USER" | tr -d ' ' || echo missing)" >> build/out.txt
+printf 'R_ENVIRON_USER=%s\n' "$R_ENVIRON_USER" >> build/out.txt
+printf 'R_ENVIRON_BYTES=%s\n' "$([ -f "$R_ENVIRON_USER" ] && wc -c < "$R_ENVIRON_USER" | tr -d ' ' || echo missing)" >> build/out.txt
+"#;
+    let bin = stand_in(dir, "uvr", "uvr 0.4.9", body);
+    let ambient = [
+        ("UVR_USER_PROFILE", "1"),
+        ("UVR_USER_ENVIRON", "1"),
+        ("R_PROFILE_USER", ".Rprofile"),
+        ("R_ENVIRON_USER", ".Renviron"),
+    ];
+    let (code, stdout, stderr) = arc_run(dir, Some(&bin), &ambient);
+    assert_eq!(code, Some(0), "{stdout}\n{stderr}");
+
+    let report = std::fs::read_to_string(dir.join("build/out.txt")).unwrap();
+    let field = |key: &str| {
+        report
+            .lines()
+            .find_map(|line| line.strip_prefix(&format!("{key}=")))
+            .unwrap_or_else(|| panic!("missing {key} in:\n{report}"))
+            .to_string()
+    };
+    assert_eq!(field("UVR_USER_PROFILE"), "0", "{report}");
+    assert_eq!(field("UVR_USER_ENVIRON"), "0", "{report}");
+    assert_eq!(field("R_PROFILE_BYTES"), "0", "{report}");
+    assert_eq!(field("R_ENVIRON_BYTES"), "0", "{report}");
+    let canon_dir = std::fs::canonicalize(dir).unwrap();
+    for key in ["R_PROFILE_USER", "R_ENVIRON_USER"] {
+        let path = Path::new(&field(key)).to_path_buf();
+        assert!(path.is_absolute(), "{key} must be absolute: {path:?}");
+        assert!(
+            !path.starts_with(dir) && !path.starts_with(&canon_dir),
+            "{key} must live outside the Protocol: {path:?}"
+        );
+        assert!(
+            !path.exists(),
+            "{key} must be removed once the step finishes: {path:?}"
+        );
+    }
+}
+
 /// `program` on PATH, or a hard failure: a run that asked for the ignored tests claimed
 /// it is installed.
 fn require(program: &str) {
@@ -178,8 +234,14 @@ fn require(program: &str) {
 }
 
 /// The step runs, is skipped unchanged, and refuses the script once it is edited.
-fn runs_then_skips_then_refuses_an_edit(dir: &Path, file: &str, wrote: &str) {
-    let env = [("ARC_TEST_TOKEN", "token-value-4471")];
+fn runs_then_skips_then_refuses_an_edit(
+    dir: &Path,
+    file: &str,
+    wrote: &str,
+    extra_env: &[(&str, &str)],
+) {
+    let mut env = vec![("ARC_TEST_TOKEN", "token-value-4471")];
+    env.extend_from_slice(extra_env);
     let (code, stdout, stderr) = arc_run(dir, None, &env);
     assert_eq!(code, Some(0), "{stdout}\n{stderr}");
     let out = dir.join("build/out.txt");
@@ -226,7 +288,7 @@ await Bun.write(dest, [text, isOdd(3), version.version, process.env.FROM_DOTENV,
     std::fs::write(dir.join(".env"), "FROM_DOTENV=leaked\n").unwrap();
     std::fs::write(dir.join("bunfig.toml"), "preload = [\"./first.ts\"]\n").unwrap();
     std::fs::write(dir.join("first.ts"), "globalThis.preloaded = 'first';\n").unwrap();
-    runs_then_skips_then_refuses_an_edit(dir, "s.ts", "one true 3.0.0   token-value-4471");
+    runs_then_skips_then_refuses_an_edit(dir, "s.ts", "one true 3.0.0   token-value-4471", &[]);
     for left in ["node_modules", "package.json", "bun.lock"] {
         assert!(!dir.join(left).exists(), "{left} is left in the Protocol");
     }
@@ -249,7 +311,8 @@ fn a_bun_step_does_not_fetch_a_package_it_does_not_declare() {
 }
 
 /// R6 is small and pure R, and is pinned behind its newest release to show that the pin
-/// decides.
+/// decides. The Protocol's folder holds a `.Rprofile` and `.Renviron` and the caller has
+/// uvr's opt-ins set, none of which may reach the script.
 #[test]
 #[ignore = "needs `uvr`, and downloads R — run by ci.yml's test-uv-operators job, which installs it"]
 fn a_uvr_step_runs_a_pinned_script_with_its_pinned_r_and_packages() {
@@ -259,6 +322,7 @@ fn a_uvr_step_runs_a_pinned_script_with_its_pinned_r_and_packages() {
     let script = r#"library(R6)
 args <- commandArgs(trailingOnly = TRUE)
 cat(readLines(args[1]), as.character(getRversion()), as.character(packageVersion("R6")),
+    Sys.getenv("FROM_RENVIRON"), getOption("arc.leaked", ""),
     Sys.getenv("ARC_TEST_TOKEN"), file = args[2])
 "#;
     protocol(
@@ -269,5 +333,17 @@ cat(readLines(args[1]), as.character(getRversion()), as.character(packageVersion
         "      r: 4.5.1\n      deps: [\"R6==2.5.1\"]\n",
         "    secrets: [ARC_TEST_TOKEN]\n",
     );
-    runs_then_skips_then_refuses_an_edit(dir, "s.R", "one 4.5.1 2.5.1 token-value-4471");
+    std::fs::write(dir.join(".Rprofile"), "options(arc.leaked = \"profile\")\n").unwrap();
+    std::fs::write(dir.join(".Renviron"), "FROM_RENVIRON=leaked\n").unwrap();
+    runs_then_skips_then_refuses_an_edit(
+        dir,
+        "s.R",
+        "one 4.5.1 2.5.1   token-value-4471",
+        &[
+            ("UVR_USER_PROFILE", "1"),
+            ("UVR_USER_ENVIRON", "1"),
+            ("R_PROFILE_USER", ".Rprofile"),
+            ("R_ENVIRON_USER", ".Renviron"),
+        ],
+    );
 }
