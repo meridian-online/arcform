@@ -28,6 +28,7 @@ class FakeCursor:
     def __init__(
         self,
         *,
+        databases: list[str] | None = None,
         schemas: list[str] | None = None,
         tables: list[tuple[str, str]] | None = None,
         views: list[tuple[str, str]] | None = None,
@@ -42,6 +43,7 @@ class FakeCursor:
     ) -> None:
         self.statements: list[str] = []
         self.timeouts: list[tuple[str, float | None]] = []
+        self.databases = list(databases if databases is not None else ["ARCFORM_TEST"])
         self.schemas = list(schemas if schemas is not None else ["PUBLIC"])
         self.tables = list(tables or [])
         self.views = list(views or [])
@@ -72,7 +74,10 @@ class FakeCursor:
         self.description = []
         self.rowcount = -1
 
-        if upper.startswith("SHOW SCHEMAS"):
+        if upper.startswith("SHOW DATABASES"):
+            self.description = [("created_on",), ("name",)]
+            self._rows = [("2026-01-01", d) for d in self.databases]
+        elif upper.startswith("SHOW SCHEMAS"):
             self.description = [("created_on",), ("name",)]
             self._rows = [("2026-01-01", s) for s in self.schemas]
         elif upper.startswith("SHOW TABLES"):
@@ -1157,6 +1162,287 @@ class SnowflakeWriteTests(unittest.TestCase):
                 seen_params[0]["session_parameters"]["STATEMENT_TIMEOUT_IN_SECONDS"],
                 12,
             )
+
+    def test_case_distinct_databases_and_ambiguous_database_are_handled_safely(self) -> None:
+        # 1. Two distinct databases "Sales" and "SALES": a table made in "Sales" does NOT
+        #    grant ownership over an existing table of the same name in "SALES".
+        cur = FakeCursor(
+            databases=["Sales", "SALES"],
+            schemas=["PUBLIC"],
+            tables=[("PUBLIC", "orders")],
+            columns=_existing_columns(),
+            existing_rows=2,
+        )
+        req = _base_request(
+            database="SALES",
+            table="orders",
+            mode="replace",
+            existing=False,
+            made={
+                "database": "Sales",
+                "schema": "PUBLIC",
+                "table": "orders",
+                "columns": [["region", "VARCHAR"], ["amount", "DECIMAL(18,4)"]],
+            },
+        )
+        with self.assertRaises(sw.WriteError) as ctx:
+            sw.execute_write(cur, req)
+        self.assertEqual(ctx.exception.kind, "failed")
+        self.assertIn("this Protocol did not make it", ctx.exception.message)
+
+        # 2. Ambiguous case-insensitive database ("sales" when both "Sales" and "SALES" exist)
+        #    is refused rather than silently picking one.
+        cur_amb = FakeCursor(databases=["Sales", "SALES"], schemas=["PUBLIC"])
+        with self.assertRaises(sw.WriteError) as ctx_amb:
+            sw.execute_write(cur_amb, _base_request(database="sales", table="orders"))
+        self.assertEqual(ctx_amb.exception.kind, "failed")
+        self.assertIn("ambiguous", ctx_amb.exception.message)
+
+    def test_schema_lookup_never_falls_back_to_uppercase_sibling_and_refuses_ambiguous(
+        self,
+    ) -> None:
+        # Both "Sales" and "SALES" exist; only "SALES" has "orders". Writing to "Sales"."orders"
+        # with existing=True must CREATE in "Sales", never touch "SALES"."orders".
+        cur = FakeCursor(
+            schemas=["Sales", "SALES"],
+            tables=[("SALES", "orders")],
+            columns=_existing_columns(),
+            existing_rows=5,
+        )
+        report = sw.execute_write(
+            cur,
+            _base_request(schema="Sales", table="orders", mode="replace", existing=True),
+        )
+        self.assertTrue(report["created"])
+        self.assertEqual(report["schema"], "Sales")
+        self.assertTrue(
+            any('CREATE TABLE "ARCFORM_TEST"."Sales"."orders"' in s for s in cur.statements),
+            cur.statements,
+        )
+        self.assertFalse(
+            any('DELETE FROM "ARCFORM_TEST"."SALES"."orders"' in s for s in cur.statements),
+            cur.statements,
+        )
+
+        # Ambiguous schema ("sales" matching both "Sales" and "SALES") is refused.
+        cur_amb = FakeCursor(schemas=["Sales", "SALES"])
+        with self.assertRaises(sw.WriteError) as ctx_amb:
+            sw.execute_write(cur_amb, _base_request(schema="sales", table="orders"))
+        self.assertEqual(ctx_amb.exception.kind, "failed")
+        self.assertIn("ambiguous", ctx_amb.exception.message)
+
+    def test_exact_view_beats_case_insensitive_table_and_ambiguous_relation_refused(
+        self,
+    ) -> None:
+        # Schema contains view "Orders" and table "ORDERS". Requesting "Orders" must match
+        # the exact view and refuse, never replacing "ORDERS".
+        cur = FakeCursor(
+            schemas=["PUBLIC"],
+            tables=[("PUBLIC", "ORDERS")],
+            views=[("PUBLIC", "Orders")],
+            columns=_existing_columns(),
+        )
+        with self.assertRaises(sw.WriteError) as ctx:
+            sw.execute_write(
+                cur,
+                _base_request(schema="PUBLIC", table="Orders", mode="replace", existing=True),
+            )
+        self.assertEqual(ctx.exception.kind, "failed")
+        self.assertIn("is a view", ctx.exception.message)
+        self.assertFalse(any(s.upper().startswith("DELETE ") for s in cur.statements))
+
+        # Requesting "orders" (matches neither exact) is refused as ambiguous.
+        cur_amb = FakeCursor(
+            schemas=["PUBLIC"],
+            tables=[("PUBLIC", "ORDERS")],
+            views=[("PUBLIC", "Orders")],
+        )
+        with self.assertRaises(sw.WriteError) as ctx_amb:
+            sw.execute_write(
+                cur_amb,
+                _base_request(schema="PUBLIC", table="orders", mode="replace", existing=True),
+            )
+        self.assertEqual(ctx_amb.exception.kind, "failed")
+        self.assertIn("ambiguous", ctx_amb.exception.message)
+
+    def test_exact_column_match_and_ambiguous_case_insensitive_column_refusal(self) -> None:
+        # Table has both nullable "id" and "ID". Source column "id" must target exact "id",
+        # both in INSERT and in MERGE ON clause.
+        dup_case_cols = [
+            {
+                "name": "id",
+                "data_type": json.dumps({"type": "FIXED", "precision": 38, "scale": 0}),
+                "null": "Y",
+                "default": "",
+            },
+            {
+                "name": "ID",
+                "data_type": json.dumps({"type": "FIXED", "precision": 38, "scale": 0}),
+                "null": "Y",
+                "default": "",
+            },
+            {
+                "name": "amount",
+                "data_type": json.dumps({"type": "FIXED", "precision": 18, "scale": 4}),
+                "null": "Y",
+                "default": "",
+            },
+        ]
+        cur = FakeCursor(
+            tables=[("PUBLIC", "items")],
+            columns=dup_case_cols,
+            existing_rows=1,
+            merged_rows=1,
+        )
+        sw.execute_write(
+            cur,
+            _base_request(
+                table="items",
+                mode="add_new",
+                key=["id"],
+                existing=True,
+                columns=[["id", "BIGINT"], ["amount", "DECIMAL(18,4)"]],
+            ),
+        )
+        merge_sql = [s for s in cur.statements if s.upper().startswith("MERGE INTO")][0]
+        self.assertIn('T."id" = S."id"', merge_sql)
+        self.assertIn('INSERT ("id", "amount")', merge_sql)
+
+        # Source column "Id" matches neither exact and is ambiguous across "id" and "ID".
+        cur_amb = FakeCursor(tables=[("PUBLIC", "items")], columns=dup_case_cols)
+        with self.assertRaises(sw.WriteError) as ctx_amb:
+            sw.execute_write(
+                cur_amb,
+                _base_request(
+                    table="items",
+                    mode="replace",
+                    existing=True,
+                    columns=[["Id", "BIGINT"], ["amount", "DECIMAL(18,4)"]],
+                ),
+            )
+        self.assertEqual(ctx_amb.exception.kind, "failed")
+        self.assertIn("more than one column matching Id", ctx_amb.exception.message)
+
+    def test_deadline_expiring_during_final_dml_rolls_back_before_commit(self) -> None:
+        now = [1020.0]
+
+        class ExhaustedAfterInsertCursor(FakeCursor):
+            def execute(
+                self, sql: str, params: Any = None, **kwargs: Any
+            ) -> "ExhaustedAfterInsertCursor":
+                res = super().execute(sql, params, **kwargs)
+                if sql.strip().upper().startswith("INSERT INTO"):
+                    now[0] = 1061.0
+                return res
+
+        cur = ExhaustedAfterInsertCursor(
+            tables=[("PUBLIC", "region_summary")],
+            columns=_existing_columns(),
+            existing_rows=2,
+        )
+        out_buf = io.StringIO()
+        with redirect_stdout(out_buf), self.assertRaises(sw.WriteError) as ctx:
+            sw.execute_write(
+                cur,
+                _base_request(mode="replace", existing=True, deadline_epoch=1060.0),
+                clock=lambda: now[0],
+            )
+        self.assertEqual(ctx.exception.kind, "timeout")
+        upper = [s.strip().upper() for s in cur.statements]
+        self.assertIn("ROLLBACK", upper)
+        self.assertNotIn("COMMIT", upper)
+        self.assertNotIn("committing", out_buf.getvalue())
+
+    def test_run_cli_report_emit_failure_after_commit_is_unsure_and_ascii_safe(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            req_path = Path(tmp) / "req.json"
+            auth_path = Path(tmp) / "auth.json"
+            auth_path.write_text(
+                json.dumps(
+                    {
+                        "account": "xy12345.ap-southeast-2",
+                        "auth_type": "oauth",
+                        "token": "tok-ascii",
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # 1. Non-ASCII destination name serialises as pure ASCII (ensure_ascii=True),
+            #    so ASCII-only stdout streams never raise UnicodeEncodeError.
+            req_path.write_text(
+                json.dumps(
+                    _base_request(table="résumé_🦆", mode="replace", existing=False)
+                ),
+                encoding="utf-8",
+            )
+            raw_buf = io.BytesIO()
+            ascii_out = io.TextIOWrapper(raw_buf, encoding="ascii")
+            err_buf = io.StringIO()
+            with redirect_stdout(ascii_out), redirect_stderr(err_buf):
+                rc = sw.run_cli(
+                    ["--request-file", str(req_path), "--auth-file", str(auth_path)],
+                    connector=lambda _p: FakeConnection(FakeCursor()),
+                )
+                ascii_out.flush()
+            self.assertEqual(rc, 0, err_buf.getvalue())
+            report_line = raw_buf.getvalue().decode("ascii").strip().splitlines()[-1]
+            self.assertEqual(json.loads(report_line)["table"], "résumé_🦆")
+
+            # 2. If writing the final report raises after execute_write committed, run_cli
+            #    emits kind="unsure" (never retryable kind="failed") with added_columns intact.
+            req_path.write_text(
+                json.dumps(
+                    _base_request(
+                        mode="replace",
+                        existing=False,
+                        made={
+                            "database": "ARCFORM_TEST",
+                            "schema": "PUBLIC",
+                            "table": "region_summary",
+                            "columns": [["region", "VARCHAR"], ["amount", "DECIMAL(18,4)"]],
+                        },
+                        columns=[
+                            ["region", "VARCHAR"],
+                            ["amount", "DECIMAL(18,4)"],
+                            ["extra", "BIGINT"],
+                        ],
+                    )
+                ),
+                encoding="utf-8",
+            )
+
+            class BrokenReportStdout:
+                def write(self, data: str) -> int:
+                    if '"made_here"' in data:
+                        raise OSError("broken stdout pipe")
+                    return len(data)
+
+                def flush(self) -> None:
+                    pass
+
+            err_buf2 = io.StringIO()
+            with redirect_stdout(BrokenReportStdout()), redirect_stderr(err_buf2):  # type: ignore[arg-type]
+                rc2 = sw.run_cli(
+                    ["--request-file", str(req_path), "--auth-file", str(auth_path)],
+                    connector=lambda _p: FakeConnection(
+                        FakeCursor(
+                            tables=[("PUBLIC", "region_summary")],
+                            columns=_existing_columns(),
+                            existing_rows=2,
+                        )
+                    ),
+                )
+            self.assertEqual(rc2, 1)
+            trailers = [
+                line[len(sw.ERROR_TRAILER_PREFIX) :]
+                for line in err_buf2.getvalue().splitlines()
+                if line.startswith(sw.ERROR_TRAILER_PREFIX)
+            ]
+            self.assertEqual(len(trailers), 1)
+            parsed = json.loads(trailers[0])
+            self.assertEqual(parsed["kind"], "unsure")
+            self.assertEqual(parsed["added_columns"], [["extra", "BIGINT"]])
 
 
 if __name__ == "__main__":

@@ -179,22 +179,33 @@ pub struct Pending {
     state: String,
 }
 
+/// Normalise a Snowflake `host` value into its bare lowercase account identifier,
+/// accepting either `org-acct` or `org-acct.snowflakecomputing.com` in any case.
+pub(crate) fn normalize_snowflake_account(account: &str) -> String {
+    let trimmed = account.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    lower
+        .strip_suffix(".snowflakecomputing.com")
+        .unwrap_or(&lower)
+        .to_string()
+}
+
 /// Validate a Snowflake account identifier and build its `https://<account>.snowflakecomputing.com`
 /// origin.
 pub(crate) fn snowflake_origin(account: &str) -> Result<String, SignInError> {
-    let trimmed = account.trim();
-    if trimmed.is_empty() {
+    let normalized = normalize_snowflake_account(account);
+    if normalized.is_empty() {
         return Err(SignInError::new(
             SignInErrorKind::Refused,
             "a snowflake connection needs host: the account identifier",
         ));
     }
-    let valid_chars = trimmed
+    let valid_chars = normalized
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
-    let bad_edges = trimmed.starts_with(['.', '-', '_'])
-        || trimmed.ends_with(['.', '-', '_'])
-        || trimmed.contains("..");
+    let bad_edges = normalized.starts_with(['.', '-', '_'])
+        || normalized.ends_with(['.', '-', '_'])
+        || normalized.contains("..");
     if !valid_chars || bad_edges {
         return Err(SignInError::new(
             SignInErrorKind::Refused,
@@ -202,10 +213,7 @@ pub(crate) fn snowflake_origin(account: &str) -> Result<String, SignInError> {
              as in orgname-account",
         ));
     }
-    Ok(format!(
-        "https://{}.snowflakecomputing.com",
-        trimmed.to_ascii_lowercase()
-    ))
+    Ok(format!("https://{normalized}.snowflakecomputing.com"))
 }
 
 /// Validate an optional Snowflake role name before placing it in an OAuth `scope`.
@@ -974,7 +982,8 @@ impl TokenCache {
         initial_refresh_token: &str,
         now: Instant,
     ) -> Result<ResolvedAccess, SignInError> {
-        let key = (account.trim().to_ascii_lowercase(), env_var.to_string());
+        let normalized_account = normalize_snowflake_account(account);
+        let key = (normalized_account.clone(), env_var.to_string());
         if let Some(entry) = self.entries.get(&key)
             && now + REFRESH_LEAD < entry.expires_at
         {
@@ -1002,7 +1011,7 @@ impl TokenCache {
             })
             .unwrap_or_else(|| initial_refresh_token.to_string());
 
-        let access = self.exchange(account, &current_rt)?;
+        let access = self.exchange(&normalized_account, &current_rt)?;
         let expires_at = now + access.expires_in;
 
         let mut secrets_to_scrub = vec![
@@ -1057,7 +1066,8 @@ impl TokenCache {
     /// Whether the cached access token for `(account, env_var)` is absent or within
     /// [`REFRESH_LEAD`] (two minutes) of expiry.
     pub(crate) fn needs_refresh(&self, account: &str, env_var: &str) -> bool {
-        let key = (account.trim().to_ascii_lowercase(), env_var.to_string());
+        let normalized_account = normalize_snowflake_account(account);
+        let key = (normalized_account.clone(), env_var.to_string());
         match self.entries.get(&key) {
             Some(entry) => Instant::now() + REFRESH_LEAD >= entry.expires_at,
             None => true,
@@ -1066,14 +1076,16 @@ impl TokenCache {
 
     /// The generation of the currently cached access token for `(account, env_var)`, if any.
     pub(crate) fn current_generation(&self, account: &str, env_var: &str) -> Option<u64> {
-        let key = (account.trim().to_ascii_lowercase(), env_var.to_string());
+        let normalized_account = normalize_snowflake_account(account);
+        let key = (normalized_account.clone(), env_var.to_string());
         self.entries.get(&key).map(|e| e.generation)
     }
 
     /// Drop any cached access token for `(account, env_var)` while keeping its latest
     /// rotated refresh token, so the next `resolve` performs a fresh exchange.
     pub(crate) fn invalidate(&mut self, account: &str, env_var: &str) {
-        let key = (account.trim().to_ascii_lowercase(), env_var.to_string());
+        let normalized_account = normalize_snowflake_account(account);
+        let key = (normalized_account.clone(), env_var.to_string());
         self.entries.remove(&key);
     }
 
@@ -1723,6 +1735,17 @@ mod tests {
         }
         assert!(begin("acme-prod", Some("ANALYST session:role:ACCOUNTADMIN")).is_err());
         assert!(begin("acme-prod", Some("ANALYST\nfoo")).is_err());
+
+        // Fully qualified `.snowflakecomputing.com` hosts normalise to the same origin and
+        // cache key as bare account identifiers.
+        assert_eq!(
+            snowflake_origin("Org-Acct.SnowflakeComputing.com").unwrap(),
+            "https://org-acct.snowflakecomputing.com"
+        );
+        assert_eq!(
+            normalize_snowflake_account("Org-Acct.SnowflakeComputing.com"),
+            "org-acct"
+        );
     }
 
     #[test]

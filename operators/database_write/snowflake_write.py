@@ -232,7 +232,7 @@ def _is_statement_timeout(exc: Exception) -> bool:
 
 def _emit_milestone(payload: dict[str, Any]) -> None:
     """Write one flushed JSON progress line to stdout before/after mutating DDL or COMMIT."""
-    sys.stdout.write(json.dumps(payload, separators=(",", ":"), ensure_ascii=False) + "\n")
+    sys.stdout.write(json.dumps(payload, separators=(",", ":"), ensure_ascii=True) + "\n")
     sys.stdout.flush()
 
 
@@ -248,16 +248,6 @@ def _cell(row: tuple[Any, ...], cmap: dict[str, int], name: str, fallback: int) 
     return ""
 
 
-def _pick_matching_row(rows: list[tuple[str, str]], wanted: str) -> tuple[str, str] | None:
-    for schema, name in rows:
-        if name == wanted:
-            return (schema, name)
-    ci = [(s, n) for s, n in rows if n.lower() == wanted.lower()]
-    if len(ci) == 1:
-        return ci[0]
-    return None
-
-
 def _sf_schema_scope(database: str | None, schema: str) -> str:
     if database:
         return f"IN SCHEMA {sf_ident(database)}.{sf_ident(schema)}"
@@ -268,6 +258,29 @@ def _resolve_database(cursor: Any, raw_db: str | None) -> str | None:
     if not raw_db or not raw_db.strip():
         return None
     db = raw_db.strip()
+    try:
+        cursor.execute(f"SHOW DATABASES LIKE {sf_like_exact(db)}")
+        rows = cursor.fetchall() or []
+        cmap = _col_map(cursor)
+        names = [_cell(r, cmap, "name", 1) for r in rows if _cell(r, cmap, "name", 1)]
+        for name in names:
+            if name == db:
+                return name
+        ci = [n for n in names if n.lower() == db.lower()]
+        if len(ci) == 1:
+            return ci[0]
+        if len(ci) > 1:
+            raise WriteError(
+                "failed",
+                f"database {db} is ambiguous: matches {_list_names(sorted(ci))}; "
+                "use the exact database name",
+            )
+    except WriteError:
+        raise
+    except Exception as exc:
+        if not _is_missing_or_denied(exc):
+            raise
+
     upper = db.upper()
     if upper == db:
         return db
@@ -288,7 +301,7 @@ def _resolve_database(cursor: Any, raw_db: str | None) -> str | None:
 
 def _resolve_existing_schema(cursor: Any, database: str | None, raw_schema: str) -> str:
     """Resolve `raw_schema` casing against existing schemas so new tables land in the
-    existing schema (e.g. `public` -> `PUBLIC`)."""
+    existing schema (e.g. `public` -> `PUBLIC`). Refuses ambiguous case-insensitive matches."""
     schema = raw_schema.strip() or "PUBLIC"
     scope = f"IN DATABASE {sf_ident(database)}" if database else ""
     sql = f"SHOW SCHEMAS LIKE {sf_like_exact(schema)} {scope}".strip()
@@ -303,6 +316,14 @@ def _resolve_existing_schema(cursor: Any, database: str | None, raw_schema: str)
         ci = [n for n in names if n.lower() == schema.lower()]
         if len(ci) == 1:
             return ci[0]
+        if len(ci) > 1:
+            raise WriteError(
+                "failed",
+                f"schema {schema} is ambiguous: matches {_list_names(sorted(ci))}; "
+                "use the exact schema name",
+            )
+    except WriteError:
+        raise
     except Exception as exc:
         if not _is_missing_or_denied(exc):
             raise
@@ -316,48 +337,99 @@ def _find_relation(
     table: str,
 ) -> tuple[str, str, str] | None:
     """Return `(actual_schema, actual_name, kind)` where `kind` is 'table' or 'view',
-    or None if no matching table or view exists."""
+    or None if no matching table or view exists in `schema`. Considers tables and views
+    together so an exact view match beats a case-insensitive table match, and refuses
+    ambiguous case-insensitive matches."""
     like = sf_like_exact(table)
+    scope = _sf_schema_scope(database, schema)
+    candidates: list[tuple[str, str, str]] = []
 
-    def try_schema(candidate: str) -> tuple[str, str, str] | None:
-        scope = _sf_schema_scope(database, candidate)
-        try:
-            cursor.execute(f"SHOW TABLES LIKE {like} {scope}")
-            rows = cursor.fetchall() or []
-            cmap = _col_map(cursor)
-            pairs = [
-                (_cell(r, cmap, "schema_name", 3) or candidate, _cell(r, cmap, "name", 1))
-                for r in rows
-            ]
-            hit = _pick_matching_row(pairs, table)
-            if hit is not None:
-                return (hit[0], hit[1], "table")
-        except Exception as exc:
-            if not _is_missing_or_denied(exc):
-                raise
+    try:
+        cursor.execute(f"SHOW TABLES LIKE {like} {scope}")
+        rows = cursor.fetchall() or []
+        cmap = _col_map(cursor)
+        for r in rows:
+            rel_schema = _cell(r, cmap, "schema_name", 3) or schema
+            rel_name = _cell(r, cmap, "name", 1)
+            if rel_name:
+                candidates.append((rel_schema, rel_name, "table"))
+    except Exception as exc:
+        if not _is_missing_or_denied(exc):
+            raise
 
-        try:
-            cursor.execute(f"SHOW VIEWS LIKE {like} {scope}")
-            rows = cursor.fetchall() or []
-            cmap = _col_map(cursor)
-            pairs = [
-                (_cell(r, cmap, "schema_name", 4) or candidate, _cell(r, cmap, "name", 1))
-                for r in rows
-            ]
-            hit = _pick_matching_row(pairs, table)
-            if hit is not None:
-                return (hit[0], hit[1], "view")
-        except Exception as exc:
-            if not _is_missing_or_denied(exc):
-                raise
-        return None
+    try:
+        cursor.execute(f"SHOW VIEWS LIKE {like} {scope}")
+        rows = cursor.fetchall() or []
+        cmap = _col_map(cursor)
+        for r in rows:
+            rel_schema = _cell(r, cmap, "schema_name", 4) or schema
+            rel_name = _cell(r, cmap, "name", 1)
+            if rel_name:
+                candidates.append((rel_schema, rel_name, "view"))
+    except Exception as exc:
+        if not _is_missing_or_denied(exc):
+            raise
 
-    hit = try_schema(schema)
-    if hit is not None:
-        return hit
-    upper = schema.upper()
-    if upper != schema:
-        return try_schema(upper)
+    exact = [m for m in candidates if m[1] == table]
+    if len(exact) == 1:
+        return exact[0]
+    if len(exact) > 1:
+        raise WriteError(
+            "failed",
+            f"{schema}.{table} is ambiguous: matches "
+            f"{_list_names(sorted(f'{n} ({k})' for _, n, k in exact))}",
+        )
+
+    ci = [m for m in candidates if m[1].lower() == table.lower()]
+    if len(ci) == 1:
+        return ci[0]
+    if len(ci) > 1:
+        raise WriteError(
+            "failed",
+            f"{schema}.{table} is ambiguous: matches "
+            f"{_list_names(sorted(f'{n} ({k})' for _, n, k in ci))}; "
+            "use the exact table name",
+        )
+    return None
+
+
+def _resolve_dest_column(
+    col: str, existing_cols: list[dict[str, Any]], into: str
+) -> dict[str, Any] | None:
+    """Resolve `col` against `existing_cols` preferring an exact match and refusing
+    ambiguous case-insensitive matches."""
+    for c in existing_cols:
+        if c["name"] == col:
+            return c
+    ci = [c for c in existing_cols if c["name"].lower() == col.lower()]
+    if len(ci) == 1:
+        return ci[0]
+    if len(ci) > 1:
+        raise WriteError(
+            "failed",
+            f"{into} has more than one column matching {col} "
+            f"({_list_names(sorted(c['name'] for c in ci))}); match the exact column name",
+        )
+    return None
+
+
+def _resolve_source_column(
+    name: str, source: list[tuple[str, str]], label: str
+) -> tuple[str, str] | None:
+    """Resolve `name` against `source` `(col, type)` pairs preferring exact spelling and
+    refusing ambiguous case-insensitive matches."""
+    for col, ty in source:
+        if col == name:
+            return (col, ty)
+    ci = [(col, ty) for col, ty in source if col.lower() == name.lower()]
+    if len(ci) == 1:
+        return ci[0]
+    if len(ci) > 1:
+        raise WriteError(
+            "failed",
+            f"{label} has more than one column matching {name} "
+            f"({_list_names(sorted(c for c, _ in ci))}); match the exact column name",
+        )
     return None
 
 
@@ -518,8 +590,6 @@ def execute_write(
     database = _resolve_database(cursor, raw_db)
     resolved_schema = _resolve_existing_schema(cursor, database, raw_schema)
     found = _find_relation(cursor, database, resolved_schema, raw_table)
-    if found is None and resolved_schema != raw_schema:
-        found = _find_relation(cursor, database, raw_schema, raw_table)
 
     create = False
     made_here = False
@@ -548,9 +618,12 @@ def execute_write(
 
         made_matches = False
         if isinstance(made, dict):
-            if isinstance(made.get("schema"), str) and isinstance(made.get("table"), str):
+            db_ok = True
+            if isinstance(made.get("database"), str) and database is not None:
+                db_ok = made["database"] == database
+            if db_ok and isinstance(made.get("schema"), str) and isinstance(made.get("table"), str):
                 made_matches = (made["schema"], made["table"]) == (actual_schema, actual_name)
-            elif isinstance(made.get("table"), str):
+            elif db_ok and isinstance(made.get("table"), str):
                 made_matches = made["table"] == into
         made_here = made_matches
         if not made_here and not existing_flag:
@@ -569,16 +642,30 @@ def execute_write(
                 )
 
         existing_cols = _show_columns(cursor, full_dest)
-        theirs_by_lower = {c["name"].lower(): c for c in existing_cols}
-        ours_lower = {c.lower() for c, _ in source}
+        resolved_dest_cols: list[dict[str, Any] | None] = []
+        matched_dest_names: set[str] = set()
+        for col, _ in source:
+            dest_col = _resolve_dest_column(col, existing_cols, into)
+            if dest_col is not None:
+                if dest_col["name"] in matched_dest_names:
+                    raise WriteError(
+                        "failed",
+                        f"{step_name} maps more than one column to {dest_col['name']} on {into}",
+                    )
+                matched_dest_names.add(dest_col["name"])
+            resolved_dest_cols.append(dest_col)
 
-        lacking = [(c, ty) for c, ty in source if c.lower() not in theirs_by_lower]
+        lacking = [
+            (col, ty)
+            for (col, ty), dest_col in zip(source, resolved_dest_cols)
+            if dest_col is None
+        ]
         needed = [
             c["name"]
             for c in existing_cols
             if (not c["nullable"])
             and (not c["fills_itself"])
-            and (c["name"].lower() not in ours_lower)
+            and (c["name"] not in matched_dest_names)
         ]
 
         differs: list[str] = []
@@ -586,23 +673,28 @@ def execute_write(
             made_cols: list[tuple[str, str]] = [
                 (str(c), str(t)) for c, t in (made.get("columns") or [])
             ]
-            gone = [c for c, _ in made_cols if c.lower() not in ours_lower]
+            gone = [
+                c for c, _ in made_cols if _resolve_source_column(c, source, step_name) is None
+            ]
             if gone:
                 differs.append(
                     f"{step_name} no longer has {_list_names(gone)}, which it had when it made {into}"
                 )
             made_lower = {c.lower(): (c, t) for c, t in made_cols}
-            lost = [c for c, _ in lacking if c.lower() in made_lower]
+            lost = [
+                c
+                for c, _ in lacking
+                if any(mc == c for mc, _ in made_cols) or c.lower() in made_lower
+            ]
             if lost:
                 differs.append(
                     f"{into} no longer has {_list_names(lost)}, which {step_name} put there"
                 )
-            source_by_lower = {c.lower(): t for c, t in source}
             for col, was in made_cols:
-                now = source_by_lower.get(col.lower())
-                if now is not None and now != was:
+                now_pair = _resolve_source_column(col, source, step_name)
+                if now_pair is not None and now_pair[1] != was:
                     differs.append(
-                        f"{col} was {was} when {step_name} made {into}, and is now {now}"
+                        f"{col} was {was} when {step_name} made {into}, and is now {now_pair[1]}"
                     )
         elif lacking:
             differs.append(
@@ -616,8 +708,7 @@ def execute_write(
             raise WriteError("failed", f"{into} does not match {step_name}: {'; '.join(differs)}")
 
         add_columns = lacking
-        for col, ty in source:
-            existing_col = theirs_by_lower.get(col.lower())
+        for (col, ty), existing_col in zip(source, resolved_dest_cols):
             if existing_col is not None:
                 dest_cols_for_source.append(existing_col["name"])
                 temp_col_types.append(existing_col["sf_type"])
@@ -656,14 +747,18 @@ def execute_write(
                 "ON_ERROR = ABORT_STATEMENT"
             )
 
-        # Map each key to its source column spelling and destination column spelling.
-        source_exact_by_lower = {c.lower(): c for c, _ in source}
-        dest_exact_by_lower = {
-            src_col.lower(): dst_col
+        # Map each key to its exact source column spelling and paired destination column spelling.
+        dest_by_exact_src = {
+            src_col: dst_col
             for (src_col, _), dst_col in zip(source, dest_cols_for_source)
         }
-        src_keys = [source_exact_by_lower.get(k.lower(), k) for k in keys]
-        dst_keys = [dest_exact_by_lower.get(k.lower(), k) for k in keys]
+        src_keys: list[str] = []
+        dst_keys: list[str] = []
+        for k in keys:
+            pair = _resolve_source_column(k, source, step_name)
+            src_col = pair[0] if pair is not None else k
+            src_keys.append(src_col)
+            dst_keys.append(dest_by_exact_src.get(src_col, src_col))
 
         # 2. For `add_new` on an existing table, verify keys as Snowflake holds them in the
         #    temp table (catches coercion collisions such as 1.2 and 1.4 in a NUMBER(38,0) key).
@@ -805,6 +900,7 @@ def execute_write(
                 inserted = _affected_count(cursor, 0)
                 already_present = max(0, offered_rows - inserted)
 
+            remaining_statement_timeout(altered_columns)
             committing = True
             _emit_milestone({"progress": "committing"})
             cursor.execute("COMMIT")
@@ -839,6 +935,7 @@ def execute_write(
             ) from exc
 
     return {
+        "database": database,
         "schema": actual_schema,
         "table": actual_name,
         "into": into,
@@ -998,7 +1095,7 @@ def _emit_error(kind: str, message: str, added_columns: list[list[str]], secrets
             "added_columns": added_columns,
         },
         separators=(",", ":"),
-        ensure_ascii=False,
+        ensure_ascii=True,
     )
     sys.stderr.write(f"{ERROR_TRAILER_PREFIX}{trailer}\n")
     sys.stderr.flush()
@@ -1017,6 +1114,8 @@ def run_cli(
     secrets: list[str] = []
     conn = None
     cur = None
+    req: dict[str, Any] = {}
+    report: dict[str, Any] | None = None
     try:
         req = _load_json_file(args.request_file, "--request-file")
         auth = _load_json_file(args.auth_file, "--auth-file")
@@ -1036,9 +1135,6 @@ def run_cli(
         conn = connector(params)
         cur = conn.cursor()
         report = execute_write(cur, req)
-        sys.stdout.write(json.dumps(report, separators=(",", ":"), ensure_ascii=False) + "\n")
-        sys.stdout.flush()
-        return 0
     except WriteError as exc:
         _emit_error(exc.kind, exc.message, exc.added_columns, secrets)
         return 1
@@ -1056,6 +1152,28 @@ def run_cli(
                 conn.close()
             except Exception:
                 pass
+
+    # Once execute_write has returned, CREATE/COMMIT has already succeeded: any failure
+    # serialising or flushing the report must be non-retryable `unsure`, never `failed`.
+    try:
+        sys.stdout.write(json.dumps(report, separators=(",", ":"), ensure_ascii=True) + "\n")
+        sys.stdout.flush()
+        return 0
+    except Exception as exc:
+        added_names = set(report.get("added_columns") or [])
+        added_pairs = [
+            [str(c), str(t)]
+            for c, t in (req.get("columns") or [])
+            if str(c) in added_names
+        ]
+        _emit_error(
+            "unsure",
+            f"the write to {report.get('into', 'Snowflake')} completed, "
+            f"but reporting the result failed: {exc}",
+            added_pairs,
+            secrets,
+        )
+        return 1
 
 
 if __name__ == "__main__":

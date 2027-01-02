@@ -1,11 +1,21 @@
 //! Live BigQuery, Databricks and Snowflake tests, run by hand against a real project,
 //! workspace or account rather than in CI.
 //!
-//! For Snowflake, export `ARC_TEST_SNOWFLAKE_ACCOUNT`, `ARC_TEST_SNOWFLAKE_ROLE`,
-//! `ARC_TEST_SNOWFLAKE_WAREHOUSE`, and `ARC_TEST_SNOWFLAKE_REFRESH_TOKEN`, then run:
+//! For Snowflake browsing/reading, export `ARC_TEST_SNOWFLAKE_ACCOUNT`,
+//! `ARC_TEST_SNOWFLAKE_ROLE`, `ARC_TEST_SNOWFLAKE_WAREHOUSE`, and
+//! `ARC_TEST_SNOWFLAKE_REFRESH_TOKEN`, then run:
 //!
 //! ```sh
-//! cargo test --test cloud_databases -- --ignored snowflake
+//! cargo test --test cloud_databases -- --ignored snowflake_is_browsed
+//! ```
+//!
+//! For Snowflake writes (`snowflake_write`, or running both with `snowflake`), also export
+//! `ARC_TEST_SNOWFLAKE_USER`, `ARC_TEST_SNOWFLAKE_PASSWORD`, `ARC_TEST_SNOWFLAKE_DATABASE`,
+//! and `ARC_TEST_SNOWFLAKE_SCHEMA` (a schema where the role may create, alter, and drop
+//! temporary test tables), then run:
+//!
+//! ```sh
+//! cargo test --test cloud_databases -- --ignored snowflake_write
 //! ```
 //!
 //! For BigQuery, export `ARC_TEST_BIGQUERY_PROJECT`, `ARC_TEST_BIGQUERY_DATASET`, and
@@ -1875,11 +1885,18 @@ fn snowflake_write() {
     let database = &cfg.database;
     let schema = &cfg.schema;
     let mut refresh_token = required_env("ARC_TEST_SNOWFLAKE_REFRESH_TOKEN");
+    let mut seen_tokens: Vec<String> = vec![refresh_token.clone()];
 
-    let redact = |text: &str, rt: &str| {
-        text.replace(account, "<account>")
-            .replace(password, "<password>")
-            .replace(rt, "<refresh_token>")
+    let redact = |text: &str, tokens: &[String]| {
+        let mut out = text
+            .replace(account, "<account>")
+            .replace(password, "<password>");
+        for tok in tokens {
+            if !tok.is_empty() {
+                out = out.replace(tok, "<refresh_token>");
+            }
+        }
+        out
     };
 
     let nonce = format!(
@@ -1952,20 +1969,31 @@ fn snowflake_write() {
         )
         .unwrap();
     };
-    let run_proto = |extra_args: &[&str], rt: &mut String| -> CmdOut {
+    let run_proto = |extra_args: &[&str], rt: &mut String, seen: &mut Vec<String>| -> CmdOut {
         let mut args = vec!["run", "--secret-updates", updates_file.to_str().unwrap()];
         args.extend_from_slice(extra_args);
-        let out = run_arc(&proto_dir, &args, &[("ARC_TEST_SF_RT", rt.as_str())], None);
+        let supplied = rt.clone();
+        let out = run_arc(
+            &proto_dir,
+            &args,
+            &[("ARC_TEST_SF_RT", supplied.as_str())],
+            None,
+        );
         if let Ok(text) = std::fs::read_to_string(&updates_file)
             && let Ok(val) = serde_json::from_str::<Value>(&text)
             && let Some(new_rt) = val["ARC_TEST_SF_RT"].as_str()
         {
+            if !seen.iter().any(|t| t == new_rt) {
+                seen.push(new_rt.to_string());
+            }
             *rt = new_rt.to_string();
         }
-        assert!(
-            !out.stdout.contains(rt.as_str()) && !out.stderr.contains(rt.as_str()),
-            "refresh token leaked in output"
-        );
+        for tok in seen.iter() {
+            assert!(
+                !out.stdout.contains(tok.as_str()) && !out.stderr.contains(tok.as_str()),
+                "refresh token leaked in output"
+            );
+        }
         out
     };
     let step_report = || -> Value {
@@ -1987,13 +2015,13 @@ fn snowflake_write() {
          ('south', -0.0001::DECIMAL(18,4), TIMESTAMPTZ '2026-03-01 23:59:59+10', 'ok', 'x', 'y')) \
          AS t(region, amount, seen, emoji, blank, missing)",
     );
-    let r1 = run_proto(&[], &mut refresh_token);
+    let r1 = run_proto(&[], &mut refresh_token, &mut seen_tokens);
     assert_eq!(
         r1.code,
         Some(0),
         "create failed:\nstdout:\n{}\nstderr:\n{}",
-        redact(&r1.stdout, &refresh_token),
-        redact(&r1.stderr, &refresh_token)
+        redact(&r1.stdout, &seen_tokens),
+        redact(&r1.stderr, &seen_tokens)
     );
     let rep1 = step_report();
     assert_eq!(rep1["created"], json!(true), "{rep1}");
@@ -2020,12 +2048,12 @@ fn snowflake_write() {
          ('east', 3::DECIMAL(18,4), TIMESTAMPTZ '2026-03-02 00:00:00+00', 'a', 'b', 'c', 9::BIGINT)) \
          AS t(region, amount, seen, emoji, blank, missing, extra)",
     );
-    let r2 = run_proto(&[], &mut refresh_token);
+    let r2 = run_proto(&[], &mut refresh_token, &mut seen_tokens);
     assert_eq!(
         r2.code,
         Some(0),
         "replace failed:\n{}",
-        redact(&r2.stderr, &refresh_token)
+        redact(&r2.stderr, &seen_tokens)
     );
     let rep2 = step_report();
     assert_eq!(rep2["created"], json!(false), "{rep2}");
@@ -2048,23 +2076,23 @@ fn snowflake_write() {
          ('centre', 4::DECIMAL(18,4), TIMESTAMPTZ '2026-03-03 00:00:00+00', 'a', 'b', 'c', 10::BIGINT)) \
          AS t(region, amount, seen, emoji, blank, missing, extra)",
     );
-    let r3 = run_proto(&[], &mut refresh_token);
+    let r3 = run_proto(&[], &mut refresh_token, &mut seen_tokens);
     assert_eq!(
         r3.code,
         Some(0),
         "add_new 1 failed:\n{}",
-        redact(&r3.stderr, &refresh_token)
+        redact(&r3.stderr, &seen_tokens)
     );
     let rep3 = step_report();
     assert_eq!(rep3["inserted"], json!(1), "{rep3}");
     assert_eq!(rep3["already_present"], json!(1), "{rep3}");
 
-    let r4 = run_proto(&[], &mut refresh_token);
+    let r4 = run_proto(&[], &mut refresh_token, &mut seen_tokens);
     assert_eq!(
         r4.code,
         Some(0),
         "add_new 2 failed:\n{}",
-        redact(&r4.stderr, &refresh_token)
+        redact(&r4.stderr, &seen_tokens)
     );
     let rep4 = step_report();
     assert_eq!(rep4["inserted"], json!(0), "{rep4}");
@@ -2087,25 +2115,25 @@ fn snowflake_write() {
     )]);
     write_manifest(&format!("{schema}.{theirs}"), "      mode: replace\n");
     write_model("SELECT * FROM (VALUES ('north', 1.5::DECIMAL(18,4))) AS t(region, amount)");
-    let r5 = run_proto(&[], &mut refresh_token);
+    let r5 = run_proto(&[], &mut refresh_token, &mut seen_tokens);
     assert_ne!(r5.code, Some(0), "expected refusal on foreign table");
     assert!(
         r5.stderr.contains("and this Protocol did not make it")
             && r5.stderr.contains("add existing: true to step 'send'"),
         "{}",
-        redact(&r5.stderr, &refresh_token)
+        redact(&r5.stderr, &seen_tokens)
     );
 
     write_manifest(
         &format!("{schema}.{theirs}"),
         "      mode: replace\n      existing: true\n",
     );
-    let r6 = run_proto(&[], &mut refresh_token);
+    let r6 = run_proto(&[], &mut refresh_token, &mut seen_tokens);
     assert_eq!(
         r6.code,
         Some(0),
         "existing: true replace failed:\n{}",
-        redact(&r6.stderr, &refresh_token)
+        redact(&r6.stderr, &seen_tokens)
     );
     assert_eq!(
         sf_exec(&[&format!(
@@ -2115,13 +2143,13 @@ fn snowflake_write() {
     );
 
     write_model("SELECT * FROM (VALUES (1.5::DECIMAL(18,4))) AS t(amount)");
-    let r7 = run_proto(&[], &mut refresh_token);
+    let r7 = run_proto(&[], &mut refresh_token, &mut seen_tokens);
     assert_ne!(r7.code, Some(0), "expected missing required column refusal");
     assert!(
         r7.stderr
             .contains(&format!("{schema}.{theirs} needs REGION, which send lacks")),
         "{}",
-        redact(&r7.stderr, &refresh_token)
+        redact(&r7.stderr, &seen_tokens)
     );
 
     // 5. Foreign-key protection: another table referencing `theirs` refuses `replace`.
@@ -2131,14 +2159,14 @@ fn snowflake_write() {
          FOREIGN KEY (REGION_ID) REFERENCES \"{database}\".\"{schema}\".\"{theirs}\" (ID))"
     )]);
     write_model("SELECT * FROM (VALUES ('south', 2.5::DECIMAL(18,4))) AS t(region, amount)");
-    let r8 = run_proto(&[], &mut refresh_token);
+    let r8 = run_proto(&[], &mut refresh_token, &mut seen_tokens);
     assert_ne!(r8.code, Some(0), "expected FK replace refusal");
     assert!(
         r8.stderr.contains(&format!(
             "{schema}.{theirs} cannot be replaced: {schema}.{child} point to its rows"
         )),
         "{}",
-        redact(&r8.stderr, &refresh_token)
+        redact(&r8.stderr, &seen_tokens)
     );
     assert_eq!(
         sf_exec(&[&format!(
@@ -2165,12 +2193,12 @@ fn snowflake_write() {
         "SELECT 1::BIGINT AS id, 'new1' AS label \
          UNION ALL SELECT 2::BIGINT, NULL::VARCHAR",
     );
-    let r9 = run_proto(&[], &mut refresh_token);
+    let r9 = run_proto(&[], &mut refresh_token, &mut seen_tokens);
     assert_ne!(r9.code, Some(0), "expected NOT NULL rollback");
     assert!(
         r9.stderr.contains("failed and was undone"),
         "{}",
-        redact(&r9.stderr, &refresh_token)
+        redact(&r9.stderr, &seen_tokens)
     );
     assert_eq!(
         sf_exec(&[&format!(
@@ -2212,7 +2240,7 @@ fn snowflake_write() {
         assert!(
             ro_out.stderr.contains("connection 'sf' is read-only"),
             "{}",
-            redact(&ro_out.stderr, &refresh_token)
+            redact(&ro_out.stderr, &seen_tokens)
         );
         assert!(
             !marker.exists(),
@@ -2226,13 +2254,19 @@ fn snowflake_write() {
         );
     }
 
-    // 8. Check no run log contains the refresh token or password.
+    // 8. Check no run log contains any seen refresh token (initial or rotated) or password.
     let runs_dir = proto_dir.join("build/.arcform/runs");
     for entry in std::fs::read_dir(runs_dir).unwrap() {
         let content = std::fs::read_to_string(entry.unwrap().path()).unwrap();
         assert!(
-            !content.contains(&refresh_token) && !content.contains(password.as_str()),
-            "secret leaked into run log"
+            !content.contains(password.as_str()),
+            "password leaked into run log"
         );
+        for tok in &seen_tokens {
+            assert!(
+                !content.contains(tok.as_str()),
+                "refresh token leaked into run log"
+            );
+        }
     }
 }

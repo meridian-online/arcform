@@ -3162,8 +3162,32 @@ steps:
     );
 
     // 1. `--read-only warehouse` skips both ADBC driver pack and OAuth exchange, and
-    //    refuses the write cleanly at `send`.
-    let (ro_base, ro_hits, _ro_srv) = spawn_snowflake_oauth_server(vec![]);
+    //    refuses the write cleanly at `send`. Use an actively listening server that counts
+    //    any unexpected connection so the 0-hits assertion can actually fail.
+    let ro_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    ro_listener.set_nonblocking(true).unwrap();
+    let ro_base = format!("http://{}", ro_listener.local_addr().unwrap());
+    let ro_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let ro_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let ro_hits_bg = std::sync::Arc::clone(&ro_hits);
+    let ro_stop_bg = std::sync::Arc::clone(&ro_stop);
+    let ro_srv = std::thread::spawn(move || {
+        use std::io::Write;
+        while !ro_stop_bg.load(Ordering::SeqCst) {
+            match ro_listener.accept() {
+                Ok((mut stream, _)) => {
+                    ro_hits_bg.fetch_add(1, Ordering::SeqCst);
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
     let ro_engine = MockEngine::new();
     let ro_state = MockStateBackend::new();
     let err = run_with_request(
@@ -3181,6 +3205,8 @@ steps:
         },
     )
     .expect_err("--read-only warehouse must refuse database_write");
+    ro_stop.store(true, Ordering::SeqCst);
+    let _ = ro_srv.join();
     assert!(
         err.to_string()
             .contains("connection 'warehouse' is read-only"),
@@ -3194,7 +3220,7 @@ steps:
 
     // 2. With `read_only: false` and an expired refresh token, preflight stops before
     //    step 1 with `Sign in to 'warehouse' again`, still without needing the ADBC driver.
-    let _ = std::fs::remove_file(&marker);
+    //    Also verify a fully qualified `.snowflakecomputing.com` host is accepted identically.
     let (exp_base, exp_hits, exp_srv) = spawn_snowflake_oauth_server(vec![(
         400,
         r#"{"error":"invalid_grant","error_description":"token expired"}"#,
@@ -3219,9 +3245,65 @@ steps:
     );
     assert_eq!(exp_hits.load(Ordering::SeqCst), 1);
     assert!(
-        !marker.exists(),
-        "step 1 must not run when Snowflake sign-in has expired"
+        !exp_engine
+            .calls
+            .borrow()
+            .iter()
+            .any(|c| matches!(c, MockCall::Command { .. })),
+        "step 1 must not execute on the engine when Snowflake sign-in has expired: {:?}",
+        *exp_engine.calls.borrow()
     );
+
+    // 2b. A refresh-token connection with a fully qualified `.snowflakecomputing.com` host
+    //     normalises its account before calling Snowflake OAuth.
+    let fqdn_dir = tempfile::tempdir().unwrap();
+    setup_project(
+        fqdn_dir.path(),
+        r#"name: sf_write_fqdn_oauth
+dotenv: [.env]
+connections:
+  warehouse:
+    type: snowflake
+    host: AcMe-Test.SnowflakeComputing.com
+    database: ANALYTICS
+    schema: PUBLIC
+    read_only: false
+    credentials:
+      refresh_token: SF_RT_FQDN
+steps:
+  - name: send
+    op: database_write@1
+    with:
+      table: out_tbl
+      connection: warehouse
+      into: dst
+      mode: replace
+"#,
+        &[(".env", "SF_RT_FQDN=rt_fqdn_test\n")],
+    );
+    let (fqdn_base, fqdn_hits, fqdn_srv) = spawn_snowflake_oauth_server(vec![(
+        400,
+        r#"{"error":"invalid_grant","error_description":"token expired"}"#,
+    )]);
+    let fqdn_engine = MockEngine::new();
+    let fqdn_state = MockStateBackend::new();
+    let err = run_with_request(
+        fqdn_dir.path(),
+        &fqdn_engine,
+        &fqdn_state,
+        RunRequest {
+            snowflake_oauth_base: Some(fqdn_base),
+            simulate_no_snowflake_driver_pack: true,
+            ..Default::default()
+        },
+    )
+    .expect_err("fqdn expired refresh token must stop cleanly");
+    let _ = fqdn_srv.join();
+    assert!(
+        err.to_string().contains("Sign in to 'warehouse' again"),
+        "expected expired sign-in refusal for FQDN host, got: {err}"
+    );
+    assert_eq!(fqdn_hits.load(Ordering::SeqCst), 1);
 
     // 3. A pinned `extensions.snowflake` on a write-only Snowflake Protocol must NOT
     //    trigger DuckDB extension installation (because `database_write@1` writes via Python).

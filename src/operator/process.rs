@@ -122,7 +122,7 @@ pub(super) fn run_process_capture_preserving(
             let out_bytes = stdout.finish_failed();
             let _ = stderr.finish_failed();
             return Err(CapturedProcessError::TimedOut {
-                stdout: ctx.scrubber.scrub(&String::from_utf8_lossy(&out_bytes)),
+                stdout: String::from_utf8_lossy(&out_bytes).into_owned(),
             });
         }
         Err(other) => {
@@ -135,7 +135,7 @@ pub(super) fn run_process_capture_preserving(
                 err_text.into_owned()
             };
             return Err(CapturedProcessError::Failed {
-                stdout: ctx.scrubber.scrub(&String::from_utf8_lossy(&out_bytes)),
+                stdout: String::from_utf8_lossy(&out_bytes).into_owned(),
                 stderr: ctx.scrubber.scrub(&combined),
             });
         }
@@ -144,7 +144,7 @@ pub(super) fn run_process_capture_preserving(
         let out_bytes = stdout.finish_failed();
         let err_bytes = stderr.finish_failed();
         return Err(CapturedProcessError::Failed {
-            stdout: ctx.scrubber.scrub(&String::from_utf8_lossy(&out_bytes)),
+            stdout: String::from_utf8_lossy(&out_bytes).into_owned(),
             stderr: ctx.scrubber.scrub(&String::from_utf8_lossy(&err_bytes)),
         });
     }

@@ -30,7 +30,7 @@ use crate::database::{
 use crate::engine::StepOutput;
 use crate::error::{Error, Result};
 use crate::operator::column_transform::{validate_column_name, validate_table_ref};
-use crate::operator::packaged_script::{materialize_frozen_script_as, uv_run_args};
+use crate::operator::packaged_script::uv_run_args;
 use crate::operator::process::{CapturedProcessError, run_process_capture_preserving};
 use crate::operator::table_cells::{failed, preview_table};
 use crate::operator::{ConnectionUse, OpAssets, OpConnection, OpContext, Operator};
@@ -41,7 +41,6 @@ const NAME: &str = "database_write";
 /// The Snowflake write script, pinned into the binary.
 const SNOWFLAKE_WRITE_PY: &str = include_str!("../../operators/database_write/snowflake_write.py");
 const SNOWFLAKE_WRITE_SCRIPT_FILE: &str = "snowflake_write.py";
-const SNOWFLAKE_WRITE_SCRIPT_VERSION: &str = "1.0.0";
 const SNOWFLAKE_ERROR_TRAILER: &str = "arc-snowflake-error: ";
 
 /// The name the Protocol's own database is attached under while the step writes. A
@@ -361,19 +360,16 @@ pub(crate) fn address(
                 .as_deref()
                 .map(str::trim)
                 .filter(|v| !v.is_empty())?;
-            let lower = host.to_ascii_lowercase();
-            let account = lower
-                .strip_suffix(".snowflakecomputing.com")
-                .unwrap_or(&lower);
+            let account = crate::connection::snowflake_signin::normalize_snowflake_account(host);
+            if account.is_empty() {
+                return None;
+            }
             let database = connection
                 .database
                 .as_deref()
                 .map(str::trim)
                 .filter(|v| !v.is_empty())?;
-            return Some(format!(
-                "snowflake://{account}/{}",
-                database.to_ascii_lowercase()
-            ));
+            return Some(format!("snowflake://{account}/{database}"));
         }
         _ => return None,
     };
@@ -1161,15 +1157,28 @@ impl Write<'_> {
                 .map(|t| t.as_secs_f64())
         });
 
+        // Match the ownership record by account prefix and pass the recorded exact database
+        // name to the Snowflake helper so `database: analytics` matches resolved `ANALYTICS`
+        // while distinct case-sensitive databases (`"Sales"` vs `"SALES"`) never alias.
+        let sf_account = connection
+            .host
+            .as_deref()
+            .map(crate::connection::snowflake_signin::normalize_snowflake_account)
+            .filter(|a| !a.is_empty());
+        let made_address_for_record = self.handed.made.as_ref().map(|m| m.address.as_str());
         let made_json = self.handed.made.as_ref().and_then(|made| {
-            (here.as_deref() == Some(made.address.as_str())).then(|| {
-                let parsed = made.table.parse::<TableRef>().ok();
-                serde_json::json!({
-                    "schema": parsed.as_ref().and_then(|r| r.schema.as_deref()),
-                    "table": parsed.as_ref().map_or(made.table.as_str(), |r| r.name.as_str()),
-                    "columns": made.columns,
-                })
-            })
+            let prefix = sf_account.as_deref().map(|a| format!("snowflake://{a}/"))?;
+            let made_db = made.address.strip_prefix(&prefix)?;
+            if made_db.is_empty() {
+                return None;
+            }
+            let parsed = made.table.parse::<TableRef>().ok();
+            Some(serde_json::json!({
+                "database": made_db,
+                "schema": parsed.as_ref().and_then(|r| r.schema.as_deref()),
+                "table": parsed.as_ref().map_or(made.table.as_str(), |r| r.name.as_str()),
+                "columns": made.columns,
+            }))
         });
 
         let request_payload = serde_json::json!({
@@ -1198,8 +1207,11 @@ impl Write<'_> {
             .write_private_file("request.json", &req_bytes)
             .map_err(|e| Stop::Failed(format!("write Snowflake request file: {e}")))?;
 
-        let args = snowflake_write_invocation(&req_file, &auth_file)
-            .map_err(|e| Stop::Failed(e.to_string()))?;
+        let script_file = answer_dir
+            .write_private_file(SNOWFLAKE_WRITE_SCRIPT_FILE, SNOWFLAKE_WRITE_PY.as_bytes())
+            .map_err(|e| Stop::Failed(format!("write Snowflake helper script: {e}")))?;
+
+        let args = snowflake_write_invocation(&script_file, &req_file, &auth_file);
 
         let scrub_local = |text: &str| {
             let s = crate::engine::scrub_secrets(text, &auth_secrets);
@@ -1222,7 +1234,7 @@ impl Write<'_> {
                 let milestones = parse_snowflake_milestones(&stdout);
                 if !milestones.committed_columns.is_empty() && made_json.is_some() {
                     self.remember_added_columns_at(
-                        here.as_deref(),
+                        made_address_for_record.or(here.as_deref()),
                         &made_into(),
                         &milestones.committed_columns,
                     );
@@ -1261,7 +1273,11 @@ impl Write<'_> {
                     }
                 }
                 if !added.is_empty() && made_json.is_some() {
-                    self.remember_added_columns_at(here.as_deref(), &made_into(), &added);
+                    self.remember_added_columns_at(
+                        made_address_for_record.or(here.as_deref()),
+                        &made_into(),
+                        &added,
+                    );
                 }
                 let msg = scrub_local(&decoded.message);
                 if decoded.kind == "unsure" {
@@ -1345,8 +1361,19 @@ impl Write<'_> {
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(created);
 
+        let resolved_address = match (
+            sf_account.as_deref(),
+            payload
+                .get("database")
+                .and_then(serde_json::Value::as_str)
+                .filter(|d| !d.is_empty()),
+        ) {
+            (Some(acct), Some(db)) => Some(format!("snowflake://{acct}/{db}")),
+            _ => here.clone(),
+        };
+
         if made_here {
-            self.remember_at(here.as_deref(), &into, &source);
+            self.remember_at(resolved_address.as_deref(), &into, &source);
         }
 
         Ok(Report {
@@ -1356,20 +1383,18 @@ impl Write<'_> {
             inserted,
             already_present,
             added_columns,
-            recorded_address: here.is_some(),
+            recorded_address: resolved_address.is_some(),
             left_staging: None,
         })
     }
 
-    /// Check that an `add_new` write to Snowflake has no NULLs and no repeated values in
-    /// its `key` columns in DuckDB before sending anything to Snowflake.
-    fn check_snowflake_add_new_keys(
-        &self,
+    /// Count NULL and repeated-key rows for `resolved_keys` in DuckDB before sending an
+    /// `add_new` write to an external helper.
+    fn check_duckdb_add_new_key_counts(
         conn: &duckdb::Connection,
         rows_expr: &str,
         resolved_keys: &[String],
-    ) -> std::result::Result<(), String> {
-        let key_list = list(&self.cfg.key);
+    ) -> std::result::Result<(i64, i64), String> {
         let null_cond = resolved_keys
             .iter()
             .map(|c| format!("{} IS NULL", ident(c)))
@@ -1383,10 +1408,7 @@ impl Write<'_> {
             )
             .map_err(|e| format!("check key columns: {e}"))?;
         if nulls > 0 {
-            return Err(format!(
-                "{nulls} rows of {} have no {key_list}",
-                self.step()
-            ));
+            return Ok((nulls, 0));
         }
         let key_cols = resolved_keys
             .iter()
@@ -1403,6 +1425,25 @@ impl Write<'_> {
                 |r| r.get(0),
             )
             .map_err(|e| format!("check duplicate keys: {e}"))?;
+        Ok((0, dupes))
+    }
+
+    /// Check that an `add_new` write to Snowflake has no NULLs and no repeated values in
+    /// its `key` columns in DuckDB before sending anything to Snowflake.
+    fn check_snowflake_add_new_keys(
+        &self,
+        conn: &duckdb::Connection,
+        rows_expr: &str,
+        resolved_keys: &[String],
+    ) -> std::result::Result<(), String> {
+        let key_list = list(&self.cfg.key);
+        let (nulls, dupes) = Self::check_duckdb_add_new_key_counts(conn, rows_expr, resolved_keys)?;
+        if nulls > 0 {
+            return Err(format!(
+                "{nulls} rows of {} have no {key_list}",
+                self.step()
+            ));
+        }
         if dupes > 0 {
             return Err(format!(
                 "{dupes} values of {key_list} appear more than once in {}",
@@ -1420,18 +1461,7 @@ impl Write<'_> {
         rows_expr: &str,
         resolved_keys: &[String],
     ) -> std::result::Result<(), String> {
-        let null_cond = resolved_keys
-            .iter()
-            .map(|c| format!("{} IS NULL", ident(c)))
-            .collect::<Vec<_>>()
-            .join(" OR ");
-        let nulls: i64 = conn
-            .query_row(
-                &format!("SELECT count(*) FROM {rows_expr} WHERE {null_cond}"),
-                [],
-                |r| r.get(0),
-            )
-            .map_err(|e| format!("check key columns: {e}"))?;
+        let (nulls, dupes) = Self::check_duckdb_add_new_key_counts(conn, rows_expr, resolved_keys)?;
         if nulls > 0 {
             return Err(format!(
                 "`key` ({}) has NULL in {nulls} row(s) of `{}`",
@@ -1439,21 +1469,6 @@ impl Write<'_> {
                 self.cfg.table
             ));
         }
-        let key_cols = resolved_keys
-            .iter()
-            .map(|c| ident(c))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let dupes: i64 = conn
-            .query_row(
-                &format!(
-                    "SELECT count(*) FROM (SELECT 1 FROM {rows_expr} GROUP BY {key_cols} \
-                     HAVING count(*) > 1)"
-                ),
-                [],
-                |r| r.get(0),
-            )
-            .map_err(|e| format!("check duplicate keys: {e}"))?;
         if dupes > 0 {
             return Err(format!(
                 "`key` ({}) repeats a value in `{}`",
@@ -3648,22 +3663,21 @@ fn reads_rows_first(mode: &Mode, kind: ConnectionType) -> bool {
         )
 }
 
-/// Materialise `snowflake_write.py` and build the `uv run --script` argument list.
-/// Credentials never enter argv; only the private mode-0600 file paths do.
-fn snowflake_write_invocation(request_file: &Path, auth_file: &Path) -> Result<Vec<String>> {
-    let script = materialize_frozen_script_as(
-        NAME,
-        SNOWFLAKE_WRITE_SCRIPT_VERSION,
-        SNOWFLAKE_WRITE_SCRIPT_FILE,
-        SNOWFLAKE_WRITE_PY,
-    )?;
+/// Build the `uv run --script` argument list for the copy of `snowflake_write.py`
+/// materialised inside the private per-attempt `AnswerDir`. Credentials never enter argv;
+/// only the private mode-0600 file paths do.
+fn snowflake_write_invocation(
+    script_file: &Path,
+    request_file: &Path,
+    auth_file: &Path,
+) -> Vec<String> {
     let extra = vec![
         "--request-file".to_string(),
         request_file.display().to_string(),
         "--auth-file".to_string(),
         auth_file.display().to_string(),
     ];
-    Ok(uv_run_args(&script.to_string_lossy(), &extra))
+    uv_run_args(&script_file.to_string_lossy(), &extra)
 }
 
 /// Build the JSON payload written to the mode-0600 `--auth-file` for `snowflake_write.py`,
@@ -3672,12 +3686,16 @@ fn snowflake_auth_payload(
     connection: &Connection,
     env: &std::collections::HashMap<String, String>,
 ) -> std::result::Result<(serde_json::Value, Vec<String>), String> {
-    let account = connection
+    let raw_account = connection
         .host
         .as_deref()
         .map(str::trim)
         .filter(|v| !v.is_empty())
         .ok_or_else(|| "a snowflake connection needs host: the account identifier".to_string())?;
+    let account = crate::connection::snowflake_signin::normalize_snowflake_account(raw_account);
+    if account.is_empty() {
+        return Err("a snowflake connection needs host: the account identifier".to_string());
+    }
     let mut creds: BTreeMap<&str, String> = BTreeMap::new();
     for (slot, var) in &connection.credentials {
         let Some(val) = env.get(var).filter(|v| !v.trim().is_empty()) else {
@@ -4540,13 +4558,30 @@ mod tests {
         };
         assert_eq!(
             address(&sf, dir, |_| None).as_deref(),
-            Some("snowflake://org-acct/analytics")
+            Some("snowflake://org-acct/ANALYTICS")
         );
         let mut mixed = sf.clone();
         mixed.host = Some("Org-Acct.SnowflakeComputing.com".to_string());
         assert_eq!(
             address(&mixed, dir, |_| None).as_deref(),
-            Some("snowflake://org-acct/analytics")
+            Some("snowflake://org-acct/ANALYTICS")
+        );
+        // Case-distinct Snowflake databases ("Sales" vs "SALES") must never share an ownership address.
+        let mut sales_mixed = sf.clone();
+        sales_mixed.database = Some("Sales".to_string());
+        let mut sales_upper = sf.clone();
+        sales_upper.database = Some("SALES".to_string());
+        assert_eq!(
+            address(&sales_mixed, dir, |_| None).as_deref(),
+            Some("snowflake://org-acct/Sales")
+        );
+        assert_eq!(
+            address(&sales_upper, dir, |_| None).as_deref(),
+            Some("snowflake://org-acct/SALES")
+        );
+        assert_ne!(
+            address(&sales_mixed, dir, |_| None),
+            address(&sales_upper, dir, |_| None)
         );
         let mut no_db = sf.clone();
         no_db.database = None;
@@ -4606,19 +4641,21 @@ mod tests {
         assert!(decoded_timeout.had_trailer);
         assert!(decoded_timeout.added_columns.is_empty());
 
-        let args =
-            snowflake_write_invocation(Path::new("/tmp/req.json"), Path::new("/tmp/auth.json"))
-                .unwrap();
+        let args = snowflake_write_invocation(
+            Path::new("/tmp/private/snowflake_write.py"),
+            Path::new("/tmp/private/req.json"),
+            Path::new("/tmp/private/auth.json"),
+        );
         assert_eq!(args[0], "run");
         assert_eq!(args[1], "--script");
-        assert!(args[2].ends_with("snowflake_write.py"));
+        assert_eq!(args[2], "/tmp/private/snowflake_write.py");
         assert_eq!(
             &args[3..],
             [
                 "--request-file",
-                "/tmp/req.json",
+                "/tmp/private/req.json",
                 "--auth-file",
-                "/tmp/auth.json"
+                "/tmp/private/auth.json"
             ]
         );
     }

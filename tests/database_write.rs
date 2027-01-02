@@ -845,19 +845,25 @@ fn snowflake_subprocess_timeout_open_pipe_and_missing_auth_behave_safely() {
 
     let orig_path = std::env::var("PATH").unwrap_or_default();
     let trapped_path = format!("{}:{orig_path}", bin_dir.display());
+    // Set the secret token to `"committing"` to verify SecretScrubber does NOT redact raw
+    // stdout before progress-milestone parsing (which would misclassify this as retryable!).
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_arc"))
         .current_dir(td.path())
         .args(["run"])
         .env("PATH", &trapped_path)
-        .env("SF_TEST_TOK", "tok-test-value")
+        .env("SF_TEST_TOK", "committing")
         .output()
         .expect("run arc");
     let said = common::strip_ansi(&String::from_utf8_lossy(&out.stdout))
         + &common::strip_ansi(&String::from_utf8_lossy(&out.stderr));
     assert!(!out.status.success(), "{said}");
     assert!(
-        said.contains("while Snowflake was committing"),
-        "expected committing-unsure error:\n{said}"
+        said.contains("while Snowflake was"),
+        "expected committing-unsure error even when secret collides with milestone keyword:\n{said}"
+    );
+    assert!(
+        !said.contains("timed out"),
+        "committing timeout must be unsure, not retryable StepTimeout:\n{said}"
     );
     let calls = std::fs::read_to_string(&calls_file).unwrap_or_default();
     assert_eq!(
