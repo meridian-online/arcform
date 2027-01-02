@@ -15736,3 +15736,87 @@ steps:
     run_ok(dir.path());
     assert_eq!(state_of(dir.path(), "temp_rename_export"), "skipped");
 }
+
+#[test]
+fn list_sql_refuses_static_sniff_and_import_database_outside_folder_and_preserves_reader_options() {
+    let outer = tempfile::tempdir().unwrap();
+    std::fs::write(outer.path().join("outside.csv"), "a,b\n1,2\n").unwrap();
+    std::fs::create_dir_all(outer.path().join("outside_db")).unwrap();
+
+    // 1. Static `sniff_csv('../outside.csv')` and `IMPORT DATABASE '../outside_db'` are refused.
+    for (label, sql) in [
+        (
+            "sniff_outside",
+            "CREATE OR REPLACE TABLE s AS SELECT * FROM sniff_csv('../outside.csv');",
+        ),
+        ("import_outside", "IMPORT DATABASE '../outside_db';"),
+    ] {
+        let proto = outer.path().join(label);
+        std::fs::create_dir_all(&proto).unwrap();
+        std::fs::write(
+            proto.join("arcform.yaml"),
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each: { values: [ACME], key: ticker }
+    steps:
+      - name: s
+        sql: s.sql
+"#,
+        )
+        .unwrap();
+        std::fs::write(proto.join("s.sql"), sql).unwrap();
+        let (code, stdout, stderr) = run(&proto);
+        assert_ne!(
+            code,
+            Some(0),
+            "case '{label}' should be refused:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        assert!(
+            stderr.contains("leaves the Protocol's folder"),
+            "case '{label}' expected root escape refusal, got:\n{stderr}"
+        );
+    }
+
+    // 2. Non-path `read_csv` options (`nullstr = ['NA', '{{na}}']`, `dateformat => '{{fmt}}'`)
+    // stay raw and skip cleanly on an unchanged rerun.
+    let ok_dir = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each:
+      key: ticker
+      values:
+        - { ticker: ACME, na: "N/A", fmt: "%Y/%m/%d" }
+    steps:
+      - name: load_csv
+        sql: load_csv.sql
+"#,
+        ),
+        ("data/ACME.csv", "dt,val\n2026/01/15,N/A\n"),
+        (
+            "load_csv.sql",
+            "CREATE OR REPLACE TABLE parsed AS \
+             SELECT dt, val FROM read_csv('data/{{ticker}}.csv', header=true, \
+             nullstr = ['NONE', '{{na}}'], dateformat => '{{fmt}}');",
+        ),
+    ]);
+    run_ok(ok_dir.path());
+    assert_eq!(
+        rows(
+            ok_dir.path(),
+            "SELECT ticker, CAST(dt AS VARCHAR), coalesce(val, '<null>') FROM parsed"
+        ),
+        [["ACME", "2026-01-15", "<null>"]]
+    );
+    run_ok(ok_dir.path());
+    assert_eq!(
+        state_of(ok_dir.path(), "load_csv"),
+        "skipped",
+        "non-path reader options must not create spurious missing local_read_paths"
+    );
+}
