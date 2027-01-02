@@ -2767,6 +2767,11 @@ fn run_list_block(
                         if let Err(err) = prep_err {
                             let err = run.scrubber.scrub_error(err);
                             let msg = concise_item_error(&err, run.scrubber);
+                            let check = filled.is_check().then(|| {
+                                let mut c = crate::check::not_run(filled, &err);
+                                run.scrubber.scrub_check_section(&mut c);
+                                c
+                            });
                             item_failed_step = Some(filled.name.clone());
                             item_message = Some(msg.clone());
                             if first_failure.is_none() {
@@ -2778,7 +2783,19 @@ fn run_list_block(
                                 if agg.first_error.is_none() {
                                     agg.first_error = Some(step_error_text(&err, run.scrubber));
                                 }
+                                if let Some(ref c) = check {
+                                    fold_item_check(&mut agg.check_agg, c.clone());
+                                }
                             }
+                            this_item_steps.push(ItemStep {
+                                step: filled.name.clone(),
+                                state: "failed".to_string(),
+                                attempts: 0,
+                                start_sec: None,
+                                duration_sec: None,
+                                check,
+                                child_run: None,
+                            });
                             break;
                         }
                     }
@@ -4687,6 +4704,34 @@ fn run_list_block(
                 ));
             }
         }
+        // Keep `step.check` and `run.checks` consistent with `state_str == "failed"` when
+        // a check step ran for earlier items and was then interrupted by a pipeline
+        // timeout or failed while persisting summary state.
+        let mut step_check = agg.check_agg.clone();
+        if inner.is_check()
+            && state_str == "failed"
+            && step_check
+                .as_ref()
+                .is_none_or(|c| c.success || (c.error.is_none() && c.severity == "warn"))
+        {
+            let fallback;
+            let err_for_check: &Error = if let Some(ref err) = pipeline_timed_out {
+                err
+            } else if let Some(ref err) = inner_state_err {
+                err
+            } else {
+                fallback = Error::BlockFailed {
+                    step: inner.name.clone(),
+                    reason: step_error
+                        .clone()
+                        .unwrap_or_else(|| format!("step '{}' failed", inner.name)),
+                };
+                &fallback
+            };
+            let mut c = crate::check::not_run(inner, err_for_check);
+            run.scrubber.scrub_check_section(&mut c);
+            fold_item_check(&mut step_check, c);
+        }
         run.stream.step(&inner.name, state_str);
         progress.step_outcomes.insert(
             inner.name.clone(),
@@ -4698,7 +4743,7 @@ fn run_list_block(
                 start_sec: agg.first_start,
                 duration_sec: (agg.ran > 0).then_some(agg.total_duration),
                 report: None,
-                check: agg.check_agg.clone(),
+                check: step_check,
                 measure: None,
                 packs: agg.packs.clone(),
                 child_run: agg.child_run.clone(),

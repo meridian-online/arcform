@@ -2329,6 +2329,11 @@ impl StepRun<'_> {
                     step: step.name.clone(),
                     elapsed_sec: elapsed.as_secs_f64(),
                 };
+                let check = step.is_check().then(|| {
+                    let mut c = check::not_run(step, &err);
+                    self.scrubber.scrub_check_section(&mut c);
+                    c
+                });
                 return ItemStepRun {
                     entry: contract::ItemStep {
                         step: step.name.clone(),
@@ -2336,7 +2341,7 @@ impl StepRun<'_> {
                         attempts: 0,
                         start_sec: None,
                         duration_sec: None,
-                        check: None,
+                        check: check.clone(),
                         child_run: None,
                     },
                     files: Vec::new(),
@@ -2344,7 +2349,7 @@ impl StepRun<'_> {
                     not_found: false,
                     state_touched: false,
                     packs: Vec::new(),
-                    check: None,
+                    check,
                     child_run: None,
                     error: Some(err),
                 };

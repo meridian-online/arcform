@@ -13603,3 +13603,116 @@ steps:
         "make_b must read only this item's _arcform_item.a, not main.a's stacked rows"
     );
 }
+
+#[test]
+fn bare_path_column_in_list_sql_does_not_misclassify_unrelated_data_literals() {
+    // Case 1: bare `{{src_file}}` read alongside an unrelated `{{label}}` data literal
+    // containing `/` and `%` (must not be path_safe-encoded or added to local_read_paths).
+    let read_manifest = r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each:
+      key: ticker
+      values:
+        - { ticker: "ACME", label: "50% / north", src_file: "in_acme.csv" }
+        - { ticker: "APEX", label: "75% / south", src_file: "in_apex.csv" }
+    steps:
+      - name: read_one
+        sql: read_one.sql
+"#;
+    let dir1 = folder(&[
+        ("arcform.yaml", read_manifest),
+        ("in_acme.csv", "val\n10\n"),
+        ("in_apex.csv", "val\n20\n"),
+        (
+            "read_one.sql",
+            "CREATE OR REPLACE TABLE tagged AS \
+             SELECT '{{label}}' AS label, val FROM read_csv('{{src_file}}')",
+        ),
+    ]);
+    run_ok(dir1.path());
+    assert_eq!(
+        rows(
+            dir1.path(),
+            "SELECT ticker, label, val FROM tagged ORDER BY 1"
+        ),
+        [["ACME", "50% / north", "10"], ["APEX", "75% / south", "20"]]
+    );
+    // Unchanged re-run must skip cleanly (proving `label` was not tracked as a missing file).
+    run_ok(dir1.path());
+    assert_eq!(state_of(dir1.path(), "read_one"), "skipped");
+
+    // Case 2: bare `{{out_file}}` write alongside an unrelated `{{note}}` data literal
+    // shared across items (must not be registered in local_write_paths or collide).
+    let write_manifest = r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each:
+      key: ticker
+      values:
+        - { ticker: "ACME", note: "shared", out_file: "out_acme.csv" }
+        - { ticker: "APEX", note: "shared", out_file: "out_apex.csv" }
+    steps:
+      - name: export_one
+        sql: export_one.sql
+"#;
+    let dir2 = folder(&[
+        ("arcform.yaml", write_manifest),
+        (
+            "export_one.sql",
+            "COPY (SELECT '{{note}}' AS note, '{{ticker}}' AS k) TO '{{out_file}}' (HEADER)",
+        ),
+    ]);
+    run_ok(dir2.path());
+    assert!(dir2.path().join("out_acme.csv").is_file());
+    assert!(dir2.path().join("out_apex.csv").is_file());
+    run_ok(dir2.path());
+    assert_eq!(state_of(dir2.path(), "export_one"), "skipped");
+}
+
+#[test]
+fn pipeline_timeout_after_first_item_check_passes_marks_check_failed() {
+    let site = companies_site();
+    site.pages("/ACME.csv", &[(200, "price\n10\n")]);
+    site.stall("/APEX.csv");
+    let manifest = format!(
+        r#"name: p
+db: build/p.duckdb
+timeout_sec: 1.5
+steps:
+  - name: items
+    for_each: {{ values: [ACME, APEX], key: ticker }}
+    steps:
+      - name: fetch_company
+        op: http_fetch@1
+        with: {{ url: "{site}/{{{{ticker}}}}.csv", out: "build/{{{{ticker}}}}.csv" }}
+      - name: check_price
+        check: check_price.sql
+        severity: warn
+        risk: "negative price"
+"#,
+        site = site.url
+    );
+    let dir = folder(&[
+        ("arcform.yaml", &manifest),
+        (
+            "check_price.sql",
+            "SELECT price FROM read_csv('build/{{ticker}}.csv') WHERE price < 0",
+        ),
+    ]);
+
+    let (code, stdout, stderr) = run(dir.path());
+    assert_ne!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let run_log = log(dir.path());
+    assert_eq!(run_log["run"]["checks"]["failed"], 1, "log:\n{run_log}");
+    assert_eq!(run_log["run"]["checks"]["passed"], 0, "log:\n{run_log}");
+    let check_step = entry(&run_log, "check_price");
+    assert_eq!(check_step["status"]["state"], "failed");
+    assert_eq!(check_step["check"]["success"], false);
+    assert!(
+        check_step["check"]["error"].is_string(),
+        "timed-out check must carry error text:\n{check_step}"
+    );
+}

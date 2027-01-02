@@ -1406,6 +1406,69 @@ fn a_block_whose_start_or_finish_cant_be_recorded_reads_as_failed_everywhere() {
     }
 }
 
+#[test]
+fn a_list_check_whose_inflight_marker_cant_be_recorded_marks_check_failed() {
+    let dir = tempfile::tempdir().unwrap();
+    setup_project(
+        dir.path(),
+        r#"name: t
+db: t.duckdb
+steps:
+  - name: seed
+    sql: seed.sql
+  - name: items
+    for_each: { values: [ACME], key: ticker }
+    steps:
+      - name: check_one
+        check: check_one.sql
+        severity: warn
+        risk: "prep error check"
+"#,
+        &[
+            ("seed.sql", "CREATE OR REPLACE TABLE nums AS SELECT 1 AS n;"),
+            ("check_one.sql", "SELECT n FROM nums WHERE n < 0"),
+        ],
+    );
+    let state = RefusesRows {
+        inner: MockStateBackend::new(),
+        refuses: ":item_sql_inflight:",
+    };
+    let err = run(dir.path(), &crate::engine::DuckDbEngine, &state, false).unwrap_err();
+    assert!(err.to_string().contains("the state is locked"), "{err}");
+
+    let log = dir.path().join("build/.arcform/runs");
+    let record: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(log.join("run-1.json")).unwrap()).unwrap();
+    assert_eq!(record["run"]["checks"]["failed"], 1, "{record}");
+    assert_eq!(record["run"]["checks"]["passed"], 0, "{record}");
+    let step = |name: &str| {
+        record["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == name)
+            .unwrap()
+    };
+    let check_one = step("check_one");
+    assert_eq!(check_one["status"]["state"], "failed", "{check_one}");
+    assert_eq!(check_one["check"]["success"], false, "{check_one}");
+    assert!(
+        check_one["check"]["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("the state is locked")),
+        "{check_one}"
+    );
+    let acme_steps = step("items")["block_info"]["items"][0]["steps"]
+        .as_array()
+        .unwrap();
+    let item_check = acme_steps
+        .iter()
+        .find(|s| s["step"] == "check_one")
+        .expect("item must record a failed check_one ItemStep");
+    assert_eq!(item_check["state"], "failed", "{item_check}");
+    assert_eq!(item_check["check"]["success"], false, "{item_check}");
+}
+
 /// When a step of one conditional block is due because another may have written over what it
 /// made, for each way the two blocks' last runs can stand.
 #[test]

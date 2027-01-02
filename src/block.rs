@@ -735,8 +735,11 @@ pub(crate) struct FilledSql {
 }
 
 /// Whether `decoded` (a SQL string literal containing `{{column}}`) matches a local file,
-/// folder, or pattern asset in `assets.reads` or `assets.produces`. Returns
-/// `(read_kind, write_kind, matched_read_keys)` for matched local assets.
+/// folder, or pattern asset template introspected from the step's SQL. Matching against
+/// the un-wildcarded templates preserves placeholder names so unrelated SQL data literals
+/// (such as `'{{label}}'`) are never misclassified as file paths even when another literal
+/// uses a bare `'{{src_file}}'` or `'{{out_file}}'`. Returns `(read_kind, write_kind,
+/// matched_read_keys)` for matched local assets.
 fn match_local_sql_asset(
     decoded: &str,
     assets: &crate::asset::StepAssets,
@@ -744,23 +747,19 @@ fn match_local_sql_asset(
     if crate::asset_kind::is_remote(decoded) {
         return (None, None, Vec::new());
     }
-    let raw_kind = if decoded.ends_with('/') || decoded.ends_with('\\') {
-        AssetKind::Directory
-    } else if decoded.contains(['*', '?', '[']) {
-        AssetKind::Pattern
-    } else {
-        AssetKind::File
-    };
-    let pat_file = crate::manifest::normalize_declared_path(&as_pattern(decoded, AssetKind::File))
-        .to_lowercase();
-    let pat_dir =
-        crate::manifest::normalize_declared_path(&as_pattern(decoded, AssetKind::Directory))
-            .to_lowercase();
-    let matches_in = |names: &BTreeSet<String>| -> (Vec<String>, bool, bool) {
+    let norm_decoded = crate::manifest::normalize_declared_path(decoded);
+    let read = assets.sql_read_templates.get(&norm_decoded).copied();
+    let write = assets.sql_write_templates.get(&norm_decoded).copied();
+    if read.is_none() && write.is_none() {
+        return (None, None, Vec::new());
+    }
+    let matched_reads = if let Some(rk) = read {
+        let pat = crate::manifest::normalize_declared_path(&as_pattern(decoded, rk)).to_lowercase();
+        let pat_file =
+            crate::manifest::normalize_declared_path(&as_pattern(decoded, AssetKind::File))
+                .to_lowercase();
         let mut matched = Vec::new();
-        let mut matched_file = false;
-        let mut matched_dir = false;
-        for name in names {
+        for name in &assets.reads {
             let kind = assets
                 .declared_kind
                 .get(name)
@@ -773,18 +772,8 @@ fn match_local_sql_asset(
                 continue;
             }
             let norm = crate::manifest::normalize_declared_path(name).to_lowercase();
-            if norm == pat_file {
+            if norm == pat || norm == pat_file {
                 matched.push(name.clone());
-                if kind == AssetKind::Directory {
-                    matched_dir = true;
-                } else {
-                    matched_file = true;
-                }
-                continue;
-            }
-            if norm == pat_dir {
-                matched.push(name.clone());
-                matched_dir = true;
                 continue;
             }
             // `AssetGraph::link_reads_to_lists` collapses a file read inside a list's
@@ -797,28 +786,12 @@ fn match_local_sql_asset(
                 && (pat_file == prefix || pat_file.starts_with(&format!("{prefix}/")))
             {
                 matched.push(name.clone());
-                if pat_file == prefix {
-                    matched_dir = true;
-                } else {
-                    matched_file = true;
-                }
             }
         }
-        (matched, matched_file, matched_dir)
+        matched
+    } else {
+        Vec::new()
     };
-    let (matched_reads, read_file, read_dir) = matches_in(&assets.reads);
-    let (matched_writes, write_file, write_dir) = matches_in(&assets.produces);
-    let resolve_kind = |matched: &[String], is_file: bool, is_dir: bool| -> Option<AssetKind> {
-        if matched.is_empty() {
-            None
-        } else if is_dir && !is_file {
-            Some(AssetKind::Directory)
-        } else {
-            Some(raw_kind)
-        }
-    };
-    let read = resolve_kind(&matched_reads, read_file, read_dir);
-    let write = resolve_kind(&matched_writes, write_file, write_dir);
     (read, write, matched_reads)
 }
 

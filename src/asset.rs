@@ -120,6 +120,14 @@ pub struct StepAssets {
     /// Used at runtime to verify that a SQL file was not generated or rewritten mid-run
     /// before trusting the graph's table-disjointness keys for re-baselining.
     pub(crate) sql_file_digest: Option<[u8; 32]>,
+    /// Raw local file, directory, or pattern literals read by a list step's SQL before
+    /// `over_items` collapses `{{column}}` placeholders to `*`, normalized as declared
+    /// paths and mapped to their exact `AssetKind` from SQL introspection.
+    pub(crate) sql_read_templates: BTreeMap<String, AssetKind>,
+    /// Raw local file, directory, or pattern literals written by a list step's SQL before
+    /// `over_items` collapses `{{column}}` placeholders to `*`, normalized as declared
+    /// paths and mapped to their exact `AssetKind` from SQL introspection.
+    pub(crate) sql_write_templates: BTreeMap<String, AssetKind>,
 }
 
 impl StepAssets {
@@ -820,6 +828,17 @@ impl AssetGraph {
                                 .get(asset)
                                 .copied()
                                 .unwrap_or(AssetKind::Table);
+                            if in_list
+                                && matches!(
+                                    kind,
+                                    AssetKind::File | AssetKind::Directory | AssetKind::Pattern
+                                )
+                                && !crate::asset_kind::is_remote(asset)
+                            {
+                                step_assets
+                                    .sql_write_templates
+                                    .insert(crate::manifest::normalize_declared_path(asset), kind);
+                            }
                             let (asset, kind) = over_items(asset, kind);
                             step_assets.record_created(&asset, kind);
                         }
@@ -829,6 +848,17 @@ impl AssetGraph {
                                 .get(asset)
                                 .copied()
                                 .unwrap_or(AssetKind::Table);
+                            if in_list
+                                && matches!(
+                                    kind,
+                                    AssetKind::File | AssetKind::Directory | AssetKind::Pattern
+                                )
+                                && !crate::asset_kind::is_remote(asset)
+                            {
+                                step_assets
+                                    .sql_write_templates
+                                    .insert(crate::manifest::normalize_declared_path(asset), kind);
+                            }
                             let (asset, kind) = over_items(asset, kind);
                             step_assets.record_changed(&asset, kind);
                         }
@@ -846,8 +876,20 @@ impl AssetGraph {
                                 .get(asset)
                                 .copied()
                                 .unwrap_or(AssetKind::Table);
-                            let (asset, kind) =
-                                over_items(asset, resolve_read_kind(asset, base_kind));
+                            let resolved_kind = resolve_read_kind(asset, base_kind);
+                            if in_list
+                                && matches!(
+                                    resolved_kind,
+                                    AssetKind::File | AssetKind::Directory | AssetKind::Pattern
+                                )
+                                && !crate::asset_kind::is_remote(asset)
+                            {
+                                step_assets.sql_read_templates.insert(
+                                    crate::manifest::normalize_declared_path(asset),
+                                    resolved_kind,
+                                );
+                            }
+                            let (asset, kind) = over_items(asset, resolved_kind);
                             StepAssets::record(
                                 &mut step_assets.reads,
                                 &mut step_assets.declared_case,
@@ -857,6 +899,12 @@ impl AssetGraph {
                             );
                         }
                         for (file, tables) in &sql_assets.through_reads {
+                            if in_list && !crate::asset_kind::is_remote(file) {
+                                step_assets
+                                    .sql_read_templates
+                                    .entry(crate::manifest::normalize_declared_path(file))
+                                    .or_insert(AssetKind::File);
+                            }
                             step_assets
                                 .through_reads
                                 .entry(file.to_lowercase())
