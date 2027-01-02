@@ -121,14 +121,44 @@ impl CarriedScript<'_> {
         assets
     }
 
-    /// The script's bytes, once they match the digest.
-    ///
-    /// Both refusals are NON-retryable [`Error::StepExecution`]: a script that is absent
-    /// or differs will be so again on the second attempt.
-    pub(super) fn pinned_bytes(&self, dir: &Path) -> Result<Vec<u8>> {
-        let (op, script) = (self.op, self.script);
-        let path = dir.join(script.trim());
-        let bytes = std::fs::read(&path).map_err(|e| {
+    /// Read the script's bytes from inside `dir`, refusing paths that leave the Protocol
+    /// folder by name or through a symbolic link, non-regular files, and unreadable files.
+    pub(super) fn read_script_inside(op: &str, script: &str, dir: &Path) -> Result<Vec<u8>> {
+        let rel = Path::new(script.trim());
+        let path = dir.join(rel);
+        if !crate::protocol_files::stays_inside_by_name(rel) {
+            return Err(refused(
+                op,
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "the script {script} resolves outside the Protocol folder {}. `{op}@1` \
+                     runs a file inside the Protocol folder.",
+                    dir.display()
+                ),
+            ));
+        }
+        let resolved = crate::subflow::canonicalize_inside(dir, &path).map_err(|e| match e {
+            Error::ManifestValidation(why) => refused(
+                op,
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "the script {script} cannot be resolved inside the Protocol folder {} \
+                     ({why}). `{op}@1` runs a file inside the Protocol folder.",
+                    dir.display()
+                ),
+            ),
+            Error::Io(io_err) => refused(
+                op,
+                io_err.kind(),
+                format!(
+                    "the script {script} is not readable at {}: {io_err}. `{op}@1` runs a \
+                     file the Protocol carries; it does not fetch one.",
+                    path.display()
+                ),
+            ),
+            other => refused(op, std::io::ErrorKind::Other, other.to_string()),
+        })?;
+        let meta = std::fs::metadata(&resolved).map_err(|e| {
             refused(
                 op,
                 e.kind(),
@@ -139,6 +169,37 @@ impl CarriedScript<'_> {
                 ),
             )
         })?;
+        if !meta.is_file() {
+            return Err(refused(
+                op,
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "the script {script} is not a regular file at {}. `{op}@1` runs a file \
+                     the Protocol carries.",
+                    path.display()
+                ),
+            ));
+        }
+        std::fs::read(&resolved).map_err(|e| {
+            refused(
+                op,
+                e.kind(),
+                format!(
+                    "the script {script} is not readable at {}: {e}. `{op}@1` runs a file the \
+                     Protocol carries; it does not fetch one.",
+                    path.display()
+                ),
+            )
+        })
+    }
+
+    /// The script's bytes, once they match the digest.
+    ///
+    /// Both refusals are NON-retryable [`Error::StepExecution`]: a script that is absent
+    /// or differs will be so again on the second attempt.
+    pub(super) fn pinned_bytes(&self, dir: &Path) -> Result<Vec<u8>> {
+        let (op, script) = (self.op, self.script);
+        let bytes = Self::read_script_inside(op, script, dir)?;
         let found = crate::state::content_hash(&bytes);
         let expected = self.sha256.trim();
         if found != expected {
@@ -155,6 +216,69 @@ impl CarriedScript<'_> {
         }
         Ok(bytes)
     }
+}
+
+/// Strip the outer `step '<op>' failed:` wrapper from [`Error::StepExecution`] so tree
+/// checks can prefix the step's own manifest name without repeating `step '...' failed:`.
+#[cfg(feature = "cli")]
+fn plain_reason(err: Error) -> String {
+    match err {
+        Error::StepExecution { source, .. } => source.to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Verify a carried-script operator step (`uv@1`, `bun@1`, `uvr@1`) against its script
+/// file in `dir`: validates the config, ensures the script resolves inside `dir` as a
+/// regular file, hashes its bytes against `sha256`, and runs the operator's pre-spawn
+/// script header checks (PEP 723 dependency pins on `uv@1`; UTF-8 and absence of an
+/// inline `# /// script` header on `uvr@1`).
+///
+/// Returns `Ok(false)` when `op_ref` is not a carried-script operator, `Ok(true)` when
+/// it is and its pin agrees, and `Err(reason)` when the step is refused.
+#[cfg(feature = "cli")]
+pub(crate) fn verify_carried_script(
+    op_ref: &str,
+    with: Option<&Value>,
+    dir: &Path,
+) -> std::result::Result<bool, String> {
+    let op = crate::operator::resolve(op_ref).map_err(plain_reason)?;
+    let with = with.unwrap_or(&Value::Null);
+    match op.name() {
+        "uv" => {
+            let cfg = super::uv::UvConfig::parse(with).map_err(plain_reason)?;
+            cfg.validate().map_err(plain_reason)?;
+            super::uv::uv_invocation(&cfg, dir).map_err(plain_reason)?;
+            Ok(true)
+        }
+        "bun" => {
+            let cfg = BunConfig::parse(with).map_err(plain_reason)?;
+            cfg.validate().map_err(plain_reason)?;
+            cfg.declared().pinned_bytes(dir).map_err(plain_reason)?;
+            Ok(true)
+        }
+        "uvr" => {
+            let cfg = UvrConfig::parse(with).map_err(plain_reason)?;
+            cfg.validate().map_err(plain_reason)?;
+            let bytes = cfg.declared().pinned_bytes(dir).map_err(plain_reason)?;
+            cfg.with_header(bytes).map_err(plain_reason)?;
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+/// Check that a static `script:` path for a carried-script step exists inside `dir` as a
+/// regular file, when `sha256:` is templated from a runtime list and cannot be hashed yet.
+#[cfg(feature = "cli")]
+pub(crate) fn verify_script_file_present(
+    op_name: &str,
+    script: &str,
+    dir: &Path,
+) -> std::result::Result<(), String> {
+    CarriedScript::read_script_inside(op_name, script, dir)
+        .map(|_| ())
+        .map_err(plain_reason)
 }
 
 /// A refusal that a retry would only repeat.

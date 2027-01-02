@@ -500,3 +500,42 @@ produces: ["build/out.json"]
     assert_eq!(assets.kinds["build/shards/*.parquet"], AssetKind::Pattern);
     assert_eq!(assets.kinds["build/out.json"], AssetKind::File);
 }
+
+#[test]
+fn uv_refuses_script_paths_outside_the_protocol_folder() {
+    let root = tempfile::tempdir().unwrap();
+    let proto = root.path().join("proto");
+    std::fs::create_dir_all(proto.join("scripts")).unwrap();
+    let body = b"print('outside')\n";
+    let outside = root.path().join("outside.py");
+    std::fs::write(&outside, body).unwrap();
+    let digest = crate::state::content_hash(body);
+
+    for bad_script in ["../outside.py".to_string(), outside.display().to_string()] {
+        let mut with = uv_ok();
+        let map = with.as_mapping_mut().unwrap();
+        map.insert(Value::from("script"), Value::from(bad_script.as_str()));
+        map.insert(Value::from("sha256"), Value::from(digest.as_str()));
+        let cfg = UvConfig::parse(&with).unwrap();
+        let err = uv_invocation(&cfg, &proto).unwrap_err().to_string();
+        assert!(
+            err.contains("resolves outside the Protocol folder"),
+            "`{bad_script}` must be refused as outside: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&outside, proto.join("scripts/escape.py")).unwrap();
+        let mut with = uv_ok();
+        let map = with.as_mapping_mut().unwrap();
+        map.insert(Value::from("script"), Value::from("scripts/escape.py"));
+        map.insert(Value::from("sha256"), Value::from(digest.as_str()));
+        let cfg = UvConfig::parse(&with).unwrap();
+        let err = uv_invocation(&cfg, &proto).unwrap_err().to_string();
+        assert!(
+            err.contains("cannot be resolved inside the Protocol folder"),
+            "escaping symlink must be refused: {err}"
+        );
+    }
+}

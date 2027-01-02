@@ -1,8 +1,9 @@
 //! Tree-wide Protocol checks and README step-block generation:
 //!
 //! - `arc protocol check`: load every `arcform.yaml` under one or more directories
-//!   through `Manifest::load`, reporting each loaded manifest and every refusal
-//!   with the loader's own error message.
+//!   through `Manifest::load`, verify every carried-script step (`uv@1`, `bun@1`,
+//!   `uvr@1`) against its script file and pinned `sha256`, and report each loaded
+//!   manifest and every refusal.
 //! - `arc protocol readme`: render each Protocol's step-list block (the shell-step
 //!   summary sentence and step table with SHA-256 fingerprints for `command:` steps)
 //!   and compare it byte for byte with the generated block in `README.md`, or rewrite
@@ -216,8 +217,127 @@ fn collect_with_floors(
     Ok(CollectedTree { manifests, census })
 }
 
+/// Counts and refusals from verifying every carried-script step (`uv@1`, `bun@1`, `uvr@1`)
+/// declared by one loaded manifest (top-level steps and steps inside blocks).
+#[derive(Default)]
+struct ScriptCheck {
+    checked: usize,
+    verified: usize,
+    refusals: Vec<String>,
+}
+
+fn verify_manifest_carried_scripts(manifest: &Manifest, dir: &Path) -> ScriptCheck {
+    let mut out = ScriptCheck::default();
+    for step in manifest.leaves() {
+        let Some(op_ref) = step.op.as_deref() else {
+            continue;
+        };
+        let Ok(op) = crate::operator::resolve(op_ref) else {
+            continue;
+        };
+        if !crate::operator::pinned_script::runs_a_carried_script(op.name()) {
+            continue;
+        }
+        let step_name = step.name.trim();
+        let block = manifest.block_of(&step.name);
+        let in_list = block.is_some_and(|b| b.for_each.is_some());
+        if !in_list {
+            out.checked += 1;
+            match crate::operator::pinned_script::verify_carried_script(
+                op_ref,
+                step.with.as_ref(),
+                dir,
+            ) {
+                Ok(true) => out.verified += 1,
+                Ok(false) => {}
+                Err(why) => out.refusals.push(format!("step '{step_name}': {why}")),
+            }
+            continue;
+        }
+
+        // Inside a `for_each` block.
+        let with_map = step.with.as_ref().and_then(serde_yaml::Value::as_mapping);
+        let raw_script = with_map
+            .and_then(|m| m.get("script"))
+            .and_then(serde_yaml::Value::as_str);
+        let raw_sha = with_map
+            .and_then(|m| m.get("sha256"))
+            .and_then(serde_yaml::Value::as_str);
+        let script_templated = raw_script.is_some_and(crate::block::has_placeholder);
+        let sha_templated = raw_sha.is_some_and(crate::block::has_placeholder);
+
+        if !script_templated && !sha_templated {
+            // Static script and pin: stand in for any `{{column}}` in other fields
+            // (reads/produces/args/deps/r) while keeping `script:` and `sha256:` verbatim.
+            out.checked += 1;
+            match crate::block::stand_in(step) {
+                Ok(stood) => match crate::operator::pinned_script::verify_carried_script(
+                    op_ref,
+                    stood.with.as_ref(),
+                    dir,
+                ) {
+                    Ok(true) => out.verified += 1,
+                    Ok(false) => {}
+                    Err(why) => out.refusals.push(format!(
+                        "step '{step_name}': {}",
+                        crate::block::restore(&why)
+                    )),
+                },
+                Err(error) => out.refusals.push(format!("step '{step_name}': {error}")),
+            }
+            continue;
+        }
+
+        // `script:` or `sha256:` holds a `{{column}}` placeholder.
+        let block = block.expect("in_list is true only when block_of returned Some");
+        match crate::block::read_values_list(block) {
+            Ok(Some(items)) => {
+                for item in &items {
+                    out.checked += 1;
+                    match crate::block::fill(step, item) {
+                        Ok(filled) => match crate::operator::pinned_script::verify_carried_script(
+                            op_ref,
+                            filled.with.as_ref(),
+                            dir,
+                        ) {
+                            Ok(true) => out.verified += 1,
+                            Ok(false) => {}
+                            Err(why) => out
+                                .refusals
+                                .push(format!("step '{step_name}' (item '{}'): {why}", item.key)),
+                        },
+                        Err(error) => out
+                            .refusals
+                            .push(format!("step '{step_name}' (item '{}'): {error}", item.key)),
+                    }
+                }
+            }
+            Ok(None) => {
+                // List is read from a `table:` or `file:` at run time; if `script:` is
+                // static while only `sha256:` is templated, still verify the script exists
+                // inside the Protocol folder.
+                if !script_templated
+                    && let Some(script) = raw_script
+                    && let Err(why) = crate::operator::pinned_script::verify_script_file_present(
+                        op.name(),
+                        script,
+                        dir,
+                    )
+                {
+                    out.refusals.push(format!("step '{step_name}': {why}"));
+                }
+            }
+            Err(error) => {
+                out.refusals.push(format!("step '{step_name}': {error}"));
+            }
+        }
+    }
+    out
+}
+
 /// Run `arc protocol check`: load every manifest found under `dirs` and `floors`
-/// through `Manifest::load`, printing each verdict and a summary census.
+/// through `Manifest::load`, verify every carried-script step's `sha256` pin against its
+/// script file on disk, and print each verdict and a summary census.
 pub(crate) fn run_protocol_check(
     dirs: &[PathBuf],
     floors: &[String],
@@ -232,12 +352,24 @@ pub(crate) fn run_protocol_check(
     let collected = collect_with_floors(dirs, &parsed_floors, min)?;
 
     let mut refused = 0usize;
+    let mut checked_scripts = 0usize;
+    let mut verified_scripts = 0usize;
     for path in &collected.manifests {
         let dir = path
             .parent()
             .expect("a manifest path always has a parent directory");
         match Manifest::load(dir) {
             Ok(manifest) => {
+                let scripts = verify_manifest_carried_scripts(&manifest, dir);
+                checked_scripts += scripts.checked;
+                verified_scripts += scripts.verified;
+                if !scripts.refusals.is_empty() {
+                    refused += 1;
+                    for refusal in &scripts.refusals {
+                        writeln!(err_out, "REFUSED {}: {refusal}", path.display())?;
+                    }
+                    continue;
+                }
                 // The steps that run something, those inside a block among them.
                 writeln!(
                     out,
@@ -278,6 +410,11 @@ pub(crate) fn run_protocol_check(
     }
     if let Some(min) = min {
         summary.push_str(&format!("; min {min}"));
+    }
+    if checked_scripts > 0 {
+        summary.push_str(&format!(
+            "; {verified_scripts} of {checked_scripts} pinned script(s) verified"
+        ));
     }
     writeln!(out, "{summary}")?;
 
