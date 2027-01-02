@@ -346,6 +346,9 @@ pub(super) fn dispatch_assets(cmd: AssetsCmd, out: &mut impl Write) -> Result<()
                 if !report.operators.is_empty() {
                     writeln!(out, "  Operators: {}", report.operators.join(", "))?;
                 }
+                if !report.connections.is_empty() {
+                    writeln!(out, "  Connections: {}", report.connections.join(", "))?;
+                }
                 if !report.licence.is_empty() {
                     writeln!(out, "  Licence: {}", report.licence)?;
                 }

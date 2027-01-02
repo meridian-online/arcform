@@ -850,6 +850,7 @@ fn dispatch_inner(
             db,
             secrets_stdin,
             secrets_file,
+            secret_updates,
             forwarded_secrets,
             read_only,
             protocol_ref,
@@ -896,6 +897,7 @@ fn dispatch_inner(
                     forwarded_secret_names: forwarded_secrets,
                     read_only_connections: read_only,
                     reference: protocol_ref,
+                    secret_updates,
                 };
                 run_pipeline_with_scrubber(
                     &dir,
@@ -1018,7 +1020,7 @@ fn dispatch_database(
             ),
             DatabaseCmd::Serve { .. } => unreachable!(),
         };
-        let opened = crate::database::open_target(
+        let opened = crate::database::open_target_with(
             target.connection.as_deref(),
             target.connection_json.as_deref(),
             target.dir.as_deref(),
@@ -1028,6 +1030,18 @@ fn dispatch_database(
                     *seconds
                 }
                 _ => Limits::default().seconds,
+            },
+            crate::database::OpenTargetOptions {
+                secret_updates: target.secret_updates.as_deref(),
+                allow_env_set: true,
+                warn_on_rotation: target.secret_updates.is_none(),
+                rotated_secret_out: None,
+                #[cfg(test)]
+                snowflake_oauth_base: None,
+                #[cfg(test)]
+                assume_snowflake_driver_ready: false,
+                #[cfg(test)]
+                skip_extension_install: false,
             },
         )?;
         let encode = |value: serde_json::Value| format!("{value:#}");

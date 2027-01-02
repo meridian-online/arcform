@@ -1577,6 +1577,17 @@ impl SecretResolver {
         }
     }
 
+    /// Build a resolver backed purely by an already-resolved environment map (used when
+    /// in-memory secret overrides, such as rotated OAuth tokens, supersede the initial
+    /// environment).
+    pub(crate) fn from_resolved_map(map: HashMap<String, String>) -> Self {
+        Self {
+            process_env: Some(map.into_iter().collect()),
+            explicit: None,
+            dotenv: HashMap::new(),
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn with_process_env(
         process_env: BTreeMap<String, String>,

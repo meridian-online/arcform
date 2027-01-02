@@ -2929,21 +2929,18 @@ fn connection_extension_guard_gates_community_and_vendor_repos() {
     assert!(engine.calls.borrow().is_empty());
 
     // Community extensions off the vetted list are refused, naming the connection.
-    let refused = guard_refusals(
-        &[required("snowflake", "community", None)],
-        Some(&v("2.0.1")),
-    );
+    let refused = guard_refusals(&[required("mlpack", "community", None)], Some(&v("2.0.1")));
     assert_eq!(refused.len(), 1);
     assert!(
-        refused[0].contains("connection 'snowflake_conn'")
-            && refused[0].contains("snowflake is not on the vetted list"),
+        refused[0].contains("connection 'mlpack_conn'")
+            && refused[0].contains("mlpack is not on the vetted list"),
         "{}",
         refused[0]
     );
 
     // A vetted community extension goes through the pin check: with no pin it is
     // let through with the pin check's warning.
-    for name in ["h3", "bigquery"] {
+    for name in ["h3", "bigquery", "snowflake"] {
         let engine = mock::MockEngine::new();
         let (pinned, warnings) = check_connection_extensions(
             &[required(name, "community", None)],
@@ -3008,7 +3005,7 @@ fn connection_extension_guard_gates_community_and_vendor_repos() {
     // Every refusal is reported at once, one line each.
     let refused = guard_refusals(
         &[
-            required("snowflake", "community", None),
+            required("mlpack", "community", None),
             required("athena", "aws", Some("2.0.1")),
             required("postgres", "core", None),
         ],

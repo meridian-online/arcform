@@ -163,7 +163,8 @@ pub struct TableDescription {
     /// The names of the triggers on the table.
     pub triggers: Vec<String>,
     /// Whether a write to the table can be rolled back: false for a MySQL table whose
-    /// engine is not InnoDB.
+    /// engine is not InnoDB, a Databricks table whose format is neither Delta nor
+    /// Iceberg, or a MongoDB collection on a standalone server.
     pub transactional: bool,
 }
 

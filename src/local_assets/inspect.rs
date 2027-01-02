@@ -82,6 +82,8 @@ pub(crate) struct OperatorPackSummary {
     pub name: String,
     pub description: String,
     pub operators: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub connections: Vec<String>,
     pub policy: PackPolicy,
     pub status: OperatorPackStatus,
     pub active_rev: Option<String>,
@@ -175,6 +177,8 @@ pub(crate) struct PackInspectReport {
     pub name: String,
     pub description: String,
     pub operators: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub connections: Vec<String>,
     pub policy: PackPolicy,
     pub status: OperatorPackStatus,
     pub active_rev: Option<String>,
@@ -412,6 +416,7 @@ pub(crate) fn inspect_pack(
             name: def.name.clone(),
             description: def.description.clone(),
             operators: def.operators.clone(),
+            connections: def.connections.clone(),
             policy: def.policy,
             status,
             active_rev,
@@ -440,6 +445,7 @@ pub(crate) fn inspect_pack(
             name: pack_id.to_string(),
             description: String::new(),
             operators: Vec::new(),
+            connections: Vec::new(),
             policy: PackPolicy::Rolling,
             status,
             active_rev,
@@ -656,6 +662,17 @@ fn load_protocol_context(protocol_dir: &Path) -> Result<ProtocolContext> {
             }
         }
     }
+    let uses_snowflake = manifest
+        .connections
+        .values()
+        .any(|c| c.r#type == crate::connection::ConnectionType::Snowflake)
+        || crate::connection::ConnectionType::from_engine_name(&manifest.engine)
+            == Some(crate::connection::ConnectionType::Snowflake);
+    if uses_snowflake
+        && let Some((pack_id, _)) = crate::local_assets::catalogue::snowflake_driver_pack_for_host()
+    {
+        used_pack_ids.insert(pack_id.to_string());
+    }
     Ok(ProtocolContext {
         manifest,
         used_pack_ids,
@@ -686,6 +703,7 @@ fn summarise_catalogue_pack(
         name: def.name.clone(),
         description: def.description.clone(),
         operators: def.operators.clone(),
+        connections: def.connections.clone(),
         policy: def.policy,
         status,
         active_rev,
@@ -730,6 +748,7 @@ fn summarise_unlisted_pack(
         name: pack_id.to_string(),
         description: String::new(),
         operators: Vec::new(),
+        connections: Vec::new(),
         policy: PackPolicy::Rolling,
         status,
         active_rev,
@@ -1143,6 +1162,7 @@ mod tests {
             name: "Demo".into(),
             description: "Demo".into(),
             operators: vec![],
+            connections: Vec::new(),
             policy: PackPolicy::Rolling,
             revisions: vec![rev2, rev1],
         };
@@ -1194,5 +1214,69 @@ mod tests {
             compute_pack_status(&def, Some(&entry_new), &[inst_new], false),
             OperatorPackStatus::InstalledCurrent
         );
+    }
+
+    #[test]
+    fn load_protocol_context_marks_snowflake_driver_pack_used_when_connection_declared() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("arcform.yaml"),
+            "name: sf_proto\nconnections:\n  wh:\n    type: snowflake\n    host: acme\n    database: ANALYTICS\nsteps: []\n",
+        )
+        .unwrap();
+        let ctx = load_protocol_context(dir.path()).unwrap();
+        if let Some((pack_id, _)) = crate::local_assets::catalogue::snowflake_driver_pack_for_host()
+        {
+            assert!(
+                ctx.used_pack_ids.contains(pack_id),
+                "expected Snowflake driver pack '{pack_id}' in used_pack_ids: {:?}",
+                ctx.used_pack_ids
+            );
+
+            // Snowflake driver pack exposes `connections: ["snowflake"]` in both
+            // `summarise_catalogue_pack` and `inspect_pack`, while operator-only packs
+            // omit `connections` from JSON and still round-trip through serde.
+            let store = AssetStore::at(dir.path().join("empty_assets"));
+            let catalogue = PackCatalogue::builtin();
+            let sf_def = catalogue.get(pack_id).expect("snowflake driver pack");
+            let sf_summary = summarise_catalogue_pack(&store, sf_def, None, Some(&ctx));
+            assert_eq!(sf_summary.connections, vec!["snowflake".to_string()]);
+            let sf_summary_json = serde_json::to_value(&sf_summary).unwrap();
+            assert_eq!(
+                sf_summary_json["connections"],
+                serde_json::json!(["snowflake"])
+            );
+
+            let sf_inspect = inspect_pack(&store, &catalogue, pack_id).unwrap();
+            assert_eq!(sf_inspect.connections, vec!["snowflake".to_string()]);
+            let sf_inspect_json = serde_json::to_value(&sf_inspect).unwrap();
+            assert_eq!(
+                sf_inspect_json["connections"],
+                serde_json::json!(["snowflake"])
+            );
+
+            if let Some(op_def) = catalogue.get("clip-vit-b32") {
+                let op_summary = summarise_catalogue_pack(&store, op_def, None, None);
+                let mut op_json = serde_json::to_value(&op_summary).unwrap();
+                assert!(
+                    op_json.get("connections").is_none(),
+                    "empty connections must be omitted from OperatorPackSummary JSON: {op_json}"
+                );
+                let round_tripped: OperatorPackSummary =
+                    serde_json::from_value(op_json.clone()).unwrap();
+                assert!(round_tripped.connections.is_empty());
+
+                let op_inspect = inspect_pack(&store, &catalogue, &op_def.id).unwrap();
+                let op_inspect_json = serde_json::to_value(&op_inspect).unwrap();
+                assert!(
+                    op_inspect_json.get("connections").is_none(),
+                    "empty connections must be omitted from PackInspectReport JSON: {op_inspect_json}"
+                );
+                let round_tripped_inspect: PackInspectReport =
+                    serde_json::from_value(op_inspect_json).unwrap();
+                assert!(round_tripped_inspect.connections.is_empty());
+                op_json.as_object_mut().unwrap().remove("connections");
+            }
+        }
     }
 }

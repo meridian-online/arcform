@@ -1777,6 +1777,13 @@ fn run_cli_flags_resolve_overrides_before_chdir_and_db_override_shares_state_db(
         Some(startup_cwd.path().join("tmp/isolated.duckdb"))
     );
 
+    let cli_updates =
+        Cli::try_parse_from(["arc", "run", "--secret-updates", "state/rotated.json"]).unwrap();
+    let Commands::Run { secret_updates, .. } = cli_updates.command else {
+        panic!("expected Commands::Run");
+    };
+    assert_eq!(secret_updates, Some(PathBuf::from("state/rotated.json")));
+
     let proto = tempfile::tempdir().unwrap();
     fs::write(
         proto.path().join("arcform.yaml"),

@@ -675,17 +675,16 @@ fn refused_before_step_1(ty: &str, settings: &str, claims_2_0_0: bool, cause: &s
     assert!(!calls.contains("ATTACH"), "{ty}: {calls}");
 }
 
-// A community extension's connection type is refused until its extension is on the
-// vetted list.
+// A Snowflake connection with a missing credential is refused before step 1, without
+// starting DuckDB to attach anything.
 #[cfg(unix)]
 #[test]
-fn a_community_extension_connection_is_refused_until_vetted() {
+fn a_snowflake_connection_missing_its_credential_is_refused_before_step_1() {
     refused_before_step_1(
         "snowflake",
-        "    host: account\n",
+        "    host: account\n    credentials:\n      refresh_token: ARC_TEST_UNSET_SF_RT\n",
         false,
-        "connection 'wh' needs the snowflake extension from community, and snowflake is not \
-         on the vetted list as a community extension",
+        "credentials.refresh_token names ARC_TEST_UNSET_SF_RT, which is set in neither dotenv: nor the environment; set it, or remove the slot to let the snowflake extension use ambient auth",
     );
 }
 

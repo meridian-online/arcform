@@ -7147,11 +7147,20 @@
      "word": "PDF"
     },
     {
+     "word": "PDF layout"
+    },
+    {
+     "word": "PDF lines"
+    },
+    {
      "word": "PDF metadata"
     },
     {
      "source": "KNIME",
      "word": "PDF Parser"
+    },
+    {
+     "word": "PDF words"
     },
     {
      "word": "pdf to text"
@@ -7162,7 +7171,7 @@
    ],
    "kind": "operator",
    "long_name": "pdf_read",
-   "sentence": "Load the text and metadata of a PDF into a table with a row for each page.",
+   "sentence": "Load the text, metadata, positioned words and printed lines of a PDF into tables.",
    "title": "Read the text of a PDF"
   },
   {

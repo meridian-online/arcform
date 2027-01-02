@@ -1151,6 +1151,143 @@ pub(crate) fn databricks_write_refusal(
     None
 }
 
+/// Refuse a direct `snowflake_query(...)` call in DuckDB SQL that could write to a
+/// read-only Snowflake connection (`read_only != Some(false)`, including an implicit
+/// `engine: snowflake` / `_engine` connection).
+///
+/// DuckDB keeps `CREATE TEMP SECRET __arc_conn_<name>` alive after `ATTACH ... READ_ONLY`
+/// so `snowflake_query(<sql>, '__arc_conn_<name>')` can run read-only passthrough queries,
+/// and `snowflake_query` executes against that secret directly rather than the `READ_ONLY`
+/// catalogue. Only a two-argument call whose query argument is a single literal read-only
+/// `SELECT` accepted by [`extract_single_select`] passes on a read-only Snowflake
+/// connection; any write statement, multi-statement string, or non-literal query or secret
+/// argument is refused.
+pub(crate) fn snowflake_write_refusal(
+    connections: &indexmap::IndexMap<String, Connection>,
+    engine: &str,
+    sql: &str,
+) -> Option<String> {
+    let mut read_only: Vec<&str> = connections
+        .iter()
+        .filter(|(_, c)| c.r#type == ConnectionType::Snowflake && c.read_only != Some(false))
+        .map(|(name, _)| name.as_str())
+        .collect();
+    if ConnectionType::from_engine_name(engine) == Some(ConnectionType::Snowflake)
+        && !connections
+            .keys()
+            .any(|name| name.eq_ignore_ascii_case("snowflake"))
+    {
+        read_only.push(super::IMPLICIT_ENGINE_ALIAS);
+    }
+    let first = *read_only.first()?;
+    let writable: Vec<&str> = connections
+        .iter()
+        .filter(|(_, c)| c.r#type == ConnectionType::Snowflake && c.read_only == Some(false))
+        .map(|(name, _)| name.as_str())
+        .collect();
+    let refusal = |name: &str| {
+        if name == super::IMPLICIT_ENGINE_ALIAS {
+            "connection '_engine' is read-only, and snowflake_query would still run a \
+             statement that writes there. Give it one read-only SELECT query written out \
+             as a string, or put the query in a sql: step of its own with no connection:"
+                .to_string()
+        } else {
+            format!(
+                "connection '{name}' is read-only, and snowflake_query would still run a \
+                 statement that writes there. Give it one read-only SELECT query written out \
+                 as a string, or put the query in a step of its own with connection: {name}"
+            )
+        }
+    };
+    if !sql.to_ascii_lowercase().contains("snowflake_query") {
+        return None;
+    }
+    let dialect = dialect_for_engine("duckdb");
+    let Ok(tokens) = Tokenizer::new(dialect.as_ref(), sql).tokenize() else {
+        return Some(refusal(first));
+    };
+    let code: Vec<&Token> = tokens
+        .iter()
+        .filter(|token| !matches!(token, Token::Whitespace(_)))
+        .collect();
+    let text = |token: Option<&&Token>| match token {
+        Some(Token::SingleQuotedString(value)) => Some(value.clone()),
+        Some(Token::DollarQuotedString(value)) => Some(value.value.clone()),
+        _ => None,
+    };
+    fn strip_conn_secret(secret: &str) -> Option<&str> {
+        let prefix = "__arc_conn_";
+        secret
+            .get(..prefix.len())
+            .filter(|p| p.eq_ignore_ascii_case(prefix))
+            .map(|_| &secret[prefix.len()..])
+    }
+    for (at, token) in code.iter().enumerate() {
+        let Token::Word(word) = token else { continue };
+        if !word.value.eq_ignore_ascii_case("snowflake_query")
+            || code.get(at + 1) != Some(&&Token::LParen)
+        {
+            continue;
+        }
+        // Parse the balanced argument list `(arg0, arg1, ...)` so we can inspect arg1
+        // even when arg0 is a non-literal expression (e.g. `snowflake_query(col, '__arc_conn_open')`).
+        let mut depth = 0usize;
+        let mut arg_starts = vec![at + 2];
+        let mut arg_ends = Vec::new();
+        let mut close_idx = None;
+        for (i, tok) in code.iter().enumerate().skip(at + 1) {
+            match tok {
+                Token::LParen => depth += 1,
+                Token::RParen => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        arg_ends.push(i);
+                        close_idx = Some(i);
+                        break;
+                    }
+                }
+                Token::Comma if depth == 1 => {
+                    arg_ends.push(i);
+                    arg_starts.push(i + 1);
+                }
+                _ => {}
+            }
+        }
+        let Some(_close) = close_idx else {
+            return Some(refusal(first));
+        };
+        if arg_starts.len() != 2 || arg_ends.len() != 2 {
+            return Some(refusal(first));
+        }
+        let arg0 = &code[arg_starts[0]..arg_ends[0]];
+        let arg1 = &code[arg_starts[1]..arg_ends[1]];
+        let secret_literal = (arg1.len() == 1).then(|| text(arg1.first())).flatten();
+        let target = match secret_literal.as_deref() {
+            Some(secret) => match strip_conn_secret(secret) {
+                Some(alias) => {
+                    if let Some(&name) = read_only.iter().find(|n| n.eq_ignore_ascii_case(alias)) {
+                        name
+                    } else if writable.iter().any(|n| n.eq_ignore_ascii_case(alias)) {
+                        continue;
+                    } else {
+                        first
+                    }
+                }
+                None => continue,
+            },
+            None => first,
+        };
+        let query_literal = (arg0.len() == 1).then(|| text(arg0.first())).flatten();
+        let reads = query_literal
+            .as_deref()
+            .is_some_and(|query| extract_single_select(query, ConnectionType::Snowflake).is_ok());
+        if secret_literal.is_none() || !reads {
+            return Some(refusal(target));
+        }
+    }
+    None
+}
+
 /// The table function that runs a query on a connection of `conn_type` and returns its
 /// rows, called on `remote_sql`; `None` for the types DuckDB reads itself.
 fn passthrough_call(
@@ -2279,5 +2416,64 @@ mod tests {
         ] {
             assert_eq!(refused(sql), None, "{sql}");
         }
+    }
+
+    #[test]
+    fn a_read_only_snowflake_connection_is_not_written_through_snowflake_query() {
+        let connections: indexmap::IndexMap<String, Connection> = serde_yaml::from_str(
+            "sf: {type: snowflake, host: h, database: d}\n\
+             open: {type: snowflake, host: h, database: d, read_only: false}\n\
+             pg: {type: postgres, host: h}\n",
+        )
+        .unwrap();
+        let refused = |sql: &str| snowflake_write_refusal(&connections, "duckdb", sql);
+        for sql in [
+            "SELECT * FROM snowflake_query('DROP TABLE t', '__arc_conn_sf')",
+            "SELECT * FROM snowflake_query('DELETE FROM t', '__arc_conn_SF')",
+            "SELECT * FROM snowflake_query('INSERT INTO t VALUES (1)', '__arc_conn_sf')",
+            "SELECT * FROM snowflake_query('ALTER SESSION SET STATEMENT_TIMEOUT_IN_SECONDS = 5', '__arc_conn_sf')",
+            "SELECT * FROM snowflake_query('SELECT 1; DROP TABLE t', '__arc_conn_sf')",
+            "FROM system.main.\"snowflake_query\" /* x */ ($$MERGE INTO t$$, '__arc_conn_sf')",
+            "SELECT * FROM snowflake_query('SELECT 1' || getvariable('x'), '__arc_conn_sf')",
+            "SELECT * FROM snowflake_query('SELECT 1', getvariable('s'))",
+            "SELECT * FROM snowflake_query('SELECT 1', '__arc_conn_open'), snowflake_query(?, '__arc_conn_sf')",
+        ] {
+            let reason = refused(sql).unwrap_or_else(|| panic!("{sql} should be refused"));
+            assert!(reason.contains("connection 'sf' is read-only"), "{reason}");
+        }
+        for sql in [
+            "SELECT * FROM snowflake_query('SELECT ''it'' AS a', '__arc_conn_sf')",
+            "SELECT * FROM snowflake_query('WITH a AS (SELECT 1) SELECT * FROM a', '__arc_conn_SF')",
+            "SELECT * FROM snowflake_query($$SELECT 1$$, '__arc_conn_sf')",
+            "SELECT * FROM snowflake_query('DELETE FROM t', '__arc_conn_open')",
+            "SELECT * FROM snowflake_query(getvariable('q'), '__arc_conn_open')",
+            "SELECT 'snowflake_query(x)' AS note -- snowflake_query('DROP TABLE t', '__arc_conn_sf')",
+            "SELECT * FROM sf.public.orders",
+        ] {
+            assert_eq!(refused(sql), None, "{sql}");
+        }
+
+        // Implicit `engine: snowflake` (`_engine`) is also read-only.
+        let empty = indexmap::IndexMap::new();
+        let implicit_err = snowflake_write_refusal(
+            &empty,
+            "snowflake",
+            "SELECT * FROM snowflake_query('DROP TABLE t', '__arc_conn__engine')",
+        )
+        .expect("implicit snowflake engine must refuse write");
+        assert!(
+            implicit_err.contains("connection '_engine' is read-only")
+                && implicit_err.contains("no connection:")
+                && !implicit_err.contains("connection: _engine"),
+            "{implicit_err}"
+        );
+        assert_eq!(
+            snowflake_write_refusal(
+                &empty,
+                "snowflake",
+                "SELECT * FROM snowflake_query('SELECT 1', '__arc_conn__engine')",
+            ),
+            None
+        );
     }
 }

@@ -246,15 +246,21 @@ fn step_uses_env_secrets(step: &crate::manifest::Step) -> bool {
 }
 
 /// Build `base` extended with only the secret environment variables explicitly declared on
-/// a `command:` step, command hook, or `uv@1`, `bun@1` or `uvr@1` step.
+/// a `command:` step, command hook, or `uv@1`, `bun@1` or `uvr@1` step, overlaying any
+/// rotated values held by the run's session for those declared names.
 fn env_with_step_secrets(
     base: &HashMap<String, String>,
     step_secrets: &[String],
     resolver: &crate::secrets::SecretResolver,
+    replaced: Option<&std::collections::BTreeMap<String, String>>,
 ) -> HashMap<String, String> {
     let mut env = base.clone();
     for var in step_secrets {
-        if let Some(val) = resolver.resolve_value(var) {
+        if let Some(val) = replaced
+            .and_then(|map| map.get(var))
+            .cloned()
+            .or_else(|| resolver.resolve_value(var))
+        {
             env.insert(var.clone(), val);
         }
     }
@@ -307,18 +313,6 @@ impl<'a> StepSqlSession<'a> {
     ) -> Result<Self> {
         let conn = session.for_hook_sql(context.manifest, sql_path, context.engine, extensions)?;
         Self::with_connection(hook, conn, context, extensions)
-    }
-
-    fn for_inline_sql(
-        step: &'a crate::manifest::Step,
-        sql_text: &str,
-        context: &StepContext<'a>,
-        session: &mut ConnectionSession,
-        extensions: &mut ExtensionRecheck,
-    ) -> Result<Self> {
-        let conn =
-            session.for_inline_sql(context.manifest, sql_text, context.engine, extensions)?;
-        Self::with_connection(step, conn, context, extensions)
     }
 
     fn with_connection(
@@ -490,7 +484,12 @@ fn execute_hook(
             session.record_sql(&sql_text);
         }
     } else if let Some(ref command) = hook.command {
-        let hook_env = env_with_step_secrets(env, &hook.secrets, resolver);
+        let hook_env = env_with_step_secrets(
+            env,
+            &hook.secrets,
+            resolver,
+            Some(session.replaced_secrets()),
+        );
         engine.execute_command(
             command,
             &hook_env,
@@ -770,6 +769,35 @@ struct ConnectionSession {
     engine_version: Option<semver::Version>,
     definitions: crate::connection::Definitions,
     checked: std::collections::BTreeSet<String>,
+    snowflake_tokens: crate::connection::snowflake_signin::TokenCache,
+    secret_updates: Option<PathBuf>,
+    warned_replaced: std::collections::BTreeSet<String>,
+    /// Append-only list of every Snowflake OAuth access token and rotated refresh token
+    /// resolved during this run, so both step-local scrubbers and the run-level
+    /// `SecretScrubber` / `RunStream` / `scrubber_out` always stay in sync.
+    resolved_secrets: Vec<String>,
+    /// How many entries of `resolved_secrets` have already been merged into the run-level
+    /// `SecretScrubber`.
+    synced_scrubber_len: usize,
+    /// Path to the verified Snowflake ADBC driver library from the local asset pack,
+    /// injected as `SNOWFLAKE_ADBC_DRIVER_PATH` only into processes that attach Snowflake.
+    snowflake_driver_path: Option<PathBuf>,
+    /// Asset download policy for the run, honoured if a Snowflake need is first discovered
+    /// mid-run (e.g. from generated SQL).
+    asset_options: crate::local_assets::run_plan::AssetRunOptions,
+    /// Test-only override for the local asset store root during mid-run driver lookup.
+    #[cfg(test)]
+    assets_dir: Option<PathBuf>,
+}
+
+/// Warning printed to stderr when Snowflake rotates a refresh token during a run without
+/// `--secret-updates <FILE>`. Names only the environment variable, never its value.
+pub(crate) fn snowflake_replaced_warning(env_var: &str) -> String {
+    format!(
+        "Snowflake replaced the refresh token in {env_var}, and the replacement was not saved; \
+         sign in again to obtain a new token for {env_var}, and pass --secret-updates <FILE> \
+         to save future replacements"
+    )
 }
 
 impl ConnectionSession {
@@ -782,13 +810,27 @@ impl ConnectionSession {
         resolver: &crate::secrets::SecretResolver,
         engine_version: Option<&semver::Version>,
     ) -> Self {
+        Self::new_with_updates(manifest, dir, db_path, resolver, engine_version, None)
+    }
+
+    fn new_with_updates(
+        manifest: &Manifest,
+        dir: &Path,
+        db_path: &Path,
+        resolver: &crate::secrets::SecretResolver,
+        engine_version: Option<&semver::Version>,
+        secret_updates: Option<PathBuf>,
+    ) -> Self {
         let names = if manifest.has_sql_to_run() || manifest.has_connection_operators() {
             crate::connection::all_connection_names(manifest)
         } else {
             std::collections::BTreeSet::new()
         };
         if names.is_empty() {
-            return Self::default();
+            return ConnectionSession {
+                secret_updates,
+                ..Self::default()
+            };
         }
         let definitions = crate::connection::Definitions::from_database(db_path, &names);
         ConnectionSession {
@@ -798,6 +840,285 @@ impl ConnectionSession {
             engine_version: engine_version.cloned(),
             definitions,
             checked: std::collections::BTreeSet::new(),
+            snowflake_tokens: crate::connection::snowflake_signin::TokenCache::default(),
+            secret_updates,
+            warned_replaced: std::collections::BTreeSet::new(),
+            resolved_secrets: Vec::new(),
+            synced_scrubber_len: 0,
+            snowflake_driver_path: None,
+            asset_options: crate::local_assets::run_plan::AssetRunOptions::default(),
+            #[cfg(test)]
+            assets_dir: None,
+        }
+    }
+
+    fn set_asset_options(&mut self, options: crate::local_assets::run_plan::AssetRunOptions) {
+        self.asset_options = options;
+    }
+
+    #[cfg(test)]
+    fn set_assets_dir(&mut self, dir: Option<PathBuf>) {
+        self.assets_dir = dir;
+    }
+
+    fn set_snowflake_driver_path(&mut self, path: Option<PathBuf>) {
+        self.snowflake_driver_path = path;
+    }
+
+    pub(super) fn replaced_secrets(&self) -> &std::collections::BTreeMap<String, String> {
+        self.snowflake_tokens.replaced_secrets()
+    }
+
+    /// Merge rotated Snowflake refresh tokens reported back by a `run_protocol` child run
+    /// into this session's token cache, lookup, scrubber list, and `--secret-updates` file
+    /// (or emit the variable-name-only warning when `--secret-updates` was not passed).
+    pub(super) fn merge_rotated_secrets(
+        &mut self,
+        updates: std::collections::BTreeMap<String, String>,
+    ) -> Result<()> {
+        if updates.is_empty() {
+            return Ok(());
+        }
+        let mut newly_warned = Vec::new();
+        for (var, new_rt) in updates {
+            self.resolved_secrets.push(new_rt.clone());
+            self.lookup.insert(var.clone(), new_rt.clone());
+            self.snowflake_tokens
+                .record_external_replacement(var.clone(), new_rt);
+            if self.secret_updates.is_none() && self.warned_replaced.insert(var.clone()) {
+                newly_warned.push(var);
+            }
+        }
+        if let Some(ref path) = self.secret_updates {
+            crate::connection::snowflake_signin::write_secret_updates(
+                path,
+                self.snowflake_tokens.replaced_secrets(),
+            )
+            .map_err(|e| Error::ConnectionUnavailable {
+                connection: "snowflake".to_string(),
+                reason: format!(
+                    "could not write rotated Snowflake credential to {}: {e}",
+                    path.display()
+                ),
+            })?;
+        } else {
+            for var in newly_warned {
+                terminal::eprintln_warning(snowflake_replaced_warning(&var));
+            }
+        }
+        Ok(())
+    }
+
+    fn ensure_snowflake_driver_resolved(
+        &mut self,
+        prelude: &crate::connection::ConnectionPrelude,
+    ) -> Result<()> {
+        let attaches_snowflake = prelude
+            .descriptors
+            .iter()
+            .any(|d| d.r#type == crate::connection::ConnectionType::Snowflake);
+        if !attaches_snowflake || self.snowflake_driver_path.is_some() {
+            return Ok(());
+        }
+        // A Snowflake need discovered mid-run (for example from a SQL file generated
+        // by an earlier step) resolves the pinned driver pack here while honouring
+        // the run's offline and `--no-download-assets` policy, before any OAuth
+        // refresh token is exchanged.
+        let no_download = self.asset_options.offline
+            || self.asset_options.no_download
+            || crate::local_assets::run_plan::offline_from_env();
+        let resolved = if let Some(existing) =
+            crate::local_assets::run_plan::process_snowflake_driver_path()
+        {
+            existing
+        } else {
+            #[cfg(test)]
+            let store_opt = self
+                .assets_dir
+                .as_ref()
+                .map(|dir| crate::local_assets::store::AssetStore::at(dir.clone()));
+            #[cfg(not(test))]
+            let store_opt: Option<crate::local_assets::store::AssetStore> = None;
+
+            if let Some(ref store) = store_opt {
+                if let Some(installed) =
+                    crate::local_assets::run_plan::installed_snowflake_driver_path_in(store)
+                {
+                    installed
+                } else {
+                    crate::local_assets::run_plan::ensure_snowflake_driver_path_in(
+                        store,
+                        no_download,
+                    )?
+                }
+            } else if let Some(installed) =
+                crate::local_assets::run_plan::installed_snowflake_driver_path()
+            {
+                installed
+            } else {
+                crate::local_assets::run_plan::ensure_snowflake_driver_path(no_download)?
+            }
+        };
+        self.snowflake_driver_path = Some(resolved);
+        Ok(())
+    }
+
+    fn inject_snowflake_driver_env(
+        &mut self,
+        prelude: &mut crate::connection::ConnectionPrelude,
+    ) -> Result<()> {
+        let attaches_snowflake = prelude
+            .descriptors
+            .iter()
+            .any(|d| d.r#type == crate::connection::ConnectionType::Snowflake);
+        if !attaches_snowflake {
+            return Ok(());
+        }
+        self.ensure_snowflake_driver_resolved(prelude)?;
+        if let Some(ref driver) = self.snowflake_driver_path {
+            prelude.env_vars.insert(
+                crate::local_assets::catalogue::SNOWFLAKE_DRIVER_ENV.to_string(),
+                driver.display().to_string(),
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn set_snowflake_oauth_base(&mut self, base_url: Option<String>) {
+        if let Some(base) = base_url {
+            self.snowflake_tokens =
+                crate::connection::snowflake_signin::TokenCache::with_base_url(base);
+        }
+    }
+
+    /// Resolve any Snowflake `credentials.refresh_token` in `needs` to a short-lived OAuth
+    /// access token (reusing a cached token until two minutes before expiry).
+    ///
+    /// Persists rotated refresh tokens to `--secret-updates <FILE>` (mode 0600) or warns
+    /// on stderr naming only the variable name. Returns a cloned manifest + lookup where
+    /// resolved connections carry `credentials.token` pointing at their access token, or
+    /// `None` when no connection in `needs` used a Snowflake refresh token.
+    fn resolve_snowflake_oauth(
+        &mut self,
+        manifest: &Manifest,
+        needs: &crate::connection::Needs,
+    ) -> Result<Option<(Manifest, HashMap<String, String>)>> {
+        use crate::connection::ConnectionType;
+
+        // On Intel Macs, let `prelude_for` immediately return the Apple silicon refusal
+        // without contacting Snowflake's token endpoint or rotating credentials.
+        if crate::connection::apple_silicon_refusal(ConnectionType::Snowflake).is_some() {
+            return Ok(None);
+        }
+
+        let mut rewritten_manifest: Option<Manifest> = None;
+        let mut rewritten_lookup: Option<HashMap<String, String>> = None;
+        let mut idx = 0usize;
+
+        for (name, conn) in &manifest.connections {
+            if !needs.includes(name) || conn.r#type != ConnectionType::Snowflake {
+                continue;
+            }
+            let Some(env_var) = conn.credentials.get("refresh_token") else {
+                continue;
+            };
+            // If another auth slot is also declared, let `prelude_for` report the conflict.
+            if ["password", "private_key", "token"]
+                .iter()
+                .any(|slot| conn.credentials.contains_key(*slot))
+            {
+                continue;
+            }
+            let Some(account) = conn.host.as_deref() else {
+                continue;
+            };
+            let Some(rt) = self
+                .lookup
+                .get(env_var)
+                .filter(|v| !v.trim().is_empty())
+                .cloned()
+            else {
+                // Let `prelude_for` / `check_missing_secrets` report the unset variable.
+                continue;
+            };
+
+            // Validate `--secret-updates` before calling Snowflake so an unusable target
+            // refuses the run without exchanging and losing a rotated refresh token.
+            if let Some(ref path) = self.secret_updates {
+                crate::connection::snowflake_signin::validate_secret_updates_path(path).map_err(
+                    |e| Error::ConnectionUnavailable {
+                        connection: name.clone(),
+                        reason: format!(
+                            "cannot write rotated Snowflake credential to {}: {e}",
+                            path.display()
+                        ),
+                    },
+                )?;
+            }
+
+            let resolved = self
+                .snowflake_tokens
+                .resolve(name, account, env_var, &rt)
+                .map_err(|e| e.into_run_error(name))?;
+
+            self.resolved_secrets.extend(resolved.secrets_to_scrub);
+
+            if let Some((var, new_rt)) = resolved.replaced {
+                self.lookup.insert(var.clone(), new_rt);
+                if let Some(ref path) = self.secret_updates {
+                    crate::connection::snowflake_signin::write_secret_updates(
+                        path,
+                        self.snowflake_tokens.replaced_secrets(),
+                    )
+                    .map_err(|e| Error::ConnectionUnavailable {
+                        connection: name.clone(),
+                        reason: format!(
+                            "could not write rotated Snowflake credential to {}: {e}",
+                            path.display()
+                        ),
+                    })?;
+                } else if self.warned_replaced.insert(var.clone()) {
+                    terminal::eprintln_warning(snowflake_replaced_warning(&var));
+                }
+            }
+
+            let m = rewritten_manifest.get_or_insert_with(|| manifest.clone());
+            let l = rewritten_lookup.get_or_insert_with(|| self.lookup.clone());
+            let synthetic_var = format!("__ARC_SNOWFLAKE_ACCESS_TOKEN_{idx}");
+            idx += 1;
+            if let Some(entry) = m.connections.get_mut(name) {
+                entry.credentials.remove("refresh_token");
+                entry
+                    .credentials
+                    .insert("token".to_string(), synthetic_var.clone());
+            }
+            l.insert(synthetic_var, resolved.access_token);
+        }
+
+        Ok(
+            rewritten_manifest
+                .map(|m| (m, rewritten_lookup.unwrap_or_else(|| self.lookup.clone()))),
+        )
+    }
+
+    /// Merge any newly resolved Snowflake OAuth tokens (access tokens and rotated refresh
+    /// tokens) into the run-level `scrubber`, optional `stream`, and optional `scrubber_out`.
+    pub(super) fn sync_scrubber(
+        &mut self,
+        scrubber: &mut crate::secrets::SecretScrubber,
+        stream: Option<&mut contract::RunStream>,
+        scrubber_out: &mut Option<&mut Option<crate::secrets::SecretScrubber>>,
+    ) {
+        if self.resolved_secrets.len() > self.synced_scrubber_len {
+            *scrubber = scrubber.merged_with(&self.resolved_secrets[self.synced_scrubber_len..]);
+            self.synced_scrubber_len = self.resolved_secrets.len();
+            if let Some(stream) = stream {
+                stream.set_scrubber(scrubber.clone());
+            }
+            if let Some(slot) = scrubber_out.as_mut() {
+                **slot = Some(scrubber.clone());
+            }
         }
     }
 
@@ -1071,10 +1392,85 @@ impl ConnectionSession {
         self.plan_needs_inner(manifest, dir, step_sqls, Some(runnable))
     }
 
-    /// Check credentials and extensions for each due step's and SQL hook's connection set
-    /// before step 1, refusing cleanly when a due step or hook needs an unavailable
-    /// connection without falsely rejecting distinct process env vars used in separate steps.
-    fn preflight(
+    /// Substitute a synthetic non-empty token for any Snowflake `credentials.refresh_token`
+    /// connection in `needs` that has a non-empty refresh token set and no conflicting auth
+    /// slot, so local preflight validates the full prelude and extension requirements
+    /// without contacting Snowflake's OAuth token endpoint.
+    fn local_snowflake_oauth_placeholder(
+        &self,
+        manifest: &Manifest,
+        needs: &crate::connection::Needs,
+    ) -> Result<Option<(Manifest, HashMap<String, String>)>> {
+        use crate::connection::ConnectionType;
+
+        if crate::connection::apple_silicon_refusal(ConnectionType::Snowflake).is_some() {
+            return Ok(None);
+        }
+
+        let mut rewritten_manifest: Option<Manifest> = None;
+        let mut rewritten_lookup: Option<HashMap<String, String>> = None;
+        let mut idx = 0usize;
+
+        for (name, conn) in &manifest.connections {
+            if !needs.includes(name) || conn.r#type != ConnectionType::Snowflake {
+                continue;
+            }
+            let Some(env_var) = conn.credentials.get("refresh_token") else {
+                continue;
+            };
+            if ["password", "private_key", "token"]
+                .iter()
+                .any(|slot| conn.credentials.contains_key(*slot))
+            {
+                continue;
+            }
+            if conn.host.is_none() {
+                continue;
+            }
+            if self
+                .lookup
+                .get(env_var)
+                .filter(|v| !v.trim().is_empty())
+                .is_none()
+            {
+                // Leave unset/empty refresh tokens to fail locally via `prelude_for`.
+                continue;
+            }
+            if let Some(ref path) = self.secret_updates {
+                crate::connection::snowflake_signin::validate_secret_updates_path(path).map_err(
+                    |e| Error::ConnectionUnavailable {
+                        connection: name.clone(),
+                        reason: format!(
+                            "cannot write rotated Snowflake credential to {}: {e}",
+                            path.display()
+                        ),
+                    },
+                )?;
+            }
+
+            let m = rewritten_manifest.get_or_insert_with(|| manifest.clone());
+            let l = rewritten_lookup.get_or_insert_with(|| self.lookup.clone());
+            let synthetic_var = format!("__ARC_SNOWFLAKE_PREFLIGHT_TOKEN_{idx}");
+            idx += 1;
+            if let Some(entry) = m.connections.get_mut(name) {
+                entry.credentials.remove("refresh_token");
+                entry
+                    .credentials
+                    .insert("token".to_string(), synthetic_var.clone());
+            }
+            l.insert(synthetic_var, "__arc_preflight_placeholder__".to_string());
+        }
+
+        Ok(
+            rewritten_manifest
+                .map(|m| (m, rewritten_lookup.unwrap_or_else(|| self.lookup.clone()))),
+        )
+    }
+
+    /// Check local credentials, prelude validity, and extensions for each due step's and
+    /// SQL hook's connection set before step 1 without contacting Snowflake's OAuth token
+    /// endpoint.
+    fn preflight_local(
         &mut self,
         manifest: &Manifest,
         sets: &[crate::connection::Needs],
@@ -1097,8 +1493,131 @@ impl ConnectionSession {
             if needs.is_empty() {
                 continue;
             }
-            let prelude = prelude_for(manifest, needs, &self.dir, &self.lookup, &options)?;
-            self.check_extensions(manifest, &prelude, engine, extensions)?;
+            let placeholder = self.local_snowflake_oauth_placeholder(manifest, needs)?;
+            let prelude = {
+                let (eff_manifest, eff_lookup) = match &placeholder {
+                    Some((m, l)) => (m, l),
+                    None => (manifest, &self.lookup),
+                };
+                prelude_for(eff_manifest, needs, &self.dir, eff_lookup, &options)?
+            };
+            let eff_manifest = placeholder.as_ref().map_or(manifest, |(m, _)| m);
+            self.check_extensions(eff_manifest, &prelude, engine, extensions)?;
+        }
+        Ok(())
+    }
+
+    /// Refuse before step 1 (and before any Snowflake OAuth exchange) if any due step or
+    /// SQL hook attaches a Snowflake connection (declared or implicit `engine: snowflake`)
+    /// on a host with no published Snowflake driver pack and no caller-supplied
+    /// `SNOWFLAKE_ADBC_DRIVER_PATH`.
+    fn preflight_snowflake_driver_available(
+        &self,
+        manifest: &Manifest,
+        sets: &[crate::connection::Needs],
+    ) -> Result<()> {
+        use crate::connection::{ConnectionType, IMPLICIT_ENGINE_ALIAS};
+        if self.snowflake_driver_path.is_some() {
+            return Ok(());
+        }
+        let implicit_sf =
+            ConnectionType::from_engine_name(&manifest.engine) == Some(ConnectionType::Snowflake);
+        let reason = format!(
+            "no pinned Snowflake ADBC driver pack is published for this platform; \
+             set {} to a local Snowflake ADBC driver library",
+            crate::local_assets::catalogue::SNOWFLAKE_DRIVER_ENV
+        );
+        for needs in sets {
+            if let Some((name, _)) = manifest.connections.iter().find(|(name, conn)| {
+                conn.r#type == ConnectionType::Snowflake && needs.includes(name)
+            }) {
+                return Err(Error::ConnectionUnavailable {
+                    connection: name.clone(),
+                    reason,
+                });
+            }
+            if implicit_sf && needs.includes(IMPLICIT_ENGINE_ALIAS) {
+                return Err(Error::ConnectionUnavailable {
+                    connection: IMPLICIT_ENGINE_ALIAS.to_string(),
+                    reason,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Verify that `SNOWFLAKE_ADBC_DRIVER_PATH` in arc's own process environment already
+    /// matches `self.snowflake_driver_path`, because `database_write@1` attaches source
+    /// connections in-process and cannot pass per-process environment variables to DuckDB.
+    fn check_write_operator_snowflake_source_driver(&self, sf_source_name: &str) -> Result<()> {
+        let env_name = crate::local_assets::catalogue::SNOWFLAKE_DRIVER_ENV;
+        let expected = self.snowflake_driver_path.as_deref();
+        let current = std::env::var_os(env_name);
+        let matches = expected.is_some_and(|exp| current.as_deref() == Some(exp.as_os_str()));
+        if !matches {
+            let hint = expected
+                .map(|p| format!(" (for example `{env_name}={}`)", p.display()))
+                .unwrap_or_default();
+            return Err(Error::ConnectionUnavailable {
+                connection: sf_source_name.to_string(),
+                reason: format!(
+                    "database_write reads Snowflake source '{sf_source_name}' in-process, \
+                     which requires {env_name} to be set in the environment{hint}"
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    /// Check before step 1 (and before any Snowflake OAuth exchange) that any due
+    /// `database_write@1` step whose planned needs include a Snowflake source connection
+    /// has a matching `SNOWFLAKE_ADBC_DRIVER_PATH` in arc's own process environment.
+    fn preflight_write_operator_snowflake_sources(
+        &self,
+        manifest: &Manifest,
+        will_run: &std::collections::HashSet<String>,
+        step_needs: &HashMap<String, crate::connection::Needs>,
+    ) -> Result<()> {
+        use crate::connection::ConnectionType;
+        for step in manifest.in_run_order() {
+            if !will_run.contains(&step.name) {
+                continue;
+            }
+            let Some(uses) = crate::operator::step_connection(step).filter(|u| u.writes) else {
+                continue;
+            };
+            let Some(needs) = step_needs.get(&step.name) else {
+                continue;
+            };
+            for (conn_name, conn) in &manifest.connections {
+                if conn.r#type == ConnectionType::Snowflake
+                    && needs.includes(conn_name)
+                    && !conn_name.eq_ignore_ascii_case(uses.name)
+                {
+                    self.check_write_operator_snowflake_source_driver(conn_name)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Exchange Snowflake `credentials.refresh_token` credentials for due connection sets
+    /// once all local pre-step-1 checks (connection preludes, extensions, required secrets,
+    /// and local asset packs) have passed, so an expired or revoked sign-in still refuses
+    /// cleanly before step 1 without rotating a token on a local or offline refusal.
+    fn preflight_snowflake_oauth(
+        &mut self,
+        manifest: &Manifest,
+        sets: &[crate::connection::Needs],
+    ) -> Result<()> {
+        if !self.has_connections() || sets.is_empty() {
+            return Ok(());
+        }
+        for needs in sets {
+            if needs.is_empty() {
+                continue;
+            }
+            let _ = self.resolve_snowflake_oauth(manifest, needs)?;
         }
         Ok(())
     }
@@ -1174,6 +1693,47 @@ impl ConnectionSession {
         )
     }
 
+    /// Validate local prelude, extensions, and Snowflake driver readiness for `needs`
+    /// without contacting Snowflake's OAuth token endpoint. Returns the locally built
+    /// prelude and whether `resolve_snowflake_oauth` is needed to replace placeholder
+    /// Snowflake OAuth tokens with live access tokens.
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_local_prelude(
+        &mut self,
+        manifest: &Manifest,
+        needs: &crate::connection::Needs,
+        force_read_only: bool,
+        statically_linked: &std::collections::BTreeSet<String>,
+        engine: &dyn Engine,
+        extensions: &mut ExtensionRecheck,
+    ) -> Result<(crate::connection::ConnectionPrelude, bool)> {
+        use crate::connection::{PreludeMode, PreludeOptions, prelude_for};
+        let placeholder = self.local_snowflake_oauth_placeholder(manifest, needs)?;
+        let prelude = {
+            let (eff_manifest, eff_lookup) = match &placeholder {
+                Some((m, l)) => (m, l),
+                None => (manifest, &self.lookup),
+            };
+            prelude_for(
+                eff_manifest,
+                needs,
+                &self.dir,
+                eff_lookup,
+                &PreludeOptions {
+                    mode: PreludeMode::Strict,
+                    force_read_only,
+                    include_install: true,
+                    statically_linked: statically_linked.clone(),
+                    installed_extensions: None,
+                },
+            )?
+        };
+        let eff_manifest = placeholder.as_ref().map_or(manifest, |(m, _)| m);
+        self.check_extensions(eff_manifest, &prelude, engine, extensions)?;
+        self.ensure_snowflake_driver_resolved(&prelude)?;
+        Ok((prelude, placeholder.is_some()))
+    }
+
     /// What attaches the one connection an operator step named, and what to scrub from
     /// what DuckDB says of it: the step's own prelude, vetted as a SQL step's is.
     fn for_operator(
@@ -1199,7 +1759,6 @@ impl ConnectionSession {
         let mut own = crate::connection::Needs::none();
         own.insert(uses.name);
         // The other connections the step's table is made from: read, never written.
-        // The other connections the step's table is made from: read, never written.
         let mut others = crate::connection::Needs::none();
         for name in manifest.connections.keys() {
             if needs.includes(name) && !name.eq_ignore_ascii_case(uses.name) {
@@ -1207,27 +1766,104 @@ impl ConnectionSession {
             }
         }
         let statically_linked = extensions.statically_linked(engine).clone();
-        let mut build = |needs: &crate::connection::Needs, force_read_only: bool| {
-            let prelude = prelude_for(
-                manifest,
-                needs,
+        // Finish all local prelude, extension, and driver checks for both `own` and
+        // `others` before exchanging any Snowflake OAuth refresh token.
+        let (mut prelude, own_needs_oauth) = self.prepare_local_prelude(
+            manifest,
+            &own,
+            false,
+            &statically_linked,
+            engine,
+            extensions,
+        )?;
+        let (mut sources, others_needs_oauth) = self.prepare_local_prelude(
+            manifest,
+            &others,
+            true,
+            &statically_linked,
+            engine,
+            extensions,
+        )?;
+        // `database_write@1` opens DuckDB in-process and cannot pass per-process env vars
+        // to it. If a source view reads Snowflake, verify before exchanging any Snowflake
+        // OAuth refresh token that `SNOWFLAKE_ADBC_DRIVER_PATH` in the current process
+        // environment already matches the resolved driver path; otherwise refuse cleanly
+        // naming the driver variable rather than calling it a credential or rotating a
+        // refresh token.
+        let write_source_sf_driver_ready = if uses.writes
+            && let Some(sf_source) = sources
+                .descriptors
+                .iter()
+                .find(|d| d.r#type == crate::connection::ConnectionType::Snowflake)
+        {
+            self.check_write_operator_snowflake_source_driver(&sf_source.name)?;
+            true
+        } else {
+            false
+        };
+
+        let resolved_own = if own_needs_oauth {
+            let resolved = self.resolve_snowflake_oauth(manifest, &own)?;
+            let (eff_manifest, eff_lookup) = match &resolved {
+                Some((m, l)) => (m, l),
+                None => (manifest, &self.lookup),
+            };
+            prelude = prelude_for(
+                eff_manifest,
+                &own,
                 &self.dir,
-                &self.lookup,
+                eff_lookup,
                 &PreludeOptions {
                     mode: PreludeMode::Strict,
-                    force_read_only,
+                    force_read_only: false,
                     include_install: true,
                     statically_linked: statically_linked.clone(),
                     installed_extensions: None,
                 },
             )?;
-            self.check_extensions(manifest, &prelude, engine, extensions)?;
-            Ok::<_, Error>(prelude)
+            resolved
+        } else {
+            None
         };
-        let prelude = build(&own, false)?;
-        let sources = build(&others, true)?;
-        let mut scrub = connection_scrub_list(manifest, &self.lookup, &prelude);
-        scrub.extend(connection_scrub_list(manifest, &self.lookup, &sources));
+        let resolved_others = if others_needs_oauth {
+            let resolved = self.resolve_snowflake_oauth(manifest, &others)?;
+            let (eff_manifest, eff_lookup) = match &resolved {
+                Some((m, l)) => (m, l),
+                None => (manifest, &self.lookup),
+            };
+            sources = prelude_for(
+                eff_manifest,
+                &others,
+                &self.dir,
+                eff_lookup,
+                &PreludeOptions {
+                    mode: PreludeMode::Strict,
+                    force_read_only: true,
+                    include_install: true,
+                    statically_linked,
+                    installed_extensions: None,
+                },
+            )?;
+            resolved
+        } else {
+            None
+        };
+
+        self.inject_snowflake_driver_env(&mut prelude)?;
+        if !write_source_sf_driver_ready {
+            self.inject_snowflake_driver_env(&mut sources)?;
+        }
+        let mut scrub = connection_scrub_list(
+            resolved_own.as_ref().map_or(manifest, |(m, _)| m),
+            resolved_own.as_ref().map_or(&self.lookup, |(_, l)| l),
+            &prelude,
+        );
+        scrub.extend(connection_scrub_list(
+            resolved_others.as_ref().map_or(manifest, |(m, _)| m),
+            resolved_others.as_ref().map_or(&self.lookup, |(_, l)| l),
+            &sources,
+        ));
+        scrub.extend(self.resolved_secrets.iter().cloned());
         Ok(OperatorPreludes {
             prelude,
             sources,
@@ -1309,6 +1945,13 @@ impl ConnectionSession {
         {
             return Err(Error::SqlReader(reason));
         }
+        if let Some(reason) = crate::connection::snowflake_write_refusal(
+            &manifest.connections,
+            &manifest.engine,
+            sql_text,
+        ) {
+            return Err(Error::SqlReader(reason));
+        }
         if needs.is_empty() {
             return Ok(StepConnectionPrelude {
                 needs: Some(needs),
@@ -1316,29 +1959,55 @@ impl ConnectionSession {
             });
         }
         let statically_linked = extensions.statically_linked(engine).clone();
-        let prelude = prelude_for(
+        let (mut prelude, needs_oauth) = self.prepare_local_prelude(
             manifest,
             &needs,
-            &self.dir,
-            &self.lookup,
-            &PreludeOptions {
-                mode: PreludeMode::Strict,
-                force_read_only: false,
-                include_install: true,
-                statically_linked,
-                installed_extensions: None,
-            },
+            false,
+            &statically_linked,
+            engine,
+            extensions,
         )?;
-        self.check_extensions(manifest, &prelude, engine, extensions)?;
+        let resolved = if needs_oauth {
+            let resolved = self.resolve_snowflake_oauth(manifest, &needs)?;
+            let (eff_manifest, eff_lookup) = match &resolved {
+                Some((m, l)) => (m, l),
+                None => (manifest, &self.lookup),
+            };
+            prelude = prelude_for(
+                eff_manifest,
+                &needs,
+                &self.dir,
+                eff_lookup,
+                &PreludeOptions {
+                    mode: PreludeMode::Strict,
+                    force_read_only: false,
+                    include_install: true,
+                    statically_linked,
+                    installed_extensions: None,
+                },
+            )?;
+            resolved
+        } else {
+            None
+        };
+        self.inject_snowflake_driver_env(&mut prelude)?;
         let statements: Vec<&str> = prelude
             .install_statements
             .iter()
             .chain(&prelude.attach_statements)
             .map(String::as_str)
             .collect();
+        let mut secrets = {
+            let (eff_manifest, eff_lookup) = match &resolved {
+                Some((m, l)) => (m, l),
+                None => (manifest, &self.lookup),
+            };
+            connection_scrub_list(eff_manifest, eff_lookup, &prelude)
+        };
+        secrets.extend(self.resolved_secrets.iter().cloned());
         Ok(StepConnectionPrelude {
             prelude_sql: (!statements.is_empty()).then(|| statements.join("\n")),
-            secrets: connection_scrub_list(manifest, &self.lookup, &prelude),
+            secrets,
             env_vars: prelude.env_vars,
             temp_files: prelude.temp_files,
             needs: Some(needs),
@@ -2068,6 +2737,8 @@ pub struct RunOverrides {
     /// The registry address and version being run, for the run log's
     /// `run.protocol.reference`.
     pub reference: Option<String>,
+    /// Where `arc run --secret-updates <FILE>` writes rotated credentials as JSON (0600).
+    pub secret_updates: Option<PathBuf>,
 }
 
 /// What one run is asked to do: `arc run`'s flags, and what a caller inside arc adds. The
@@ -2095,6 +2766,19 @@ pub(crate) struct RunRequest<'a> {
     pub secrets_input: Option<crate::secrets::SecretInput>,
     /// Where the run leaves its scrubber, for a caller that prints the run's error.
     pub scrubber_out: Option<&'a mut Option<crate::secrets::SecretScrubber>>,
+    /// Test-only override for Snowflake's OAuth origin (local HTTP server).
+    #[cfg(test)]
+    pub snowflake_oauth_base: Option<String>,
+    /// Test-only override for the local asset store root.
+    #[cfg(test)]
+    pub assets_dir: Option<PathBuf>,
+    /// Test-only override for a pre-installed Snowflake ADBC driver library path.
+    #[cfg(test)]
+    pub snowflake_driver_path: Option<PathBuf>,
+    /// Test-only flag simulating a platform with no published Snowflake ADBC driver pack
+    /// (for example `aarch64-unknown-linux-gnu`).
+    #[cfg(test)]
+    pub simulate_no_snowflake_driver_pack: bool,
 }
 
 fn apply_read_only_overrides(manifest: &mut Manifest, names: &[String]) -> Result<()> {
@@ -2126,6 +2810,14 @@ pub(crate) fn run_with_request(
         overrides,
         secrets_input,
         mut scrubber_out,
+        #[cfg(test)]
+        snowflake_oauth_base,
+        #[cfg(test)]
+        assets_dir,
+        #[cfg(test)]
+        snowflake_driver_path,
+        #[cfg(test)]
+        simulate_no_snowflake_driver_pack,
     } = request;
     let mut manifest = Manifest::load(dir)?;
     manifest.select_target(dir, target)?;
@@ -2401,6 +3093,20 @@ pub(crate) fn run_with_request(
     // The local asset packs the steps require, resolved against the catalogue and the
     // store before anything is initialised. Touches neither when no step needs a pack.
     let mut pack_plan = PackPlan::build(&manifest)?;
+    #[cfg(test)]
+    {
+        if let Some(ref assets_dir) = assets_dir {
+            pack_plan.set_store(crate::local_assets::store::AssetStore::at(
+                assets_dir.clone(),
+            ));
+        }
+        if snowflake_driver_path.is_some() {
+            pack_plan.set_snowflake_driver_override(true);
+        }
+        if simulate_no_snowflake_driver_pack {
+            pack_plan.set_simulate_no_snowflake_driver_pack(true);
+        }
+    }
 
     // Print any warnings from asset discovery (e.g. unparseable SQL).
     for warning in &base_asset_graph.warnings {
@@ -2438,16 +3144,42 @@ pub(crate) fn run_with_request(
     // its say and before anything is initialised, so the refusal leaves no run behind.
     crate::block::refuse_unbuilt(&manifest)?;
 
+    // Validate `--secret-updates` up front before any OAuth exchange (in this run or a
+    // child `run_protocol` run) can rotate a refresh token.
+    if let Some(ref path) = overrides.secret_updates {
+        crate::connection::snowflake_signin::validate_secret_updates_path(path).map_err(|e| {
+            Error::ConnectionUnavailable {
+                connection: "snowflake".to_string(),
+                reason: format!(
+                    "cannot write rotated Snowflake credential to {}: {e}",
+                    path.display()
+                ),
+            }
+        })?;
+    }
+
     // Load any existing views/macros from the Protocol's database BEFORE `state.init()`
     // opens it read-write, then plan which connections each step and hook needs.
-    let mut session = ConnectionSession::new(
+    let mut session = ConnectionSession::new_with_updates(
         &manifest,
         dir,
         &db_path,
         &secret_resolver,
         engine_version.as_ref(),
+        overrides.secret_updates.clone(),
     );
+    session.set_asset_options(assets);
+    #[cfg(test)]
+    {
+        session.set_snowflake_oauth_base(snowflake_oauth_base);
+        session.set_assets_dir(assets_dir);
+    }
     let mut planned_connections = session.plan_needs(&manifest, dir, &step_sqls)?;
+    pack_plan.add_connection_packs(
+        &manifest,
+        &planned_connections.steps,
+        &planned_connections.hooks,
+    )?;
 
     // Initialise the state backend (creates tables if needed).
     state.init()?;
@@ -2551,17 +3283,18 @@ pub(crate) fn run_with_request(
     asset_graph.validate_no_case_collisions().map_err(refuse)?;
     asset_graph.validate_order(&step_order).map_err(refuse)?;
 
-    // Validate credentials and extensions only for connections actually needed by due steps
-    // or SQL hooks (each step/hook checked on its own prelude), before step 1 and before
-    // creating any run log file under `build/.arcform/runs`.
+    // Validate local connection preludes, credentials, and extensions for connections
+    // actually needed by due steps or SQL hooks (each step/hook checked on its own
+    // prelude), before step 1 and without contacting Snowflake OAuth yet.
     let preflight_sets = planned_connections.preflight_sets(&manifest, &will_run);
     session
-        .preflight(&manifest, &preflight_sets, engine, &mut extensions)
+        .preflight_local(&manifest, &preflight_sets, engine, &mut extensions)
         .map_err(refuse)?;
     let run_needs = planned_connections.for_runnable(&will_run);
 
-    // Refuse before step 1 (and before downloading packs or running hooks) if any required
-    // secret for runnable steps, lifecycle hooks, or needed connections is missing or empty.
+    // Refuse before step 1 (and before downloading packs, contacting Snowflake OAuth, or
+    // running hooks) if any required secret for runnable steps, lifecycle hooks, or needed
+    // connections is missing or empty.
     crate::secrets::check_missing_secrets(
         &manifest,
         &will_run,
@@ -2571,10 +3304,50 @@ pub(crate) fn run_with_request(
     )
     .map_err(refuse)?;
 
-    // Every pack a step that will run needs, present and checked before the first step:
-    // downloaded where the run may, refused by name where it may not. A step that is
-    // skipped needs none of its packs.
-    pack_plan.ensure(&will_run, assets).map_err(refuse)?;
+    // Every pack a step or hook that will run needs, present and checked before the first
+    // step and before any Snowflake OAuth exchange: downloaded where the run may, refused
+    // by name where it may not. A step that is skipped needs none of its packs.
+    pack_plan
+        .add_connection_packs(
+            &manifest,
+            &planned_connections.steps,
+            &planned_connections.hooks,
+        )
+        .map_err(refuse)?;
+    let mut ensure_steps = will_run.clone();
+    if pack_plan.hooks_require_packs() {
+        ensure_steps.insert(crate::local_assets::run_plan::HOOK_PACK_KEY.to_string());
+    }
+    pack_plan.ensure(&ensure_steps, assets).map_err(refuse)?;
+    #[cfg(test)]
+    let resolved_sf_driver = snowflake_driver_path
+        .or_else(crate::local_assets::run_plan::process_snowflake_driver_path)
+        .or_else(|| pack_plan.snowflake_driver_path());
+    #[cfg(not(test))]
+    let resolved_sf_driver = crate::local_assets::run_plan::process_snowflake_driver_path()
+        .or_else(|| pack_plan.snowflake_driver_path());
+    session.set_snowflake_driver_path(resolved_sf_driver);
+    session
+        .preflight_snowflake_driver_available(&manifest, &preflight_sets)
+        .map_err(refuse)?;
+    session
+        .preflight_write_operator_snowflake_sources(
+            &manifest,
+            &will_run,
+            &planned_connections.steps,
+        )
+        .map_err(refuse)?;
+
+    // Exchange Snowflake `credentials.refresh_token` credentials only after every local
+    // pre-step-1 check (connections, extensions, required secrets, and local asset packs)
+    // has passed, so a local or offline refusal never rotates and loses a refresh token.
+    let oauth_result = session.preflight_snowflake_oauth(&manifest, &preflight_sets);
+    session.sync_scrubber(&mut scrubber, None, &mut scrubber_out);
+    let refuse = |e: Error| {
+        let e = scrubber.scrub_error(e);
+        settle_finish_run(state, &run_id, 0, "error", 0, Err(e), &scrubber).unwrap_err()
+    };
+    oauth_result.map_err(refuse)?;
 
     // The shared fetch cache, resolved once for the run and handed to every operator
     // step. `None` when `$ARCFORM_FETCH_CACHE` says `off` or there is no home
@@ -2636,13 +3409,15 @@ pub(crate) fn run_with_request(
             env: &env_map,
             offline: assets.offline || crate::local_assets::run_plan::offline_from_env(),
         };
-        if let Err(e) = execute_hook(
+        let init_hook_res = execute_hook(
             "on_init",
             init_hook,
             &hook_run,
             &mut session,
             &mut extensions,
-        ) {
+        );
+        session.sync_scrubber(&mut scrubber, Some(&mut stream), &mut scrubber_out);
+        if let Err(e) = init_hook_res {
             let e = scrubber.scrub_error(e);
             print_hook_result(
                 stdout_style,
@@ -2746,6 +3521,7 @@ pub(crate) fn run_with_request(
                     step_run.run(step, &mut progress)
                 }
             });
+            session.sync_scrubber(&mut scrubber, Some(&mut stream), &mut scrubber_out);
             let status = result.as_ref().err().map_or("success", run_status);
             settle_finish_run(
                 state,
@@ -2824,13 +3600,15 @@ pub(crate) fn run_with_request(
                     env: &env_map,
                     offline: assets.offline || crate::local_assets::run_plan::offline_from_env(),
                 };
-                if let Err(e) = execute_hook(
+                let hook_res = execute_hook(
                     "on_success",
                     success_hook,
                     &hook_run,
                     &mut session,
                     &mut extensions,
-                ) {
+                );
+                session.sync_scrubber(&mut scrubber, Some(&mut stream), &mut scrubber_out);
+                if let Err(e) = hook_res {
                     let e = scrubber.scrub_error(e);
                     print_hook_result(
                         stdout_style,
@@ -2879,13 +3657,15 @@ pub(crate) fn run_with_request(
                     env: &failure_env,
                     offline: assets.offline || crate::local_assets::run_plan::offline_from_env(),
                 };
-                if let Err(hook_err) = execute_hook(
+                let hook_res = execute_hook(
                     "on_failure",
                     failure_hook,
                     &hook_run,
                     &mut session,
                     &mut extensions,
-                ) {
+                );
+                session.sync_scrubber(&mut scrubber, Some(&mut stream), &mut scrubber_out);
+                if let Err(hook_err) = hook_res {
                     let hook_err = scrubber.scrub_error(hook_err);
                     print_hook_result(
                         stdout_style,
@@ -2941,14 +3721,15 @@ pub(crate) fn run_with_request(
     // reported loaded. A question DuckDB does not answer leaves each value absent.
     let build_record = |result: &Result<()>,
                         outputs: Vec<contract::OutputEntry>,
-                        extensions: &ExtensionRecheck| {
+                        extensions: &ExtensionRecheck,
+                        scrubber: &crate::secrets::SecretScrubber| {
         let finished_at = contract::now_iso();
         let outcome = match result {
             Ok(()) => "success",
             Err(_) if succeeded > 0 => "partial",
             Err(_) => "error",
         };
-        let error = result.as_ref().err().map(|e| step_error_text(e, &scrubber));
+        let error = result.as_ref().err().map(|e| step_error_text(e, scrubber));
         let steps_engine = manifest.has_sql_to_run().then(|| {
             contract::steps_engine(
                 engine.report(extensions.recorded()),
@@ -2977,12 +3758,14 @@ pub(crate) fn run_with_request(
             outputs,
         })
     };
-    let write_record = |record: &contract::Contract, again: bool| {
-        if let Err(e) = contract::write_contract_scrubbed(&runs_dir, &run_id, record, &scrubber) {
+    let write_record = |record: &contract::Contract,
+                        again: bool,
+                        scrubber: &crate::secrets::SecretScrubber| {
+        if let Err(e) = contract::write_contract_scrubbed(&runs_dir, &run_id, record, scrubber) {
             let verb = if again { "rewrite" } else { "write" };
             terminal::eprintln_warning_scrubbed(
                 format!("could not {verb} run contract: {e}"),
-                &scrubber,
+                scrubber,
             );
         }
     };
@@ -3000,8 +3783,8 @@ pub(crate) fn run_with_request(
     let mut outputs_failed = false;
     let outputs = record_outputs(&mut step_loop_result, &mut outputs_failed);
     #[cfg_attr(not(feature = "http-fetch"), allow(unused_mut))]
-    let mut run_contract = build_record(&step_loop_result, outputs, &extensions);
-    write_record(&run_contract, false);
+    let mut run_contract = build_record(&step_loop_result, outputs, &extensions, &scrubber);
+    write_record(&run_contract, false, &scrubber);
 
     // --- on_exit hook (try/finally) ---
     if let Some(exit_hook) = exit_hook {
@@ -3049,13 +3832,15 @@ pub(crate) fn run_with_request(
             env: &exit_env,
             offline: assets.offline || crate::local_assets::run_plan::offline_from_env(),
         };
-        if let Err(exit_err) = execute_hook(
+        let exit_res = execute_hook(
             "on_exit",
             exit_hook,
             &hook_run,
             &mut session,
             &mut extensions,
-        ) {
+        );
+        session.sync_scrubber(&mut scrubber, Some(&mut stream), &mut scrubber_out);
+        if let Err(exit_err) = exit_res {
             let exit_err = scrubber.scrub_error(exit_err);
             print_hook_result(
                 stdout_style,
@@ -3087,8 +3872,8 @@ pub(crate) fn run_with_request(
             recheck_extension_pins(extensions.pinned()),
         );
         let outputs = record_outputs(&mut step_loop_result, &mut outputs_failed);
-        run_contract = build_record(&step_loop_result, outputs, &extensions);
-        write_record(&run_contract, true);
+        run_contract = build_record(&step_loop_result, outputs, &extensions, &scrubber);
+        write_record(&run_contract, true, &scrubber);
     }
 
     let outcome = run_contract.run.outcome.clone();
@@ -3157,7 +3942,7 @@ pub(crate) fn run_with_request(
                     Err(e),
                     &scrubber,
                 );
-                write_record(&run_contract, true);
+                write_record(&run_contract, true, &scrubber);
                 (result, correct(&run_contract))
             }
             (Err(e), Err(upload)) => {
@@ -3199,7 +3984,7 @@ pub(crate) fn run_with_request(
             );
         }
         run_contract.run.notify = Some(delivery);
-        write_record(&run_contract, true);
+        write_record(&run_contract, true, &scrubber);
     }
 
     // Every warning and failure among the checks, with its risk and first rows.
@@ -3498,15 +4283,24 @@ pub(crate) fn preflight_assets(
     let mut manifest = Manifest::load(dir)?;
     manifest.select_target(dir, target)?;
     apply_read_only_overrides(&mut manifest, read_only_connections)?;
-    let packs = PackPlan::build(&manifest)?;
+    let mut packs = PackPlan::build(&manifest)?;
+    let built = AssetGraph::build_with_sql(&manifest, dir, None);
+    let db_path = manifest.db_path(dir).unwrap_or_default();
+    let dotenv_vars = load_dotenv_files(dir, &manifest.dotenv);
+    let resolver = crate::secrets::SecretResolver::new(None, dotenv_vars);
+    let session = ConnectionSession::new(&manifest, dir, &db_path, &resolver, None);
+    let planned = session.plan_needs(&manifest, dir, &built.sql_steps)?;
+    packs.add_connection_packs(&manifest, &planned.steps, &planned.hooks)?;
     let mut steps: std::collections::HashSet<String> = std::collections::HashSet::new();
     if force {
-        steps.extend(manifest.leaves().into_iter().map(|s| s.name.clone()));
+        steps.extend(manifest.in_run_order().into_iter().map(|s| s.name.clone()));
     } else if !packs.is_empty() {
-        let asset_graph = AssetGraph::build(&manifest, dir);
-        let would = would_run_with(&manifest, dir, &asset_graph, &packs, cli_params)?;
+        let would = would_run_with(&manifest, dir, &built.graph, &packs, cli_params)?;
         steps.extend(would.stale);
         steps.extend(would.undecided);
+    }
+    if packs.hooks_require_packs() {
+        steps.insert(crate::local_assets::run_plan::HOOK_PACK_KEY.to_string());
     }
     packs.preflight(&steps)
 }

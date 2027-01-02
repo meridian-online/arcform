@@ -439,6 +439,13 @@ pub(super) fn ask_yes_or_no(
         .or_else(|| ProtocolSql::wait_query(step))
         .expect("the step asks a question");
     let sql_text = source.inline.as_deref().unwrap_or_default();
+    check_again(run.extensions, run.engine, &source)?;
+    let conn = run
+        .session
+        .for_inline_sql(run.manifest, sql_text, run.engine, run.extensions);
+    run.session
+        .sync_scrubber(run.scrubber, Some(run.stream), &mut None);
+    let conn = conn?;
     let context = StepContext {
         manifest: run.manifest,
         engine: run.engine,
@@ -446,9 +453,7 @@ pub(super) fn ask_yes_or_no(
         strip_env: run.all_declared_secret_vars,
         scrubber: run.scrubber,
     };
-    check_again(run.extensions, run.engine, &source)?;
-    let step_session =
-        StepSqlSession::for_inline_sql(step, sql_text, &context, run.session, run.extensions)?;
+    let step_session = StepSqlSession::with_connection(step, conn, &context, run.extensions)?;
     let mut query = check::condition_query(run.manifest, step)?;
     let probe_start = Instant::now();
     if let Some(rewritten) = super::step_run::rewrite_bigquery_views_in_sql(
@@ -1064,6 +1069,12 @@ fn read_table_list_items(
         step: block.name.clone(),
         reason: format!("block '{}': invalid list table name '{table}'", block.name),
     })?;
+    let conn = run
+        .session
+        .for_inline_sql(run.manifest, &query, run.engine, run.extensions);
+    run.session
+        .sync_scrubber(run.scrubber, Some(run.stream), &mut None);
+    let conn = conn?;
     let context = StepContext {
         manifest: run.manifest,
         engine: run.engine,
@@ -1071,8 +1082,7 @@ fn read_table_list_items(
         strip_env: run.all_declared_secret_vars,
         scrubber: run.scrubber,
     };
-    let step_session =
-        StepSqlSession::for_inline_sql(block, &query, &context, run.session, run.extensions)?;
+    let step_session = StepSqlSession::with_connection(block, conn, &context, run.extensions)?;
     let extra = step_session.extra();
     if extra.prelude_sql.is_none() {
         return crate::block::read_list(block, run.dir, run.db_path, &run.manifest.inputs);

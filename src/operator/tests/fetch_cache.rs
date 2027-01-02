@@ -412,6 +412,7 @@ fn a_credentialed_fetch_is_not_shared() {
                 offline: false,
                 assets: crate::local_assets::run_plan::AssetRunOptions::default(),
                 forwarded_secrets: &std::sync::Mutex::new(Vec::new()),
+                rotated_secrets: None,
                 secrets: &secrets,
                 strip_env: no_strip_env(),
                 scrubber: no_scrubber(),

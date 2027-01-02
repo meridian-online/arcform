@@ -1218,7 +1218,11 @@ impl Write<'_> {
         // The step's table may be a view over other connections, which are attached
         // read-only before it is read. The destination is attached later, to write.
         let sources = &self.handed.sources;
-        if !sources.temp_files.is_empty() || !sources.env_vars.is_empty() {
+        let has_unmatched_env = sources.env_vars.iter().any(|(k, v)| {
+            !(k == crate::local_assets::catalogue::SNOWFLAKE_DRIVER_ENV
+                && std::env::var_os(k).as_deref() == Some(std::ffi::OsStr::new(v)))
+        });
+        if !sources.temp_files.is_empty() || has_unmatched_env {
             return Err(format!(
                 "`{}` reads a connection that hands DuckDB a credential through its \
                  environment, which {NAME} cannot do",
@@ -2394,7 +2398,8 @@ impl Write<'_> {
     /// destination's schema, then apply it in one statement: `CREATE TABLE ... AS`,
     /// `INSERT OVERWRITE`, or an insert-only `MERGE`. Databricks applies a statement to a
     /// Delta table whole or not at all, where DuckDB's extension loads rows in several.
-    /// The staging table is dropped whether or not the write worked.
+    /// Once created (or if its creation failed without a confirmed refusal), the staging
+    /// table is dropped whether or not the write worked.
     fn write_databricks(
         &self,
         conn: &duckdb::Connection,
@@ -2495,7 +2500,7 @@ impl Write<'_> {
             .map_err(|e| e.to_string())?;
 
         let applying = std::cell::Cell::new(false);
-        let stage_may_appear = std::cell::Cell::new(false);
+        let stage_state = std::cell::Cell::new(DbxStage::NotMade);
         let uncertain_ddl = std::cell::Cell::new(false);
         let mut altered: Vec<(String, String)> = Vec::new();
         let outcome = (|| -> std::result::Result<(usize, usize), String> {
@@ -2506,9 +2511,10 @@ impl Write<'_> {
             ))
             .map_err(|e| {
                 let message = e.to_string();
-                stage_may_appear.set(dbx_answer_was_lost(&message));
+                stage_state.set(dbx_stage_after_create_error(&message));
                 message
             })?;
+            stage_state.set(DbxStage::Made);
             if offered > 0 {
                 self.in_time()?;
                 conn.execute_batch(&format!(
@@ -2674,24 +2680,20 @@ impl Write<'_> {
         })();
 
         self.settling.store(true, Ordering::SeqCst);
-        let dropped = execute(&format!("DROP TABLE IF EXISTS {stage}")).is_ok();
-        let left_staging =
-            (!dropped || stage_may_appear.get()).then(|| format!("{schema}.{stage_name}"));
+        let (left_staging, stage_note) = clean_up_dbx_stage(
+            stage_state.get(),
+            || format!("{schema}.{stage_name}"),
+            || execute(&format!("DROP TABLE IF EXISTS {stage}")).is_ok(),
+        );
 
         let (deleted, inserted) = outcome.map_err(|mut message| {
             if !altered.is_empty() {
                 self.remember_added_columns(plan, &plan.into, &altered);
             }
             let rejected = is_confirmed_dbx_rejection(&message);
-            if let Some(table) = &left_staging {
-                message.push_str(&if dropped {
-                    format!(
-                        ". Databricks did not say whether the staging table {table} was made, \
-                         so look for it, and drop it by hand if it is there"
-                    )
-                } else {
-                    format!(". {}", left_staging_note(table))
-                });
+            if let Some(note) = &stage_note {
+                message.push_str(". ");
+                message.push_str(note);
             }
             let altered: Vec<&str> = altered.iter().map(|(column, _)| column.as_str()).collect();
             classify_staged_write_error(
@@ -3066,6 +3068,54 @@ fn left_staging_note(table: &str) -> String {
     format!("The staging table {table} could not be dropped, and can be by hand")
 }
 
+/// Whether a Databricks write made its staging table, never did, or failed without a
+/// confirmed refusal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DbxStage {
+    /// `CREATE TABLE` did not succeed and Databricks or DuckDB answered with a refusal.
+    NotMade,
+    /// `CREATE TABLE` succeeded, or a retry found our staging table already existed, so
+    /// the staging table is there and must be dropped.
+    Made,
+    /// `CREATE TABLE` failed without a confirmed refusal (interrupt, transport error,
+    /// timeout, cancellation, or a non-`BAD_REQUEST` service error), so Databricks may
+    /// have made the table or still make it after a drop.
+    Unknown,
+}
+
+/// Clean up a Databricks staging table after the write attempt finishes.
+///
+/// Drops the table only when it was made or its creation failed without a confirmed
+/// refusal, returning `(left_staging, note)` for any staging table the caller must report
+/// to the author.
+fn clean_up_dbx_stage(
+    state: DbxStage,
+    display_name: impl FnOnce() -> String,
+    drop: impl FnOnce() -> bool,
+) -> (Option<String>, Option<String>) {
+    match state {
+        DbxStage::NotMade => (None, None),
+        DbxStage::Made => {
+            if drop() {
+                (None, None)
+            } else {
+                let table = display_name();
+                let note = left_staging_note(&table);
+                (Some(table), Some(note))
+            }
+        }
+        DbxStage::Unknown => {
+            let _ = drop();
+            let table = display_name();
+            let note = format!(
+                "Databricks did not say whether the staging table {table} was made, \
+                 so look for it, and drop it by hand if it is there"
+            );
+            (Some(table), Some(note))
+        }
+    }
+}
+
 /// A key column of a Databricks destination (`theirs`) and of the staging table (`ours`),
 /// each as the two are compared, where the destination's column is a `ty`. Databricks
 /// refuses to compare two collations, and pads a `CHAR` to its length when it is read.
@@ -3099,6 +3149,31 @@ fn is_confirmed_dbx_rejection(message: &str) -> bool {
 fn dbx_answer_was_lost(message: &str) -> bool {
     let lower = message.to_lowercase();
     lower.contains("interrupted") || lower.contains("databricks transport error")
+}
+
+/// What became of the staging table when `CREATE TABLE` failed with `message`.
+///
+/// Confirmed Databricks SQL refusals ([`is_confirmed_dbx_rejection`]) and local DuckDB
+/// errors before a statement is submitted leave no table (`NotMade`). A retry collision
+/// (`already_exists]`) means the first attempt made our uniquely named staging table
+/// (`Made`), so `DROP TABLE IF EXISTS` can clean it up. Any other Databricks or
+/// interrupt failure leaves the outcome uncertain (`Unknown`).
+fn dbx_stage_after_create_error(message: &str) -> DbxStage {
+    let lower = message.to_lowercase();
+    if lower.contains("databricks error bad_request:") && lower.contains("(http 200)") {
+        return if lower.contains("already_exists]") {
+            DbxStage::Made
+        } else {
+            DbxStage::NotMade
+        };
+    }
+    if dbx_answer_was_lost(message)
+        || lower.contains("databricks statement")
+        || lower.contains("databricks error")
+    {
+        return DbxStage::Unknown;
+    }
+    DbxStage::NotMade
 }
 
 /// Whether `message` is an authoritative BigQuery SQL/job error confirming the statement
@@ -3634,6 +3709,7 @@ mod tests {
             offline: false,
             assets: crate::local_assets::run_plan::AssetRunOptions::default(),
             forwarded_secrets: &std::sync::Mutex::new(Vec::new()),
+            rotated_secrets: None,
             secrets: super::super::ResolvedStepSecrets::empty(),
             strip_env: super::super::no_strip_env(),
             scrubber: super::super::no_scrubber(),
@@ -3641,6 +3717,104 @@ mod tests {
             connection: Some(handed),
         };
         DatabaseWrite.run(&serde_yaml::from_str(with).unwrap(), &ctx)
+    }
+
+    #[test]
+    fn snowflake_connection_is_refused_without_opening_or_exchanging_tokens() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().canonicalize().unwrap();
+        let db_path = dir.join("shop.duckdb");
+        duckdb::Connection::open(&db_path)
+            .unwrap()
+            .execute_batch("CREATE TABLE out_tbl AS SELECT 1 AS id;")
+            .unwrap();
+
+        let sf_conn = Connection {
+            r#type: ConnectionType::Snowflake,
+            host: Some("acme-test".to_string()),
+            port: None,
+            database: Some("ANALYTICS".to_string()),
+            schema: Some("PUBLIC".to_string()),
+            path: None,
+            credentials: [(
+                "refresh_token".to_string(),
+                "SF_RT_MUST_NOT_BE_EXCHANGED".to_string(),
+            )]
+            .into_iter()
+            .collect(),
+            options: std::collections::BTreeMap::new(),
+            read_only: Some(false),
+        };
+        let handed = OpConnection {
+            name: "wh".to_string(),
+            prelude: crate::connection::ConnectionPrelude {
+                install_statements: Vec::new(),
+                attach_statements: Vec::new(),
+                secret_values: Vec::new(),
+                descriptors: Vec::new(),
+                required_extensions: Vec::new(),
+                env_vars: std::collections::BTreeMap::new(),
+                temp_files: Vec::new(),
+                skipped: Vec::new(),
+            },
+            sources: crate::connection::ConnectionPrelude {
+                install_statements: Vec::new(),
+                attach_statements: Vec::new(),
+                secret_values: Vec::new(),
+                descriptors: Vec::new(),
+                required_extensions: Vec::new(),
+                env_vars: std::collections::BTreeMap::new(),
+                temp_files: Vec::new(),
+                skipped: Vec::new(),
+            },
+            connection: sf_conn,
+            made: None,
+            made_now: std::sync::Mutex::new(None),
+            env: [(
+                "SF_RT_MUST_NOT_BE_EXCHANGED".to_string(),
+                "rt_never_touch".to_string(),
+            )]
+            .into_iter()
+            .collect(),
+            scrub: Vec::new(),
+            extensions: crate::engine::ExtensionPins::new(),
+        };
+        let empty = std::collections::HashMap::new();
+        let ctx = OpContext {
+            dir: &dir,
+            db_path: &db_path,
+            env: &empty,
+            dotenv: &empty,
+            timeout: Some(std::time::Duration::from_secs(5)),
+            cache: None,
+            packs: std::collections::HashMap::new(),
+            step_name: "send_sf",
+            workspace_key: None,
+            source_dir: &dir,
+            force: false,
+            publish: false,
+            no_publish: false,
+            offline: true,
+            assets: crate::local_assets::run_plan::AssetRunOptions::default(),
+            forwarded_secrets: &std::sync::Mutex::new(Vec::new()),
+            rotated_secrets: None,
+            secrets: super::super::ResolvedStepSecrets::empty(),
+            strip_env: super::super::no_strip_env(),
+            scrubber: super::super::no_scrubber(),
+            parent_inputs: super::super::no_parent_inputs(),
+            connection: Some(handed),
+        };
+        let with: serde_yaml::Value =
+            serde_yaml::from_str("table: out_tbl\nconnection: wh\ninto: dst\nmode: replace\n")
+                .unwrap();
+        let err = DatabaseWrite
+            .run(&with, &ctx)
+            .expect_err("Snowflake write must be refused immediately");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("is a snowflake database, which database_write cannot write to"),
+            "expected unsupported-database refusal, got: {msg}"
+        );
     }
 
     /// The step's time limit bounds reading its own table as much as the write: a view
@@ -4267,5 +4441,238 @@ mod tests {
             of("string collate UTF8_LCASE"),
             pair("T.`k`", "CAST(S.`k` AS string collate UTF8_LCASE)")
         );
+    }
+
+    #[test]
+    fn a_databricks_staging_table_is_dropped_and_named_only_when_made_or_unknown() {
+        let stage = || "shop._arcform_stage_1".to_string();
+
+        // Refused creation: never drops and names no staging table.
+        let drop_called = std::cell::Cell::new(false);
+        assert_eq!(
+            clean_up_dbx_stage(DbxStage::NotMade, stage, || {
+                drop_called.set(true);
+                false
+            }),
+            (None, None)
+        );
+        assert!(!drop_called.get());
+
+        // Created and dropped cleanly: no staging table left.
+        let drop_called = std::cell::Cell::new(false);
+        assert_eq!(
+            clean_up_dbx_stage(DbxStage::Made, stage, || {
+                drop_called.set(true);
+                true
+            }),
+            (None, None)
+        );
+        assert!(drop_called.get());
+
+        // Created and drop failed: names the table as left behind.
+        let (left, note) = clean_up_dbx_stage(DbxStage::Made, stage, || false);
+        assert_eq!(left.as_deref(), Some("shop._arcform_stage_1"));
+        assert_eq!(note, Some(left_staging_note("shop._arcform_stage_1")));
+
+        // Creation got no answer: tries to drop, and names the table either way.
+        for drop_ok in [true, false] {
+            let drop_called = std::cell::Cell::new(false);
+            let (left, note) = clean_up_dbx_stage(DbxStage::Unknown, stage, || {
+                drop_called.set(true);
+                drop_ok
+            });
+            assert!(drop_called.get());
+            assert_eq!(left.as_deref(), Some("shop._arcform_stage_1"));
+            let note = note.expect("unknown creation names the staging table");
+            assert!(
+                note.contains("Databricks did not say whether the staging table"),
+                "{note}"
+            );
+        }
+    }
+
+    #[test]
+    fn databricks_stage_creation_errors_classify_refusals_collisions_and_uncertainty() {
+        for not_made in [
+            "IO Error: Databricks error BAD_REQUEST: [SCHEMA_NOT_FOUND] no such schema (HTTP 200)",
+            "IO Error: Databricks error BAD_REQUEST: [INSUFFICIENT_PERMISSIONS] Insufficient \
+             privileges (HTTP 200)",
+            "Not implemented Error: Databricks has no type for TIME",
+            "Catalog Error: Schema with name missing does not exist!",
+            OUT_OF_TIME,
+        ] {
+            assert_eq!(
+                dbx_stage_after_create_error(not_made),
+                DbxStage::NotMade,
+                "{not_made}"
+            );
+        }
+
+        assert_eq!(
+            dbx_stage_after_create_error(
+                "IO Error: Databricks error BAD_REQUEST: [TABLE_OR_VIEW_ALREADY_EXISTS] Cannot \
+                 create table or view `shop`.`_arcform_stage_1` because it already exists. \
+                 (HTTP 200)"
+            ),
+            DbxStage::Made
+        );
+
+        for unknown in [
+            "INTERRUPT Error: Interrupted!",
+            "IO Error: Databricks transport error during submit: Timeout was reached",
+            "IO Error: Databricks transport error during poll: Timeout was reached",
+            "IO Error: Databricks statement timed out after 3000 ms and was canceled",
+            "IO Error: Databricks error BAD_REQUEST: transient (HTTP 503)",
+            "IO Error: Databricks error TEMPORARILY_UNAVAILABLE: try again (HTTP 503)",
+            "IO Error: Databricks error HTTP: statement did not succeed: CANCELED (HTTP 200)",
+            "IO Error: Databricks error HTTP: Invalid access token. (HTTP 403)",
+        ] {
+            assert_eq!(
+                dbx_stage_after_create_error(unknown),
+                DbxStage::Unknown,
+                "{unknown}"
+            );
+        }
+    }
+
+    #[test]
+    fn refused_databricks_staging_creation_reports_the_refusal_alone() {
+        let conn = crate::scratch_duckdb::open_in_memory().unwrap();
+        conn.execute_batch(
+            "ATTACH ':memory:' AS lake; \
+             CREATE SCHEMA lake.shop; \
+             CREATE TEMP TABLE __arc_rows AS SELECT 1::BIGINT AS id, 'a' AS label;",
+        )
+        .unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("pipeline.duckdb");
+        let env = std::collections::HashMap::new();
+        let dotenv = std::collections::HashMap::new();
+        let forwarded_secrets = std::sync::Mutex::new(Vec::new());
+        let secrets = crate::operator::ResolvedStepSecrets::default();
+        let strip_env = BTreeSet::new();
+        let scrubber = crate::secrets::SecretScrubber::new(Vec::new());
+        let parent_inputs = indexmap::IndexMap::new();
+        let ctx = OpContext {
+            dir: dir.path(),
+            db_path: &db_path,
+            env: &env,
+            dotenv: &dotenv,
+            timeout: None,
+            cache: None,
+            packs: std::collections::HashMap::new(),
+            step_name: "send",
+            workspace_key: None,
+            source_dir: dir.path(),
+            force: false,
+            publish: true,
+            no_publish: false,
+            offline: false,
+            assets: crate::local_assets::run_plan::AssetRunOptions::default(),
+            forwarded_secrets: &forwarded_secrets,
+            rotated_secrets: None,
+            secrets: &secrets,
+            strip_env: &strip_env,
+            scrubber: &scrubber,
+            parent_inputs: &parent_inputs,
+            connection: None,
+        };
+        let connection: Connection = serde_yaml::from_str(
+            "type: databricks\nhost: https://shop.example\ndatabase: sales\nread_only: false\n",
+        )
+        .unwrap();
+        let empty_prelude = || crate::connection::ConnectionPrelude {
+            install_statements: Vec::new(),
+            attach_statements: Vec::new(),
+            env_vars: BTreeMap::new(),
+            temp_files: Vec::new(),
+            required_extensions: Vec::new(),
+            secret_values: Vec::new(),
+            descriptors: Vec::new(),
+            skipped: Vec::new(),
+        };
+        let handed = OpConnection {
+            name: "lake".to_string(),
+            connection,
+            prelude: empty_prelude(),
+            sources: empty_prelude(),
+            made: None,
+            made_now: std::sync::Mutex::new(None),
+            env: std::collections::HashMap::new(),
+            scrub: Vec::new(),
+            extensions: crate::engine::ExtensionPins::default(),
+        };
+        let cfg = DatabaseWriteConfig::parse(
+            &serde_yaml::from_str(
+                "table: local_rows\nconnection: lake\ninto: missing.orders\nmode: replace\n",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let step = Write {
+            cfg: &cfg,
+            handed: &handed,
+            ctx: &ctx,
+            deadline: None,
+            settling: Arc::new(AtomicBool::new(false)),
+        };
+
+        // Schema `missing` does not exist, so CREATE TABLE for the staging table is
+        // refused. The error must give the refusal alone, not claim a staging table was
+        // left behind or record Stop::Left.
+        let refused_plan = Plan {
+            into: TableRef::new(Some("missing"), "orders"),
+            create: true,
+            source: vec![
+                ("id".to_string(), "BIGINT".to_string()),
+                ("label".to_string(), "VARCHAR".to_string()),
+            ],
+            columns: vec!["id".to_string(), "label".to_string()],
+            add: Vec::new(),
+            made_here: true,
+            address: Some("databricks://shop.example/sales".to_string()),
+            has_triggers: false,
+            trim_key_columns: BTreeSet::new(),
+            mssql_columns: BTreeMap::new(),
+            their_types: BTreeMap::new(),
+        };
+        match step.write_databricks(
+            &conn,
+            &refused_plan,
+            "\"lake\".\"missing\".\"orders\"",
+            "temp.main.__arc_rows",
+        ) {
+            Err(Stop::Failed(msg)) => {
+                assert!(msg.contains("missing"), "{msg}");
+                assert!(!msg.contains("_arcform_stage_"), "{msg}");
+                assert!(!msg.contains("could not be dropped"), "{msg}");
+                assert!(!msg.contains("staging table"), "{msg}");
+            }
+            Err(other) => panic!("expected Stop::Failed with refusal alone, got {other:?}"),
+            Ok(_) => panic!("expected Stop::Failed with refusal alone, got Ok"),
+        }
+
+        // Contrast: when the schema exists and the staging table IS created, a later
+        // failure whose DROP cannot run records Stop::Left naming that staging table.
+        let created_plan = Plan {
+            into: TableRef::new(Some("shop"), "orders"),
+            ..refused_plan
+        };
+        match step.write_databricks(
+            &conn,
+            &created_plan,
+            "\"lake\".\"shop\".\"orders\"",
+            "temp.main.__arc_rows",
+        ) {
+            Err(Stop::Left(msg)) => {
+                assert!(msg.contains("shop._arcform_stage_"), "{msg}");
+                assert!(msg.contains("could not be dropped"), "{msg}");
+            }
+            Err(other) => {
+                panic!("expected Stop::Left naming the created staging table, got {other:?}")
+            }
+            Ok(_) => panic!("expected Stop::Left naming the created staging table, got Ok"),
+        }
     }
 }

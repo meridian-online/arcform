@@ -1933,25 +1933,69 @@ fn database_browse(args: &Value) -> ToolResult {
         }
     }
 
-    let opened = crate::database::open_target(Some(connection), None, Some(&dir), None, seconds)
-        .map_err(|e| format!("database_browse ({}): {}", e.code.as_str(), e.message))?;
+    // For a Snowflake connection when `SNOWFLAKE_ADBC_DRIVER_PATH` was not already set at
+    // `arc mcp` startup, delegate to a child `arc database` process given the resolved
+    // driver path in its environment so `arc mcp` never mutates `std::env` after threads
+    // may have started.
+    let is_snowflake = crate::manifest::Manifest::load(&dir)
+        .ok()
+        .and_then(|m| m.connections.get(connection).map(|c| c.r#type))
+        == Some(crate::connection::ConnectionType::Snowflake);
+    if is_snowflake && !crate::database::snowflake::has_valid_process_snowflake_driver() {
+        return database_browse_snowflake_child(args, connection, action, &dir, &limits);
+    }
+
+    let mut rotated_secret_var: Option<String> = None;
+    let opened = crate::database::open_target_with(
+        Some(connection),
+        None,
+        Some(&dir),
+        None,
+        seconds,
+        crate::database::OpenTargetOptions {
+            secret_updates: None,
+            allow_env_set: false,
+            warn_on_rotation: false,
+            rotated_secret_out: Some(&mut rotated_secret_var),
+            #[cfg(test)]
+            snowflake_oauth_base: None,
+            #[cfg(test)]
+            assume_snowflake_driver_ready: false,
+            #[cfg(test)]
+            skip_extension_install: false,
+        },
+    )
+    .map_err(|e| format_database_browse_error(connection, &e, rotated_secret_var.as_deref()))?;
+    let effective_rotated = opened
+        .rotated_secret_var
+        .as_deref()
+        .or(rotated_secret_var.as_deref());
+    let rotation_notice = effective_rotated.map(|var| {
+        format!(
+            "Snowflake replaced the refresh token in {var}; because database_browse cannot \
+             write secret updates, sign in to '{connection}' again before the next run"
+        )
+    });
+    let attach_notice = |mut obj: Value| -> Value {
+        if let (Some(notice), Some(map)) = (&rotation_notice, obj.as_object_mut()) {
+            map.insert("notice".to_string(), json!(notice));
+        }
+        obj
+    };
+    let browse_err = |e: crate::database::DatabaseError| -> String {
+        format_database_browse_error(connection, &e, effective_rotated)
+    };
 
     match action {
         "tables" => {
-            let tables = opened
-                .attached
-                .tables()
-                .map_err(|e| format!("database_browse ({}): {}", e.code.as_str(), e.message))?;
-            Ok(ToolOutput::json(json!({ "tables": tables })))
+            let tables = opened.attached.tables().map_err(&browse_err)?;
+            Ok(ToolOutput::json(attach_notice(json!({ "tables": tables }))))
         }
         "describe" => {
             let table = parse_table("table")?;
-            let described = opened
-                .attached
-                .describe(&table)
-                .map_err(|e| format!("database_browse ({}): {}", e.code.as_str(), e.message))?;
+            let described = opened.attached.describe(&table).map_err(&browse_err)?;
             let value = serde_json::to_value(&described).map_err(|e| e.to_string())?;
-            Ok(ToolOutput::json(value))
+            Ok(ToolOutput::json(attach_notice(value)))
         }
         "sample" => {
             let table = parse_table("table")?;
@@ -1968,7 +2012,7 @@ fn database_browse(args: &Value) -> ToolResult {
             let sample = opened
                 .attached
                 .sample(&table, &also, tmp.path(), &limits)
-                .map_err(|e| format!("database_browse ({}): {}", e.code.as_str(), e.message))?;
+                .map_err(&browse_err)?;
             let mut tables = Vec::with_capacity(sample.files.len());
             for file in &sample.files {
                 let (columns, rows) =
@@ -1983,11 +2027,11 @@ fn database_browse(args: &Value) -> ToolResult {
                     "rows": rows,
                 }));
             }
-            Ok(ToolOutput::json(json!({
+            Ok(ToolOutput::json(attach_notice(json!({
                 "method": sample.method,
                 "stopped_by": sample.stopped_by,
                 "tables": tables,
-            })))
+            }))))
         }
         "query" => {
             let sql = required_string(args, "sql")?;
@@ -2006,22 +2050,230 @@ fn database_browse(args: &Value) -> ToolResult {
                     &limits,
                 ),
             }
-            .map_err(|e| format!("database_browse ({}): {}", e.code.as_str(), e.message))?;
+            .map_err(&browse_err)?;
             let (columns, rows) = match sample.files.first() {
                 Some(file) => {
                     crate::inspect::read_parquet_json(&file.path).map_err(|e| e.to_string())?
                 }
                 None => (Vec::new(), Vec::new()),
             };
-            Ok(ToolOutput::json(json!({
+            Ok(ToolOutput::json(attach_notice(json!({
                 "in": query_in,
                 "columns": columns,
                 "row_count": rows.len(),
                 "rows": rows,
                 "stopped_by": sample.stopped_by,
-            })))
+            }))))
         }
         _ => unreachable!(),
+    }
+}
+
+/// Format an in-process `database_browse` error, appending the Snowflake refresh-token
+/// rotation notice whenever a refresh token rotated before the failure occurred.
+pub(crate) fn format_database_browse_error(
+    connection: &str,
+    err: &crate::database::DatabaseError,
+    rotated_secret_var: Option<&str>,
+) -> String {
+    let base = format!("database_browse ({}): {}", err.code.as_str(), err.message);
+    match rotated_secret_var {
+        Some(var) => format!(
+            "{base} (Snowflake replaced the refresh token in {var}; because database_browse \
+             cannot write secret updates, sign in to '{connection}' again before the next run)"
+        ),
+        None => base,
+    }
+}
+
+/// Run a Snowflake `database_browse` request in a child `arc database` process that
+/// receives `SNOWFLAKE_ADBC_DRIVER_PATH` in its own environment without mutating the
+/// long-lived `arc mcp` process environment.
+fn database_browse_snowflake_child(
+    args: &Value,
+    connection: &str,
+    action: &str,
+    dir: &Path,
+    limits: &crate::database::Limits,
+) -> ToolResult {
+    use crate::database::{QueryIn, Sample};
+
+    if let Some(reason) =
+        crate::connection::apple_silicon_refusal(crate::connection::ConnectionType::Snowflake)
+    {
+        return Err(format!("database_browse (refused): {reason}"));
+    }
+
+    let offline = crate::local_assets::run_plan::offline_from_env();
+    let driver_path = crate::local_assets::run_plan::ensure_snowflake_driver_path(offline)
+        .map_err(|e| format!("database_browse (failed): {e}"))?;
+
+    let tmp = crate::inspect::ScratchDir::new().map_err(|e| e.to_string())?;
+    let updates_path = tmp.path().join("rotated.json");
+    let data_dir = tmp.path().join("out");
+
+    let mut cmd = std::process::Command::new(crate::shell::arc_executable());
+    cmd.arg("database")
+        .arg(action)
+        .arg("--connection")
+        .arg(connection)
+        .arg("--dir")
+        .arg(dir)
+        .arg("--secret-updates")
+        .arg(&updates_path)
+        .arg("--json");
+    match action {
+        "tables" => {}
+        "describe" => {
+            cmd.arg("--").arg(required_string(args, "table")?);
+        }
+        "sample" => {
+            cmd.arg("--into")
+                .arg(&data_dir)
+                .arg("--rows")
+                .arg(limits.rows.to_string())
+                .arg("--seconds")
+                .arg(limits.seconds.to_string());
+            if let Some(items) = args.get("with").and_then(Value::as_array) {
+                for item in items {
+                    if let Some(raw) = item.as_str() {
+                        cmd.arg("--with").arg(raw);
+                    }
+                }
+            }
+            cmd.arg("--").arg(required_string(args, "table")?);
+        }
+        "query" => {
+            let sql = required_string(args, "sql")?;
+            let query_in = match args.get("in") {
+                None | Some(Value::Null) => QueryIn::Database,
+                Some(val) => serde_json::from_value::<QueryIn>(val.clone())
+                    .map_err(|_| format!("`in` must be \"database\" or \"duckdb\", not {val}"))?,
+            };
+            cmd.arg("--into")
+                .arg(&data_dir)
+                .arg("--in")
+                .arg(match query_in {
+                    QueryIn::Database => "database",
+                    QueryIn::DuckDb => "duckdb",
+                })
+                .arg("--rows")
+                .arg(limits.rows.to_string())
+                .arg("--seconds")
+                .arg(limits.seconds.to_string())
+                .arg("--")
+                .arg(sql);
+        }
+        _ => unreachable!(),
+    }
+    cmd.env(
+        crate::local_assets::catalogue::SNOWFLAKE_DRIVER_ENV,
+        &driver_path,
+    );
+
+    let output = cmd
+        .output()
+        .map_err(|e| format!("database_browse (failed): could not run arc database: {e}"))?;
+    let rotated =
+        crate::connection::snowflake_signin::read_secret_updates(&updates_path).unwrap_or_default();
+    let _ = std::fs::remove_file(&updates_path);
+    let rotation_notice = (!rotated.is_empty()).then(|| {
+        let vars: Vec<&str> = rotated.keys().map(String::as_str).collect();
+        format!(
+            "Snowflake replaced the refresh token in {}; because database_browse cannot \
+             write secret updates, sign in to '{connection}' again before the next run",
+            vars.join(", ")
+        )
+    });
+    let attach_notice = |mut obj: Value| -> Value {
+        if let (Some(notice), Some(map)) = (&rotation_notice, obj.as_object_mut()) {
+            map.insert("notice".to_string(), json!(notice));
+        }
+        obj
+    };
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let append_notice = |base: String| -> String {
+        match &rotation_notice {
+            Some(notice) => format!("{base} ({notice})"),
+            None => base,
+        }
+    };
+    let parsed: Value = serde_json::from_str(stdout.trim()).map_err(|_| {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        append_notice(format!(
+            "database_browse (failed): {}",
+            stderr
+                .trim()
+                .if_empty_or("unexpected output from arc database")
+        ))
+    })?;
+    if !output.status.success() {
+        let code = parsed["error"].as_str().unwrap_or("failed");
+        let msg = parsed["message"]
+            .as_str()
+            .unwrap_or("Snowflake browse failed");
+        return Err(append_notice(format!("database_browse ({code}): {msg}")));
+    }
+
+    match action {
+        // `arc database tables --json` already serialises `{"tables": [...]}`.
+        "tables" | "describe" => Ok(ToolOutput::json(attach_notice(parsed))),
+        "sample" => {
+            let sample: Sample = serde_json::from_value(parsed).map_err(|e| e.to_string())?;
+            let mut tables = Vec::with_capacity(sample.files.len());
+            for file in &sample.files {
+                let (columns, rows) =
+                    crate::inspect::read_parquet_json(&file.path).map_err(|e| e.to_string())?;
+                tables.push(json!({
+                    "table": file.table,
+                    "parents_of": file.parents_of,
+                    "key_columns": file.columns,
+                    "references": file.references,
+                    "columns": columns,
+                    "row_count": rows.len(),
+                    "rows": rows,
+                }));
+            }
+            Ok(ToolOutput::json(attach_notice(json!({
+                "method": sample.method,
+                "stopped_by": sample.stopped_by,
+                "tables": tables,
+            }))))
+        }
+        "query" => {
+            let query_in = match args.get("in") {
+                None | Some(Value::Null) => QueryIn::Database,
+                Some(val) => {
+                    serde_json::from_value::<QueryIn>(val.clone()).unwrap_or(QueryIn::Database)
+                }
+            };
+            let sample: Sample = serde_json::from_value(parsed).map_err(|e| e.to_string())?;
+            let (columns, rows) = match sample.files.first() {
+                Some(file) => {
+                    crate::inspect::read_parquet_json(&file.path).map_err(|e| e.to_string())?
+                }
+                None => (Vec::new(), Vec::new()),
+            };
+            Ok(ToolOutput::json(attach_notice(json!({
+                "in": query_in,
+                "columns": columns,
+                "row_count": rows.len(),
+                "rows": rows,
+                "stopped_by": sample.stopped_by,
+            }))))
+        }
+        _ => unreachable!(),
+    }
+}
+
+trait StrFallback {
+    fn if_empty_or<'a>(&'a self, fallback: &'a str) -> &'a str;
+}
+
+impl StrFallback for str {
+    fn if_empty_or<'a>(&'a self, fallback: &'a str) -> &'a str {
+        if self.is_empty() { fallback } else { self }
     }
 }
 

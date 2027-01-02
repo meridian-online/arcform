@@ -343,6 +343,7 @@ mod tests {
             offline: false,
             assets: crate::local_assets::run_plan::AssetRunOptions::default(),
             forwarded_secrets: &forwarded,
+            rotated_secrets: None,
             secrets: crate::operator::ResolvedStepSecrets::empty(),
             strip_env: crate::operator::no_strip_env(),
             scrubber: crate::operator::no_scrubber(),

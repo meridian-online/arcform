@@ -10,7 +10,9 @@ use std::path::PathBuf;
 
 use serde::Serialize;
 
-use super::catalogue::{PackCatalogue, PackDef, PackPolicy, PackRevision};
+use super::catalogue::{
+    PackCatalogue, PackDef, PackPolicy, PackRevision, snowflake_driver_pack_for_host,
+};
 use super::download::{DownloadEvent, pull_pack};
 use super::inspect::format_bytes;
 use super::store::{AssetStore, InstalledRevision, InstalledVia};
@@ -173,6 +175,7 @@ impl PackTarget {
                 None => (String::new(), String::new(), 0, 0),
             },
         };
+        let used_by_hooks = self.steps_among(steps).any(|(s, _)| s == HOOK_PACK_KEY);
         PreflightPack {
             pack_id: self.def.id.clone(),
             name: self.def.name.clone(),
@@ -181,7 +184,12 @@ impl PackTarget {
             pack_sha256,
             download_bytes,
             unpacked_bytes,
-            steps: self.steps_among(steps).map(|(s, _)| s.clone()).collect(),
+            steps: self
+                .steps_among(steps)
+                .filter(|(s, _)| s != HOOK_PACK_KEY)
+                .map(|(s, _)| s.clone())
+                .collect(),
+            used_by_hooks,
             reasons: self
                 .steps_among(steps)
                 .map(|(_, r)| r.clone())
@@ -204,6 +212,8 @@ pub(crate) struct PreflightPack {
     pub download_bytes: u64,
     pub unpacked_bytes: u64,
     pub steps: Vec<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub used_by_hooks: bool,
     pub reasons: Vec<String>,
     /// The `arc assets pull` argument that installs this revision: `<id>@<rev>` for a
     /// pin, the bare id for an unpinned rolling pack.
@@ -217,6 +227,8 @@ pub(crate) struct UnknownPin {
     pub rev: String,
     pub sha256: String,
     pub steps: Vec<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub used_by_hooks: bool,
 }
 
 /// What `arc run --preflight-assets` reports: the packs the steps that would run need,
@@ -239,6 +251,19 @@ pub(crate) struct PreflightReport {
     pub unknown_pins: Vec<UnknownPin>,
 }
 
+/// Resolve a caller-supplied Snowflake ADBC driver library value, returning `Some(path)`
+/// only when it is non-empty and names an existing regular file.
+fn process_snowflake_driver_path_from(raw: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    raw.filter(|v| !v.is_empty() && std::path::Path::new(v).is_file())
+        .map(PathBuf::from)
+}
+
+/// Path to a caller-supplied Snowflake ADBC driver library from `SNOWFLAKE_ADBC_DRIVER_PATH`,
+/// when set in the process environment to an existing regular file.
+pub(crate) fn process_snowflake_driver_path() -> Option<PathBuf> {
+    process_snowflake_driver_path_from(std::env::var_os(super::catalogue::SNOWFLAKE_DRIVER_ENV))
+}
+
 /// Every pack the Protocol's steps require, resolved once per run.
 #[derive(Debug, Default)]
 pub(crate) struct PackPlan {
@@ -247,13 +272,20 @@ pub(crate) struct PackPlan {
     /// Pack id -> its resolution.
     targets: BTreeMap<String, PackTarget>,
     store: Option<AssetStore>,
+    #[cfg(test)]
+    snowflake_driver_override: bool,
+    #[cfg(test)]
+    simulate_no_snowflake_driver_pack: bool,
 }
+
+/// Synthetic step key tracking packs required by lifecycle hooks.
+pub(crate) const HOOK_PACK_KEY: &str = "__arc_hooks__";
 
 impl PackPlan {
     /// Resolve the packs `manifest`'s operator steps require. Opens neither the catalogue
     /// file nor the store when no step requires a pack.
     pub(crate) fn build(manifest: &Manifest) -> Result<Self> {
-        let mut by_step: HashMap<String, Vec<PackRequirement>> = HashMap::new();
+        let mut plan = Self::default();
         let mut order: Vec<(String, PackRequirement)> = Vec::new();
         for step in manifest.leaves_to_read() {
             let Some(op_ref) = step.op.as_deref() else {
@@ -266,18 +298,140 @@ impl PackPlan {
             for req in &reqs {
                 order.push((step.name.clone(), req.clone()));
             }
-            by_step.insert(step.name.clone(), reqs);
+            plan.by_step.insert(step.name.clone(), reqs);
         }
         if order.is_empty() {
-            return Ok(Self::default());
+            return Ok(plan);
         }
+        plan.resolve_requirements(manifest, order)?;
+        Ok(plan)
+    }
 
+    #[cfg(test)]
+    pub(crate) fn set_store(&mut self, store: AssetStore) {
+        self.store = Some(store);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_snowflake_driver_override(&mut self, present: bool) {
+        self.snowflake_driver_override = present;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_simulate_no_snowflake_driver_pack(&mut self, missing: bool) {
+        self.simulate_no_snowflake_driver_pack = missing;
+    }
+
+    /// Add packs required by connections that planned steps or lifecycle hooks use
+    /// (currently the host's pinned Snowflake ADBC driver pack whenever a step or hook
+    /// attaches a Snowflake connection and `SNOWFLAKE_ADBC_DRIVER_PATH` does not already
+    /// point to an existing file).
+    pub(crate) fn add_connection_packs(
+        &mut self,
+        manifest: &Manifest,
+        step_needs: &HashMap<String, crate::connection::Needs>,
+        hook_needs: &[crate::connection::Needs],
+    ) -> Result<()> {
+        #[cfg(test)]
+        if self.simulate_no_snowflake_driver_pack {
+            return Ok(());
+        }
+        #[cfg(test)]
+        let has_driver =
+            process_snowflake_driver_path().is_some() || self.snowflake_driver_override;
+        #[cfg(not(test))]
+        let has_driver = process_snowflake_driver_path().is_some();
+        self.add_connection_packs_with(manifest, step_needs, hook_needs, has_driver)
+    }
+
+    fn add_connection_packs_with(
+        &mut self,
+        manifest: &Manifest,
+        step_needs: &HashMap<String, crate::connection::Needs>,
+        hook_needs: &[crate::connection::Needs],
+        has_process_snowflake_driver: bool,
+    ) -> Result<()> {
+        if has_process_snowflake_driver {
+            return Ok(());
+        }
+        let Some((pack_id, _)) = snowflake_driver_pack_for_host() else {
+            return Ok(());
+        };
+        let implicit_snowflake =
+            crate::connection::ConnectionType::from_engine_name(&manifest.engine)
+                == Some(crate::connection::ConnectionType::Snowflake);
+        let needs_snowflake = |needs: &crate::connection::Needs| {
+            manifest.connections.iter().any(|(name, conn)| {
+                conn.r#type == crate::connection::ConnectionType::Snowflake && needs.includes(name)
+            }) || (implicit_snowflake && needs.includes(crate::connection::IMPLICIT_ENGINE_ALIAS))
+        };
+
+        let mut order: Vec<(String, PackRequirement)> = Vec::new();
+        let reason = "Snowflake ADBC driver for DuckDB's snowflake extension";
+        let mut step_names: Vec<&String> = step_needs.keys().collect();
+        step_names.sort();
+        for step_name in step_names {
+            let needs = &step_needs[step_name];
+            if needs_snowflake(needs) {
+                let req = PackRequirement {
+                    pack_id: pack_id.to_string(),
+                    reason: reason.to_string(),
+                };
+                let entry = self.by_step.entry(step_name.clone()).or_default();
+                if !entry.iter().any(|r| r.pack_id == pack_id) {
+                    entry.push(req.clone());
+                    order.push((step_name.clone(), req));
+                }
+            }
+        }
+        if hook_needs.iter().any(needs_snowflake) {
+            let req = PackRequirement {
+                pack_id: pack_id.to_string(),
+                reason: reason.to_string(),
+            };
+            let entry = self.by_step.entry(HOOK_PACK_KEY.to_string()).or_default();
+            if !entry.iter().any(|r| r.pack_id == pack_id) {
+                entry.push(req.clone());
+                order.push((HOOK_PACK_KEY.to_string(), req));
+            }
+        }
+        if !order.is_empty() {
+            self.resolve_requirements(manifest, order)?;
+        }
+        Ok(())
+    }
+
+    /// Whether any lifecycle hook requires a pack.
+    pub(crate) fn hooks_require_packs(&self) -> bool {
+        self.by_step.contains_key(HOOK_PACK_KEY)
+    }
+
+    /// Full path to the installed Snowflake ADBC driver library on this host, once ensured.
+    pub(crate) fn snowflake_driver_path(&self) -> Option<PathBuf> {
+        let (pack_id, lib_name) = snowflake_driver_pack_for_host()?;
+        let installed = self.targets.get(pack_id)?.installed.as_ref()?;
+        Some(installed.data_dir().join(lib_name))
+    }
+
+    fn resolve_requirements(
+        &mut self,
+        manifest: &Manifest,
+        order: Vec<(String, PackRequirement)>,
+    ) -> Result<()> {
         let catalogue = PackCatalogue::from_env()?;
-        let store = AssetStore::from_env()?;
-        let mut targets: BTreeMap<String, PackTarget> = BTreeMap::new();
+        let store = match &self.store {
+            Some(store) => store.clone(),
+            None => {
+                let store = AssetStore::from_env()?;
+                self.store = Some(store.clone());
+                store
+            }
+        };
         for (step_name, req) in order {
-            if let Some(target) = targets.get_mut(&req.pack_id) {
-                target.steps.push((step_name, req.reason));
+            if let Some(target) = self.targets.get_mut(&req.pack_id) {
+                if !target.steps.iter().any(|(s, _)| s == &step_name) {
+                    target.steps.push((step_name, req.reason));
+                }
                 continue;
             }
             let def = catalogue.get(&req.pack_id).cloned().ok_or_else(|| {
@@ -291,7 +445,7 @@ impl PackPlan {
                 None => def.latest_revision().cloned(),
             };
             let installed = store.resolve_installed(&def.id, pin.as_ref(), def.policy)?;
-            targets.insert(
+            self.targets.insert(
                 req.pack_id.clone(),
                 PackTarget {
                     def,
@@ -302,11 +456,7 @@ impl PackPlan {
                 },
             );
         }
-        Ok(Self {
-            by_step,
-            targets,
-            store: Some(store),
-        })
+        Ok(())
     }
 
     /// Whether any step requires a pack.
@@ -398,11 +548,17 @@ impl PackPlan {
                     rev: String::new(),
                     sha256: String::new(),
                 });
+                let used_by_hooks = target.steps_among(steps).any(|(s, _)| s == HOOK_PACK_KEY);
                 report.unknown_pins.push(UnknownPin {
                     pack_id: target.def.id.clone(),
                     rev: pin.rev,
                     sha256: pin.sha256,
-                    steps: target.steps_among(steps).map(|(s, _)| s.clone()).collect(),
+                    steps: target
+                        .steps_among(steps)
+                        .filter(|(s, _)| s != HOOK_PACK_KEY)
+                        .map(|(s, _)| s.clone())
+                        .collect(),
+                    used_by_hooks,
                 });
                 continue;
             };
@@ -588,6 +744,81 @@ impl PackPlan {
     }
 }
 
+/// Return the installed host Snowflake ADBC driver library path in `store` without
+/// downloading anything, or `None` if no pack is published for this host or it is not yet
+/// installed.
+pub(crate) fn installed_snowflake_driver_path_in(store: &AssetStore) -> Option<PathBuf> {
+    let (pack_id, lib_name) = snowflake_driver_pack_for_host()?;
+    let catalogue = PackCatalogue::from_env().ok()?;
+    let def = catalogue.get(pack_id)?;
+    let installed = store.resolve_installed(pack_id, None, def.policy).ok()??;
+    store.fast_check(&installed).ok()?;
+    let lib = installed.data_dir().join(lib_name);
+    lib.is_file().then_some(lib)
+}
+
+/// Return the installed host Snowflake ADBC driver library path without downloading
+/// anything, or `None` if no pack is published for this host or it is not yet installed.
+pub(crate) fn installed_snowflake_driver_path() -> Option<PathBuf> {
+    let store = AssetStore::from_env().ok()?;
+    installed_snowflake_driver_path_in(&store)
+}
+
+/// Ensure the host's pinned Snowflake ADBC driver pack is installed in `store` and return
+/// the path to its shared library (`libadbc_driver_snowflake.{dylib,so}`).
+pub(crate) fn ensure_snowflake_driver_path_in(
+    store: &AssetStore,
+    offline: bool,
+) -> Result<PathBuf> {
+    let Some((pack_id, lib_name)) = snowflake_driver_pack_for_host() else {
+        return Err(Error::ConnectionUnavailable {
+            connection: "snowflake".to_string(),
+            reason: "no pinned Snowflake ADBC driver pack is published for this platform"
+                .to_string(),
+        });
+    };
+    let catalogue = PackCatalogue::from_env()?;
+    let def = catalogue
+        .get(pack_id)
+        .ok_or_else(|| Error::LocalAssetUnknownPack {
+            pack_id: pack_id.to_string(),
+        })?;
+    let revision = def
+        .latest_revision()
+        .ok_or_else(|| Error::LocalAssetUnknownRevision {
+            pack_id: pack_id.to_string(),
+            rev: "latest".to_string(),
+        })?;
+    if let Some(installed) = store.resolve_installed(pack_id, None, def.policy)? {
+        store.fast_check(&installed)?;
+        return Ok(installed.data_dir().join(lib_name));
+    }
+    if offline || offline_from_env() {
+        return Err(Error::LocalAssetDownloadRefused {
+            is_are: "is",
+            pack_ids: pack_id.to_string(),
+            pull: format!("`arc assets pull {pack_id}`"),
+        });
+    }
+    let installed = pull_pack(
+        store,
+        def,
+        revision,
+        InstalledVia::Rolling,
+        false,
+        &mut stderr_progress(),
+    )?;
+    Ok(installed.data_dir().join(lib_name))
+}
+
+/// Ensure the host's pinned Snowflake ADBC driver pack is installed and return the path
+/// to its shared library (`libadbc_driver_snowflake.{dylib,so}`), for standalone callers
+/// such as `arc database` that run outside `arc run`.
+pub(crate) fn ensure_snowflake_driver_path(offline: bool) -> Result<PathBuf> {
+    let store = AssetStore::from_env()?;
+    ensure_snowflake_driver_path_in(&store, offline)
+}
+
 /// A pack that failed its check on load, named as the `arc assets pull --force`
 /// argument that repairs the revision the run loads: `<id>@<rev>` for a pin, since the
 /// bare id would install the newest revision and leave the pinned one broken.
@@ -704,6 +935,7 @@ impl PackPlan {
                     name: pack_id.to_string(),
                     description: String::new(),
                     operators: vec![],
+                    connections: Vec::new(),
                     policy: PackPolicy::Rolling,
                     revisions: vec![],
                 },
@@ -746,6 +978,7 @@ mod tests {
                 name: "P".into(),
                 description: "d".into(),
                 operators: vec![],
+                connections: Vec::new(),
                 policy,
                 revisions: vec![],
             },
@@ -810,5 +1043,154 @@ mod tests {
     fn a_step_with_no_packs_is_never_pack_stale() {
         let plan = plan_with(target(PackPolicy::Rolling, None, Some("bbb")));
         assert_eq!(plan.staleness_reason("other", ""), None);
+    }
+
+    #[test]
+    fn add_connection_packs_skips_snowflake_driver_when_env_points_to_existing_file() {
+        let Some((pack_id, _)) = snowflake_driver_pack_for_host() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let driver = dir.path().join("libadbc_driver_snowflake.dylib");
+        std::fs::write(&driver, b"fake").unwrap();
+        let missing = dir.path().join("does-not-exist.dylib");
+
+        assert_eq!(
+            process_snowflake_driver_path_from(Some(driver.as_os_str().to_os_string())),
+            Some(driver.clone())
+        );
+        assert_eq!(
+            process_snowflake_driver_path_from(Some(missing.as_os_str().to_os_string())),
+            None
+        );
+        assert_eq!(
+            process_snowflake_driver_path_from(Some(std::ffi::OsString::new())),
+            None
+        );
+        assert_eq!(process_snowflake_driver_path_from(None), None);
+
+        let manifest: Manifest = serde_yaml::from_str(
+            "name: sf_env_pack\n\
+             connections:\n\
+             \x20 sf:\n\
+             \x20   type: snowflake\n\
+             \x20   host: acme-test\n\
+             steps:\n\
+             \x20 - name: pull\n\
+             \x20   sql: pull.sql\n\
+             \x20   connection: sf\n",
+        )
+        .unwrap();
+        let mut step_needs = HashMap::new();
+        let mut needs = crate::connection::Needs::none();
+        needs.insert("sf");
+        step_needs.insert("pull".to_string(), needs);
+
+        let mut plan_with_env = PackPlan::default();
+        plan_with_env.set_store(AssetStore::at(dir.path().join("empty_assets")));
+        plan_with_env
+            .add_connection_packs_with(&manifest, &step_needs, &[], true)
+            .unwrap();
+        assert!(
+            plan_with_env.is_empty(),
+            "valid SNOWFLAKE_ADBC_DRIVER_PATH must skip adding {pack_id}"
+        );
+
+        let mut plan_missing = PackPlan::default();
+        plan_missing.set_store(AssetStore::at(dir.path().join("empty_assets")));
+        plan_missing
+            .add_connection_packs_with(&manifest, &step_needs, &[], false)
+            .unwrap();
+        assert!(
+            plan_missing.targets.contains_key(pack_id),
+            "unset or invalid SNOWFLAKE_ADBC_DRIVER_PATH must still register {pack_id}"
+        );
+
+        // Hook-only Snowflake need appears in preflight report with `used_by_hooks: true`
+        // and never leaks the synthetic `HOOK_PACK_KEY` into `steps`.
+        let mut hook_plan = PackPlan::default();
+        hook_plan.set_store(AssetStore::at(dir.path().join("empty_assets")));
+        let mut hook_needs = crate::connection::Needs::none();
+        hook_needs.insert("sf");
+        hook_plan
+            .add_connection_packs_with(&manifest, &HashMap::new(), &[hook_needs], false)
+            .unwrap();
+        let mut ensure = HashSet::new();
+        ensure.insert(HOOK_PACK_KEY.to_string());
+        let report = hook_plan.preflight(&ensure).unwrap();
+        let entries: Vec<&PreflightPack> = report
+            .satisfied
+            .iter()
+            .chain(&report.auto_download)
+            .chain(&report.confirm_required)
+            .collect();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].pack_id, pack_id);
+        assert!(
+            entries[0].steps.is_empty(),
+            "synthetic hook key must not appear in PreflightPack.steps: {:?}",
+            entries[0].steps
+        );
+        assert!(entries[0].used_by_hooks);
+        let hook_json = serde_json::to_value(entries[0]).unwrap();
+        assert_eq!(hook_json["used_by_hooks"], true);
+
+        // Step-only Snowflake need lists the real step name and omits `used_by_hooks` from JSON.
+        let mut step_only_ensure = HashSet::new();
+        step_only_ensure.insert("pull".to_string());
+        let step_report = plan_missing.preflight(&step_only_ensure).unwrap();
+        let step_entries: Vec<&PreflightPack> = step_report
+            .satisfied
+            .iter()
+            .chain(&step_report.auto_download)
+            .chain(&step_report.confirm_required)
+            .collect();
+        assert_eq!(step_entries.len(), 1);
+        assert_eq!(step_entries[0].steps, vec!["pull".to_string()]);
+        assert!(!step_entries[0].used_by_hooks);
+        let step_json = serde_json::to_value(step_entries[0]).unwrap();
+        assert!(
+            step_json.get("used_by_hooks").is_none(),
+            "used_by_hooks must be omitted when false: {step_json}"
+        );
+
+        // UnknownPin also separates `HOOK_PACK_KEY` from real step names and omits
+        // `used_by_hooks` when false.
+        let mut unknown_hook_plan = plan_with(target(PackPolicy::Pinned, Some("ccc"), None));
+        unknown_hook_plan.set_store(AssetStore::at(dir.path().join("empty_assets")));
+        unknown_hook_plan.by_step.insert(
+            HOOK_PACK_KEY.to_string(),
+            vec![PackRequirement {
+                pack_id: "p".into(),
+                reason: "hook".into(),
+            }],
+        );
+        unknown_hook_plan
+            .targets
+            .get_mut("p")
+            .unwrap()
+            .steps
+            .push((HOOK_PACK_KEY.to_string(), "hook".to_string()));
+        let hook_only_set = HashSet::from([HOOK_PACK_KEY.to_string()]);
+        let unknown_hook_report = unknown_hook_plan.preflight(&hook_only_set).unwrap();
+        assert_eq!(unknown_hook_report.unknown_pins.len(), 1);
+        assert!(unknown_hook_report.unknown_pins[0].steps.is_empty());
+        assert!(unknown_hook_report.unknown_pins[0].used_by_hooks);
+        let unknown_hook_json = serde_json::to_value(&unknown_hook_report.unknown_pins[0]).unwrap();
+        assert_eq!(unknown_hook_json["used_by_hooks"], true);
+
+        let step_only_set = HashSet::from(["s".to_string()]);
+        let unknown_step_report = unknown_hook_plan.preflight(&step_only_set).unwrap();
+        assert_eq!(unknown_step_report.unknown_pins.len(), 1);
+        assert_eq!(
+            unknown_step_report.unknown_pins[0].steps,
+            vec!["s".to_string()]
+        );
+        assert!(!unknown_step_report.unknown_pins[0].used_by_hooks);
+        let unknown_step_json = serde_json::to_value(&unknown_step_report.unknown_pins[0]).unwrap();
+        assert!(
+            unknown_step_json.get("used_by_hooks").is_none(),
+            "UnknownPin.used_by_hooks must be omitted when false: {unknown_step_json}"
+        );
     }
 }

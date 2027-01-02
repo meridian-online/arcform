@@ -26,6 +26,7 @@ Each extension below has a permissive licence, a build its listed source serves 
 | `orc` | `community` | MIT | `alitrack/duckdb_orc` | v2.0.1 | read an Apache ORC file |
 | `rapidfuzz` | `query_farm` | MIT | `query-farm/rapidfuzz` | v2.0.0, v2.0.1 | a token-sort ratio between two strings |
 | `rusty_sheet` | `community` | MIT | `redraiment/rusty-sheet` | v2.0.1 | read a sheet of an OpenDocument spreadsheet |
+| `snowflake` | `community` | MIT | `iqea-ai/duckdb-snowflake` | v2.0.1 | browse, sample, join and query tables in Snowflake with browser OAuth |
 | `splink_udfs` | `community` | MIT | `moj-analytical-services/splink_udfs` | v2.0.0, v2.0.1 | names are blocked by the soundex of the surname and compared without diacritics |
 | `stats_duck` | `community` | Apache-2.0 | `KoliStat/the-stats-duck` | v2.0.1 | t-tests, a one-way analysis of variance, chi-square tests and regressions give SciPy's and scikit-learn's answers on the iris data |
 | `stochastic` | `query_farm` | MIT | `query-farm/stochastic` | v2.0.0, v2.0.1 | the normal distribution at its known points |
@@ -44,6 +45,7 @@ Each extension below has a permissive licence, a build its listed source serves 
 - **`onager` and `stats_duck`:** probed for DuckDB v2.0.1 on both platforms on 2026-12-23 (registry descriptors at `ea433252e23b`). `onager` (built from source commit `e7b2ce5f552f`) is run on both `osx_arm64` locally and `linux_amd64` in CI (`tests/spatial_operations.rs`); `stats_duck` is checked against scikit-learn and SciPy in `tests/ml_operations.rs`.
 - **`mssql` and `bigquery`:** probed for DuckDB v2.0.1 on both `linux_amd64` and `osx_arm64` on 2026-12-29. `mssql` (upstream v0.3.0 at `bfd347ffa89d`, registry descriptor at `5a340fb55c80`; statically linked OpenSSL Apache-2.0 and simdutf MIT) is verified against a real SQL Server in `tests/live_services.rs` on `osx_arm64` locally and `linux_amd64` in CI (`osx_amd64` has no build, so on macOS SQL Server requires Apple silicon). `bigquery` (registry descriptor at `e13b63f7cbed`, source commit `488b1a293748`) is verified against a real BigQuery project by `tests/cloud_databases.rs` (run by hand).
 - **`databricks`:** probed for DuckDB v2.0.1 on both `linux_amd64` and `osx_arm64` on 2027-01-01 (upstream commit `6b287ac3cf`, registry descriptor at `2bd7a4b4aadd`; statically linked Apache Arrow and OpenSSL Apache-2.0, nlohmann/json MIT, curl MIT-style). Verified against a real workspace by `tests/cloud_databases.rs` (run by hand on `osx_arm64`), and on `linux_amd64` in CI against a stand-in workspace (`tests/extension_operations.rs`). `osx_amd64` has no build, so on macOS Databricks requires Apple silicon.
+- **`snowflake`:** probed for DuckDB v2.0.1 on both `linux_amd64` and `osx_arm64` on 2027-01-02 (upstream v0.7.0 at commit `2f9048cc2aa1`, registry descriptor at `2548ee29f7b9`), loads the pinned Arrow ADBC Snowflake driver v1.17.0 (Apache-2.0) as a local asset pack, and is verified against a real Snowflake account by `tests/cloud_databases.rs` (run by hand on `osx_arm64`). `osx_amd64` has no build, so on macOS Snowflake requires Apple silicon.
 - **Kept off the list:** `mlpack` (its Linux builds need the processor instructions of the build machine and terminate DuckDB on machines without them), `http_client` and `shellfs` (distributed from Query.Farm, refused because they run shell commands and HTTP requests inside SQL), and `dta` (had no v2.0.0 build in the community registry, was not probed on v2.0.1, and returns only once it meets [Adding an extension](#adding-an-extension)).
 
 ### Query.Farm repository
@@ -98,14 +100,14 @@ A Protocol's `connections:` (see `docs/ARCHITECTURE.md`, "Connections to other d
 | `duckdb` | none (`httpfs` when `path:` is an `s3://` or `http(s)://` URL) | `core` | attaches the file, loading `httpfs` for a URL |
 | `bigquery` | `bigquery` | `community` | installs and loads it |
 | `databricks` | `databricks` | `community` | installs and loads it (Apple silicon required on macOS) |
-| `snowflake` | `snowflake` | `community` | refuses: not on the list |
+| `snowflake` | `snowflake` | `community` | installs and loads it, fetching the pinned ADBC driver pack (Apple silicon required on macOS) |
 | `athena` | `athena` | AWS's extension repository | refuses: no key pinned |
 | `redshift` | `redshift` | AWS's extension repository | refuses: no key pinned |
 
 A `community` connection extension joins the list as any other does (below). Once it is on the list, a pin under `extensions:` is checked as for any vetted extension, and a missing pin only warns. While it is not on the list, the run is refused naming it:
 
 ```text
-connection 'wh' needs the snowflake extension from community, and snowflake is not on the vetted list as a community extension
+connection 'wh' needs the mlpack extension from community, and mlpack is not on the vetted list as a community extension
 ```
 
 `athena` and `redshift` come from AWS's own signed repository, which needs DuckDB 2.0.1 or later and an entry in the pinned repository table. arc has pinned no key for it yet, so a connection of either type is refused on every DuckDB version. On DuckDB 2.0.0 the refusal names the version:

@@ -194,6 +194,10 @@ fn resolve(
             .schema
             .clone()
             .unwrap_or_else(|| "dbo".to_string()),
+        (None, Kind::Snowflake) => connection
+            .schema
+            .clone()
+            .unwrap_or_else(|| "PUBLIC".to_string()),
         (None, Kind::Mysql) => connection.database.clone().ok_or_else(|| {
             DatabaseError::new(
                 DatabaseErrorCode::Refused,
@@ -235,7 +239,7 @@ fn resolve(
 pub(super) fn only_schema<'a>(kind: Kind, set: Option<&'a str>, asked: &str) -> Option<&'a str> {
     set.filter(|only| match kind {
         Kind::Postgres | Kind::Mssql | Kind::Bigquery => *only != asked,
-        Kind::Databricks => only.to_lowercase() != asked.to_lowercase(),
+        Kind::Databricks | Kind::Snowflake => only.to_lowercase() != asked.to_lowercase(),
         _ => false,
     })
 }
@@ -275,6 +279,7 @@ impl Attached {
             Kind::Duckdb => self.duckdb_list(clock)?,
             Kind::Bigquery => self.bq_list(clock)?,
             Kind::Databricks => self.databricks_list(clock)?,
+            Kind::Snowflake => self.snowflake_list(clock)?,
         };
         let mut by_table: BTreeMap<(String, String), Vec<(u64, String)>> = BTreeMap::new();
         for row in &columns {
@@ -354,10 +359,11 @@ impl Attached {
             Kind::Duckdb => self.duckdb_facts(clock, &schema, &name)?,
             Kind::Bigquery => self.bq_facts(clock, &schema, &name)?,
             Kind::Databricks => self.databricks_facts(clock, &schema, &name)?,
+            Kind::Snowflake => self.snowflake_facts(clock, &schema, &name)?,
         };
-        // Databricks' types say which of them land as text, without reading the schema
-        // through DuckDB, which would load every table in it.
-        if !matches!(self.kind, Kind::Duckdb | Kind::Databricks)
+        // Databricks' and Snowflake's types say which of them land as text, without reading
+        // the schema through DuckDB, which would load every table in it.
+        if !matches!(self.kind, Kind::Duckdb | Kind::Databricks | Kind::Snowflake)
             && (self.kind != Kind::Bigquery || facts.block_sample)
         {
             self.mark_as_text(clock, &mut facts)?;
@@ -515,6 +521,10 @@ impl Attached {
                 filled
             }
             Kind::Databricks => BTreeSet::new(),
+            Kind::Snowflake if facts.kind == TableKind::Table => {
+                self.snowflake_fills_itself(&clock, facts.schema(), &facts.description.name)?
+            }
+            Kind::Snowflake => BTreeSet::new(),
         };
         let unverified_references = (self.kind == Kind::Mssql
             && !self.mssql_can_see_all_references(&clock)?)
@@ -611,7 +621,7 @@ impl Attached {
                 .iter()
                 .any(|word| ty.contains(word)),
             Kind::Bigquery => ty == "string" || ty.starts_with("string("),
-            Kind::Duckdb | Kind::Databricks => true,
+            Kind::Duckdb | Kind::Databricks | Kind::Snowflake => true,
         }
     }
 

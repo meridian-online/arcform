@@ -189,6 +189,9 @@ pub(crate) struct PackDef {
     pub description: String,
     /// Names of operators that consume this pack.
     pub operators: Vec<String>,
+    /// Names of connection types that consume this pack (for example `["snowflake"]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub connections: Vec<String>,
     /// Default pinning policy (`rolling` or `pinned`).
     pub policy: PackPolicy,
     /// Known revisions, ordered newest first.
@@ -213,6 +216,35 @@ pub(crate) struct PackCatalogue {
     packs: Vec<PackDef>,
 }
 
+/// Environment variable DuckDB's `snowflake` extension reads for the ADBC driver library path.
+pub(crate) const SNOWFLAKE_DRIVER_ENV: &str = "SNOWFLAKE_ADBC_DRIVER_PATH";
+
+/// The local asset pack id and shared library file name for this host's pinned Snowflake
+/// ADBC driver, or `None` on platforms with no published driver pack (such as Intel Macs).
+pub(crate) fn snowflake_driver_pack_for_host() -> Option<(&'static str, &'static str)> {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        Some((
+            "snowflake-driver-macos-arm64",
+            "libadbc_driver_snowflake.dylib",
+        ))
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        Some((
+            "snowflake-driver-linux-amd64",
+            "libadbc_driver_snowflake.so",
+        ))
+    }
+    #[cfg(not(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64"),
+    )))]
+    {
+        None
+    }
+}
+
 impl PackCatalogue {
     /// Return the curated pack catalogue compiled into this binary.
     ///
@@ -220,7 +252,12 @@ impl PackCatalogue {
     /// URLs, byte counts and SHA-256 digests are verified.
     pub(crate) fn builtin() -> Self {
         Self {
-            packs: vec![libpostal(), clip_vit_b32()],
+            packs: vec![
+                libpostal(),
+                clip_vit_b32(),
+                snowflake_driver_macos_arm64(),
+                snowflake_driver_linux_amd64(),
+            ],
         }
     }
 
@@ -303,6 +340,7 @@ fn libpostal() -> PackDef {
                       OpenStreetMap and OpenAddresses data"
             .to_string(),
         operators: vec!["parse_international_address".to_string()],
+        connections: Vec::new(),
         policy: PackPolicy::Rolling,
         revisions: vec![PackRevision {
             rev: "1.0.0".to_string(),
@@ -366,6 +404,112 @@ fn libpostal() -> PackDef {
     }
 }
 
+/// The Arrow ADBC Snowflake driver v1.17.0 for macOS Apple silicon (`osx_arm64`), loaded
+/// by DuckDB's `snowflake` extension through `SNOWFLAKE_ADBC_DRIVER_PATH`.
+fn snowflake_driver_macos_arm64() -> PackDef {
+    let files = vec![
+        ExpectedFile {
+            rel_path: "libadbc_driver_snowflake.dylib".to_string(),
+            sha256: "9c0a91cc3a613390615c26ba2db02f6984511192064d978a7c61ab2d88fb306d".to_string(),
+            bytes: 54_237_874,
+        },
+        ExpectedFile {
+            rel_path: "MANIFEST".to_string(),
+            sha256: "8e6fd0c74a83e96539fd826ac866b2751e6a4bbc43da9dfdd92986e8092db2e1".to_string(),
+            bytes: 891,
+        },
+        ExpectedFile {
+            rel_path: "LICENSE".to_string(),
+            sha256: "c6ae61d6677d940366f01e3c63d58788c5ca780c09afc47f4ae376633e8059a8".to_string(),
+            bytes: 261_708,
+        },
+        ExpectedFile {
+            rel_path: "NOTICE".to_string(),
+            sha256: "4fce137769358fdd0fb98a6b099051653ede8cad4c232aa35a6bab226bcb3b2e".to_string(),
+            bytes: 170,
+        },
+    ];
+    PackDef {
+        id: "snowflake-driver-macos-arm64".to_string(),
+        name: "Snowflake ADBC driver (macOS Apple silicon)".to_string(),
+        description: "The Arrow ADBC Snowflake driver used by DuckDB's snowflake extension on \
+                      macOS Apple silicon"
+            .to_string(),
+        operators: Vec::new(),
+        connections: vec!["snowflake".to_string()],
+        policy: PackPolicy::Rolling,
+        revisions: vec![PackRevision {
+            rev: "1.17.0".to_string(),
+            released_at: "2026-04-23".to_string(),
+            source: PackSource::Archive(PackArchive {
+                format: ArchiveFormat::TarGz,
+                url: "https://github.com/adbc-drivers/snowflake/releases/download/go/v1.17.0/snowflake_macos_arm64_v1.17.0.tar.gz".to_string(),
+                sha256: "5063a82518e65a5f22d58a2ccce2554c860c5cab816f7e41c03d0e14e5183d9b".to_string(),
+                download_bytes: 15_360_832,
+                unpacked_bytes: files.iter().map(|f| f.bytes).sum(),
+                files,
+            }),
+            pack_sha256: "fa3b344c301fba35284055d7213085045eb1688bd8d408016b8aa924a403de32"
+                .to_string(),
+            licence: "Apache-2.0".to_string(),
+            attribution_url: "https://github.com/adbc-drivers/snowflake".to_string(),
+        }],
+    }
+}
+
+/// The Arrow ADBC Snowflake driver v1.17.0 for Linux x86_64 (`linux_amd64`), loaded by
+/// DuckDB's `snowflake` extension through `SNOWFLAKE_ADBC_DRIVER_PATH`.
+fn snowflake_driver_linux_amd64() -> PackDef {
+    let files = vec![
+        ExpectedFile {
+            rel_path: "libadbc_driver_snowflake.so".to_string(),
+            sha256: "63cb6d66a8a601a9ac95b1b386e68e59665817c74ea8a5d8a922f0ab419fd6e6".to_string(),
+            bytes: 66_128_112,
+        },
+        ExpectedFile {
+            rel_path: "MANIFEST".to_string(),
+            sha256: "eb0abf3051edf7d4dcf453b2a03c388f5a1c18db1e6aa8e1050bec5755f7df81".to_string(),
+            bytes: 888,
+        },
+        ExpectedFile {
+            rel_path: "LICENSE".to_string(),
+            sha256: "c6ae61d6677d940366f01e3c63d58788c5ca780c09afc47f4ae376633e8059a8".to_string(),
+            bytes: 261_708,
+        },
+        ExpectedFile {
+            rel_path: "NOTICE".to_string(),
+            sha256: "4fce137769358fdd0fb98a6b099051653ede8cad4c232aa35a6bab226bcb3b2e".to_string(),
+            bytes: 170,
+        },
+    ];
+    PackDef {
+        id: "snowflake-driver-linux-amd64".to_string(),
+        name: "Snowflake ADBC driver (Linux x86_64)".to_string(),
+        description: "The Arrow ADBC Snowflake driver used by DuckDB's snowflake extension on \
+                      Linux x86_64"
+            .to_string(),
+        operators: Vec::new(),
+        connections: vec!["snowflake".to_string()],
+        policy: PackPolicy::Rolling,
+        revisions: vec![PackRevision {
+            rev: "1.17.0".to_string(),
+            released_at: "2026-04-23".to_string(),
+            source: PackSource::Archive(PackArchive {
+                format: ArchiveFormat::TarGz,
+                url: "https://github.com/adbc-drivers/snowflake/releases/download/go/v1.17.0/snowflake_linux_amd64_v1.17.0.tar.gz".to_string(),
+                sha256: "3c4572af00bea4b9e3b9cf6146ccb5b42d77103dc896401a4d5971d1c6a71ec7".to_string(),
+                download_bytes: 18_171_846,
+                unpacked_bytes: files.iter().map(|f| f.bytes).sum(),
+                files,
+            }),
+            pack_sha256: "451650e22d9ff24f6608983412540c87b666adfe59e4accd3eedfc9ae934a968"
+                .to_string(),
+            licence: "Apache-2.0".to_string(),
+            attribution_url: "https://github.com/adbc-drivers/snowflake".to_string(),
+        }],
+    }
+}
+
 /// The image encoder of CLIP ViT-B/32 as one ONNX file, from the commit that published it.
 /// Pinned, because vectors from two models cannot be compared.
 fn clip_vit_b32() -> PackDef {
@@ -375,6 +519,7 @@ fn clip_vit_b32() -> PackDef {
         description: "The model that turns an image into a vector of 512 numbers"
             .to_string(),
         operators: vec!["image_embed".to_string()],
+        connections: Vec::new(),
         policy: PackPolicy::Pinned,
         revisions: vec![PackRevision {
             rev: "2024-10".to_string(),
@@ -506,6 +651,7 @@ mod tests {
             name: "CLIP ViT-B/32".to_string(),
             description: "Text and image embeddings".to_string(),
             operators: vec!["model.text.embed".to_string()],
+            connections: Vec::new(),
             policy: PackPolicy::Pinned,
             revisions: vec![rev_new.clone(), rev_old.clone()],
         }]);
@@ -563,9 +709,9 @@ mod tests {
                     pack.id
                 ));
             }
-            if pack.operators.is_empty() {
+            if pack.operators.is_empty() && pack.connections.is_empty() {
                 return Err(format!(
-                    "pack '{}' must list at least one consuming operator",
+                    "pack '{}' must list at least one consuming operator or connection",
                     pack.id
                 ));
             }
@@ -887,6 +1033,7 @@ mod tests {
                 name: "CLIP ViT-B/32".to_string(),
                 description: "Text and image embeddings".to_string(),
                 operators: vec!["model.text.embed".to_string()],
+                connections: Vec::new(),
                 policy: PackPolicy::Pinned,
                 revisions: vec![
                     PackRevision {
@@ -922,6 +1069,7 @@ mod tests {
                 name: "International addresses (libpostal)".to_string(),
                 description: "Address parsing and normalisation data tables".to_string(),
                 operators: vec!["address.parse".to_string()],
+                connections: Vec::new(),
                 policy: PackPolicy::Rolling,
                 revisions: vec![PackRevision {
                     rev: "2026-01".to_string(),

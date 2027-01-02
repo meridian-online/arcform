@@ -44,6 +44,7 @@ const ALLOWED_ENV_VARS: &[&str] = &[
     "ARC_DUCKDB_BIN",
     "FINETYPE_BIN",
     "FINETYPE_DUCKDB_EXT",
+    "SNOWFLAKE_ADBC_DRIVER_PATH",
     "ARCFORM_ASSETS_DIR",
     "ARCFORM_ASSETS_CATALOGUE",
     "ARCFORM_FETCH_CACHE",
@@ -303,7 +304,7 @@ impl Operator for RunProtocol {
             }
             vals
         };
-        let child_scrubber = ctx.scrubber.merged_with(&forwarded_values);
+        let mut child_scrubber = ctx.scrubber.merged_with(&forwarded_values);
 
         let resolved_inputs = resolve_parent_inputs(&cfg, &child_manifest, ctx)?;
 
@@ -373,6 +374,18 @@ impl Operator for RunProtocol {
         };
         let stdin_payload = build_secrets_stdin_payload(&resolved_secrets)?;
 
+        // Only pass a private mode-0700 `--secret-updates` file when this step explicitly
+        // forwards secrets to the child, and filter returned keys strictly to
+        // `forwarded_secret_names` so a child can never overwrite unforwarded parent secrets.
+        let child_updates_dir = if !forwarded_secret_names.is_empty() {
+            Some(crate::inspect::ScratchDir::new()?)
+        } else {
+            None
+        };
+        let child_updates_path = child_updates_dir
+            .as_ref()
+            .map(|dir| dir.path().join("updates.json"));
+
         let mut cmd = build_child_command(ChildCommandSpec {
             executable: &crate::shell::arc_executable(),
             work_dir: &canon_work_dir,
@@ -381,6 +394,7 @@ impl Operator for RunProtocol {
             cfg: &cfg,
             resolved_inputs: &resolved_inputs,
             forwarded_secret_names: &forwarded_secret_names,
+            secret_updates: child_updates_path.as_deref(),
             next_stack: &next_stack,
             next_depth,
             force: ctx.force,
@@ -390,8 +404,45 @@ impl Operator for RunProtocol {
             assets: ctx.assets,
         });
 
-        let (status, stderr_tail) =
-            execute_child_command(&mut cmd, stdin_payload, ctx.timeout, ctx.step_name)?;
+        let exec_res = execute_child_command(&mut cmd, stdin_payload, ctx.timeout, ctx.step_name);
+
+        // Harvest any rotated secrets the child persisted BEFORE returning any error or
+        // formatting stderr, filtered strictly to `forwarded_secret_names`, so rotated
+        // forwarded tokens reach the parent's cache, scrubber and `--secret-updates` file
+        // even when the child fails or times out, while unforwarded keys are ignored.
+        if let Some(ref updates_path) = child_updates_path
+            && let Ok(raw_updates) =
+                crate::connection::snowflake_signin::read_secret_updates(updates_path)
+        {
+            let allowed: BTreeSet<&str> =
+                forwarded_secret_names.iter().map(String::as_str).collect();
+            let updates: BTreeMap<String, String> = raw_updates
+                .into_iter()
+                .filter(|(var, _)| allowed.contains(var.as_str()))
+                .collect();
+            if !updates.is_empty() {
+                let new_vals: Vec<String> = updates.values().cloned().collect();
+                {
+                    let mut forwarded = ctx
+                        .forwarded_secrets
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    forwarded.extend(new_vals.iter().cloned());
+                }
+                child_scrubber = child_scrubber.merged_with(&new_vals);
+                if let Some(sink) = ctx.rotated_secrets {
+                    let mut guard = sink
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    for (var, val) in updates {
+                        guard.insert(var, val);
+                    }
+                }
+            }
+        }
+        drop(child_updates_dir);
+
+        let (status, stderr_tail) = exec_res?;
 
         finalize_child_run_with_scrubber(
             ctx,
@@ -910,6 +961,7 @@ struct ChildCommandSpec<'a> {
     cfg: &'a RunProtocolConfig,
     resolved_inputs: &'a [(String, PathBuf)],
     forwarded_secret_names: &'a [String],
+    secret_updates: Option<&'a Path>,
     next_stack: &'a str,
     next_depth: usize,
     force: bool,
@@ -939,6 +991,13 @@ fn build_secrets_stdin_payload(resolved_secrets: &[(String, String)]) -> Result<
 }
 
 fn build_child_command(spec: ChildCommandSpec<'_>) -> Command {
+    build_child_command_with_env(spec, |var| std::env::var_os(var))
+}
+
+fn build_child_command_with_env(
+    spec: ChildCommandSpec<'_>,
+    mut env_lookup: impl FnMut(&str) -> Option<std::ffi::OsString>,
+) -> Command {
     let mut cmd = Command::new(spec.executable);
     let offline = spec.offline || spec.assets.offline;
     cmd.current_dir(spec.work_dir);
@@ -985,10 +1044,13 @@ fn build_child_command(spec: ChildCommandSpec<'_>) -> Command {
             cmd.arg(format!("--forwarded-secret={name}"));
         }
     }
+    if let Some(updates_path) = spec.secret_updates {
+        cmd.arg("--secret-updates").arg(updates_path);
+    }
 
     cmd.env_clear();
     for var in ALLOWED_ENV_VARS {
-        if let Some(val) = std::env::var_os(var) {
+        if let Some(val) = env_lookup(var) {
             cmd.env(var, val);
         }
     }
@@ -1837,6 +1899,7 @@ mod tests {
             offline: false,
             assets: crate::local_assets::run_plan::AssetRunOptions::default(),
             forwarded_secrets,
+            rotated_secrets: None,
             secrets: crate::operator::ResolvedStepSecrets::empty(),
             strip_env: crate::operator::no_strip_env(),
             scrubber: crate::operator::no_scrubber(),
@@ -2782,6 +2845,7 @@ allow_publish: false
             cfg: &cfg,
             resolved_inputs: &[("hts_json".to_string(), input_path.clone())],
             forwarded_secret_names: &forwarded_names,
+            secret_updates: None,
             next_stack: "/a\x1f/b",
             next_depth: 1,
             force: true,
@@ -2853,6 +2917,51 @@ allow_publish: false
             !envs.contains_key("MY_API_KEY"),
             "forwarded secret must never enter child cmd env: {envs:?}"
         );
+
+        let sf_cmd = build_child_command_with_env(
+            ChildCommandSpec {
+                executable: Path::new("/bin/arc"),
+                work_dir: &work_dir,
+                db_path: &db_path,
+                source_dir: &source_dir,
+                cfg: &cfg,
+                resolved_inputs: &[],
+                forwarded_secret_names: &forwarded_names,
+                secret_updates: None,
+                next_stack: "/a\x1f/b",
+                next_depth: 1,
+                force: false,
+                publish: false,
+                no_publish: false,
+                offline: true,
+                assets: crate::local_assets::run_plan::AssetRunOptions::default(),
+            },
+            |var| match var {
+                "SNOWFLAKE_ADBC_DRIVER_PATH" => Some(std::ffi::OsString::from(
+                    "/opt/adbc/libadbc_driver_snowflake.dylib",
+                )),
+                "MY_API_KEY" => Some(std::ffi::OsString::from("secret_xyz")),
+                "UNLISTED_PARENT_VAR" => Some(std::ffi::OsString::from("should_not_pass")),
+                _ => None,
+            },
+        );
+        let sf_envs: BTreeMap<String, Option<String>> = sf_cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|s| s.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert_eq!(
+            sf_envs
+                .get("SNOWFLAKE_ADBC_DRIVER_PATH")
+                .and_then(|v| v.as_deref()),
+            Some("/opt/adbc/libadbc_driver_snowflake.dylib")
+        );
+        assert!(!sf_envs.contains_key("MY_API_KEY"));
+        assert!(!sf_envs.contains_key("UNLISTED_PARENT_VAR"));
         assert!(
             !args.iter().any(|a| a.contains("secret_xyz")),
             "forwarded secret value must never appear in cmd args: {args:?}"
@@ -2882,6 +2991,7 @@ allow_publish: false
             cfg: &pub_cfg,
             resolved_inputs: &[],
             forwarded_secret_names: &[],
+            secret_updates: None,
             next_stack: "/a\x1f/b",
             next_depth: 1,
             force: false,
@@ -2932,6 +3042,7 @@ allow_publish: false
             cfg: &cfg,
             resolved_inputs: &[],
             forwarded_secret_names: &[],
+            secret_updates: None,
             next_stack: "/a",
             next_depth: 1,
             force: false,
@@ -2980,6 +3091,7 @@ allow_publish: false
             cfg: &cfg,
             resolved_inputs: &[],
             forwarded_secret_names: &[],
+            secret_updates: None,
             next_stack: "/a",
             next_depth: 1,
             force: false,
