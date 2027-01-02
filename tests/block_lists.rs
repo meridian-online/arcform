@@ -14506,3 +14506,54 @@ steps:
         [["ACME", "10"], ["APEX", "10"]]
     );
 }
+
+#[test]
+fn an_operator_table_colliding_with_a_same_list_sql_table_is_refused_before_item_one() {
+    let dir = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: seed
+    sql: seed.sql
+  - name: items
+    for_each: { values: [a, b], key: id }
+    steps:
+      - name: make_sql
+        sql: make_sql.sql
+      - name: convert_op
+        op: convert_charset@1
+        with:
+          input: raw
+          output: "out_{{id}}"
+          column: txt
+          from: utf-8
+          to: utf-8
+"#,
+        ),
+        (
+            "seed.sql",
+            "CREATE OR REPLACE TABLE raw AS SELECT 'hello' AS txt;",
+        ),
+        (
+            "make_sql.sql",
+            "CREATE OR REPLACE TABLE out_a AS SELECT '{{id}}' AS v;",
+        ),
+    ]);
+
+    let (code, stdout, stderr) = run(dir.path());
+    assert_ne!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        stderr.contains("convert_op") && stderr.contains("make_sql") && stderr.contains("out_a"),
+        "expected collision error naming both steps and table, got:\n{stderr}"
+    );
+    assert_eq!(
+        rows(
+            dir.path(),
+            "SELECT count(*) FROM duckdb_tables() \
+             WHERE schema_name = 'main' AND table_name IN ('out_a', 'out_b')"
+        ),
+        [["0"]]
+    );
+}

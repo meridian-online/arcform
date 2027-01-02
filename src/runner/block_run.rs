@@ -2082,6 +2082,23 @@ fn run_list_block(
                         condition_info,
                     ));
                 }
+                if let Some(sql_step) = sql_table_producers.get(&norm_lower) {
+                    let err = Error::BlockFailed {
+                        step: block.name.clone(),
+                        reason: format!(
+                            "block '{}': item '{}': step '{}' writes table '{table}', which \
+                             collides with SQL step '{sql_step}'",
+                            block.name, item.key, filled.name
+                        ),
+                    };
+                    return Err(fail_early(
+                        run,
+                        progress,
+                        err,
+                        Some(list_info),
+                        condition_info,
+                    ));
+                }
                 written_tables.insert(norm_lower, (item.key.clone(), filled.name.clone()));
             }
             item_steps.push(filled);
