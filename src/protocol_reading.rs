@@ -1459,6 +1459,84 @@ steps:
             );
         }
 
+        // Plan-only `EXPLAIN PREPARE` does not execute DDL and is accepted, while
+        // `EXPLAIN ANALYZE PREPARE` with table DDL is refused.
+        let explain_prepare_ok_dir = tempfile::tempdir().unwrap();
+        write(
+            explain_prepare_ok_dir.path(),
+            yaml,
+            &[("s.sql", "EXPLAIN PREPARE p AS DROP TABLE prices;")],
+        );
+        read_protocol(explain_prepare_ok_dir.path(), &ReadOptions::default())
+            .expect("plan-only EXPLAIN PREPARE must not be refused as prepared table DDL");
+        let explain_analyze_prepare_dir = tempfile::tempdir().unwrap();
+        write(
+            explain_analyze_prepare_dir.path(),
+            yaml,
+            &[("s.sql", "EXPLAIN ANALYZE PREPARE p AS DROP TABLE prices;")],
+        );
+        let err = read_protocol(explain_analyze_prepare_dir.path(), &ReadOptions::default())
+            .expect_err("EXPLAIN ANALYZE PREPARE with table DDL must be refused")
+            .to_string();
+        assert!(err.contains("uses PREPARE with table DDL"), "{err}");
+
+        // Rename lifetime rules: persistent rename stays live in step 2; temp rename stays
+        // live within the same step but expires before step 2.
+        let two_step_yaml = r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each: { values: [ACME], key: ticker }
+    steps:
+      - name: s1
+        sql: s1.sql
+      - name: s2
+        sql: s2.sql
+"#;
+        let persistent_rename_dir = tempfile::tempdir().unwrap();
+        write(
+            persistent_rename_dir.path(),
+            two_step_yaml,
+            &[
+                (
+                    "s1.sql",
+                    "CREATE TABLE a AS SELECT 1 AS v;\nALTER TABLE a RENAME TO b;",
+                ),
+                ("s2.sql", "DELETE FROM b;"),
+            ],
+        );
+        read_protocol(persistent_rename_dir.path(), &ReadOptions::default())
+            .expect("persistent renamed table must stay live in step 2");
+
+        let temp_rename_same_step_dir = tempfile::tempdir().unwrap();
+        write(
+            temp_rename_same_step_dir.path(),
+            yaml,
+            &[(
+                "s.sql",
+                "CREATE TEMP TABLE a AS SELECT 1 AS v;\nALTER TABLE a RENAME TO b;\nDELETE FROM b;",
+            )],
+        );
+        read_protocol(temp_rename_same_step_dir.path(), &ReadOptions::default())
+            .expect("temp renamed table must stay live within the same step");
+
+        let temp_rename_next_step_dir = tempfile::tempdir().unwrap();
+        write(
+            temp_rename_next_step_dir.path(),
+            two_step_yaml,
+            &[
+                (
+                    "s1.sql",
+                    "CREATE TEMP TABLE a AS SELECT 1 AS v;\nALTER TABLE a RENAME TO b;",
+                ),
+                ("s2.sql", "DELETE FROM b;"),
+            ],
+        );
+        let err = read_protocol(temp_rename_next_step_dir.path(), &ReadOptions::default())
+            .expect_err("temp renamed table must expire before step 2")
+            .to_string();
+        assert!(err.contains("changes 'b'"), "{err}");
+
         // DuckDB-less `read_protocol` callers still refuse unquoted placeholders via fallback.
         let no_duckdb_dir = tempfile::tempdir().unwrap();
         write(

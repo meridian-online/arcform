@@ -15898,6 +15898,11 @@ steps:
             "uses PREPARE with table DDL",
         ),
         (
+            "prepare_drop_table",
+            "PREPARE p AS DROP TABLE prices;",
+            "uses PREPARE with table DDL",
+        ),
+        (
             "explain_analyze_prepare_create_then_delete",
             "EXPLAIN ANALYZE PREPARE p AS CREATE OR REPLACE TABLE prices AS SELECT 1 AS v;\nDELETE FROM prices;",
             "uses PREPARE with table DDL",
@@ -16106,6 +16111,8 @@ steps:
         (
             "load_values.sql",
             "SET VARIABLE prefix TO '/api/v1';\n\
+             PREPARE q AS SELECT 1 AS v;\n\
+             EXECUTE q;\n\
              CREATE OR REPLACE TABLE labels (tag VARCHAR, n INT);\n\
              INSERT INTO labels VALUES ('a', 1), ('/b', 2), ('/{{ticker}}', 3);\n\
              CREATE OR REPLACE TABLE prices AS \

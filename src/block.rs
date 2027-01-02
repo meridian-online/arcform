@@ -4804,7 +4804,6 @@ fn unwrap_stmt_prefixes(stmt: &str) -> UnwrappedStmt {
         Comma,
         Word(String),
         StringLit(String),
-        Other,
     }
 
     let bytes = stmt.as_bytes();
@@ -4835,7 +4834,7 @@ fn unwrap_stmt_prefixes(stmt: &str) -> UnwrappedStmt {
             b if crate::engine::is_tag_byte(b, true) || b.is_ascii_digit() => {
                 toks.push(Tok::Word(stmt[i..end].to_lowercase()));
             }
-            _ => toks.push(Tok::Other),
+            _ => {}
         }
         i = end;
     }
@@ -4845,9 +4844,8 @@ fn unwrap_stmt_prefixes(stmt: &str) -> UnwrappedStmt {
             return None;
         }
         let mut depth = 0usize;
-        let mut j = pos;
-        while j < toks.len() {
-            match toks[j] {
+        for (j, tok) in toks.iter().enumerate().skip(pos) {
+            match tok {
                 Tok::LParen => depth += 1,
                 Tok::RParen => {
                     depth = depth.saturating_sub(1);
@@ -4857,7 +4855,6 @@ fn unwrap_stmt_prefixes(stmt: &str) -> UnwrappedStmt {
                 }
                 _ => {}
             }
-            j += 1;
         }
         None
     };
@@ -4901,9 +4898,7 @@ fn unwrap_stmt_prefixes(stmt: &str) -> UnwrappedStmt {
                             _ => {}
                         }
                     }
-                    if item_start < group_end {
-                        check_option(item_start, group_end);
-                    }
+                    check_option(item_start, group_end);
                     pos = after_group;
                 }
                 if let Some(Tok::Word(w2)) = toks.get(pos)
@@ -4918,11 +4913,7 @@ fn unwrap_stmt_prefixes(stmt: &str) -> UnwrappedStmt {
             }
             Tok::Word(w) if w == "prepare" => {
                 is_prepared = true;
-                pos += 1;
-                // Skip prepared statement name.
-                if pos < toks.len() {
-                    pos += 1;
-                }
+                pos = (pos + 2).min(toks.len());
                 if let Some(after_group) = skip_paren_group(pos) {
                     pos = after_group;
                 }
@@ -5326,22 +5317,14 @@ pub(crate) fn refuse_list_block_sql_rules(
                 .as_ref()
                 .map(classify_unwrapped_lifetime)
                 .unwrap_or((false, None));
-            let is_prepared = unwrapped
-                .as_ref()
-                .is_some_and(|u| u.is_prepared && !u.is_plain_explain);
-            if is_prepared
-                && (rename_pair.is_some()
-                    || !stmt.destroys.is_empty()
-                    || stmt.creates.iter().any(|c| {
-                        stmt.kinds.get(c).copied().unwrap_or(AssetKind::Table) == AssetKind::Table
-                    })
-                    || unwrapped.as_ref().is_some_and(|u| {
-                        matches!(
-                            u.words.first().map(String::as_str),
-                            Some("create" | "alter" | "drop")
-                        )
-                    }))
-            {
+            if unwrapped.as_ref().is_some_and(|u| {
+                u.is_prepared
+                    && !u.is_plain_explain
+                    && matches!(
+                        u.words.first().map(String::as_str),
+                        Some("create" | "alter" | "drop")
+                    )
+            }) {
                 return Err(make_err(
                     &inner.name,
                     format!(
@@ -5468,12 +5451,10 @@ pub(crate) fn refuse_list_block_sql_rules(
                         ),
                     ));
                 }
-                if !is_prepared {
-                    if was_persistent {
-                        item_created_tables.insert(new_norm.clone());
-                    } else if was_temp {
-                        step_temp_tables.insert(new_norm.clone());
-                    }
+                if was_persistent {
+                    item_created_tables.insert(new_norm.clone());
+                } else {
+                    step_temp_tables.insert(new_norm.clone());
                 }
                 renamed_target = Some(new_norm);
             }
@@ -5503,12 +5484,10 @@ pub(crate) fn refuse_list_block_sql_rules(
                             ),
                         ));
                     }
-                    if !is_prepared {
-                        if is_temp_create {
-                            step_temp_tables.insert(norm);
-                        } else {
-                            item_created_tables.insert(norm);
-                        }
+                    if is_temp_create {
+                        step_temp_tables.insert(norm);
+                    } else {
+                        item_created_tables.insert(norm);
                     }
                 }
             }
@@ -7984,6 +7963,59 @@ steps:
             )
             .is_ok()
         );
+        // Pin every option/token branch of `unwrap_stmt_prefixes`: comments, quoted/backtick
+        // identifiers, nested parens inside `EXPLAIN (...)`, `ANALYSE`, non-final `ANALYZE`
+        // comma options, string-literal `'FALSE'`/`'true'`, numeric `0`, and truncated input.
+        assert!(
+            refuse_list_sql_isolation_escape(
+                "s",
+                "/* lead */ EXPLAIN (FORMAT (JSON), ANALYSE) SET \"SEARCH_PATH\" = 'main';",
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            refuse_list_sql_isolation_escape(
+                "s",
+                "EXPLAIN ANALYSE SET `SEARCH_PATH` = 'main';",
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            refuse_list_sql_isolation_escape(
+                "s",
+                "EXPLAIN (ANALYZE, FORMAT JSON) SET search_path = 'main';",
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            refuse_list_sql_isolation_escape(
+                "s",
+                "EXPLAIN (ANALYZE 'true') SET search_path = 'main';",
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            refuse_list_sql_isolation_escape(
+                "s",
+                "EXPLAIN (ANALYZE 'FALSE', FORMAT JSON) SET search_path = 'main';",
+                true
+            )
+            .is_ok()
+        );
+        assert!(
+            refuse_list_sql_isolation_escape(
+                "s",
+                "EXPLAIN (ANALYZE 0) SET search_path = 'main';",
+                true
+            )
+            .is_ok()
+        );
+        assert_eq!(classify_stmt_lifetime("EXPLAIN (ANALYZE"), (false, None));
+        assert_eq!(classify_stmt_lifetime("PREPARE"), (false, None));
 
         // Path-position matching: static glob is not suppressed when coexisting with item read,
         // and non-path SELECT literal keeps raw value without path encoding.
