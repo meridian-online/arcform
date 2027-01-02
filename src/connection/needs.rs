@@ -2864,21 +2864,27 @@ fn apply_item_view_stmt(
             } else {
                 dropped_preexisting.insert(old_lower.clone());
                 dropped_preexisting.remove(&new_lower);
-                if session
+                session
                     .views
-                    .remove(&("_arcform_item".to_string(), old_lower.clone()))
+                    .remove(&("_arcform_item".to_string(), old_lower.clone()));
+                let needs_session =
+                    if let Some(pos) = views.iter().position(|(k, _)| k == &old_lower) {
+                        let flag = views[pos].1.needs_session_materialization;
+                        views[pos].0 = new_lower.clone();
+                        views[pos].1.name = new_word.text;
+                        flag
+                    } else {
+                        existing_views.remove(&old_lower);
+                        existing_views.insert(new_lower.clone());
+                        false
+                    };
+                if !retain_session_scratch
                     && new_lower.starts_with(crate::introspect::SCRATCH_PREFIX)
+                    && needs_session
                 {
                     session
                         .views
-                        .insert(("_arcform_item".to_string(), new_lower.clone()));
-                }
-                if let Some(pos) = views.iter().position(|(k, _)| k == &old_lower) {
-                    views[pos].0 = new_lower;
-                    views[pos].1.name = new_word.text;
-                } else {
-                    existing_views.remove(&old_lower);
-                    existing_views.insert(new_lower);
+                        .insert(("_arcform_item".to_string(), new_lower));
                 }
             }
         } else if temp_tables.remove(&old_lower) {
@@ -4556,9 +4562,11 @@ mod tests {
              CREATE VIEW caller_of_pure AS SELECT x FROM __arc_pure;\n\
              CREATE VIEW v_swap AS SELECT getenv('ARC_ITEM_K') AS k;\n\
              ALTER VIEW v_swap RENAME TO __ARC_HOLD;\n\
+             CREATE VIEW caller_of_hold AS SELECT k FROM __arc_hold;\n\
              ALTER VIEW __arc_hold RENAME TO swapped_out;\n\
              CREATE VIEW v_hide AS SELECT 1 AS x;\n\
              ALTER VIEW v_hide RENAME TO __ARC_HIDDEN;\n\
+             CREATE VIEW caller_of_hidden AS SELECT x FROM __arc_hidden;\n\
              CREATE VIEW __arc_drop AS SELECT 1 AS x;\n\
              DROP VIEW __arc_drop;\n\
              ALTER VIEW __arc_drop RENAME TO never_kept;\n\
@@ -4587,6 +4595,8 @@ mod tests {
                 ("caller_of_sess", false),
                 ("caller_of_pure", false),
                 ("swapped_out", true),
+                ("caller_of_hold", false),
+                ("caller_of_hidden", false),
                 ("macro_v", true),
             ]
         );
@@ -4612,6 +4622,8 @@ mod tests {
                 ("caller_of_sess", true),
                 ("caller_of_pure", false),
                 ("swapped_out", true),
+                ("caller_of_hold", true),
+                ("caller_of_hidden", false),
                 ("macro_v", true),
             ]
         );

@@ -16919,4 +16919,75 @@ steps:
             ["APEX", "2", "APEX"],
         ]
     );
+
+    // 4. Renaming a session-dependent non-scratch view to `__arc_*` in the same step
+    //    propagates its session taint to subsequent views reading that `__arc_*` name even
+    //    when a later step mutates local tables without referencing `__arc_*`.
+    let rename_to_scratch_dir = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each: { values: [ACME, APEX], key: ticker }
+    steps:
+      - name: s1
+        sql: s1.sql
+      - name: s2
+        sql: s2.sql
+"#,
+        ),
+        (
+            "s1.sql",
+            "CREATE TABLE raw AS SELECT 1 AS x;\n\
+             CREATE VIEW v_env AS SELECT getenv('ARC_ITEM_TICKER') AS k;\n\
+             ALTER VIEW v_env RENAME TO __arc_env;\n\
+             CREATE VIEW out_env AS SELECT k FROM __arc_env;",
+        ),
+        ("s2.sql", "INSERT INTO raw VALUES (2);"),
+    ]);
+    run_ok(rename_to_scratch_dir.path());
+    assert_eq!(
+        rows(
+            rename_to_scratch_dir.path(),
+            "SELECT ticker, k FROM out_env ORDER BY ticker"
+        ),
+        [["ACME", "ACME"], ["APEX", "APEX"]]
+    );
+
+    // 5. An earlier command step overwriting an existing placeholder `s2.sql` on disk to
+    //    reference `__arc_tmp` before `s1` runs is observed by `later_steps_may_use_scratch`
+    //    so `s1` materialises `__arc_tmp` before `s2` renames it to `out_v`.
+    let rewrite_s2_dir = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: items
+    for_each: { values: [ACME, APEX], key: ticker }
+    steps:
+      - name: gen_sql
+        command: 'printf "ALTER VIEW __arc_tmp RENAME TO out_v;\n" > s2.sql'
+      - name: s1
+        sql: s1.sql
+      - name: s2
+        sql: s2.sql
+"#,
+        ),
+        (
+            "s1.sql",
+            "CREATE VIEW __arc_tmp AS SELECT getenv('ARC_ITEM_TICKER') AS k;",
+        ),
+        ("s2.sql", "CREATE TABLE placeholder AS SELECT 1 AS x;"),
+    ]);
+    run_ok(rewrite_s2_dir.path());
+    assert_eq!(
+        rows(
+            rewrite_s2_dir.path(),
+            "SELECT ticker, k FROM out_v ORDER BY ticker"
+        ),
+        [["ACME", "ACME"], ["APEX", "APEX"]]
+    );
 }

@@ -3084,8 +3084,11 @@ fn run_list_block(
                                     .or_else(|| run.asset_graph.steps.get(&later.name))
                                     .is_none_or(|sa| sa.mutates_local_database)
                         });
-                    let later_may_use_scratch =
-                        later_steps_may_use_scratch(&filled_steps[step_idx + 1..], &raw_sql_files);
+                    let later_may_use_scratch = later_steps_may_use_scratch(
+                        &filled_steps[step_idx + 1..],
+                        run.dir,
+                        run.effective_source_dir,
+                    );
                     run.run_item_step(
                         filled,
                         item,
@@ -6457,25 +6460,32 @@ fn list_tables_published_key(block_name: &str) -> String {
 }
 
 /// Whether any later SQL or check step in the same list block may reference a `__arc_*`
-/// scratch view left by the current step (either because its loaded SQL text mentions
-/// `__arc_`, its SQL file was not preloaded, or an intervening command/operator step could
-/// rewrite its SQL file before it runs).
+/// scratch view left by the current step (either because its current on-disk SQL file
+/// mentions `__arc_`, its SQL file cannot be read, or an intervening command/operator step
+/// could rewrite its SQL file before it runs).
 fn later_steps_may_use_scratch(
     later_steps: &[crate::manifest::Step],
-    raw_sql_files: &HashMap<String, String>,
+    dir: &Path,
+    effective_source_dir: &Path,
 ) -> bool {
     later_steps.iter().enumerate().any(|(offset, later)| {
-        if later.sql.is_none() && later.check.is_none() {
+        let Some(sql_file) = later.sql_file() else {
             return false;
-        }
+        };
         let has_intervening_writer = later_steps[..offset]
             .iter()
             .any(|mid| mid.command.is_some() || mid.op.is_some());
-        has_intervening_writer
-            || raw_sql_files.get(&later.name).is_none_or(|src| {
-                src.to_ascii_lowercase()
-                    .contains(crate::introspect::SCRATCH_PREFIX)
-            })
+        if has_intervening_writer {
+            return true;
+        }
+        let text = std::fs::read_to_string(dir.join(sql_file))
+            .or_else(|_| std::fs::read_to_string(effective_source_dir.join(sql_file)));
+        match text {
+            Ok(src) => src
+                .to_ascii_lowercase()
+                .contains(crate::introspect::SCRATCH_PREFIX),
+            Err(_) => true,
+        }
     })
 }
 
@@ -9009,42 +9019,96 @@ steps:
 
     #[test]
     fn later_steps_may_use_scratch_detects_scratch_refs_and_intervening_writers() {
+        let dir = tempfile::tempdir().unwrap();
+        let src_dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("s2.sql"), "INSERT INTO raw VALUES (2);").unwrap();
+        std::fs::write(
+            dir.path().join("s_arc.sql"),
+            "ALTER VIEW __ARC_TMP RENAME TO out_v;",
+        )
+        .unwrap();
+        std::fs::write(
+            src_dir.path().join("c1.sql"),
+            "SELECT * FROM out_v WHERE false;",
+        )
+        .unwrap();
+        std::fs::write(
+            src_dir.path().join("c_arc.sql"),
+            "SELECT * FROM __arc_tmp WHERE false;",
+        )
+        .unwrap();
+
         let mut sql_plain = crate::manifest::Step::new("s2");
         sql_plain.sql = Some("s2.sql".to_string());
         let mut sql_scratch = crate::manifest::Step::new("s_arc");
         sql_scratch.sql = Some("s_arc.sql".to_string());
-        let mut chk = crate::manifest::Step::new("c1");
-        chk.check = Some("c1.sql".to_string());
+        let mut sql_missing = crate::manifest::Step::new("s_missing");
+        sql_missing.sql = Some("missing.sql".to_string());
+        let mut chk_plain = crate::manifest::Step::new("c1");
+        chk_plain.check = Some("c1.sql".to_string());
+        let mut chk_scratch = crate::manifest::Step::new("c_arc");
+        chk_scratch.check = Some("c_arc.sql".to_string());
         let mut cmd = crate::manifest::Step::new("gen");
         cmd.command = Some("true".to_string());
         let mut op = crate::manifest::Step::new("fetch");
         op.op = Some("http_fetch@1".to_string());
 
-        let files = HashMap::from([
-            ("s2".to_string(), "INSERT INTO raw VALUES (2);".to_string()),
-            (
-                "s_arc".to_string(),
-                "ALTER VIEW __ARC_TMP RENAME TO out_v;".to_string(),
-            ),
-            (
-                "c1".to_string(),
-                "SELECT * FROM out_v WHERE false;".to_string(),
-            ),
-        ]);
-
-        assert!(!later_steps_may_use_scratch(&[], &files));
-        assert!(!later_steps_may_use_scratch(&[cmd.clone()], &files));
-        assert!(!later_steps_may_use_scratch(&[sql_plain.clone()], &files));
-        assert!(!later_steps_may_use_scratch(&[chk.clone()], &files));
-        assert!(later_steps_may_use_scratch(&[sql_scratch], &files));
+        assert!(!later_steps_may_use_scratch(
+            &[],
+            dir.path(),
+            src_dir.path()
+        ));
+        assert!(!later_steps_may_use_scratch(
+            &[cmd.clone()],
+            dir.path(),
+            src_dir.path()
+        ));
+        assert!(!later_steps_may_use_scratch(
+            &[sql_plain.clone()],
+            dir.path(),
+            src_dir.path()
+        ));
+        assert!(!later_steps_may_use_scratch(
+            &[chk_plain],
+            dir.path(),
+            src_dir.path()
+        ));
+        assert!(later_steps_may_use_scratch(
+            &[sql_scratch],
+            dir.path(),
+            src_dir.path()
+        ));
+        assert!(later_steps_may_use_scratch(
+            &[chk_scratch],
+            dir.path(),
+            src_dir.path()
+        ));
         assert!(later_steps_may_use_scratch(
             &[cmd, sql_plain.clone()],
-            &files
+            dir.path(),
+            src_dir.path()
         ));
         assert!(later_steps_may_use_scratch(
             &[op, sql_plain.clone()],
-            &files
+            dir.path(),
+            src_dir.path()
         ));
-        assert!(later_steps_may_use_scratch(&[sql_plain], &HashMap::new()));
+        assert!(later_steps_may_use_scratch(
+            &[sql_missing],
+            dir.path(),
+            src_dir.path()
+        ));
+
+        // Overwriting an existing on-disk SQL file to reference `__arc_*` is observed immediately.
+        std::fs::write(
+            dir.path().join("s2.sql"),
+            "ALTER VIEW __arc_tmp RENAME TO out_v;",
+        )
+        .unwrap();
+        assert!(later_steps_may_use_scratch(
+            &[sql_plain],
+            dir.path(),
+            src_dir.path()
+        ));
     }
 }
