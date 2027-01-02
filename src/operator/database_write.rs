@@ -4623,6 +4623,9 @@ mod tests {
         let mut no_db = sf.clone();
         no_db.database = None;
         assert_eq!(address(&no_db, dir, |_| None), None);
+        let mut bare_suffix = sf.clone();
+        bare_suffix.host = Some(".snowflakecomputing.com".to_string());
+        assert_eq!(address(&bare_suffix, dir, |_| None), None);
 
         // Milestone parser separates safe pre-DDL timeouts from ambiguous DDL/COMMIT timeouts.
         assert_eq!(
@@ -4660,6 +4663,17 @@ mod tests {
         assert_eq!(payload["warehouse"], "WH");
         assert_eq!(payload["role"], "ANALYST");
         assert_eq!(secrets, vec!["oauth-secret-val".to_string()]);
+        let empty_acct_err = snowflake_auth_payload(&bare_suffix, &env).unwrap_err();
+        assert!(
+            empty_acct_err.contains("needs host: the account identifier"),
+            "expected empty normalised account refusal, got: {empty_acct_err}"
+        );
+
+        let plain = decode_snowflake_error_trailer("plain failure");
+        assert!(!plain.had_trailer);
+        assert_eq!(plain.kind, "failed");
+        assert_eq!(plain.message, "plain failure");
+        assert!(plain.added_columns.is_empty());
 
         let decoded = decode_snowflake_error_trailer(
             "human line\narc-snowflake-error: {\"kind\":\"left\",\"message\":\"rolled back\",\"added_columns\":[[\"extra\",\"BIGINT\"]]}",

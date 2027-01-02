@@ -1722,6 +1722,7 @@ mod tests {
     fn invalid_account_and_role_injection_are_refused() {
         for bad in [
             "",
+            ".snowflakecomputing.com",
             "https://acme",
             "acme/foo",
             "acme@evil",

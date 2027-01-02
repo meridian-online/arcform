@@ -1218,6 +1218,69 @@ fn snowflake_subprocess_timeout_open_pipe_and_missing_auth_behave_safely() {
         1,
         "kind=timeout after a mutating milestone must not retry under retry.on: [timeout]: {calls5_text:?}"
     );
+
+    // 7. `mode: add_new` with a NULL or duplicate key refuses locally in DuckDB before
+    //    starting `uv` (pins `check_snowflake_add_new_keys`).
+    let td6 = tempfile::tempdir().unwrap();
+    let bin6 = td6.path().join("fake_bin");
+    std::fs::create_dir_all(&bin6).unwrap();
+    let calls6 = td6.path().join("uv_calls");
+    let fake_uv6 = bin6.join("uv");
+    std::fs::write(
+        &fake_uv6,
+        format!("#!/bin/sh\necho x >> '{}'\nexit 99\n", calls6.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_uv6, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        td6.path().join("arcform.yaml"),
+        "name: sf_bad_keys\n\
+         connections:\n\
+         \x20 wh:\n\
+         \x20   type: snowflake\n\
+         \x20   host: acme-test\n\
+         \x20   database: ANALYTICS\n\
+         \x20   schema: PUBLIC\n\
+         \x20   read_only: false\n\
+         \x20   credentials:\n\
+         \x20     token: SF_TEST_TOK\n\
+         steps:\n\
+         \x20 - name: summary\n\
+         \x20   sql: summary.sql\n\
+         \x20 - name: send\n\
+         \x20   op: database_write@1\n\
+         \x20   with:\n\
+         \x20     table: summary\n\
+         \x20     connection: wh\n\
+         \x20     into: PUBLIC.out_tbl\n\
+         \x20     mode: add_new\n\
+         \x20     key: [id]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        td6.path().join("summary.sql"),
+        "CREATE OR REPLACE TABLE summary AS SELECT * FROM (VALUES (1), (1)) AS t(id);\n",
+    )
+    .unwrap();
+    let trapped_path6 = format!("{}:{orig_path}", bin6.display());
+    let out6 = std::process::Command::new(env!("CARGO_BIN_EXE_arc"))
+        .current_dir(td6.path())
+        .args(["run"])
+        .env("PATH", &trapped_path6)
+        .env("SF_TEST_TOK", "tok-test-value")
+        .output()
+        .expect("run arc duplicate key");
+    let said6 = common::strip_ansi(&String::from_utf8_lossy(&out6.stdout))
+        + &common::strip_ansi(&String::from_utf8_lossy(&out6.stderr));
+    assert!(!out6.status.success(), "{said6}");
+    assert!(
+        said6.contains("appear more than once in send"),
+        "expected local duplicate-key refusal:\n{said6}"
+    );
+    assert!(
+        !calls6.exists(),
+        "uv must not be started when DuckDB add_new key validation fails"
+    );
 }
 
 #[test]
