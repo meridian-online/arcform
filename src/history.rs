@@ -115,7 +115,7 @@
 //! with `change` (`added`, `removed` or `changed`) when it touched one, or as
 //! `steps`, a list of objects each holding a `step` and its `change`, when it
 //! touched several. A line holds no contents of any file, so its length does
-//! not grow with the file's. The README names the same keys.
+//! not grow with the file's. `docs/ARCHITECTURE.md` names the same keys.
 //!
 //! The steps come from two places. A verb that adds a step names it: the line
 //! of [`record_step_with_history`]'s save says `added`. A plain save —

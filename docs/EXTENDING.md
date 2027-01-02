@@ -88,7 +88,7 @@ There is no official editor extension, and arc does not publish a JSON Schema fo
 
 - **Check the file.** `arc protocol check .` loads `arcform.yaml` with the same loader as `arc run` and prints what is wrong, without running a step. It suits an editor task or a pre-commit hook.
 - **Look up an operator.** `arc operator describe <name>` prints the JSON Schema of the operator's `with:` block.
-- **Connect an assistant.** An editor whose AI assistant speaks the Model Context Protocol can use `arc mcp` to read, edit and run a Protocol. [Connecting `arc mcp` yourself](../README.md#connecting-arc-mcp-yourself) has the settings.
+- **Connect an assistant.** An editor whose AI assistant speaks the Model Context Protocol can use `arc mcp` to read, edit and run a Protocol. [Connect an agent to arc](https://meridian.online/docs/arcform/guides/connect-an-agent) has the settings.
 
 You are welcome to build an editor extension of your own on the `arc` command line or `arc mcp`. Pin the arc version you test with, because both may change between minor versions before 1.0. We do not maintain or support extensions made by others.
 
