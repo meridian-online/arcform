@@ -1201,6 +1201,7 @@ mod tests {
         });
 
         let out_slow = dir.path().join("out_slow");
+        let started = std::time::Instant::now();
         let slow_reply = session.handle_line(
             IncomingLine::Text(
                 json!({
@@ -1208,7 +1209,7 @@ mod tests {
                     "do": "query",
                     "on": "docs",
                     "in": "duckdb",
-                    "sql": "SELECT count(*) FROM range(100000) a CROSS JOIN range(100000) b",
+                    "sql": "SELECT sum(i) FROM range(100000000000) t(i)",
                     "seconds": 30,
                     "into": out_slow.to_str().unwrap()
                 })
@@ -1216,11 +1217,20 @@ mod tests {
             ),
             &cancel_state,
         );
+        let elapsed = started.elapsed();
         canceller.join().unwrap();
         assert_eq!(slow_reply["id"], 1, "{slow_reply:#}");
         assert_eq!(
             slow_reply["error"]["code"], "cancelled",
             "expected cancelled reply, got: {slow_reply:#}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "cancel took too long: {elapsed:?}"
+        );
+        assert!(
+            !out_slow.join("query.parquet").exists(),
+            "cancelled query left query.parquet behind"
         );
 
         // Next request on the same session still succeeds cleanly.
