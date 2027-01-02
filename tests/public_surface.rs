@@ -49,7 +49,7 @@ use std::path::{Path, PathBuf};
 
 /// Every type, constant and function `arcform::spec` re-exports, and the module that
 /// owns it. An `impl` on any of these names may only appear in its owning file.
-const EXPORTED: [(&str, &str); 183] = [
+const EXPORTED: [(&str, &str); 185] = [
     ("Answer", "error.rs"),
     ("Manifest", "manifest.rs"),
     ("Step", "manifest.rs"),
@@ -261,6 +261,9 @@ const EXPORTED: [(&str, &str); 183] = [
     ("SecretPrelude", "secrets.rs"),
     ("required_secrets", "secrets.rs"),
     ("build_secret_prelude", "secrets.rs"),
+    // Checking a step's shell command lines (parse and allowed-programs rules).
+    ("CommandFault", "shell.rs"),
+    ("check_step_commands", "shell.rs"),
     ("Error", "error.rs"),
     ("Result", "error.rs"),
 ];
@@ -742,7 +745,7 @@ const MODULE_FILES: [&str; 247] = [
 /// `src/spec.rs`: editing an existing spec goes through the write path, which splices
 /// original bytes and never re-serialises. This freeze keeps any change to that
 /// arrangement a deliberate, version-visible act instead of a silent drift.
-const FROZEN_DERIVES: [(&str, &str, &[&str]); 130] = [
+const FROZEN_DERIVES: [(&str, &str, &[&str]); 131] = [
     (
         "block.rs",
         "ForEach",
@@ -1632,6 +1635,11 @@ const FROZEN_DERIVES: [(&str, &str, &[&str]); 130] = [
         "secrets.rs",
         "SecretPrelude",
         &["Debug", "Clone", "Default", "PartialEq", "Eq"],
+    ),
+    (
+        "shell.rs",
+        "CommandFault",
+        &["Debug", "Clone", "PartialEq", "Eq", "Serialize"],
     ),
     (
         "error.rs",
@@ -2878,6 +2886,13 @@ fn exported_modules_declare_only_contracted_items() {
         "a `pub` item in `secrets.rs` is public API once its types are re-exported; \
          use `pub(crate)` unless you mean to promise it"
     );
+
+    assert_eq!(
+        pub_items(&src("shell.rs")),
+        frozen(&["CommandFault", "check_step_commands"]),
+        "a `pub` item in `shell.rs` is public API once its types are re-exported; \
+         use `pub(crate)` unless you mean to promise it"
+    );
 }
 
 /// A derive on an exported type is part of the surface. Freeze the lists so neither
@@ -2902,6 +2917,7 @@ fn the_schema_types_derive_exactly_what_is_recorded() {
         "report_parse.rs",
         "report_resolve.rs",
         "secrets.rs",
+        "shell.rs",
         "error.rs",
         "extension_meta.rs",
         "words.rs",

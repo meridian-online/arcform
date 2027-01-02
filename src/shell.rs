@@ -22,8 +22,11 @@
 //! other shells weighed against it.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::path::PathBuf;
 use std::process::Command;
+
+use serde::Serialize;
 
 /// The brush release arc runs commands on, as `Cargo.toml` pins `brush-core`. Keep the two
 /// in step: `the_pinned_brush_is_the_one_cargo_resolved` reads `Cargo.lock` to check.
@@ -153,6 +156,106 @@ fn parse_program(line: &str) -> std::result::Result<brush_parser::ast::Program, 
 /// Parse `line` as the shell will before running it. The error is brush's own message.
 pub(crate) fn parse(line: &str) -> std::result::Result<(), String> {
     parse_program(line).map(|_| ())
+}
+
+/// One fault found in a step's shell command line (either a shell syntax error or a
+/// disallowed program or construct), with its place as `arc run` names it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CommandFault {
+    /// Where the offending line sits in `arcform.yaml`, as `arc run` names it
+    /// (for example `"step 'fetch', command"`, `"step 'fetch', precondition command"`,
+    /// or `"step 'fetch', tool version"`).
+    pub place: String,
+    /// Why the line was refused.
+    pub reason: String,
+}
+
+impl fmt::Display for CommandFault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.place, self.reason)
+    }
+}
+
+/// One shell line a step or hook runs, with its place in `arcform.yaml` and the
+/// programs allowed in that slot beyond the core set.
+pub(crate) struct CommandLine<'a> {
+    pub(crate) place: String,
+    pub(crate) line: &'a str,
+    pub(crate) allowed: AllowedPrograms,
+}
+
+/// Collect every shell line `step` runs (its `command:`, any `command:`
+/// preconditions, and any `tool:` precondition `version:` lines — recursing into
+/// inner steps when `step` is a block), each with its place as `arc run` names it
+/// and its allowed-programs set.
+pub(crate) fn step_command_lines<'a>(
+    step: &'a crate::manifest::Step,
+    out: &mut Vec<CommandLine<'a>>,
+) {
+    let place = format!("step '{}'", step.name);
+    let step_tools = step.preconditions.iter().filter_map(|p| match p {
+        crate::precondition::Precondition::Tool { tool } => Some(tool),
+        _ => None,
+    });
+    let step_allowed = AllowedPrograms::from_tools(step_tools);
+    if let Some(command) = &step.command {
+        out.push(CommandLine {
+            place: format!("{place}, command"),
+            line: command.as_str(),
+            allowed: step_allowed.clone(),
+        });
+    }
+    for precondition in &step.preconditions {
+        match precondition {
+            crate::precondition::Precondition::Command { command } => {
+                out.push(CommandLine {
+                    place: format!("{place}, precondition command"),
+                    line: command.as_str(),
+                    allowed: step_allowed.clone(),
+                });
+            }
+            crate::precondition::Precondition::Tool { tool } => {
+                if let Some(version) = &tool.version {
+                    out.push(CommandLine {
+                        place: format!("{place}, tool version"),
+                        line: version.as_str(),
+                        allowed: AllowedPrograms::with_arc_tool(),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(inner) = &step.steps {
+        for child in inner {
+            step_command_lines(child, out);
+        }
+    }
+}
+
+/// Check every shell command line on `step` (its `command:`, any `command:`
+/// preconditions, and any `tool:` precondition `version:` lines — recursing into
+/// inner steps when `step` is a block) with the same shell parser and
+/// allowed-programs rules `arc run` applies before step 1.
+///
+/// Returns an empty list when every line parses and calls only allowed programs
+/// and constructs. Otherwise returns each fault in order with its place as
+/// `arc run` names it.
+pub fn check_step_commands(step: &crate::manifest::Step) -> Vec<CommandFault> {
+    let mut lines = Vec::new();
+    step_command_lines(step, &mut lines);
+    let mut faults = Vec::new();
+    for entry in lines {
+        if let Err(reasons) = check_allowed(entry.line, &entry.allowed) {
+            for reason in reasons {
+                faults.push(CommandFault {
+                    place: entry.place.clone(),
+                    reason,
+                });
+            }
+        }
+    }
+    faults
 }
 
 /// Check that every program and construct in `line` is allowed under `allowed`.
@@ -2868,5 +2971,114 @@ mod tests {
         for ok in ["\"mkdir\" d", "'echo' hi", "\\echo hi"] {
             assert_eq!(check_allowed(ok, &core), Ok(()), "{ok}");
         }
+    }
+
+    #[test]
+    fn check_step_commands_reports_undeclared_program_and_unclosed_quote_and_allows_core() {
+        let parse_step = |yaml: &str| {
+            let manifest = crate::manifest::Manifest::from_yaml_str(yaml).unwrap();
+            manifest.top_level_steps()[0].clone()
+        };
+
+        let core_step = parse_step(
+            "name: t\nsteps:\n  - name: prep\n    command: \"mkdir -p out && printf 'ok\\n' > out/a.txt && cp out/a.txt out/b.txt\"\n",
+        );
+        assert!(check_step_commands(&core_step).is_empty());
+
+        let undeclared = parse_step(
+            "name: t\nsteps:\n  - name: fetch\n    command: \"curl https://example.com\"\n",
+        );
+        let faults = check_step_commands(&undeclared);
+        assert_eq!(faults.len(), 1, "{faults:?}");
+        assert_eq!(faults[0].place, "step 'fetch', command");
+        assert!(
+            faults[0].reason.contains("curl"),
+            "expected curl in reason: {:?}",
+            faults[0]
+        );
+        assert_eq!(
+            faults[0].to_string(),
+            format!("{}: {}", faults[0].place, faults[0].reason)
+        );
+
+        let unclosed =
+            parse_step("name: t\nsteps:\n  - name: broken\n    command: \"echo 'unterminated\"\n");
+        let faults = check_step_commands(&unclosed);
+        assert_eq!(faults.len(), 1, "{faults:?}");
+        assert_eq!(faults[0].place, "step 'broken', command");
+        assert!(
+            faults[0].reason.starts_with("cannot parse command line:"),
+            "expected parse fault: {:?}",
+            faults[0]
+        );
+    }
+
+    #[test]
+    fn check_step_commands_honours_tool_preconditions_and_checks_precondition_slots() {
+        let manifest = crate::manifest::Manifest::from_yaml_str(
+            r#"name: t
+steps:
+  - name: ok_tools
+    command: "faketool --go && bin/localtool && \"$CUSTOM_BIN\" --ok"
+    preconditions:
+      - command: "faketool --check"
+      - tool:
+          name: faketool
+          version: "\"$ARC_TOOL\" --version"
+      - tool:
+          path: ./bin/localtool
+          contents: true
+      - tool:
+          env: CUSTOM_BIN
+          contents: true
+  - name: bad_slots
+    command: "alpha && curl https://example.com"
+    preconditions:
+      - command: "python3 -c 1"
+      - tool:
+          name: alpha
+          version: "alpha --version"
+"#,
+        )
+        .unwrap();
+
+        let steps = manifest.top_level_steps();
+        assert!(check_step_commands(&steps[0]).is_empty());
+
+        let faults = check_step_commands(&steps[1]);
+        let places: Vec<&str> = faults.iter().map(|f| f.place.as_str()).collect();
+        assert_eq!(
+            places,
+            vec![
+                "step 'bad_slots', command",
+                "step 'bad_slots', precondition command",
+                "step 'bad_slots', tool version",
+            ],
+            "{faults:?}"
+        );
+        assert!(faults[0].reason.contains("curl"), "{:?}", faults[0]);
+        assert!(faults[1].reason.contains("python3"), "{:?}", faults[1]);
+        assert!(faults[2].reason.contains("alpha"), "{:?}", faults[2]);
+    }
+
+    #[test]
+    fn check_step_commands_recurses_into_block_steps() {
+        let manifest = crate::manifest::Manifest::from_yaml_str(
+            r#"name: t
+steps:
+  - name: loop_block
+    only_if: "SELECT true"
+    steps:
+      - name: inner_ok
+        command: "echo fine"
+      - name: inner_bad
+        command: "curl https://example.com"
+"#,
+        )
+        .unwrap();
+        let faults = check_step_commands(&manifest.top_level_steps()[0]);
+        assert_eq!(faults.len(), 1, "{faults:?}");
+        assert_eq!(faults[0].place, "step 'inner_bad', command");
+        assert!(faults[0].reason.contains("curl"), "{:?}", faults[0]);
     }
 }
