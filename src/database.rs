@@ -1901,7 +1901,13 @@ pub(super) fn query_duckdb_many(
         }
     }
     for sf_alias in &snowflake_aliases {
-        let secs = u64::try_from(left.as_millis())
+        if clock.is_cancelled() {
+            return Err(cancelled_error());
+        }
+        let Some(step_left) = clock.left() else {
+            return Ok(time_stopped());
+        };
+        let secs = u64::try_from(step_left.as_millis())
             .unwrap_or(u64::MAX)
             .div_ceil(1_000)
             .clamp(1, i32::MAX as u64);
@@ -1912,14 +1918,33 @@ pub(super) fn query_duckdb_many(
             literal(&stmt_sql),
             literal(&secret_name)
         );
-        if let Err(e) = conn.execute_batch(&call) {
-            let err = map_cancel(&clock, failed(&e.to_string(), &all_secrets));
-            if err.code == DatabaseErrorCode::TimeLimit {
-                return Ok(time_stopped());
+        if let Err(err) =
+            run_with_duckdb_guard(&conn, &clock, step_left, |conn| conn.execute_batch(&call))
+        {
+            match err {
+                GuardedErr::Cancelled => return Err(cancelled_error()),
+                GuardedErr::DuckDb {
+                    timed_out: true, ..
+                } => return Ok(time_stopped()),
+                GuardedErr::DuckDb {
+                    error: e,
+                    timed_out: false,
+                } => {
+                    let err = map_cancel(&clock, failed(&e.to_string(), &all_secrets));
+                    if err.code == DatabaseErrorCode::TimeLimit {
+                        return Ok(time_stopped());
+                    }
+                    return Err(err);
+                }
             }
-            return Err(err);
         }
     }
+    if clock.is_cancelled() {
+        return Err(cancelled_error());
+    }
+    let Some(left) = clock.left() else {
+        return Ok(time_stopped());
+    };
     let left = if has_databricks {
         let left_ms = u64::try_from(left.as_millis()).unwrap_or(u64::MAX);
         if let Err(e) = conn.execute_batch(&databricks_statement_timeout(left_ms)) {

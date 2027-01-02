@@ -241,6 +241,19 @@ pub(crate) struct PreflightReport {
     pub unknown_pins: Vec<UnknownPin>,
 }
 
+/// Resolve a caller-supplied Snowflake ADBC driver library value, returning `Some(path)`
+/// only when it is non-empty and names an existing regular file.
+fn process_snowflake_driver_path_from(raw: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    raw.filter(|v| !v.is_empty() && std::path::Path::new(v).is_file())
+        .map(PathBuf::from)
+}
+
+/// Path to a caller-supplied Snowflake ADBC driver library from `SNOWFLAKE_ADBC_DRIVER_PATH`,
+/// when set in the process environment to an existing regular file.
+pub(crate) fn process_snowflake_driver_path() -> Option<PathBuf> {
+    process_snowflake_driver_path_from(std::env::var_os(super::catalogue::SNOWFLAKE_DRIVER_ENV))
+}
+
 /// Every pack the Protocol's steps require, resolved once per run.
 #[derive(Debug, Default)]
 pub(crate) struct PackPlan {
@@ -249,6 +262,8 @@ pub(crate) struct PackPlan {
     /// Pack id -> its resolution.
     targets: BTreeMap<String, PackTarget>,
     store: Option<AssetStore>,
+    #[cfg(test)]
+    snowflake_driver_override: bool,
 }
 
 /// Synthetic step key tracking packs required by lifecycle hooks.
@@ -280,15 +295,44 @@ impl PackPlan {
         Ok(plan)
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_store(&mut self, store: AssetStore) {
+        self.store = Some(store);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_snowflake_driver_override(&mut self, present: bool) {
+        self.snowflake_driver_override = present;
+    }
+
     /// Add packs required by connections that planned steps or lifecycle hooks use
     /// (currently the host's pinned Snowflake ADBC driver pack whenever a step or hook
-    /// attaches a Snowflake connection).
+    /// attaches a Snowflake connection and `SNOWFLAKE_ADBC_DRIVER_PATH` does not already
+    /// point to an existing file).
     pub(crate) fn add_connection_packs(
         &mut self,
         manifest: &Manifest,
         step_needs: &HashMap<String, crate::connection::Needs>,
         hook_needs: &[crate::connection::Needs],
     ) -> Result<()> {
+        #[cfg(test)]
+        let has_driver =
+            process_snowflake_driver_path().is_some() || self.snowflake_driver_override;
+        #[cfg(not(test))]
+        let has_driver = process_snowflake_driver_path().is_some();
+        self.add_connection_packs_with(manifest, step_needs, hook_needs, has_driver)
+    }
+
+    fn add_connection_packs_with(
+        &mut self,
+        manifest: &Manifest,
+        step_needs: &HashMap<String, crate::connection::Needs>,
+        hook_needs: &[crate::connection::Needs],
+        has_process_snowflake_driver: bool,
+    ) -> Result<()> {
+        if has_process_snowflake_driver {
+            return Ok(());
+        }
         let Some((pack_id, _)) = snowflake_driver_pack_for_host() else {
             return Ok(());
         };
@@ -956,5 +1000,67 @@ mod tests {
     fn a_step_with_no_packs_is_never_pack_stale() {
         let plan = plan_with(target(PackPolicy::Rolling, None, Some("bbb")));
         assert_eq!(plan.staleness_reason("other", ""), None);
+    }
+
+    #[test]
+    fn add_connection_packs_skips_snowflake_driver_when_env_points_to_existing_file() {
+        let Some((pack_id, _)) = snowflake_driver_pack_for_host() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let driver = dir.path().join("libadbc_driver_snowflake.dylib");
+        std::fs::write(&driver, b"fake").unwrap();
+        let missing = dir.path().join("does-not-exist.dylib");
+
+        assert_eq!(
+            process_snowflake_driver_path_from(Some(driver.as_os_str().to_os_string())),
+            Some(driver.clone())
+        );
+        assert_eq!(
+            process_snowflake_driver_path_from(Some(missing.as_os_str().to_os_string())),
+            None
+        );
+        assert_eq!(
+            process_snowflake_driver_path_from(Some(std::ffi::OsString::new())),
+            None
+        );
+        assert_eq!(process_snowflake_driver_path_from(None), None);
+
+        let manifest: Manifest = serde_yaml::from_str(
+            "name: sf_env_pack\n\
+             connections:\n\
+             \x20 sf:\n\
+             \x20   type: snowflake\n\
+             \x20   host: acme-test\n\
+             steps:\n\
+             \x20 - name: pull\n\
+             \x20   sql: pull.sql\n\
+             \x20   connection: sf\n",
+        )
+        .unwrap();
+        let mut step_needs = HashMap::new();
+        let mut needs = crate::connection::Needs::none();
+        needs.insert("sf");
+        step_needs.insert("pull".to_string(), needs);
+
+        let mut plan_with_env = PackPlan::default();
+        plan_with_env.set_store(AssetStore::at(dir.path().join("empty_assets")));
+        plan_with_env
+            .add_connection_packs_with(&manifest, &step_needs, &[], true)
+            .unwrap();
+        assert!(
+            plan_with_env.is_empty(),
+            "valid SNOWFLAKE_ADBC_DRIVER_PATH must skip adding {pack_id}"
+        );
+
+        let mut plan_missing = PackPlan::default();
+        plan_missing.set_store(AssetStore::at(dir.path().join("empty_assets")));
+        plan_missing
+            .add_connection_packs_with(&manifest, &step_needs, &[], false)
+            .unwrap();
+        assert!(
+            plan_missing.targets.contains_key(pack_id),
+            "unset or invalid SNOWFLAKE_ADBC_DRIVER_PATH must still register {pack_id}"
+        );
     }
 }

@@ -162,9 +162,7 @@ pub(crate) fn ensure_process_snowflake_driver_single_threaded(
 
 /// Whether `SNOWFLAKE_ADBC_DRIVER_PATH` is already set in this process to an existing file.
 pub(crate) fn has_valid_process_snowflake_driver() -> bool {
-    let env_name = crate::local_assets::catalogue::SNOWFLAKE_DRIVER_ENV;
-    std::env::var_os(env_name)
-        .is_some_and(|existing| !existing.is_empty() && Path::new(&existing).is_file())
+    crate::local_assets::run_plan::process_snowflake_driver_path().is_some()
 }
 
 /// Best-effort startup hook for long-lived single-threaded entry points (such as `arc mcp`

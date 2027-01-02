@@ -208,6 +208,10 @@ pub(super) fn run_pipeline_with_scrubber(
             scrubber_out,
             #[cfg(test)]
             snowflake_oauth_base: None,
+            #[cfg(test)]
+            assets_dir: None,
+            #[cfg(test)]
+            snowflake_driver_path: None,
         },
     )
 }
@@ -228,6 +232,7 @@ pub(super) fn enter_protocol_dir(dir: &Path) -> Result<()> {
         "ARCFORM_REGISTRY_CACHE",
         "FINETYPE_DUCKDB_EXT",
         "ARC_DUCKDB_BIN",
+        "SNOWFLAKE_ADBC_DRIVER_PATH",
     ] {
         if let Some(value) = std::env::var_os(var)
             && let Some(absolute) = absolute_env_path(var, &value)?

@@ -1497,6 +1497,7 @@ impl StepRun<'_> {
                             &progress.env_map,
                             &step.secrets,
                             self.secret_resolver,
+                            Some(self.session.replaced_secrets()),
                         )
                     });
                     let record_env = record_env_owned.as_ref().unwrap_or(&progress.env_map);
@@ -1888,13 +1889,14 @@ impl StepRun<'_> {
             .and_then(|op| Ok((op, self.pack_plan.resolved_for_step(&step.name)?)))
             .and_then(|(op, packs)| {
                 let with = step.with.clone().unwrap_or(serde_yaml::Value::Null);
-                let (mut step_env_owned, mut step_secrets) =
+                let (step_env_owned, mut step_secrets) =
                     if operator::pinned_script::runs_a_carried_script(op.name()) {
                         (
                             Some(env_with_step_secrets(
                                 &progress.env_map,
                                 &step.secrets,
                                 self.secret_resolver,
+                                Some(self.session.replaced_secrets()),
                             )),
                             self.secret_resolver
                                 .resolve_step_secrets(step.secrets.iter().map(String::as_str)),
@@ -1910,13 +1912,6 @@ impl StepRun<'_> {
                 let replaced = self.session.replaced_secrets();
                 if !replaced.is_empty() {
                     step_secrets.overlay_existing(replaced);
-                    if let Some(ref mut env_map) = step_env_owned {
-                        for var in &step.secrets {
-                            if let Some(val) = replaced.get(var) {
-                                env_map.insert(var.clone(), val.clone());
-                            }
-                        }
-                    }
                 }
                 let op_env = step_env_owned.as_ref().unwrap_or(&progress.env_map);
                 let connection = match op.connection(&with) {
@@ -2052,8 +2047,12 @@ impl StepRun<'_> {
             .command
             .as_deref()
             .expect("execute_command_once requires command");
-        let step_env =
-            env_with_step_secrets(&progress.env_map, &step.secrets, self.secret_resolver);
+        let step_env = env_with_step_secrets(
+            &progress.env_map,
+            &step.secrets,
+            self.secret_resolver,
+            Some(self.session.replaced_secrets()),
+        );
         let step_readonly_vars = crate::precondition::ToolConfig::env_vars_for(&step.preconditions);
         self.engine.execute_command(
             command,
@@ -2108,7 +2107,12 @@ impl StepRun<'_> {
         // preconditions, `evaluate_all` passes and the hashes below decide alone.
         if !self.force && !progress.forced_stale.contains(&step.name) {
             let eval_env_owned = step_uses_env_secrets(step).then(|| {
-                env_with_step_secrets(&progress.env_map, &step.secrets, self.secret_resolver)
+                env_with_step_secrets(
+                    &progress.env_map,
+                    &step.secrets,
+                    self.secret_resolver,
+                    Some(self.session.replaced_secrets()),
+                )
             });
             let eval_env = eval_env_owned.as_ref().unwrap_or(&progress.env_map);
             match precondition::evaluate_all(
@@ -2581,6 +2585,7 @@ impl StepRun<'_> {
                             &progress.env_map,
                             &step.secrets,
                             self.secret_resolver,
+                            Some(self.session.replaced_secrets()),
                         )
                     });
                     let record_env = record_env_owned.as_ref().unwrap_or(&progress.env_map);
@@ -2949,7 +2954,12 @@ impl StepRun<'_> {
             held.asked_unix,
             |others| {
                 let env = step_uses_env_secrets(step).then(|| {
-                    env_with_step_secrets(&progress.env_map, &step.secrets, self.secret_resolver)
+                    env_with_step_secrets(
+                        &progress.env_map,
+                        &step.secrets,
+                        self.secret_resolver,
+                        Some(self.session.replaced_secrets()),
+                    )
                 });
                 precondition::evaluate_all(
                     others,

@@ -2440,14 +2440,21 @@ fn a_replaced_refresh_token_is_reported_by_secret_updates_and_reused_in_run() {
     )]);
 
     let updates_path = dir.path().join("updates.json");
+    let empty_assets = tempfile::tempdir().unwrap();
+    let fake_driver = dir.path().join("libadbc_driver_snowflake.dylib");
+    std::fs::write(&fake_driver, b"fake-driver").unwrap();
     let engine = MockEngine::new();
+    engine
+        .statically_linked
+        .borrow_mut()
+        .insert("snowflake".into());
     let state = MockStateBackend::new();
 
-    // Run offline with no installed Snowflake driver pack so the run stops right after
-    // preflight (before step 1), proving preflight exchanged the refresh token and
-    // persisted the rotated refresh token to `--secret-updates` at mode 0600 even when
-    // the run subsequently fails.
-    let run_res = run_with_request(
+    // Run offline with a pre-installed Snowflake driver path so the run completes
+    // without downloading the driver pack, performs one OAuth exchange before step 1,
+    // injects the caller's driver path into each SQL step, and persists the rotated
+    // refresh token to `--secret-updates` at mode 0600.
+    run_with_request(
         dir.path(),
         &engine,
         &state,
@@ -2462,20 +2469,36 @@ fn a_replaced_refresh_token_is_reported_by_secret_updates_and_reused_in_run() {
                 ..Default::default()
             },
             snowflake_oauth_base: Some(base.clone()),
+            assets_dir: Some(empty_assets.path().to_path_buf()),
+            snowflake_driver_path: Some(fake_driver.clone()),
             ..Default::default()
         },
-    );
+    )
+    .expect("offline run with pre-set driver succeeds");
     srv.join().unwrap();
-    // If the developer machine already has the Snowflake driver pack cached in the user
-    // asset store, the run succeeds and executes both steps; otherwise offline mode stops
-    // cleanly at LocalAssetDownloadRefused. Either way, one OAuth exchange occurred and
-    // `--secret-updates` holds the rotated token at mode 0600.
-    match &run_res {
-        Ok(()) => {}
-        Err(Error::LocalAssetDownloadRefused { .. }) => {}
-        other => panic!("unexpected run outcome: {other:?}"),
-    }
     assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // Both SQL steps ran and received the caller's driver path in connection_env.
+    let sql_driver_envs: Vec<Option<String>> = engine
+        .calls
+        .borrow()
+        .iter()
+        .filter_map(|c| match c {
+            MockCall::Sql { connection_env, .. } => Some(
+                connection_env
+                    .get(crate::local_assets::catalogue::SNOWFLAKE_DRIVER_ENV)
+                    .cloned(),
+            ),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sql_driver_envs.len(), 2);
+    assert!(
+        sql_driver_envs
+            .iter()
+            .all(|v| v.as_deref() == Some(fake_driver.to_string_lossy().as_ref())),
+        "expected caller driver path on both SQL steps: {sql_driver_envs:?}"
+    );
 
     // `--secret-updates` wrote the rotated refresh token as JSON at mode 0600.
     let raw = std::fs::read_to_string(&updates_path).unwrap();
@@ -2578,6 +2601,9 @@ fn an_expired_snowflake_sign_in_stops_run_before_step_1() {
         r#"{"error":"invalid_grant","message":"Refresh token expired"}"#,
     )]);
 
+    let empty_assets = tempfile::tempdir().unwrap();
+    let fake_driver = dir.path().join("libadbc_driver_snowflake.dylib");
+    std::fs::write(&fake_driver, b"fake-driver").unwrap();
     let engine = MockEngine::new();
     engine
         .statically_linked
@@ -2590,7 +2616,14 @@ fn an_expired_snowflake_sign_in_stops_run_before_step_1() {
         &engine,
         &state,
         RunRequest {
+            assets: AssetRunOptions {
+                no_download: true,
+                offline: true,
+                ..Default::default()
+            },
             snowflake_oauth_base: Some(base),
+            assets_dir: Some(empty_assets.path().to_path_buf()),
+            snowflake_driver_path: Some(fake_driver),
             ..Default::default()
         },
     )
@@ -3152,5 +3185,211 @@ steps:
     assert!(
         !marker.exists(),
         "earlier step must not have run before manifest validation refused Snowflake write"
+    );
+}
+
+#[test]
+fn snowflake_oauth_is_not_contacted_on_local_or_offline_refusal() {
+    use std::sync::atomic::Ordering;
+
+    // 1. Missing required secret on another runnable step refuses before OAuth exchange.
+    let dir_secret = tempfile::tempdir().unwrap();
+    setup_project(
+        dir_secret.path(),
+        "name: sf_missing_other_secret\n\
+         dotenv: [.env]\n\
+         connections:\n\
+         \x20 warehouse:\n\
+         \x20   type: snowflake\n\
+         \x20   host: acme-prod\n\
+         \x20   database: ANALYTICS\n\
+         \x20   credentials:\n\
+         \x20     refresh_token: ARC_TEST_SF_RT\n\
+         steps:\n\
+         \x20 - name: s1\n\
+         \x20   sql: s1.sql\n\
+         \x20   connection: warehouse\n\
+         \x20 - name: s2\n\
+         \x20   command: echo hi\n\
+         \x20   secrets: [ARC_TEST_MISSING_STEP_SECRET_XYZ]\n",
+        &[
+            ("s1.sql", RECENT_ORDERS),
+            (".env", "ARC_TEST_SF_RT=rt_must_not_rotate_1\n"),
+        ],
+    );
+    let fake_driver = dir_secret.path().join("libadbc_driver_snowflake.dylib");
+    std::fs::write(&fake_driver, b"fake-driver").unwrap();
+    let empty_assets = tempfile::tempdir().unwrap();
+    let (base1, hits1, _srv1) = spawn_snowflake_oauth_server(vec![]);
+    let engine1 = MockEngine::new();
+    engine1
+        .statically_linked
+        .borrow_mut()
+        .insert("snowflake".into());
+    let err1 = run_with_request(
+        dir_secret.path(),
+        &engine1,
+        &MockStateBackend::new(),
+        RunRequest {
+            assets: AssetRunOptions {
+                no_download: true,
+                offline: true,
+                ..Default::default()
+            },
+            snowflake_oauth_base: Some(base1),
+            assets_dir: Some(empty_assets.path().to_path_buf()),
+            snowflake_driver_path: Some(fake_driver),
+            ..Default::default()
+        },
+    )
+    .expect_err("missing step secret must refuse before Snowflake OAuth");
+    assert!(
+        err1.to_string()
+            .contains("ARC_TEST_MISSING_STEP_SECRET_XYZ"),
+        "expected missing secret error, got: {err1}"
+    );
+    assert_eq!(
+        hits1.load(Ordering::SeqCst),
+        0,
+        "Snowflake OAuth endpoint must not be contacted when another step's secret is missing"
+    );
+
+    // 2. Offline mode with a missing Snowflake driver pack refuses before OAuth exchange.
+    if crate::local_assets::catalogue::snowflake_driver_pack_for_host().is_some()
+        && crate::local_assets::run_plan::process_snowflake_driver_path().is_none()
+    {
+        let dir_offline = tempfile::tempdir().unwrap();
+        setup_project(
+            dir_offline.path(),
+            "name: sf_offline_missing_pack\n\
+             dotenv: [.env]\n\
+             connections:\n\
+             \x20 warehouse:\n\
+             \x20   type: snowflake\n\
+             \x20   host: acme-prod\n\
+             \x20   database: ANALYTICS\n\
+             \x20   credentials:\n\
+             \x20     refresh_token: ARC_TEST_SF_RT\n\
+             steps:\n\
+             \x20 - name: s1\n\
+             \x20   sql: s1.sql\n\
+             \x20   connection: warehouse\n",
+            &[
+                ("s1.sql", RECENT_ORDERS),
+                (".env", "ARC_TEST_SF_RT=rt_must_not_rotate_2\n"),
+            ],
+        );
+        let (base2, hits2, _srv2) = spawn_snowflake_oauth_server(vec![]);
+        let engine2 = MockEngine::new();
+        engine2
+            .statically_linked
+            .borrow_mut()
+            .insert("snowflake".into());
+        let err2 = run_with_request(
+            dir_offline.path(),
+            &engine2,
+            &MockStateBackend::new(),
+            RunRequest {
+                assets: AssetRunOptions {
+                    no_download: true,
+                    offline: true,
+                    ..Default::default()
+                },
+                snowflake_oauth_base: Some(base2),
+                assets_dir: Some(empty_assets.path().to_path_buf()),
+                ..Default::default()
+            },
+        )
+        .expect_err("offline run without Snowflake driver pack must refuse before OAuth");
+        assert!(
+            matches!(err2, Error::LocalAssetDownloadRefused { .. }),
+            "expected LocalAssetDownloadRefused, got: {err2:?}"
+        );
+        assert_eq!(
+            hits2.load(Ordering::SeqCst),
+            0,
+            "Snowflake OAuth endpoint must not be contacted when offline pack check refuses"
+        );
+    }
+}
+
+#[test]
+fn command_step_receives_rotated_snowflake_refresh_token_when_declared_in_secrets() {
+    let dir = tempfile::tempdir().unwrap();
+    setup_project(
+        dir.path(),
+        "name: sf_cmd_rotated\n\
+         dotenv: [.env]\n\
+         connections:\n\
+         \x20 warehouse:\n\
+         \x20   type: snowflake\n\
+         \x20   host: acme-prod\n\
+         \x20   database: ANALYTICS\n\
+         \x20   credentials:\n\
+         \x20     refresh_token: ARC_TEST_SF_CMD_RT\n\
+         steps:\n\
+         \x20 - name: pull\n\
+         \x20   sql: pull.sql\n\
+         \x20   connection: warehouse\n\
+         \x20 - name: with_secret\n\
+         \x20   depends_on: [pull]\n\
+         \x20   command: echo with_secret\n\
+         \x20   secrets: [ARC_TEST_SF_CMD_RT]\n\
+         \x20 - name: without_secret\n\
+         \x20   depends_on: [pull]\n\
+         \x20   command: echo without_secret\n",
+        &[
+            ("pull.sql", RECENT_ORDERS),
+            (".env", "ARC_TEST_SF_CMD_RT=rt_initial_cmd_111\n"),
+        ],
+    );
+    let empty_assets = tempfile::tempdir().unwrap();
+    let fake_driver = dir.path().join("libadbc_driver_snowflake.dylib");
+    std::fs::write(&fake_driver, b"fake-driver").unwrap();
+    let (base, _, srv) = spawn_snowflake_oauth_server(vec![(
+        200,
+        r#"{"access_token":"at_cmd_111","refresh_token":"rt_rotated_cmd_222","expires_in":600}"#,
+    )]);
+    let engine = MockEngine::new();
+    engine
+        .statically_linked
+        .borrow_mut()
+        .insert("snowflake".into());
+    run_with_request(
+        dir.path(),
+        &engine,
+        &MockStateBackend::new(),
+        RunRequest {
+            assets: AssetRunOptions {
+                no_download: true,
+                offline: true,
+                ..Default::default()
+            },
+            snowflake_oauth_base: Some(base),
+            assets_dir: Some(empty_assets.path().to_path_buf()),
+            snowflake_driver_path: Some(fake_driver),
+            ..Default::default()
+        },
+    )
+    .expect("run succeeds");
+    srv.join().unwrap();
+
+    let calls = engine.calls.borrow();
+    let cmd_envs: Vec<(&str, Option<&str>)> = calls
+        .iter()
+        .filter_map(|c| match c {
+            MockCall::Command { command, env, .. } => Some((
+                command.as_str(),
+                env.get("ARC_TEST_SF_CMD_RT").map(String::as_str),
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        cmd_envs,
+        vec![
+            ("echo with_secret", Some("rt_rotated_cmd_222")),
+            ("echo without_secret", None),
+        ]
     );
 }
