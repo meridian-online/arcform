@@ -13927,6 +13927,8 @@ steps:
     steps:
       - name: view_one
         sql: view_one.sql
+  - name: total
+    sql: total.sql
 "#,
         ),
         (
@@ -13935,6 +13937,10 @@ steps:
              SELECT price, getenv('ARC_ITEM_TICKER') AS env_ticker \
              FROM ext.source_prices \
              WHERE ticker = '{{ticker}}'",
+        ),
+        (
+            "total.sql",
+            "CREATE OR REPLACE TABLE totals AS SELECT sum(price) AS total FROM ext_prices",
         ),
     ]);
 
@@ -13954,5 +13960,192 @@ steps:
             "SELECT ticker, price, env_ticker FROM ext_prices ORDER BY 1"
         ),
         [["ACME", "10", "ACME"], ["APEX", "25", "APEX"]]
+    );
+    assert_eq!(rows(dir.path(), "SELECT total FROM totals"), [["35"]]);
+
+    // A second unchanged run must skip both the inner view step and the downstream step:
+    // the list's view definition must not leak out of `_arcform_item` into connection planning.
+    run_ok(dir.path());
+    assert_eq!(state_of(dir.path(), "view_one"), "skipped");
+    assert_eq!(state_of(dir.path(), "total"), "skipped");
+}
+
+#[test]
+fn an_items_view_using_in_file_attach_and_variable_stacks_into_main() {
+    let dir = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: companies
+    for_each: { values: [ACME, APEX], key: ticker }
+    steps:
+      - name: load_view
+        sql: load_view.sql
+      - name: use_table
+        sql: use_table.sql
+"#,
+        ),
+        (
+            "load_view.sql",
+            "ATTACH 'data/ext.duckdb' AS inline_ext (READ_ONLY);
+             SET VARIABLE factor = 10;
+             CREATE OR REPLACE VIEW inline_prices AS
+               SELECT price * getvariable('factor') AS scaled
+               FROM inline_ext.source_prices
+               WHERE ticker = '{{ticker}}'",
+        ),
+        (
+            "use_table.sql",
+            "CREATE OR REPLACE TABLE doubled AS
+               SELECT scaled * 2 AS d FROM inline_prices;
+             CREATE VIEW IF NOT EXISTS inline_prices AS
+               SELECT 999 AS scaled;",
+        ),
+    ]);
+
+    std::fs::create_dir_all(dir.path().join("data")).unwrap();
+    let ext = duckdb::Connection::open(dir.path().join("data/ext.duckdb")).unwrap();
+    ext.execute_batch(
+        "CREATE TABLE source_prices (ticker VARCHAR, price BIGINT);
+         INSERT INTO source_prices VALUES ('ACME', 10), ('APEX', 25);",
+    )
+    .unwrap();
+    drop(ext);
+
+    run_ok(dir.path());
+    assert_eq!(
+        rows(
+            dir.path(),
+            "SELECT ticker, scaled FROM inline_prices ORDER BY 1"
+        ),
+        [["ACME", "100"], ["APEX", "250"]]
+    );
+    assert_eq!(
+        rows(dir.path(), "SELECT ticker, d FROM doubled ORDER BY 1"),
+        [["ACME", "200"], ["APEX", "500"]]
+    );
+}
+
+#[test]
+fn an_items_view_respects_step_timeout_and_pipeline_timeout() {
+    // 1) Per-step `timeout_sec` aborts only the slow item's view materialisation while
+    //    the fast item still succeeds and stacks.
+    let dir = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: jobs
+    for_each: { values: [fast, slow], key: k }
+    steps:
+      - name: calc
+        sql: calc.sql
+        timeout_sec: 1
+"#,
+        ),
+        (
+            "calc.sql",
+            "CREATE OR REPLACE VIEW v AS
+               SELECT count(*) AS n
+               FROM range(CASE WHEN '{{k}}' = 'slow' THEN 100000000 ELSE 5 END) a
+               CROSS JOIN range(CASE WHEN '{{k}}' = 'slow' THEN 1000 ELSE 1 END) b",
+        ),
+    ]);
+
+    let (code, stdout, stderr) = run(dir.path());
+    assert_ne!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        stderr.to_lowercase().contains("timed out") || stderr.to_lowercase().contains("timeout"),
+        "expected step timeout message, got: {stderr}"
+    );
+    let l = log(dir.path());
+    assert_eq!(
+        entry(&l, "jobs")["block_info"]["counts"],
+        json!({"done": 1, "not_found": 0, "failed": 1, "not_run": 0})
+    );
+    // `fast` succeeded and was staged, while `slow` timed out so `main.v` is not published yet.
+    assert_eq!(
+        rows(
+            dir.path(),
+            "SELECT count(*) FROM duckdb_tables() WHERE schema_name = 'main' AND table_name = 'v'"
+        ),
+        [["0"]]
+    );
+
+    // 2) Top-level `timeout_sec` aborts the pipeline during view materialisation and
+    //    surfaces a pipeline timeout rather than a block failure.
+    let dir2 = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+timeout_sec: 1
+steps:
+  - name: jobs
+    for_each: { values: [slow, after], key: k }
+    steps:
+      - name: calc
+        sql: calc.sql
+"#,
+        ),
+        (
+            "calc.sql",
+            "CREATE OR REPLACE VIEW v AS
+               SELECT count(*) AS n
+               FROM range(100000000) a
+               CROSS JOIN range(1000) b
+               WHERE '{{k}}' = 'slow'",
+        ),
+    ]);
+
+    let (code2, stdout2, stderr2) = run(dir2.path());
+    assert_ne!(code2, Some(0), "stdout:\n{stdout2}\nstderr:\n{stderr2}");
+    assert!(
+        stderr2.to_lowercase().contains("timeout") || stderr2.to_lowercase().contains("timed out"),
+        "expected pipeline timeout message, got: {stderr2}"
+    );
+    let l2 = log(dir2.path());
+    assert_eq!(
+        entry(&l2, "jobs")["block_info"]["counts"],
+        json!({"done": 0, "not_found": 0, "failed": 0, "not_run": 2})
+    );
+}
+
+#[test]
+fn an_items_replaced_relation_credits_the_final_creating_step() {
+    let dir = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: companies
+    for_each: { values: [ACME], key: ticker }
+    steps:
+      - name: seed_prices
+        sql: seed_prices.sql
+      - name: replace_prices
+        sql: replace_prices.sql
+"#,
+        ),
+        (
+            "seed_prices.sql",
+            "CREATE OR REPLACE TABLE prices AS SELECT 10 AS price;",
+        ),
+        (
+            "replace_prices.sql",
+            "DROP TABLE prices;
+             CREATE OR REPLACE VIEW prices AS SELECT 20 AS price, 'OTHER' AS ticker;",
+        ),
+    ]);
+
+    let (code, stdout, stderr) = run(dir.path());
+    assert_ne!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        stderr.contains("replace_prices"),
+        "expected final creating step 'replace_prices' in error, got: {stderr}"
     );
 }

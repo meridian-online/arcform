@@ -1401,9 +1401,7 @@ fn run_list_block(
                     == AssetKind::Table
                 {
                     let norm = crate::block::normalize_local_table_ident(created);
-                    sql_table_producers
-                        .entry(norm)
-                        .or_insert_with(|| inner.name.clone());
+                    sql_table_producers.insert(norm, inner.name.clone());
                 }
             }
         }
@@ -2770,6 +2768,7 @@ fn run_list_block(
 
         let saved_env = progress.env_map.clone();
         let saved_captured = progress.captured_hashes.clone();
+        let saved_session_defs = run.session.snapshot_definitions();
         for (k, v) in crate::block::item_env(item) {
             progress.env_map.insert(k, v);
         }
@@ -3195,30 +3194,20 @@ fn run_list_block(
             }
         }
 
-        // If SQL ran for this item, either materialise any views under the item's live SQL
-        // session (with `ARC_ITEM_*`/`ARC_PARAM_*`, attached connections, and extensions)
-        // and commit its `_arcform_item` tables into `_arcform_blocks` (when every step of
-        // the item succeeded) or discard them and invalidate its SQL per-item state rows
-        // (so a failed or timed-out item rebuilds `_arcform_item` on the next run).
+        // If SQL ran for this item, either commit its `_arcform_item` tables into
+        // `_arcform_blocks` (when every step of the item succeeded) or discard them and
+        // invalidate its SQL per-item state rows (so a failed or timed-out item rebuilds
+        // `_arcform_item` on the next run).
         if item_sql_started {
             let item_ok =
                 pipeline_timed_out.is_none() && item_failed_step.is_none() && !item_not_found;
             if item_ok {
-                // Materialise any `_arcform_item` views under the producing steps' sessions,
-                // then invalidate the published marker before `keep_item` writes to
+                // Invalidate the published marker before `keep_item` writes to
                 // `_arcform_blocks` so if a later item fails before `publish_tables` runs,
                 // the next recovery run still republishes this item's new rows.
-                let keep_res = run
-                    .materialize_item_views(block, inner_steps, &sql_table_producers, progress)
-                    .and_then(|()| run.state.clear_step_state(&pub_state_key))
-                    .and_then(|_| {
-                        crate::block_tables::keep_item(
-                            run.db_path,
-                            block,
-                            item,
-                            &sql_table_producers,
-                        )
-                    });
+                let keep_res = run.state.clear_step_state(&pub_state_key).and_then(|_| {
+                    crate::block_tables::keep_item(run.db_path, block, item, &sql_table_producers)
+                });
                 match keep_res {
                     Ok(kept) => {
                         any_item_kept_tables |= kept;
@@ -3263,6 +3252,7 @@ fn run_list_block(
 
         progress.env_map = saved_env;
         progress.captured_hashes = saved_captured;
+        run.session.restore_definitions(saved_session_defs);
 
         // Re-hash every owned directory and regular file now that all inner steps of this
         // item have finished, so modifications by a later step of the same item are covered

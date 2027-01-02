@@ -145,47 +145,44 @@ fn shape_hash(list_key: &str, non_key_cols: &[(String, String)]) -> String {
     crate::state::content_hash(buf.as_bytes())[..16].to_string()
 }
 
-/// Return the non-scratch views currently present in `_arcform_item`, in sorted order.
-pub(crate) fn item_views(db: &Path, block_name: &str) -> Result<Vec<String>> {
+/// Return the lowercased names of persistent tables currently present in `_arcform_item`.
+pub(crate) fn item_table_names(db: &Path, step_name: &str) -> Result<HashSet<String>> {
     if !db.exists() {
-        return Ok(Vec::new());
+        return Ok(HashSet::new());
     }
     let conn = crate::scratch_duckdb::open(db).map_err(|e| Error::BlockFailed {
-        step: block_name.to_string(),
+        step: step_name.to_string(),
         reason: format!(
-            "block '{block_name}': could not open database {} to inspect item views: {e}",
+            "step '{step_name}': could not open database {} to inspect item tables: {e}",
             db.display()
         ),
     })?;
     let mut stmt = conn
         .prepare(
-            "SELECT view_name FROM duckdb_views() \
+            "SELECT table_name FROM duckdb_tables() \
              WHERE database_name = current_database() AND schema_name = '_arcform_item' \
-               AND NOT internal AND NOT temporary \
-             ORDER BY 1",
+               AND NOT internal AND NOT temporary",
         )
         .map_err(|e| Error::BlockFailed {
-            step: block_name.to_string(),
-            reason: format!("block '{block_name}': could not list item views: {e}"),
+            step: step_name.to_string(),
+            reason: format!("step '{step_name}': could not list item tables: {e}"),
         })?;
     let mut rows = stmt.query([]).map_err(|e| Error::BlockFailed {
-        step: block_name.to_string(),
-        reason: format!("block '{block_name}': could not list item views: {e}"),
+        step: step_name.to_string(),
+        reason: format!("step '{step_name}': could not list item tables: {e}"),
     })?;
-    let mut views = Vec::new();
+    let mut tables = HashSet::new();
     while let Some(row) = rows.next().map_err(|e| Error::BlockFailed {
-        step: block_name.to_string(),
-        reason: format!("block '{block_name}': could not read item view name: {e}"),
+        step: step_name.to_string(),
+        reason: format!("step '{step_name}': could not read item table name: {e}"),
     })? {
         let name: String = row.get(0).map_err(|e| Error::BlockFailed {
-            step: block_name.to_string(),
-            reason: format!("block '{block_name}': could not read item view name: {e}"),
+            step: step_name.to_string(),
+            reason: format!("step '{step_name}': could not read item table name: {e}"),
         })?;
-        if !name.starts_with(crate::introspect::SCRATCH_PREFIX) {
-            views.push(name);
-        }
+        tables.insert(name.to_lowercase());
     }
-    Ok(views)
+    Ok(tables)
 }
 
 /// Copy every non-scratch table and view that `item` created in `_arcform_item` into keyed
@@ -1780,6 +1777,31 @@ steps:
         assert!(
             err.to_string().contains("missing_storage"),
             "missing staging table must fail closed: {err}"
+        );
+    }
+
+    #[test]
+    fn item_table_names_lists_scratch_tables_and_handles_missing_or_corrupt_db() {
+        let dir = tempfile::tempdir().unwrap();
+        let absent = dir.path().join("absent.duckdb");
+        assert!(item_table_names(&absent, "s").unwrap().is_empty());
+
+        let corrupt = dir.path().join("corrupt.duckdb");
+        std::fs::write(&corrupt, b"not a duckdb database").unwrap();
+        assert!(item_table_names(&corrupt, "s").is_err());
+
+        let db = dir.path().join("ok.duckdb");
+        let conn = duckdb::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE SCHEMA _arcform_item;
+             CREATE TABLE _arcform_item.\"MixedCase\" AS SELECT 1 AS x;
+             CREATE VIEW _arcform_item.v_only AS SELECT 1 AS x;",
+        )
+        .unwrap();
+        drop(conn);
+        assert_eq!(
+            item_table_names(&db, "s").unwrap(),
+            HashSet::from(["mixedcase".to_string()])
         );
     }
 }

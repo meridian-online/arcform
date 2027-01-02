@@ -365,9 +365,6 @@ fn needed_in_scope(
     let mut unqualified_views = BTreeSet::new();
 
     for batch in &batches {
-        if batch.text.is_empty() {
-            continue;
-        }
         let normalized = strip_unicode_spaces(&batch.text);
         let batch_sql = String::from_utf8_lossy(&normalized);
         let tokens = tokenize_sql(&batch_sql);
@@ -1832,6 +1829,208 @@ impl<'a> Lexer<'a> {
         };
         Some(DefKey { kind, schema, name })
     }
+
+    /// Read an unqualified or `_arcform_item.` object name, preserving written case and
+    /// excluding scratch (`__arc_*`) names and objects qualified under other schemas.
+    fn next_item_object_name(&mut self) -> Option<String> {
+        let mut parts = vec![self.next_word()?.text];
+        loop {
+            self.skip_trivia();
+            if self.src.as_bytes().get(self.pos) == Some(&b'.') {
+                self.pos += 1;
+                parts.push(self.next_word()?.text);
+            } else {
+                break;
+            }
+        }
+        let name = match parts.as_slice() {
+            [name] => name.clone(),
+            [schema, name] if schema.eq_ignore_ascii_case("_arcform_item") => name.clone(),
+            _ => return None,
+        };
+        if name.starts_with(crate::introspect::SCRATCH_PREFIX) {
+            return None;
+        }
+        Some(name)
+    }
+}
+
+/// A persistent non-scratch view left in `_arcform_item` by a list SQL step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ItemCreatedView {
+    pub(crate) name: String,
+    pub(crate) if_not_exists: bool,
+}
+
+/// Extract the persistent non-scratch views left in `_arcform_item` at the end of a list
+/// SQL step, preserving each view's written identifier casing and statement order.
+pub(crate) fn item_created_views(sql: &str) -> Vec<ItemCreatedView> {
+    let (batches, _) = cli_batches_and_commands(sql.as_bytes());
+    let mut views: Vec<(String, ItemCreatedView)> = Vec::new();
+    let mut local_tables: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    for batch in &batches {
+        let normalized = strip_unicode_spaces(&batch.text);
+        let batch_sql = String::from_utf8_lossy(&normalized);
+        for (start, end) in statement_byte_ranges(&batch_sql) {
+            let Some(stmt) = batch_sql.get(start..end) else {
+                continue;
+            };
+            apply_item_view_stmt(stmt, &mut views, &mut local_tables);
+        }
+    }
+
+    views.into_iter().map(|(_, v)| v).collect()
+}
+
+fn apply_item_view_stmt(
+    stmt: &str,
+    views: &mut Vec<(String, ItemCreatedView)>,
+    local_tables: &mut std::collections::HashSet<String>,
+) {
+    let mut cur = Lexer::new(stmt);
+    let Some(first) = cur.next_word() else {
+        return;
+    };
+    if first.is_kw("create") {
+        let Some(mut word) = cur.next_word() else {
+            return;
+        };
+        if word.is_kw("or") {
+            let Some(replace) = cur.next_word() else {
+                return;
+            };
+            if !replace.is_kw("replace") {
+                return;
+            }
+            let Some(next) = cur.next_word() else {
+                return;
+            };
+            word = next;
+        }
+        if word.is_kw("temp") || word.is_kw("temporary") {
+            return;
+        }
+        if word.is_kw("persistent") {
+            let Some(next) = cur.next_word() else {
+                return;
+            };
+            word = next;
+        }
+        let is_view = word.is_kw("view");
+        let is_table = word.is_kw("table");
+        if !is_view && !is_table {
+            return;
+        }
+        let mut if_not_exists = false;
+        if cur.peek_word().is_some_and(|w| w.is_kw("if")) {
+            cur.next_word();
+            if !cur.next_word().is_some_and(|w| w.is_kw("not"))
+                || !cur.next_word().is_some_and(|w| w.is_kw("exists"))
+            {
+                return;
+            }
+            if_not_exists = true;
+        }
+        let Some(name) = cur.next_item_object_name() else {
+            return;
+        };
+        let lower = name.to_lowercase();
+        if is_view {
+            if if_not_exists {
+                if !local_tables.contains(&lower) && !views.iter().any(|(k, _)| k == &lower) {
+                    views.push((
+                        lower,
+                        ItemCreatedView {
+                            name,
+                            if_not_exists: true,
+                        },
+                    ));
+                }
+            } else {
+                local_tables.remove(&lower);
+                if let Some((_, slot)) = views.iter_mut().find(|(k, _)| k == &lower) {
+                    *slot = ItemCreatedView {
+                        name,
+                        if_not_exists: false,
+                    };
+                } else {
+                    views.push((
+                        lower,
+                        ItemCreatedView {
+                            name,
+                            if_not_exists: false,
+                        },
+                    ));
+                }
+            }
+        } else if !if_not_exists || !views.iter().any(|(k, _)| k == &lower) {
+            local_tables.insert(lower);
+        }
+    } else if first.is_kw("drop") {
+        let Some(mut word) = cur.next_word() else {
+            return;
+        };
+        if word.is_kw("persistent") {
+            let Some(next) = cur.next_word() else {
+                return;
+            };
+            word = next;
+        }
+        let is_view = word.is_kw("view");
+        let is_table = word.is_kw("table");
+        if !is_view && !is_table {
+            return;
+        }
+        if cur.peek_word().is_some_and(|w| w.is_kw("if")) {
+            cur.next_word();
+            if !cur.next_word().is_some_and(|w| w.is_kw("exists")) {
+                return;
+            }
+        }
+        let Some(name) = cur.next_item_object_name() else {
+            return;
+        };
+        let lower = name.to_lowercase();
+        if is_view {
+            views.retain(|(k, _)| k != &lower);
+        } else {
+            local_tables.remove(&lower);
+        }
+    } else if first.is_kw("alter") {
+        let Some(word) = cur.next_word() else {
+            return;
+        };
+        if !word.is_kw("view") {
+            return;
+        }
+        if cur.peek_word().is_some_and(|w| w.is_kw("if")) {
+            cur.next_word();
+            if !cur.next_word().is_some_and(|w| w.is_kw("exists")) {
+                return;
+            }
+        }
+        let Some(old) = cur.next_item_object_name() else {
+            return;
+        };
+        if !cur.next_word().is_some_and(|w| w.is_kw("rename"))
+            || !cur.next_word().is_some_and(|w| w.is_kw("to"))
+        {
+            return;
+        }
+        let Some(new_word) = cur.next_word() else {
+            return;
+        };
+        let old_lower = old.to_lowercase();
+        if let Some(pos) = views.iter().position(|(k, _)| k == &old_lower) {
+            if new_word.text.starts_with(crate::introspect::SCRATCH_PREFIX) {
+                views.remove(pos);
+            } else {
+                views[pos].0 = new_word.text.to_lowercase();
+                views[pos].1.name = new_word.text;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2967,5 +3166,89 @@ mod tests {
                 "{sql}"
             );
         }
+    }
+
+    #[test]
+    fn item_created_views_tracks_creates_drops_renames_and_shadowing() {
+        let sql = "\
+            CREATE TEMP VIEW tmp_v AS SELECT 1;
+            CREATE TEMPORARY VIEW tmp_v2 AS SELECT 1;
+            CREATE VIEW main.outside_v AS SELECT 1;
+            CREATE VIEW __arc_scratch AS SELECT 1;
+            CREATE TABLE base_t AS SELECT 1 AS x;
+            CREATE VIEW IF NOT EXISTS base_t AS SELECT 2 AS x;
+            CREATE PERSISTENT VIEW Keep_Case AS SELECT 1 AS x;
+            CREATE VIEW IF NOT EXISTS Keep_Case AS SELECT 2 AS x;
+            CREATE OR REPLACE VIEW _arcform_item.\"My\"\"View\" AS SELECT 1 AS x;
+            CREATE VIEW dropped_v AS SELECT 1 AS x;
+            DROP PERSISTENT VIEW IF EXISTS dropped_v;
+            CREATE VIEW old_v AS SELECT 1 AS x;
+            ALTER VIEW IF EXISTS old_v RENAME TO Renamed_V;
+            CREATE VIEW to_scratch AS SELECT 1 AS x;
+            ALTER VIEW to_scratch RENAME TO __arc_hidden;
+            CREATE VIEW IF NOT EXISTS fresh_ine AS SELECT 1 AS x;
+            CREATE TABLE IF NOT EXISTS fresh_ine AS SELECT 1 AS x;
+            DROP TABLE IF EXISTS base_t;
+            CREATE VIEW IF NOT EXISTS base_t AS SELECT 3 AS x;
+        ";
+        assert_eq!(
+            item_created_views(sql),
+            vec![
+                ItemCreatedView {
+                    name: "Keep_Case".to_string(),
+                    if_not_exists: false,
+                },
+                ItemCreatedView {
+                    name: "My\"View".to_string(),
+                    if_not_exists: false,
+                },
+                ItemCreatedView {
+                    name: "Renamed_V".to_string(),
+                    if_not_exists: false,
+                },
+                ItemCreatedView {
+                    name: "fresh_ine".to_string(),
+                    if_not_exists: true,
+                },
+                ItemCreatedView {
+                    name: "base_t".to_string(),
+                    if_not_exists: true,
+                },
+            ]
+        );
+        // Replacing an `IF NOT EXISTS` view unconditionally clears `if_not_exists`.
+        assert_eq!(
+            item_created_views(
+                "CREATE VIEW IF NOT EXISTS v AS SELECT 1;\nCREATE OR REPLACE VIEW V AS SELECT 2;"
+            ),
+            vec![ItemCreatedView {
+                name: "V".to_string(),
+                if_not_exists: false,
+            }]
+        );
+        // Malformed / non-view statements are ignored without creating spurious entries,
+        // and `CREATE TABLE IF NOT EXISTS` over an existing view does not shadow it.
+        assert_eq!(
+            item_created_views(
+                "CREATE OR OTHER VIEW bad1 AS SELECT 1;\n\
+                 CREATE MACRO m(x) AS x;\n\
+                 CREATE VIEW IF bad2 AS SELECT 1;\n\
+                 CREATE VIEW IF NOT bad3 AS SELECT 1;\n\
+                 DROP MACRO m;\n\
+                 DROP VIEW IF bad4;\n\
+                 ALTER TABLE t RENAME TO t2;\n\
+                 ALTER VIEW IF bad5 RENAME TO x;\n\
+                 ALTER VIEW v SET COMMENT 'x';\n\
+                 ALTER VIEW v RENAME bad6;\n\
+                 CREATE VIEW keep_me AS SELECT 1;\n\
+                 CREATE TABLE IF NOT EXISTS keep_me AS SELECT 2;\n\
+                 DROP VIEW keep_me;\n\
+                 CREATE VIEW IF NOT EXISTS keep_me AS SELECT 3;"
+            ),
+            vec![ItemCreatedView {
+                name: "keep_me".to_string(),
+                if_not_exists: true,
+            }]
+        );
     }
 }

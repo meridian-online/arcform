@@ -813,6 +813,14 @@ impl ConnectionSession {
         }
     }
 
+    pub(super) fn snapshot_definitions(&self) -> crate::connection::Definitions {
+        self.definitions.clone()
+    }
+
+    pub(super) fn restore_definitions(&mut self, defs: crate::connection::Definitions) {
+        self.definitions = defs;
+    }
+
     /// Which declared connections `step` reaches indirectly through stored Protocol views or
     /// macros (or `Needs::All` when definitions are unknown, `step`'s SQL cannot be read, or
     /// any referenced view or macro is dynamic).
@@ -889,9 +897,24 @@ impl ConnectionSession {
         }
 
         let mut steps = HashMap::new();
+        // Definitions created inside a `for_each:` block live in `_arcform_item` and are
+        // materialised/dropped before the list finishes; stacked outputs in `main` are
+        // plain tables, so snapshot `defs` on entering a `for_each:` block and restore it
+        // once the loop moves past that block's inner steps (and before post-run hooks).
+        let mut list_saved_defs: Option<(String, crate::connection::Definitions)> = None;
         // A block is walked too: its condition is SQL the engine runs, as a wait's query
         // is, and each connects to the databases it names.
         for step in manifest.in_run_order() {
+            if let Some((ref list_block, _)) = list_saved_defs
+                && manifest.block_of(&step.name).map(|b| b.name.as_str())
+                    != Some(list_block.as_str())
+            {
+                let (_, saved) = list_saved_defs.take().unwrap();
+                defs = saved;
+            }
+            if step.for_each.is_some() {
+                list_saved_defs = Some((step.name.clone(), defs.clone()));
+            }
             // An operator that reaches a connection needs that one attached, and its
             // credentials checked before the first step.
             if let Some(uses) = crate::operator::step_connection(step) {
@@ -957,6 +980,10 @@ impl ConnectionSession {
                     }
                 }
             }
+        }
+
+        if let Some((_, saved)) = list_saved_defs.take() {
+            defs = saved;
         }
 
         for hook in [
