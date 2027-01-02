@@ -1834,7 +1834,7 @@ impl<'a> Lexer<'a> {
     }
 
     /// Read an unqualified or `_arcform_item.` object name, preserving written case and
-    /// excluding scratch (`__arc_*`) names and objects qualified under other schemas.
+    /// excluding objects qualified under other schemas.
     fn next_item_object_name(&mut self) -> Option<String> {
         let mut parts = vec![self.next_word()?.text];
         loop {
@@ -1846,21 +1846,17 @@ impl<'a> Lexer<'a> {
                 break;
             }
         }
-        let name = match parts.as_slice() {
-            [name] => name.clone(),
-            [schema, name] if schema.eq_ignore_ascii_case("_arcform_item") => name.clone(),
-            _ => return None,
-        };
-        if name.starts_with(crate::introspect::SCRATCH_PREFIX) {
-            return None;
+        match parts.as_slice() {
+            [name] => Some(name.clone()),
+            [schema, name] if schema.eq_ignore_ascii_case("_arcform_item") => Some(name.clone()),
+            _ => None,
         }
-        Some(name)
     }
 
     /// Consume one target in a `DROP` comma-separated target list, returning `None` at
     /// end-of-statement or `CASCADE`/`RESTRICT`, `Some(Some(name))` for an unqualified or
-    /// `_arcform_item`-qualified non-scratch target, and `Some(None)` for any other schema
-    /// or `__arc_*` scratch target (so the caller can advance past it to later targets).
+    /// `_arcform_item`-qualified target, and `Some(None)` for any other schema (so the
+    /// caller can advance past it to later targets).
     fn next_drop_target_item_name(&mut self) -> Option<Option<String>> {
         let peek = self.peek_word()?;
         if peek.is_kw("cascade") || peek.is_kw("restrict") {
@@ -1876,15 +1872,13 @@ impl<'a> Lexer<'a> {
                 break;
             }
         }
-        let name = match parts.as_slice() {
-            [name] => name.clone(),
-            [schema, name] if schema.eq_ignore_ascii_case("_arcform_item") => name.clone(),
-            _ => return Some(None),
-        };
-        if name.starts_with(crate::introspect::SCRATCH_PREFIX) {
-            return Some(None);
+        match parts.as_slice() {
+            [name] => Some(Some(name.clone())),
+            [schema, name] if schema.eq_ignore_ascii_case("_arcform_item") => {
+                Some(Some(name.clone()))
+            }
+            _ => Some(None),
         }
-        Some(Some(name))
     }
 }
 
@@ -1980,7 +1974,11 @@ pub(crate) fn item_created_views(
     }
 
     ItemViewAnalysis {
-        views: views.into_iter().map(|(_, v)| v).collect(),
+        views: views
+            .into_iter()
+            .filter(|(lower, _)| !lower.starts_with(crate::introspect::SCRATCH_PREFIX))
+            .map(|(_, v)| v)
+            .collect(),
         session,
     }
 }
@@ -2776,12 +2774,8 @@ fn apply_item_view_stmt(
         };
         let old_lower = old.to_lowercase();
         if let Some(pos) = views.iter().position(|(k, _)| k == &old_lower) {
-            if new_word.text.starts_with(crate::introspect::SCRATCH_PREFIX) {
-                views.remove(pos);
-            } else {
-                views[pos].0 = new_word.text.to_lowercase();
-                views[pos].1.name = new_word.text;
-            }
+            views[pos].0 = new_word.text.to_lowercase();
+            views[pos].1.name = new_word.text;
         }
     }
 }
@@ -4412,6 +4406,38 @@ mod tests {
         assert_eq!(multi_drop_views.views[0].name, "b");
         assert!(!multi_drop_views.views[0].if_not_exists);
         assert!(multi_drop_views.views[0].needs_session_materialization);
+
+        // Scratch (`__arc_*`) views renamed to non-scratch names keep their session
+        // classification, views remaining under `__arc_*` (in any case) are filtered out,
+        // and session-dependent `__arc_*` macros taint views that call them.
+        let scratch_views = item_created_views(
+            "CREATE VIEW __arc_tmp AS SELECT getenv('ARC_ITEM_K') AS k;\n\
+             ALTER VIEW __arc_tmp RENAME TO out_v;\n\
+             CREATE VIEW v_swap AS SELECT getenv('ARC_ITEM_K') AS k;\n\
+             ALTER VIEW v_swap RENAME TO __ARC_HOLD;\n\
+             ALTER VIEW __arc_hold RENAME TO swapped_out;\n\
+             CREATE VIEW v_hide AS SELECT 1 AS x;\n\
+             ALTER VIEW v_hide RENAME TO __ARC_HIDDEN;\n\
+             CREATE VIEW __arc_drop AS SELECT 1 AS x;\n\
+             DROP VIEW __arc_drop;\n\
+             ALTER VIEW __arc_drop RENAME TO never_kept;\n\
+             CREATE MACRO __arc_m(x) AS x * getvariable('factor');\n\
+             CREATE VIEW macro_v AS SELECT __arc_m(x) FROM raw;",
+            &no_conns,
+            &no_defs,
+            &no_cat,
+            &found,
+            false,
+            true,
+        );
+        assert_eq!(
+            scratch_views
+                .views
+                .iter()
+                .map(|v| (v.name.as_str(), v.needs_session_materialization))
+                .collect::<Vec<_>>(),
+            vec![("out_v", true), ("swapped_out", true), ("macro_v", true),]
+        );
 
         // Also pin `looks_like_rendered_file_target` for relative filenames without `/`.
         assert!(looks_like_rendered_file_target("a.csv"));
