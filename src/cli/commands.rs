@@ -246,6 +246,11 @@ pub enum Commands {
         #[arg(long, value_name = "PATH", conflicts_with = "secrets_stdin")]
         secrets_file: Option<PathBuf>,
 
+        /// Write rotated credentials (such as a replaced Snowflake refresh token) as a JSON
+        /// object to this file at mode 0600 on Unix.
+        #[arg(long = "secret-updates", value_name = "FILE")]
+        secret_updates: Option<PathBuf>,
+
         /// Internal: names of secrets forwarded by a parent `run_protocol` step via
         /// `--secrets-stdin` (carries only variable names, never values).
         #[arg(long = "forwarded-secret", hide = true, value_name = "NAME")]
@@ -456,8 +461,8 @@ pub enum Commands {
     /// Look inside a database other than the protocol's own, read-only: list its
     /// tables, describe one, and write a sample of one to Parquet.
     ///
-    /// Reaches PostgreSQL, MySQL, SQL Server, BigQuery, Databricks, SQLite, DuckDB
-    /// files and MongoDB.
+    /// Reaches PostgreSQL, MySQL, SQL Server, BigQuery, Databricks, Snowflake, SQLite,
+    /// DuckDB files and MongoDB.
     /// The database is named either by a connection the protocol declares (`--connection`)
     /// or by one handed over as JSON (`--connection-json`). It is always read-only, whatever
     /// the connection's `read_only:` says. Each request stops after ten seconds unless
@@ -496,6 +501,11 @@ pub struct DatabaseTarget {
     #[arg(long)]
     pub(super) secrets_stdin: bool,
 
+    /// Write rotated Snowflake OAuth refresh tokens to this JSON file (mode 0600 on Unix,
+    /// written atomically; refuses symbolic links).
+    #[arg(long, value_name = "FILE")]
+    pub(super) secret_updates: Option<PathBuf>,
+
     /// Print the answer as JSON on stdout, and an error as
     /// `{"error": "<code>", "message": "..."}` with exit 1.
     #[arg(long)]
@@ -506,9 +516,9 @@ pub struct DatabaseTarget {
 #[derive(Subcommand)]
 pub enum DatabaseCmd {
     /// List the database's tables and views, each with its column names and, where
-    /// the database keeps them, its row count and size. A PostgreSQL, MySQL, SQL Server
-    /// or BigQuery count is the server's estimate; a file's tables are counted, and
-    /// Databricks lists none.
+    /// the database keeps them, its row count and size. A PostgreSQL, MySQL, SQL Server,
+    /// BigQuery or Snowflake count is the server's estimate; a file's tables are counted,
+    /// and Databricks lists none.
     Tables {
         #[command(flatten)]
         target: DatabaseTarget,

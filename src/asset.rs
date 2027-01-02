@@ -16,7 +16,7 @@ use crate::asset_kind::{AssetKind, default_kind_for_declared_name};
 use crate::connection::{
     ConnectionAssetTarget, ConnectionCatalog, ConnectionType, IMPLICIT_ENGINE_ALIAS,
     connection_catalog, databricks_write_refusal, engine_is_runnable, extract_passthrough_query,
-    mongodb_sql_refusal, resolved_step_connection,
+    mongodb_sql_refusal, resolved_step_connection, snowflake_write_refusal,
 };
 use crate::error::{Error, Result};
 use crate::introspect;
@@ -272,6 +272,12 @@ pub(crate) fn read_step_sql(
         )));
     }
     if let Some(reason) = databricks_write_refusal(&manifest.connections, sql) {
+        return Err(Error::ManifestValidation(format!(
+            "step '{}': {reason}",
+            step.name
+        )));
+    }
+    if let Some(reason) = snowflake_write_refusal(&manifest.connections, &manifest.engine, sql) {
         return Err(Error::ManifestValidation(format!(
             "step '{}': {reason}",
             step.name

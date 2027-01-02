@@ -21,6 +21,7 @@ use crate::manifest::{Manifest, Step, check_protocol_name};
 mod needs;
 mod passthrough;
 mod prelude;
+pub(crate) mod snowflake_signin;
 
 pub(crate) use needs::{
     Definitions, Needs, all_connection_names, mongodb_connections_named, needed, prelude_for,
@@ -30,6 +31,7 @@ pub(crate) use passthrough::{
     PassthroughRejection, databricks_write_refusal, extract_passthrough_query,
     extract_passthrough_select, extract_passthrough_select_classified, extract_single_select,
     placed_tokens, query_writes, render_check_passthrough_expr, render_passthrough_sql,
+    snowflake_write_refusal,
 };
 pub use prelude::{
     ConnectionDescriptor, ConnectionPrelude, IMPLICIT_ENGINE_ALIAS, PreludeMode, PreludeOptions,
@@ -206,6 +208,7 @@ impl ConnectionType {
                 "private_key",
                 "private_key_password",
                 "token",
+                "refresh_token",
             ],
             Self::Mongodb => &["user", "password"],
         }
@@ -253,7 +256,10 @@ impl ConnectionType {
 /// Whether a connection of `kind` has no DuckDB extension build for Intel Macs, and
 /// therefore requires a Mac with Apple silicon on macOS.
 pub fn needs_apple_silicon(kind: ConnectionType) -> bool {
-    matches!(kind, ConnectionType::Mssql | ConnectionType::Databricks)
+    matches!(
+        kind,
+        ConnectionType::Mssql | ConnectionType::Databricks | ConnectionType::Snowflake
+    )
 }
 
 /// Refusal message when `kind` requires Apple silicon and `intel_mac` is true.
@@ -583,6 +589,20 @@ fn validate_step_connection(manifest: &Manifest, step: &Step, label: &str) -> Re
         {
             return Err(refuse(format!(
                 "{label}: mongodb_read requires a mongodb connection, and '{}' is {}",
+                uses.name,
+                declared_conn.r#type.canonical_name()
+            )));
+        }
+        if step
+            .op
+            .as_deref()
+            .is_some_and(|op| op == "database_write" || op.starts_with("database_write@"))
+            && declared_conn.r#type == ConnectionType::Snowflake
+        {
+            return Err(refuse(format!(
+                "{label}: connection '{}' is a {} database, which database_write cannot write \
+                 to: it writes to postgres, mysql, mssql, sqlite, duckdb, bigquery, databricks \
+                 and mongodb connections",
                 uses.name,
                 declared_conn.r#type.canonical_name()
             )));
@@ -1454,6 +1474,19 @@ steps:
         );
         assert_eq!(
             apple_silicon_refusal_for(ConnectionType::Databricks, false),
+            None
+        );
+    }
+
+    #[test]
+    fn snowflake_is_refused_on_an_intel_mac() {
+        assert!(needs_apple_silicon(ConnectionType::Snowflake));
+        assert_eq!(
+            apple_silicon_refusal_for(ConnectionType::Snowflake, true).as_deref(),
+            Some("Snowflake needs a Mac with Apple silicon")
+        );
+        assert_eq!(
+            apple_silicon_refusal_for(ConnectionType::Snowflake, false),
             None
         );
     }

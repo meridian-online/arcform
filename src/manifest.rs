@@ -3924,6 +3924,7 @@ mod packs {
                 name: "CLIP ViT-B/32".to_string(),
                 description: "Text and image embeddings".to_string(),
                 operators: vec!["test_pinned_op".to_string()],
+                connections: Vec::new(),
                 policy: PackPolicy::Pinned,
                 revisions: vec![PackRevision {
                     rev: "2026-01".to_string(),
@@ -3944,6 +3945,7 @@ mod packs {
                 name: "International addresses (libpostal)".to_string(),
                 description: "Address parsing data".to_string(),
                 operators: vec!["test_rolling_op".to_string()],
+                connections: Vec::new(),
                 policy: PackPolicy::Rolling,
                 revisions: vec![PackRevision {
                     rev: "2026-03".to_string(),

@@ -389,7 +389,7 @@ pub(super) fn compute_staleness(inputs: &mut StalenessInputs<'_>) -> Result<Stal
             // preconditions while `strip_env` keeps every other declared secret stripped.
             let step_env_owned = match secret_resolver {
                 Some(resolver) if step_uses_env_secrets(step) => {
-                    Some(env_with_step_secrets(env, &step.secrets, resolver))
+                    Some(env_with_step_secrets(env, &step.secrets, resolver, None))
                 }
                 _ => None,
             };

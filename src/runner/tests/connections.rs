@@ -2350,3 +2350,1670 @@ fn generated_sql_step_and_provisionally_skipped_view_record_and_detect_live_need
     assert_eq!(rec_use.sql_hash, expected_other_sh);
     assert_eq!(rec_use.artifact_hash, expected_other_ah);
 }
+
+fn spawn_snowflake_oauth_server(
+    responses: Vec<(u16, &'static str)>,
+) -> (
+    String,
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    std::thread::JoinHandle<()>,
+) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_clone = Arc::clone(&hits);
+    let handle = std::thread::spawn(move || {
+        for (status, body) in responses {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            hits_clone.fetch_add(1, Ordering::SeqCst);
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut content_len = 0usize;
+            loop {
+                let mut line = String::new();
+                let n = reader.read_line(&mut line).unwrap_or(0);
+                if n == 0 || line == "\r\n" || line == "\n" {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':')
+                    && k.trim().eq_ignore_ascii_case("content-length")
+                {
+                    content_len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            if content_len > 0 {
+                let mut sink = vec![0u8; content_len];
+                let _ = reader.read_exact(&mut sink);
+            }
+            let reason = if status == 200 { "OK" } else { "Bad Request" };
+            let resp = format!(
+                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+    (format!("http://{addr}"), hits, handle)
+}
+
+#[test]
+fn a_replaced_refresh_token_is_reported_by_secret_updates_and_reused_in_run() {
+    use std::sync::atomic::Ordering;
+
+    let dir = tempfile::tempdir().unwrap();
+    setup_project(
+        dir.path(),
+        "name: sf_run\n\
+         dotenv: [.env]\n\
+         connections:\n\
+         \x20 warehouse:\n\
+         \x20   type: snowflake\n\
+         \x20   host: acme-prod\n\
+         \x20   database: ANALYTICS\n\
+         \x20   credentials:\n\
+         \x20     refresh_token: ARC_TEST_SF_RT\n\
+         steps:\n\
+         \x20 - name: s1\n\
+         \x20   sql: s1.sql\n\
+         \x20   connection: warehouse\n\
+         \x20 - name: s2\n\
+         \x20   sql: s2.sql\n\
+         \x20   connection: warehouse\n",
+        &[
+            ("s1.sql", RECENT_ORDERS),
+            ("s2.sql", RECENT_ORDERS),
+            (".env", "ARC_TEST_SF_RT=rt_original_12345\n"),
+        ],
+    );
+
+    let (base, hits, srv) = spawn_snowflake_oauth_server(vec![(
+        200,
+        r#"{"access_token":"at_run_99999","refresh_token":"rt_rotated_67890","expires_in":600}"#,
+    )]);
+
+    let updates_path = dir.path().join("updates.json");
+    let empty_assets = tempfile::tempdir().unwrap();
+    let fake_driver = dir.path().join("libadbc_driver_snowflake.dylib");
+    std::fs::write(&fake_driver, b"fake-driver").unwrap();
+    let engine = MockEngine::new();
+    engine
+        .statically_linked
+        .borrow_mut()
+        .insert("snowflake".into());
+    let state = MockStateBackend::new();
+
+    // Run offline with a pre-installed Snowflake driver path so the run completes
+    // without downloading the driver pack, performs one OAuth exchange before step 1,
+    // injects the caller's driver path into each SQL step, and persists the rotated
+    // refresh token to `--secret-updates` at mode 0600.
+    run_with_request(
+        dir.path(),
+        &engine,
+        &state,
+        RunRequest {
+            assets: AssetRunOptions {
+                no_download: true,
+                offline: true,
+                ..Default::default()
+            },
+            overrides: RunOverrides {
+                secret_updates: Some(updates_path.clone()),
+                ..Default::default()
+            },
+            snowflake_oauth_base: Some(base.clone()),
+            assets_dir: Some(empty_assets.path().to_path_buf()),
+            snowflake_driver_path: Some(fake_driver.clone()),
+            ..Default::default()
+        },
+    )
+    .expect("offline run with pre-set driver succeeds");
+    srv.join().unwrap();
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // Both SQL steps ran and received the caller's driver path in connection_env.
+    let sql_driver_envs: Vec<Option<String>> = engine
+        .calls
+        .borrow()
+        .iter()
+        .filter_map(|c| match c {
+            MockCall::Sql { connection_env, .. } => Some(
+                connection_env
+                    .get(crate::local_assets::catalogue::SNOWFLAKE_DRIVER_ENV)
+                    .cloned(),
+            ),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sql_driver_envs.len(), 2);
+    assert!(
+        sql_driver_envs
+            .iter()
+            .all(|v| v.as_deref() == Some(fake_driver.to_string_lossy().as_ref())),
+        "expected caller driver path on both SQL steps: {sql_driver_envs:?}"
+    );
+
+    // `--secret-updates` wrote the rotated refresh token as JSON at mode 0600.
+    let raw = std::fs::read_to_string(&updates_path).unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(parsed["ARC_TEST_SF_RT"], "rt_rotated_67890");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&updates_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "mode was {mode:o}");
+    }
+
+    // Within a single ConnectionSession, the access token is reused across multiple steps
+    // (one HTTP exchange total) and injected into the DuckDB prelude as `AUTH_TYPE 'oauth'`,
+    // never exposing the refresh token. Without `--secret-updates`, the variable name is
+    // recorded for a terminal warning without exposing the rotated value.
+    let (reuse_base, reuse_hits, reuse_srv) = spawn_snowflake_oauth_server(vec![(
+        200,
+        r#"{"access_token":"at_run_99999","refresh_token":"rt_rotated_terminal_2","expires_in":600}"#,
+    )]);
+    let manifest = Manifest::load(dir.path()).unwrap();
+    let dotenv = load_dotenv_files(dir.path(), &manifest.dotenv);
+    let resolver = crate::secrets::SecretResolver::new(None, dotenv);
+    let mut session = ConnectionSession::new_with_updates(
+        &manifest,
+        dir.path(),
+        &dir.path().join("db.duckdb"),
+        &resolver,
+        None,
+        None,
+    );
+    session.set_snowflake_oauth_base(Some(reuse_base));
+    let mut needs = crate::connection::Needs::none();
+    needs.insert("warehouse");
+
+    for _ in 0..2 {
+        let (eff_manifest, eff_lookup) = session
+            .resolve_snowflake_oauth(&manifest, &needs)
+            .unwrap()
+            .expect("snowflake refresh_token resolved");
+        let prelude = crate::connection::prelude_for(
+            &eff_manifest,
+            &needs,
+            dir.path(),
+            &eff_lookup,
+            &crate::connection::PreludeOptions {
+                mode: crate::connection::PreludeMode::Strict,
+                force_read_only: false,
+                include_install: true,
+                statically_linked: std::collections::BTreeSet::new(),
+                installed_extensions: None,
+            },
+        )
+        .unwrap();
+        let joined = prelude.attach_statements.join("\n");
+        assert!(joined.contains("AUTH_TYPE 'oauth'"), "{joined}");
+        assert!(joined.contains("TOKEN 'at_run_99999'"), "{joined}");
+        assert!(!joined.contains("rt_original_12345"), "{joined}");
+        assert!(!joined.contains("rt_rotated_terminal_2"), "{joined}");
+    }
+    reuse_srv.join().unwrap();
+    assert_eq!(reuse_hits.load(Ordering::SeqCst), 1);
+    assert!(session.warned_replaced.contains("ARC_TEST_SF_RT"));
+
+    // Terminal warning names only the variable, never the rotated secret value.
+    let warn = snowflake_replaced_warning("ARC_TEST_SF_RT");
+    assert!(warn.contains("ARC_TEST_SF_RT"), "{warn}");
+    assert!(!warn.contains("rt_rotated_terminal_2"), "{warn}");
+}
+
+#[test]
+fn an_expired_snowflake_sign_in_stops_run_before_step_1() {
+    let dir = tempfile::tempdir().unwrap();
+    setup_project(
+        dir.path(),
+        "name: sf_expired\n\
+         dotenv: [.env]\n\
+         connections:\n\
+         \x20 warehouse:\n\
+         \x20   type: snowflake\n\
+         \x20   host: acme-prod\n\
+         \x20   credentials:\n\
+         \x20     refresh_token: ARC_TEST_SF_RT\n\
+         steps:\n\
+         \x20 - name: s1\n\
+         \x20   sql: s1.sql\n\
+         \x20   connection: warehouse\n",
+        &[
+            ("s1.sql", RECENT_ORDERS),
+            (".env", "ARC_TEST_SF_RT=rt_dead_token_12345\n"),
+        ],
+    );
+
+    let (base, _, srv) = spawn_snowflake_oauth_server(vec![(
+        400,
+        r#"{"error":"invalid_grant","message":"Refresh token expired"}"#,
+    )]);
+
+    let empty_assets = tempfile::tempdir().unwrap();
+    let fake_driver = dir.path().join("libadbc_driver_snowflake.dylib");
+    std::fs::write(&fake_driver, b"fake-driver").unwrap();
+    let engine = MockEngine::new();
+    engine
+        .statically_linked
+        .borrow_mut()
+        .insert("snowflake".into());
+    let state = MockStateBackend::new();
+
+    let err = run_with_request(
+        dir.path(),
+        &engine,
+        &state,
+        RunRequest {
+            assets: AssetRunOptions {
+                no_download: true,
+                offline: true,
+                ..Default::default()
+            },
+            snowflake_oauth_base: Some(base),
+            assets_dir: Some(empty_assets.path().to_path_buf()),
+            snowflake_driver_path: Some(fake_driver),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    srv.join().unwrap();
+
+    let msg = err.to_string();
+    assert!(msg.contains("Sign in to 'warehouse' again"), "{msg}");
+    assert!(!msg.contains("rt_dead_token_12345"), "{msg}");
+    // Refused before step 1: zero SQL steps executed.
+    assert!(
+        !engine
+            .calls
+            .borrow()
+            .iter()
+            .any(|c| matches!(c, MockCall::Sql { .. })),
+        "no SQL step may run after expired Snowflake sign-in: {:?}",
+        engine.calls.borrow()
+    );
+}
+
+#[test]
+fn mid_run_snowflake_token_rotation_updates_run_scrubber_and_stream() {
+    let dir = tempfile::tempdir().unwrap();
+    setup_project(
+        dir.path(),
+        "name: sf_midrun_scrub\n\
+         dotenv: [.env]\n\
+         connections:\n\
+         \x20 warehouse:\n\
+         \x20   type: snowflake\n\
+         \x20   host: acme-prod\n\
+         \x20   credentials:\n\
+         \x20     refresh_token: ARC_TEST_SF_RT\n\
+         steps:\n\
+         \x20 - name: s1\n\
+         \x20   sql: s1.sql\n\
+         \x20   connection: warehouse\n",
+        &[
+            ("s1.sql", RECENT_ORDERS),
+            (".env", "ARC_TEST_SF_RT=rt_midrun_initial_11111\n"),
+        ],
+    );
+
+    // First exchange returns a short-lived token (expires_in: 1s <= REFRESH_LEAD) so the
+    // second resolution mid-run forces a fresh exchange with a new access token and
+    // newly rotated refresh token.
+    let (base, _, srv) = spawn_snowflake_oauth_server(vec![
+        (
+            200,
+            r#"{"access_token":"at_preflight_aaaa1111","refresh_token":"rt_midrun_second_22222","expires_in":1}"#,
+        ),
+        (
+            200,
+            r#"{"access_token":"at_midrun_bbbb2222","refresh_token":"rt_midrun_third_33333","expires_in":600}"#,
+        ),
+    ]);
+
+    let manifest = Manifest::load(dir.path()).unwrap();
+    let dotenv = load_dotenv_files(dir.path(), &manifest.dotenv);
+    let resolver = crate::secrets::SecretResolver::new(None, dotenv);
+    let mut session = ConnectionSession::new_with_updates(
+        &manifest,
+        dir.path(),
+        &dir.path().join("db.duckdb"),
+        &resolver,
+        None,
+        None,
+    );
+    session.set_snowflake_oauth_base(Some(base));
+
+    let mut scrubber = crate::secrets::SecretScrubber::new(Vec::new());
+    let mut stream = contract::RunStream::create(dir.path(), "midrun_scrub_test")
+        .with_scrubber(scrubber.clone());
+    let mut saved_scrubber: Option<crate::secrets::SecretScrubber> = None;
+    let mut scrubber_out = Some(&mut saved_scrubber);
+
+    let mut needs = crate::connection::Needs::none();
+    needs.insert("warehouse");
+
+    // 1. Preflight exchange.
+    let _ = session.resolve_snowflake_oauth(&manifest, &needs).unwrap();
+    session.sync_scrubber(&mut scrubber, Some(&mut stream), &mut scrubber_out);
+    assert!(
+        !scrubber
+            .scrub("at_preflight_aaaa1111")
+            .contains("at_preflight_aaaa1111")
+    );
+    assert!(
+        !scrubber
+            .scrub("rt_midrun_second_22222")
+            .contains("rt_midrun_second_22222")
+    );
+
+    // 2. Mid-run refresh produces a new access token and a third refresh token.
+    let _ = session.resolve_snowflake_oauth(&manifest, &needs).unwrap();
+    session.sync_scrubber(&mut scrubber, Some(&mut stream), &mut scrubber_out);
+    srv.join().unwrap();
+
+    // Run-level scrubber, RunStream, and scrubber_out all scrub the mid-run secrets.
+    let leaked = "leak at_midrun_bbbb2222 and rt_midrun_third_33333";
+    assert!(!scrubber.scrub(leaked).contains("at_midrun_bbbb2222"));
+    assert!(!scrubber.scrub(leaked).contains("rt_midrun_third_33333"));
+    let out_scrub = saved_scrubber.expect("scrubber_out updated");
+    assert!(!out_scrub.scrub(leaked).contains("at_midrun_bbbb2222"));
+    assert!(!out_scrub.scrub(leaked).contains("rt_midrun_third_33333"));
+
+    stream.step(leaked, "failed");
+    let stream_text = std::fs::read_to_string(dir.path().join("midrun_scrub_test.jsonl")).unwrap();
+    assert!(!stream_text.contains("at_midrun_bbbb2222"), "{stream_text}");
+    assert!(
+        !stream_text.contains("rt_midrun_third_33333"),
+        "{stream_text}"
+    );
+}
+
+#[cfg(feature = "http-fetch")]
+#[test]
+fn unusable_secret_updates_path_is_refused_before_any_snowflake_exchange() {
+    let dir = tempfile::tempdir().unwrap();
+    setup_project(
+        dir.path(),
+        r#"name: sf_bad_updates
+dotenv: [.env]
+connections:
+  warehouse:
+    type: snowflake
+    host: acme-test
+    database: ANALYTICS
+    credentials:
+      refresh_token: SF_RT_BAD_UPDATES
+steps:
+  - name: pull
+    sql: pull.sql
+    connection: warehouse
+"#,
+        &[
+            (".env", "SF_RT_BAD_UPDATES=rt_initial_value_999\n"),
+            ("pull.sql", RECENT_ORDERS),
+        ],
+    );
+
+    // Mock server that must NEVER be contacted because validation happens before exchange.
+    let (base, hits, _srv) = spawn_snowflake_oauth_server(vec![]);
+    let missing_target = dir.path().join("missing/dir/new.json");
+
+    let engine = MockEngine::new();
+    let state = MockStateBackend::new();
+    let err = run_with_request(
+        dir.path(),
+        &engine,
+        &state,
+        RunRequest {
+            overrides: RunOverrides {
+                secret_updates: Some(missing_target),
+                ..Default::default()
+            },
+            snowflake_oauth_base: Some(base),
+            ..Default::default()
+        },
+    )
+    .expect_err("missing parent dir for --secret-updates must fail before exchange");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("missing/dir/new.json"),
+        "error should name the unusable path: {msg}"
+    );
+    assert_eq!(
+        hits.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "OAuth token endpoint must not be contacted when --secret-updates is unusable"
+    );
+}
+
+#[cfg(all(unix, feature = "http-fetch"))]
+#[test]
+fn generated_sql_naming_snowflake_receives_driver_env_mid_run() {
+    let dir = tempfile::tempdir().unwrap();
+    setup_project(
+        dir.path(),
+        r#"name: sf_generated_sql
+dotenv: [.env]
+connections:
+  warehouse:
+    type: snowflake
+    host: acme-test
+    database: ANALYTICS
+    credentials:
+      token: SF_ACCESS_TOK
+steps:
+  - name: write_sql
+    command: "mkdir -p models && printf 'CREATE TABLE pulled AS SELECT * FROM warehouse.public.orders;' > models/pull.sql"
+    produces: [models/pull.sql]
+  - name: pull
+    depends_on: [write_sql]
+    sql: models/pull.sql
+"#,
+        &[(".env", "SF_ACCESS_TOK=tok_midrun_driver_check\n")],
+    );
+
+    let manifest = Manifest::load(dir.path()).unwrap();
+    let dotenv = load_dotenv_files(dir.path(), &manifest.dotenv);
+    let resolver = crate::secrets::SecretResolver::new(None, dotenv);
+    let mut session = ConnectionSession::new_with_updates(
+        &manifest,
+        dir.path(),
+        &dir.path().join("db.duckdb"),
+        &resolver,
+        None,
+        None,
+    );
+    // Simulate step 1 having not generated `models/pull.sql` yet during planning:
+    // `snowflake_driver_path` starts as `None`, then step 1 writes `models/pull.sql`
+    // naming `warehouse`, and `for_step_sql` runs with `no_download: true`.
+    session.set_asset_options(crate::local_assets::run_plan::AssetRunOptions {
+        no_download: true,
+        ..Default::default()
+    });
+    assert!(session.snowflake_driver_path.is_none());
+
+    // Write the generated SQL file mid-run.
+    std::fs::create_dir_all(dir.path().join("models")).unwrap();
+    let sql_path = dir.path().join("models/pull.sql");
+    std::fs::write(
+        &sql_path,
+        "CREATE TABLE pulled AS SELECT * FROM warehouse.public.orders;",
+    )
+    .unwrap();
+
+    // If the host already has the pinned Snowflake driver pack installed, `for_step_sql`
+    // resolves it cleanly with `no_download: true` even when `snowflake_driver_path` was
+    // `None` at start. Otherwise, `no_download: true` fails closed with
+    // `LocalAssetDownloadRefused` rather than silently omitting the env var.
+    let mut extensions = ExtensionRecheck::default();
+    let step = manifest
+        .leaves()
+        .into_iter()
+        .find(|s| s.name == "pull")
+        .expect("pull step");
+    let engine = MockEngine::new();
+    let res = session.for_step_sql(&manifest, step, &sql_path, &engine, &mut extensions);
+    match res {
+        Ok(sql_session) => {
+            assert!(
+                sql_session
+                    .env_vars
+                    .contains_key(crate::local_assets::catalogue::SNOWFLAKE_DRIVER_ENV),
+                "mid-run discovered Snowflake step must receive SNOWFLAKE_ADBC_DRIVER_PATH: {:?}",
+                sql_session.env_vars
+            );
+        }
+        Err(Error::LocalAssetDownloadRefused { pack_ids, .. }) => {
+            assert!(
+                pack_ids.contains("snowflake-driver"),
+                "expected clear offline/no-download refusal for snowflake driver: {pack_ids}"
+            );
+        }
+        Err(other) => panic!("unexpected error: {other}"),
+    }
+}
+
+#[cfg(feature = "http-fetch")]
+#[test]
+fn run_protocol_child_rotated_secret_reaches_parent_updates_file_and_next_step() {
+    use crate::contract::{ChecksSummary, ChildRunInfo};
+    use crate::operator::test_run_hook;
+
+    let parent_dir = tempfile::tempdir().unwrap();
+    let child_dir = parent_dir.path().join("child");
+    std::fs::create_dir_all(&child_dir).unwrap();
+    setup_project(&child_dir, "name: child_sf\nsteps: []\n", &[]);
+    let parent_yaml = r#"name: parent_sf
+dotenv: [.env]
+steps:
+  - name: sub_one
+    op: run_protocol@1
+    with:
+      protocol: ./child
+      secrets: [SF_CHILD_RT]
+  - name: sub_two
+    depends_on: [sub_one]
+    op: run_protocol@1
+    with:
+      protocol: ./child
+      secrets: [SF_CHILD_RT]
+"#;
+    setup_project(
+        parent_dir.path(),
+        parent_yaml,
+        &[(".env", "SF_CHILD_RT=rt_child_old_111\n")],
+    );
+    let updates_file = parent_dir.path().join("parent_updates.json");
+    let seen_in_step_two = std::rc::Rc::new(std::cell::RefCell::new(None::<String>));
+    let seen_ref = std::rc::Rc::clone(&seen_in_step_two);
+
+    let ok_info = ChildRunInfo {
+        protocol: "child".to_string(),
+        protocol_name: "child_sf".to_string(),
+        revision: None,
+        source_hash: "0".repeat(64),
+        run_id: "r1".to_string(),
+        log_path: "build/.arcform/subflows/sub_one/work/build/.arcform/runs/r1.json".to_string(),
+        outcome: "passed".to_string(),
+        checks: ChecksSummary::default(),
+        flagged_checks: Vec::new(),
+        failed_step: None,
+    };
+
+    test_run_hook::with(
+        move |_with, ctx| {
+            if ctx.step_name == "sub_one" {
+                assert_eq!(ctx.optional_secret("SF_CHILD_RT"), Some("rt_child_old_111"));
+                // Simulate the child run rotating SF_CHILD_RT via its private --secret-updates.
+                if let Some(sink) = ctx.rotated_secrets {
+                    sink.lock().unwrap().insert(
+                        "SF_CHILD_RT".to_string(),
+                        "rt_child_rotated_222".to_string(),
+                    );
+                }
+                return Ok(crate::engine::StepOutput {
+                    stderr: String::new(),
+                    stdout: None,
+                    report: None,
+                    child_run: Some(ok_info.clone()),
+                });
+            }
+            *seen_ref.borrow_mut() = ctx.optional_secret("SF_CHILD_RT").map(str::to_string);
+            // Simulate step 2 rotating again AND failing: the parent must STILL persist the
+            // rotated token into its `--secret-updates` file!
+            if let Some(sink) = ctx.rotated_secrets {
+                sink.lock().unwrap().insert(
+                    "SF_CHILD_RT".to_string(),
+                    "rt_child_rotated_333".to_string(),
+                );
+            }
+            Err(Error::ChildRunFailed {
+                step: "sub_two".to_string(),
+                code: 1,
+                message: "child failed while leaking rt_child_rotated_333".to_string(),
+                child_run: None,
+                retryable: false,
+            })
+        },
+        || {
+            let engine = MockEngine::new();
+            let state = MockStateBackend::new();
+            let err = run_with_request(
+                parent_dir.path(),
+                &engine,
+                &state,
+                RunRequest {
+                    overrides: RunOverrides {
+                        secret_updates: Some(updates_file.clone()),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )
+            .expect_err("step 2 failed");
+            // Error must be step 2's ChildRunFailed and scrub the rotated token!
+            assert!(
+                err.to_string().contains("sub_two"),
+                "expected sub_two failure, got: {err}"
+            );
+            assert!(
+                !err.to_string().contains("rt_child_rotated_333"),
+                "failing child rotated token leaked in parent error: {err}"
+            );
+        },
+    );
+
+    // Step 2 received step 1's rotated refresh token instead of the stale initial token.
+    assert_eq!(
+        seen_in_step_two.borrow().as_deref(),
+        Some("rt_child_rotated_222")
+    );
+    // Parent's `--secret-updates` file holds step 2's rotated token even though step 2 failed.
+    let saved: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&updates_file).unwrap()).unwrap();
+    assert_eq!(saved["SF_CHILD_RT"], "rt_child_rotated_333");
+}
+
+#[cfg(feature = "http-fetch")]
+#[test]
+fn run_protocol_child_cannot_overwrite_unforwarded_parent_secret() {
+    use crate::contract::{ChecksSummary, ChildRunInfo};
+    use crate::operator::test_run_hook;
+
+    let parent_dir = tempfile::tempdir().unwrap();
+    let child_dir = parent_dir.path().join("child");
+    std::fs::create_dir_all(&child_dir).unwrap();
+    setup_project(&child_dir, "name: child_sf\nsteps: []\n", &[]);
+    let parent_yaml = r#"name: parent_sf
+dotenv: [.env]
+steps:
+  - name: sub_one
+    op: run_protocol@1
+    with:
+      protocol: ./child
+      secrets: [SF_CHILD_RT]
+  - name: sub_two
+    depends_on: [sub_one]
+    op: run_protocol@1
+    with:
+      protocol: ./child
+      secrets: [PARENT_ONLY_SECRET]
+"#;
+    setup_project(
+        parent_dir.path(),
+        parent_yaml,
+        &[(
+            ".env",
+            "SF_CHILD_RT=rt_child_old_111\nPARENT_ONLY_SECRET=parent_secret_original\n",
+        )],
+    );
+    let updates_file = parent_dir.path().join("parent_updates.json");
+    let seen_parent_secret = std::rc::Rc::new(std::cell::RefCell::new(None::<String>));
+    let seen_ref = std::rc::Rc::clone(&seen_parent_secret);
+
+    let ok_info = ChildRunInfo {
+        protocol: "./child".to_string(),
+        protocol_name: "child_sf".to_string(),
+        revision: None,
+        source_hash: "0".repeat(64),
+        run_id: "r1".to_string(),
+        log_path: "build/.arcform/subflows/sub_one/work/build/.arcform/runs/r1.json".to_string(),
+        outcome: "passed".to_string(),
+        checks: ChecksSummary::default(),
+        flagged_checks: Vec::new(),
+        failed_step: None,
+    };
+
+    test_run_hook::with(
+        move |_with, ctx| {
+            if ctx.step_name == "sub_one" {
+                // Attempt to inject an unforwarded parent secret alongside the forwarded one.
+                if let Some(sink) = ctx.rotated_secrets {
+                    let mut guard = sink.lock().unwrap();
+                    guard.insert(
+                        "SF_CHILD_RT".to_string(),
+                        "rt_child_rotated_allowed".to_string(),
+                    );
+                    guard.insert(
+                        "PARENT_ONLY_SECRET".to_string(),
+                        "poisoned_by_child".to_string(),
+                    );
+                }
+                return Ok(crate::engine::StepOutput {
+                    stderr: String::new(),
+                    stdout: None,
+                    report: None,
+                    child_run: Some(ok_info.clone()),
+                });
+            }
+            *seen_ref.borrow_mut() = ctx
+                .optional_secret("PARENT_ONLY_SECRET")
+                .map(str::to_string);
+            Ok(crate::engine::StepOutput {
+                stderr: String::new(),
+                stdout: None,
+                report: None,
+                child_run: Some(ok_info.clone()),
+            })
+        },
+        || {
+            let engine = MockEngine::new();
+            let state = MockStateBackend::new();
+            run_with_request(
+                parent_dir.path(),
+                &engine,
+                &state,
+                RunRequest {
+                    overrides: RunOverrides {
+                        secret_updates: Some(updates_file.clone()),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )
+            .expect("parent run succeeds");
+        },
+    );
+
+    // Step 2 still sees the original parent secret, never the child's injected value.
+    assert_eq!(
+        seen_parent_secret.borrow().as_deref(),
+        Some("parent_secret_original")
+    );
+    // Parent's `--secret-updates` file holds ONLY the forwarded key, never the unforwarded one.
+    let saved: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&updates_file).unwrap()).unwrap();
+    assert_eq!(saved["SF_CHILD_RT"], "rt_child_rotated_allowed");
+    assert!(
+        saved.get("PARENT_ONLY_SECRET").is_none(),
+        "unforwarded secret must not reach parent --secret-updates: {saved}"
+    );
+}
+
+#[cfg(feature = "http-fetch")]
+#[test]
+fn database_write_to_snowflake_is_refused_before_any_step_or_oauth_exchange() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("earlier_step_ran.txt");
+    setup_project(
+        dir.path(),
+        &format!(
+            r#"name: sf_write_refused
+dotenv: [.env]
+connections:
+  warehouse:
+    type: snowflake
+    host: acme-test
+    database: ANALYTICS
+    schema: PUBLIC
+    read_only: false
+    credentials:
+      refresh_token: SF_RT_WRITE_REFUSED
+steps:
+  - name: prepare
+    command: "printf ran > {}"
+    produces: [earlier_step_ran.txt]
+  - name: send
+    depends_on: [prepare]
+    op: database_write@1
+    with:
+      table: out_tbl
+      connection: warehouse
+      into: dst
+      mode: replace
+"#,
+            marker.display()
+        ),
+        &[(".env", "SF_RT_WRITE_REFUSED=rt_must_not_exchange\n")],
+    );
+
+    let (base, hits, _srv) = spawn_snowflake_oauth_server(vec![]);
+    let engine = MockEngine::new();
+    let state = MockStateBackend::new();
+    let err = run_with_request(
+        dir.path(),
+        &engine,
+        &state,
+        RunRequest {
+            snowflake_oauth_base: Some(base),
+            ..Default::default()
+        },
+    )
+    .expect_err("database_write to Snowflake must fail before any step or OAuth exchange");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("is a snowflake database, which database_write cannot write to"),
+        "expected unsupported-database refusal, got: {msg}"
+    );
+    assert_eq!(
+        hits.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "OAuth token endpoint must not be contacted for an unsupported database_write target"
+    );
+    assert!(
+        !marker.exists(),
+        "earlier step must not have run before manifest validation refused Snowflake write"
+    );
+}
+
+#[test]
+fn snowflake_oauth_is_not_contacted_on_local_or_offline_refusal() {
+    use std::sync::atomic::Ordering;
+
+    // 1. Missing required secret on another runnable step refuses before OAuth exchange.
+    let dir_secret = tempfile::tempdir().unwrap();
+    setup_project(
+        dir_secret.path(),
+        "name: sf_missing_other_secret\n\
+         dotenv: [.env]\n\
+         connections:\n\
+         \x20 warehouse:\n\
+         \x20   type: snowflake\n\
+         \x20   host: acme-prod\n\
+         \x20   database: ANALYTICS\n\
+         \x20   credentials:\n\
+         \x20     refresh_token: ARC_TEST_SF_RT\n\
+         steps:\n\
+         \x20 - name: s1\n\
+         \x20   sql: s1.sql\n\
+         \x20   connection: warehouse\n\
+         \x20 - name: s2\n\
+         \x20   command: echo hi\n\
+         \x20   secrets: [ARC_TEST_MISSING_STEP_SECRET_XYZ]\n",
+        &[
+            ("s1.sql", RECENT_ORDERS),
+            (".env", "ARC_TEST_SF_RT=rt_must_not_rotate_1\n"),
+        ],
+    );
+    let fake_driver = dir_secret.path().join("libadbc_driver_snowflake.dylib");
+    std::fs::write(&fake_driver, b"fake-driver").unwrap();
+    let empty_assets = tempfile::tempdir().unwrap();
+    let (base1, hits1, _srv1) = spawn_snowflake_oauth_server(vec![]);
+    let engine1 = MockEngine::new();
+    engine1
+        .statically_linked
+        .borrow_mut()
+        .insert("snowflake".into());
+    let err1 = run_with_request(
+        dir_secret.path(),
+        &engine1,
+        &MockStateBackend::new(),
+        RunRequest {
+            assets: AssetRunOptions {
+                no_download: true,
+                offline: true,
+                ..Default::default()
+            },
+            snowflake_oauth_base: Some(base1),
+            assets_dir: Some(empty_assets.path().to_path_buf()),
+            snowflake_driver_path: Some(fake_driver),
+            ..Default::default()
+        },
+    )
+    .expect_err("missing step secret must refuse before Snowflake OAuth");
+    assert!(
+        err1.to_string()
+            .contains("ARC_TEST_MISSING_STEP_SECRET_XYZ"),
+        "expected missing secret error, got: {err1}"
+    );
+    assert_eq!(
+        hits1.load(Ordering::SeqCst),
+        0,
+        "Snowflake OAuth endpoint must not be contacted when another step's secret is missing"
+    );
+
+    // 2. Offline mode with a missing Snowflake driver pack refuses before OAuth exchange.
+    if crate::local_assets::catalogue::snowflake_driver_pack_for_host().is_some()
+        && crate::local_assets::run_plan::process_snowflake_driver_path().is_none()
+    {
+        let dir_offline = tempfile::tempdir().unwrap();
+        setup_project(
+            dir_offline.path(),
+            "name: sf_offline_missing_pack\n\
+             dotenv: [.env]\n\
+             connections:\n\
+             \x20 warehouse:\n\
+             \x20   type: snowflake\n\
+             \x20   host: acme-prod\n\
+             \x20   database: ANALYTICS\n\
+             \x20   credentials:\n\
+             \x20     refresh_token: ARC_TEST_SF_RT\n\
+             steps:\n\
+             \x20 - name: s1\n\
+             \x20   sql: s1.sql\n\
+             \x20   connection: warehouse\n",
+            &[
+                ("s1.sql", RECENT_ORDERS),
+                (".env", "ARC_TEST_SF_RT=rt_must_not_rotate_2\n"),
+            ],
+        );
+        let (base2, hits2, _srv2) = spawn_snowflake_oauth_server(vec![]);
+        let engine2 = MockEngine::new();
+        engine2
+            .statically_linked
+            .borrow_mut()
+            .insert("snowflake".into());
+        let err2 = run_with_request(
+            dir_offline.path(),
+            &engine2,
+            &MockStateBackend::new(),
+            RunRequest {
+                assets: AssetRunOptions {
+                    no_download: true,
+                    offline: true,
+                    ..Default::default()
+                },
+                snowflake_oauth_base: Some(base2),
+                assets_dir: Some(empty_assets.path().to_path_buf()),
+                ..Default::default()
+            },
+        )
+        .expect_err("offline run without Snowflake driver pack must refuse before OAuth");
+        assert!(
+            matches!(err2, Error::LocalAssetDownloadRefused { .. }),
+            "expected LocalAssetDownloadRefused, got: {err2:?}"
+        );
+        assert_eq!(
+            hits2.load(Ordering::SeqCst),
+            0,
+            "Snowflake OAuth endpoint must not be contacted when offline pack check refuses"
+        );
+    }
+}
+
+#[test]
+fn command_step_receives_rotated_snowflake_refresh_token_when_declared_in_secrets() {
+    let dir = tempfile::tempdir().unwrap();
+    setup_project(
+        dir.path(),
+        "name: sf_cmd_rotated\n\
+         dotenv: [.env]\n\
+         connections:\n\
+         \x20 warehouse:\n\
+         \x20   type: snowflake\n\
+         \x20   host: acme-prod\n\
+         \x20   database: ANALYTICS\n\
+         \x20   credentials:\n\
+         \x20     refresh_token: ARC_TEST_SF_CMD_RT\n\
+         steps:\n\
+         \x20 - name: pull\n\
+         \x20   sql: pull.sql\n\
+         \x20   connection: warehouse\n\
+         \x20 - name: with_secret\n\
+         \x20   depends_on: [pull]\n\
+         \x20   command: echo with_secret\n\
+         \x20   secrets: [ARC_TEST_SF_CMD_RT]\n\
+         \x20 - name: without_secret\n\
+         \x20   depends_on: [pull]\n\
+         \x20   command: echo without_secret\n",
+        &[
+            ("pull.sql", RECENT_ORDERS),
+            (".env", "ARC_TEST_SF_CMD_RT=rt_initial_cmd_111\n"),
+        ],
+    );
+    let empty_assets = tempfile::tempdir().unwrap();
+    let fake_driver = dir.path().join("libadbc_driver_snowflake.dylib");
+    std::fs::write(&fake_driver, b"fake-driver").unwrap();
+    let (base, _, srv) = spawn_snowflake_oauth_server(vec![(
+        200,
+        r#"{"access_token":"at_cmd_111","refresh_token":"rt_rotated_cmd_222","expires_in":600}"#,
+    )]);
+    let engine = MockEngine::new();
+    engine
+        .statically_linked
+        .borrow_mut()
+        .insert("snowflake".into());
+    run_with_request(
+        dir.path(),
+        &engine,
+        &MockStateBackend::new(),
+        RunRequest {
+            assets: AssetRunOptions {
+                no_download: true,
+                offline: true,
+                ..Default::default()
+            },
+            snowflake_oauth_base: Some(base),
+            assets_dir: Some(empty_assets.path().to_path_buf()),
+            snowflake_driver_path: Some(fake_driver),
+            ..Default::default()
+        },
+    )
+    .expect("run succeeds");
+    srv.join().unwrap();
+
+    let calls = engine.calls.borrow();
+    let cmd_envs: Vec<(&str, Option<&str>)> = calls
+        .iter()
+        .filter_map(|c| match c {
+            MockCall::Command { command, env, .. } => Some((
+                command.as_str(),
+                env.get("ARC_TEST_SF_CMD_RT").map(String::as_str),
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        cmd_envs,
+        vec![
+            ("echo with_secret", Some("rt_rotated_cmd_222")),
+            ("echo without_secret", None),
+        ]
+    );
+}
+
+#[cfg(feature = "http-fetch")]
+#[test]
+fn mid_run_discovered_snowflake_oauth_defers_exchange_until_local_checks_pass() {
+    use std::sync::atomic::Ordering;
+
+    if crate::local_assets::catalogue::snowflake_driver_pack_for_host().is_none()
+        || crate::local_assets::run_plan::process_snowflake_driver_path().is_some()
+    {
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    setup_project(
+        dir.path(),
+        r#"name: sf_midrun_oauth_defer
+dotenv: [.env]
+connections:
+  warehouse:
+    type: snowflake
+    host: acme-test
+    database: ANALYTICS
+    credentials:
+      refresh_token: SF_MIDRUN_RT
+steps:
+  - name: write_sql
+    command: "echo generate"
+    produces: [models/pull.sql]
+  - name: pull
+    depends_on: [write_sql]
+    sql: models/pull.sql
+"#,
+        &[(".env", "SF_MIDRUN_RT=rt_midrun_must_not_rotate\n")],
+    );
+
+    // Mock server ready to answer 200 OK if contacted — proving refusal happens before
+    // any HTTP exchange rather than failing due to a closed socket.
+    let (base, hits, _srv) = spawn_snowflake_oauth_server(vec![(
+        200,
+        r#"{"access_token":"at_midrun_ok","refresh_token":"rt_midrun_rotated","expires_in":600}"#,
+    )]);
+
+    let empty_assets = tempfile::tempdir().unwrap();
+    let manifest = Manifest::load(dir.path()).unwrap();
+    let dotenv = load_dotenv_files(dir.path(), &manifest.dotenv);
+    let resolver = crate::secrets::SecretResolver::new(None, dotenv);
+    let mut session = ConnectionSession::new_with_updates(
+        &manifest,
+        dir.path(),
+        &dir.path().join("db.duckdb"),
+        &resolver,
+        None,
+        None,
+    );
+    session.set_snowflake_oauth_base(Some(base));
+    session.set_assets_dir(Some(empty_assets.path().to_path_buf()));
+    session.set_asset_options(crate::local_assets::run_plan::AssetRunOptions {
+        no_download: true,
+        ..Default::default()
+    });
+
+    // Simulate step 1 generating `models/pull.sql` naming `warehouse` mid-run.
+    std::fs::create_dir_all(dir.path().join("models")).unwrap();
+    let sql_path = dir.path().join("models/pull.sql");
+    std::fs::write(
+        &sql_path,
+        "CREATE TABLE pulled AS SELECT * FROM warehouse.public.orders;",
+    )
+    .unwrap();
+
+    let mut extensions = ExtensionRecheck::default();
+    let step = manifest
+        .leaves()
+        .into_iter()
+        .find(|s| s.name == "pull")
+        .expect("pull step");
+    let engine = MockEngine::new();
+    engine
+        .statically_linked
+        .borrow_mut()
+        .insert("snowflake".into());
+
+    // 1. With missing driver pack and `no_download: true`, `for_step_sql` refuses with
+    //    `LocalAssetDownloadRefused` and NEVER contacts Snowflake OAuth (`hits == 0`).
+    let Err(err) = session.for_step_sql(&manifest, step, &sql_path, &engine, &mut extensions)
+    else {
+        panic!("missing driver under no_download must refuse before OAuth exchange");
+    };
+    assert!(
+        matches!(err, Error::LocalAssetDownloadRefused { .. }),
+        "expected LocalAssetDownloadRefused, got: {err:?}"
+    );
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "mid-run Snowflake OAuth must not be contacted when driver pack check refuses"
+    );
+
+    // 2. Once a driver path is available, the same mid-run step exchanges the refresh
+    //    token once and returns both the live access token prelude and driver env var.
+    let fake_driver = dir.path().join("libadbc_driver_snowflake.dylib");
+    std::fs::write(&fake_driver, b"fake-driver").unwrap();
+    session.set_snowflake_driver_path(Some(fake_driver.clone()));
+    let sql_session = session
+        .for_step_sql(&manifest, step, &sql_path, &engine, &mut extensions)
+        .expect("mid-run step succeeds once driver is available");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    let prelude_sql = sql_session.prelude_sql.expect("prelude SQL built");
+    assert!(
+        prelude_sql.contains("TOKEN 'at_midrun_ok'"),
+        "{prelude_sql}"
+    );
+    assert!(
+        !prelude_sql.contains("__arc_preflight_placeholder__"),
+        "{prelude_sql}"
+    );
+    assert_eq!(
+        sql_session
+            .env_vars
+            .get(crate::local_assets::catalogue::SNOWFLAKE_DRIVER_ENV)
+            .map(String::as_str),
+        Some(fake_driver.to_string_lossy().as_ref())
+    );
+}
+
+#[cfg(feature = "http-fetch")]
+#[test]
+fn database_write_reading_snowflake_source_refuses_missing_process_driver_before_oauth() {
+    use std::sync::atomic::Ordering;
+
+    if crate::connection::apple_silicon_refusal(crate::connection::ConnectionType::Snowflake)
+        .is_some()
+    {
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let sqlite_path = dir.path().join("dst.sqlite");
+    std::fs::write(&sqlite_path, b"").unwrap();
+    setup_project(
+        dir.path(),
+        r#"name: sf_source_db_write
+dotenv: [.env]
+connections:
+  up:
+    type: snowflake
+    host: acme-test
+    database: ANALYTICS
+    credentials:
+      refresh_token: SF_SRC_WRITE_RT
+  dst:
+    type: sqlite
+    path: dst.sqlite
+    read_only: false
+steps:
+  - name: prep
+    command: echo prep
+  - name: export
+    depends_on: [prep]
+    op: database_write@1
+    with:
+      table: up.orders
+      connection: dst
+      into: out_orders
+      mode: replace
+"#,
+        &[(".env", "SF_SRC_WRITE_RT=rt_db_write_must_not_rotate\n")],
+    );
+
+    let (base, hits, _srv) = spawn_snowflake_oauth_server(vec![(
+        200,
+        r#"{"access_token":"at_unused","refresh_token":"rt_unused","expires_in":600}"#,
+    )]);
+
+    // Supply a distinct path that does NOT match process env `SNOWFLAKE_ADBC_DRIVER_PATH`.
+    let empty_assets = tempfile::tempdir().unwrap();
+    let fake_driver = dir.path().join("unmatched_libadbc_driver_snowflake.dylib");
+    std::fs::write(&fake_driver, b"fake").unwrap();
+
+    // 1. Full `run_with_request` refuses before step 1 (zero steps run, zero OAuth hits)
+    //    when planning sees `export` (database_write@1) reading `up.orders`.
+    let run_engine = MockEngine::new();
+    run_engine
+        .statically_linked
+        .borrow_mut()
+        .insert("snowflake".into());
+    run_engine
+        .statically_linked
+        .borrow_mut()
+        .insert("sqlite".into());
+    let run_err = run_with_request(
+        dir.path(),
+        &run_engine,
+        &MockStateBackend::new(),
+        RunRequest {
+            assets: AssetRunOptions {
+                no_download: true,
+                offline: true,
+                ..Default::default()
+            },
+            snowflake_oauth_base: Some(base.clone()),
+            assets_dir: Some(empty_assets.path().to_path_buf()),
+            snowflake_driver_path: Some(fake_driver.clone()),
+            ..Default::default()
+        },
+    )
+    .expect_err("full run must refuse database_write reading Snowflake before step 1 and OAuth");
+    let run_msg = run_err.to_string();
+    assert!(
+        matches!(
+            run_err,
+            Error::ConnectionUnavailable { ref connection, .. } if connection == "up"
+        ),
+        "expected ConnectionUnavailable for 'up', got: {run_err:?}"
+    );
+    assert!(
+        run_msg.contains(crate::local_assets::catalogue::SNOWFLAKE_DRIVER_ENV),
+        "error must name SNOWFLAKE_ADBC_DRIVER_PATH, got: {run_msg}"
+    );
+    assert!(
+        !run_msg.contains("credential"),
+        "error must not call driver path a credential: {run_msg}"
+    );
+    assert!(
+        !run_engine
+            .calls
+            .borrow()
+            .iter()
+            .any(|c| matches!(c, MockCall::Command { .. } | MockCall::Sql { .. })),
+        "no upstream step may execute when database_write Snowflake source lacks process driver"
+    );
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "full run must not contact Snowflake OAuth when database_write source lacks process driver"
+    );
+
+    // 2. Mid-run `for_operator` also refuses before OAuth for views discovered mid-run.
+    let manifest = Manifest::load(dir.path()).unwrap();
+    let dotenv = load_dotenv_files(dir.path(), &manifest.dotenv);
+    let resolver = crate::secrets::SecretResolver::new(None, dotenv);
+    let db_path = dir.path().join("db.duckdb");
+    let mut session =
+        ConnectionSession::new_with_updates(&manifest, dir.path(), &db_path, &resolver, None, None);
+    session.set_snowflake_oauth_base(Some(base));
+    // Record the view definition `v -> up` as `mk_view` would during a run.
+    session.record_sql("CREATE VIEW v AS SELECT * FROM up.t;");
+    session.set_snowflake_driver_path(Some(fake_driver));
+
+    // When `export` is skipped (not in `will_run`), preflight does not refuse.
+    let mut export_needs = crate::connection::Needs::none();
+    export_needs.insert("up");
+    let step_needs_map = HashMap::from([("export".to_string(), export_needs)]);
+    session
+        .preflight_write_operator_snowflake_sources(
+            &manifest,
+            &std::collections::HashSet::new(),
+            &step_needs_map,
+        )
+        .expect("skipped database_write step must not fail Snowflake source driver preflight");
+
+    let engine = MockEngine::new();
+    engine
+        .statically_linked
+        .borrow_mut()
+        .insert("snowflake".into());
+    engine
+        .statically_linked
+        .borrow_mut()
+        .insert("sqlite".into());
+    let mut extensions = ExtensionRecheck::default();
+    let uses = crate::operator::ConnectionUse {
+        name: "dst",
+        writes: true,
+        reads: Some("v"),
+    };
+    let Err(err) = session.for_operator(&manifest, &uses, &db_path, &engine, &mut extensions)
+    else {
+        panic!("database_write reading Snowflake without matching process driver must refuse");
+    };
+    let msg = err.to_string();
+    assert!(
+        matches!(
+            err,
+            Error::ConnectionUnavailable { ref connection, .. } if connection == "up"
+        ),
+        "expected ConnectionUnavailable for 'up', got: {err:?}"
+    );
+    assert!(
+        msg.contains(crate::local_assets::catalogue::SNOWFLAKE_DRIVER_ENV),
+        "error must name SNOWFLAKE_ADBC_DRIVER_PATH, got: {msg}"
+    );
+    assert!(
+        !msg.contains("credential"),
+        "error must not call driver path a credential: {msg}"
+    );
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "Snowflake OAuth server must not be contacted when process driver env is unset/mismatched"
+    );
+}
+
+#[test]
+fn read_only_snowflake_refuses_direct_snowflake_query_writes_in_run_and_allows_read_only_false() {
+    let dir = tempfile::tempdir().unwrap();
+    let bad_sql =
+        "CREATE TABLE x AS SELECT * FROM snowflake_query('DROP TABLE orders', '__arc_conn_wh');";
+    setup_project(
+        dir.path(),
+        r#"name: sf_ro_guard
+dotenv: [.env]
+connections:
+  wh:
+    type: snowflake
+    host: acme-test
+    database: ANALYTICS
+    credentials:
+      token: SF_RO_TOK
+steps:
+  - name: bad
+    sql: bad.sql
+"#,
+        &[("bad.sql", bad_sql), (".env", "SF_RO_TOK=tok_12345\n")],
+    );
+    let manifest = Manifest::load(dir.path()).unwrap();
+    let step = &manifest.top_level_steps()[0];
+    let catalog = crate::connection::connection_catalog(&manifest);
+
+    // 1. Asset graph SQL reading refuses direct snowflake_query write on read-only connection.
+    let asset_err = crate::asset::read_step_sql(&manifest, step, bad_sql, None, &catalog)
+        .expect_err("read_step_sql must refuse direct snowflake_query DDL on read-only connection");
+    assert!(
+        asset_err
+            .to_string()
+            .contains("connection 'wh' is read-only"),
+        "unexpected error: {asset_err}"
+    );
+
+    // 2. Runtime `for_step_sql` also refuses (covering SQL hooks, checks, measures, inline SQL,
+    //    and generated SQL files).
+    let dotenv = load_dotenv_files(dir.path(), &manifest.dotenv);
+    let resolver = crate::secrets::SecretResolver::new(None, dotenv);
+    let mut session = ConnectionSession::new_with_updates(
+        &manifest,
+        dir.path(),
+        &dir.path().join("db.duckdb"),
+        &resolver,
+        None,
+        None,
+    );
+    let engine = MockEngine::new();
+    engine
+        .statically_linked
+        .borrow_mut()
+        .insert("snowflake".into());
+    let mut extensions = ExtensionRecheck::default();
+    let Err(run_err) = session.for_step_sql(
+        &manifest,
+        step,
+        &dir.path().join("bad.sql"),
+        &engine,
+        &mut extensions,
+    ) else {
+        panic!("for_step_sql must refuse direct snowflake_query DDL on read-only connection");
+    };
+    assert!(
+        run_err.to_string().contains("connection 'wh' is read-only"),
+        "unexpected error: {run_err}"
+    );
+
+    // 3. With `read_only: false`, the same direct `snowflake_query` write is allowed.
+    let dir_rw = tempfile::tempdir().unwrap();
+    let rw_sql =
+        "CREATE TABLE x AS SELECT * FROM snowflake_query('DELETE FROM orders', '__arc_conn_wh');";
+    setup_project(
+        dir_rw.path(),
+        r#"name: sf_rw_allowed
+dotenv: [.env]
+connections:
+  wh:
+    type: snowflake
+    host: acme-test
+    database: ANALYTICS
+    read_only: false
+    credentials:
+      token: SF_RO_TOK
+steps:
+  - name: ok
+    sql: ok.sql
+"#,
+        &[("ok.sql", rw_sql), (".env", "SF_RO_TOK=tok_12345\n")],
+    );
+    let rw_manifest = Manifest::load(dir_rw.path()).unwrap();
+    let rw_step = &rw_manifest.top_level_steps()[0];
+    let rw_catalog = crate::connection::connection_catalog(&rw_manifest);
+    crate::asset::read_step_sql(&rw_manifest, rw_step, rw_sql, None, &rw_catalog)
+        .expect("read_only: false Snowflake connection allows direct snowflake_query writes");
+
+    let rw_dotenv = load_dotenv_files(dir_rw.path(), &rw_manifest.dotenv);
+    let rw_resolver = crate::secrets::SecretResolver::new(None, rw_dotenv);
+    let mut rw_session = ConnectionSession::new_with_updates(
+        &rw_manifest,
+        dir_rw.path(),
+        &dir_rw.path().join("db.duckdb"),
+        &rw_resolver,
+        None,
+        None,
+    );
+    let fake_driver = dir_rw.path().join("libadbc_driver_snowflake.dylib");
+    std::fs::write(&fake_driver, b"fake").unwrap();
+    rw_session.set_snowflake_driver_path(Some(fake_driver));
+    let mut rw_extensions = ExtensionRecheck::default();
+    rw_session
+        .for_step_sql(
+            &rw_manifest,
+            rw_step,
+            &dir_rw.path().join("ok.sql"),
+            &engine,
+            &mut rw_extensions,
+        )
+        .expect("for_step_sql allows direct snowflake_query write when read_only: false");
+}
+
+#[cfg(feature = "http-fetch")]
+#[test]
+fn host_without_snowflake_driver_pack_refuses_before_step_1_and_oauth() {
+    use std::sync::atomic::Ordering;
+
+    if crate::connection::apple_silicon_refusal(crate::connection::ConnectionType::Snowflake)
+        .is_some()
+        || crate::local_assets::run_plan::process_snowflake_driver_path().is_some()
+    {
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    setup_project(
+        dir.path(),
+        "name: sf_no_pack_host\n\
+         dotenv: [.env]\n\
+         connections:\n\
+         \x20 warehouse:\n\
+         \x20   type: snowflake\n\
+         \x20   host: acme-prod\n\
+         \x20   database: ANALYTICS\n\
+         \x20   credentials:\n\
+         \x20     refresh_token: ARC_TEST_SF_NOPACK_RT\n\
+         steps:\n\
+         \x20 - name: prep\n\
+         \x20   command: echo prep\n\
+         \x20 - name: pull\n\
+         \x20   depends_on: [prep]\n\
+         \x20   sql: pull.sql\n\
+         \x20   connection: warehouse\n",
+        &[
+            ("pull.sql", RECENT_ORDERS),
+            (".env", "ARC_TEST_SF_NOPACK_RT=rt_nopack_must_not_rotate\n"),
+        ],
+    );
+
+    let (base, hits, _srv) = spawn_snowflake_oauth_server(vec![(
+        200,
+        r#"{"access_token":"at_nopack","refresh_token":"rt_nopack_new","expires_in":600}"#,
+    )]);
+    let empty_assets = tempfile::tempdir().unwrap();
+    let engine = MockEngine::new();
+    engine
+        .statically_linked
+        .borrow_mut()
+        .insert("snowflake".into());
+
+    // 1. Without a driver pack and without SNOWFLAKE_ADBC_DRIVER_PATH, refuses before
+    //    step 1 and before contacting Snowflake's OAuth server.
+    let err = run_with_request(
+        dir.path(),
+        &engine,
+        &MockStateBackend::new(),
+        RunRequest {
+            snowflake_oauth_base: Some(base.clone()),
+            assets_dir: Some(empty_assets.path().to_path_buf()),
+            simulate_no_snowflake_driver_pack: true,
+            ..Default::default()
+        },
+    )
+    .expect_err("host without published driver pack must refuse before OAuth");
+    let msg = err.to_string();
+    assert!(
+        matches!(
+            err,
+            Error::ConnectionUnavailable { ref connection, .. } if connection == "warehouse"
+        ),
+        "expected ConnectionUnavailable for 'warehouse', got: {err:?}"
+    );
+    assert!(
+        msg.contains("no pinned Snowflake ADBC driver pack is published for this platform"),
+        "unexpected error: {msg}"
+    );
+    assert!(
+        msg.contains(crate::local_assets::catalogue::SNOWFLAKE_DRIVER_ENV),
+        "error must mention SNOWFLAKE_ADBC_DRIVER_PATH: {msg}"
+    );
+    assert!(
+        !engine
+            .calls
+            .borrow()
+            .iter()
+            .any(|c| matches!(c, MockCall::Command { .. } | MockCall::Sql { .. })),
+        "no step may execute when host lacks a Snowflake driver"
+    );
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "OAuth token endpoint must not be contacted on a host without a Snowflake driver"
+    );
+
+    // 2. Providing a caller-supplied driver path allows the run on that same host.
+    let fake_driver = dir.path().join("custom_libadbc_driver_snowflake.so");
+    std::fs::write(&fake_driver, b"fake").unwrap();
+    let engine2 = MockEngine::new();
+    engine2
+        .statically_linked
+        .borrow_mut()
+        .insert("snowflake".into());
+    run_with_request(
+        dir.path(),
+        &engine2,
+        &MockStateBackend::new(),
+        RunRequest {
+            snowflake_oauth_base: Some(base),
+            assets_dir: Some(empty_assets.path().to_path_buf()),
+            snowflake_driver_path: Some(fake_driver),
+            simulate_no_snowflake_driver_pack: true,
+            ..Default::default()
+        },
+    )
+    .expect("caller-supplied driver path works on a host without a published pack");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // 3. Implicit `engine: snowflake` (`_engine`) also refuses before step 1 when no
+    //    driver pack or caller path is available.
+    let dir_implicit = tempfile::tempdir().unwrap();
+    setup_project(
+        dir_implicit.path(),
+        "name: sf_implicit_no_pack\n\
+         engine: snowflake\n\
+         dotenv: [.env]\n\
+         steps:\n\
+         \x20 - name: pull\n\
+         \x20   sql: pull.sql\n",
+        &[
+            ("pull.sql", RECENT_ORDERS),
+            (
+                ".env",
+                "SNOWFLAKE_ACCOUNT=acme-prod\nSNOWFLAKE_TOKEN=tok_implicit_12345\n",
+            ),
+        ],
+    );
+    let engine3 = MockEngine::new();
+    engine3
+        .statically_linked
+        .borrow_mut()
+        .insert("snowflake".into());
+    let implicit_err = run_with_request(
+        dir_implicit.path(),
+        &engine3,
+        &MockStateBackend::new(),
+        RunRequest {
+            assets_dir: Some(empty_assets.path().to_path_buf()),
+            simulate_no_snowflake_driver_pack: true,
+            ..Default::default()
+        },
+    )
+    .expect_err("implicit engine: snowflake without driver pack must refuse before step 1");
+    assert!(
+        matches!(
+            implicit_err,
+            Error::ConnectionUnavailable { ref connection, .. }
+                if connection == crate::connection::IMPLICIT_ENGINE_ALIAS
+        ),
+        "expected ConnectionUnavailable for _engine, got: {implicit_err:?}"
+    );
+}
+
+#[test]
+fn preflight_assets_force_includes_block_only_snowflake_driver_pack() {
+    let Some((pack_id, _)) = crate::local_assets::catalogue::snowflake_driver_pack_for_host()
+    else {
+        return;
+    };
+    if crate::local_assets::run_plan::process_snowflake_driver_path().is_some() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    setup_project(
+        dir.path(),
+        "name: sf_block_preflight\n\
+         connections:\n\
+         \x20 warehouse:\n\
+         \x20   type: snowflake\n\
+         \x20   host: acme-prod\n\
+         \x20   database: ANALYTICS\n\
+         steps:\n\
+         \x20 - name: sf_gate\n\
+         \x20   only_if: \"SELECT count(*) > 0 FROM warehouse.public.orders\"\n\
+         \x20   steps:\n\
+         \x20     - name: child\n\
+         \x20       command: echo hi\n",
+        &[],
+    );
+    let report = preflight_assets(dir.path(), true, &[], None, &[]).unwrap();
+    let entries: Vec<&crate::local_assets::run_plan::PreflightPack> = report
+        .satisfied
+        .iter()
+        .chain(&report.auto_download)
+        .chain(&report.confirm_required)
+        .chain(&report.corrupt)
+        .collect();
+    let sf = entries
+        .into_iter()
+        .find(|p| p.pack_id == pack_id)
+        .expect("preflight_assets --force must include Snowflake driver pack for only_if block");
+    assert_eq!(sf.steps, vec!["sf_gate".to_string()]);
+}

@@ -30,6 +30,7 @@ use super::bigquery::{bq_ident, bq_parent_literal, bq_table};
 use super::catalog::{Facts, my_ident, my_literal, only_schema, pg_literal};
 use super::databricks::{dbx_ident, dbx_key_literal, dbx_table};
 use super::mssql::{format_tsql_temporal, mssql_ident, mssql_literal};
+use super::snowflake::{sf_ident, sf_key_literal, sf_table};
 use super::{
     Attached, Clock, DatabaseError, DatabaseErrorCode, Kind, Limit, Limits, Sample, SampleFile,
     TableKind, TableRef, ident, literal,
@@ -146,9 +147,11 @@ impl Attached {
 
         for link in links {
             let parent_schema = link.parent.schema.as_deref().unwrap_or(facts.schema());
-            if matches!(self.kind, Kind::Mssql | Kind::Bigquery | Kind::Databricks)
-                && only_schema(self.kind, self.connection.schema.as_deref(), parent_schema)
-                    .is_some()
+            if matches!(
+                self.kind,
+                Kind::Mssql | Kind::Bigquery | Kind::Databricks | Kind::Snowflake
+            ) && only_schema(self.kind, self.connection.schema.as_deref(), parent_schema)
+                .is_some()
             {
                 continue;
             }
@@ -241,6 +244,7 @@ impl Attached {
             Kind::Mysql => self.take_mysql(clock, facts, rows, path),
             Kind::Mssql => self.take_mssql(clock, facts, rows, path),
             Kind::Databricks => self.take_databricks(clock, facts, rows, path),
+            Kind::Snowflake => self.take_snowflake(clock, facts, rows, path),
             Kind::Bigquery => self.take_bigquery(clock, facts, limits, path, bytes_used),
         }
     }
@@ -364,7 +368,12 @@ impl Attached {
                 )?
             }
             // The server is sent the keys themselves, so that it reads only their rows.
-            Kind::Postgres | Kind::Mysql | Kind::Mssql | Kind::Bigquery | Kind::Databricks => {
+            Kind::Postgres
+            | Kind::Mysql
+            | Kind::Mssql
+            | Kind::Bigquery
+            | Kind::Databricks
+            | Kind::Snowflake => {
                 // Which keys the sample holds as bytes. Those are read as hexadecimal,
                 // since their text form is not what a server reads back; `hex` takes no
                 // UUID, date or decimal, so it is written for those columns alone.
@@ -442,6 +451,16 @@ impl Attached {
                                 .find(|c| c.name == column)
                                 .map(|c| c.r#type.as_str());
                             dbx_key_literal(value, held, duck_ty)
+                        }
+                        Kind::Snowflake => {
+                            let held = facts
+                                .description
+                                .columns
+                                .iter()
+                                .find(|c| c.name == column)
+                                .map(|c| c.r#type.as_str());
+                            let is_whole = facts.whole_numbers.contains(column) && whole(value);
+                            sf_key_literal(value, held, duck_ty, is_whole)
                         }
                         Kind::Mssql => {
                             if is_bytes {
@@ -587,6 +606,12 @@ impl Attached {
                         (
                             dbx_table(self.dbx_catalogue(), schema, &link.parent.name),
                             link.references.iter().map(|c| dbx_ident(c)).collect(),
+                        )
+                    } else if kind == Kind::Snowflake {
+                        let sf_db = self.sf_effective_database();
+                        (
+                            sf_table(sf_db.as_deref(), schema, &link.parent.name),
+                            link.references.iter().map(|c| sf_ident(c)).collect(),
                         )
                     } else {
                         (
@@ -814,6 +839,7 @@ fn without_parent(error: DatabaseError) -> Result<(), DatabaseError> {
         "permission was denied",
         "access denied",
         "[insufficient_permissions]",
+        "insufficient privileges",
     ]);
     let gone = says(&[
         "[table_or_view_not_found]",
@@ -821,6 +847,7 @@ fn without_parent(error: DatabaseError) -> Result<(), DatabaseError> {
         "not found: table",
         "not found: dataset",
         "invalid object name",
+        "does not exist or not authorized",
     ]) || (says(&["relation \"", "table"])
         && says(&["does not exist", "doesn't exist"]));
     if forbidden || gone {
@@ -964,6 +991,8 @@ mod tests {
              view `shop`.`gone` cannot be found. SQLSTATE: 42P01; line 1 pos 14 (HTTP 200)",
             "IO Error: Databricks error BAD_REQUEST: [SCHEMA_NOT_FOUND] The schema `shop` \
              cannot be found. (HTTP 200)",
+            "IO Error: SQL compilation error: Object 'DB.SCHEMA.NAME' does not exist or not authorized.",
+            "IO Error: Insufficient privileges to operate on table 'CUSTOMERS'",
         ] {
             assert_eq!(without_parent(failed(message)), Ok(()), "{message}");
         }
@@ -975,6 +1004,8 @@ mod tests {
             "IO Error: Databricks error BAD_REQUEST: [UNRESOLVED_COLUMN.WITH_SUGGESTION] A \
              column with name `nope` cannot be resolved. SQLSTATE: 42703 (HTTP 200)",
             "IO Error: Databricks transport error during submit: Timeout was reached",
+            "IO Error: SQL compilation error: syntax error line 1 at position 7 unexpected 'FROM'",
+            "IO Error: No active warehouse selected in the current session.",
         ] {
             assert_eq!(
                 without_parent(failed(message)),

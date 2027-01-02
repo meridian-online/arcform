@@ -217,6 +217,7 @@ fn run_process_capture_and_inherit_scrub_secrets() {
         offline: false,
         assets: crate::local_assets::run_plan::AssetRunOptions::default(),
         forwarded_secrets: &std::sync::Mutex::new(Vec::new()),
+        rotated_secrets: None,
         secrets: &step_secrets,
         strip_env: no_strip_env(),
         scrubber: &scrubber,
