@@ -2503,53 +2503,12 @@ pub fn run_with_params(
     run_with_publish(dir, engine, state, force, cli_params, false)
 }
 
-/// One shell line `manifest` runs, with its place in `arcform.yaml` and the programs
-/// allowed in that slot beyond the core set.
-struct CommandLine<'a> {
-    place: String,
-    line: &'a str,
-    allowed: crate::shell::AllowedPrograms,
-}
-
 /// Every shell line `manifest` runs, with its place in `arcform.yaml`: each step's and
 /// hook's `command:`, and each precondition's `command:` and tool `version:`.
-fn command_lines(manifest: &Manifest) -> Vec<CommandLine<'_>> {
+fn command_lines(manifest: &Manifest) -> Vec<crate::shell::CommandLine<'_>> {
     let mut lines = Vec::new();
     for step in manifest.leaves() {
-        let place = format!("step '{}'", step.name);
-        let step_tools = step.preconditions.iter().filter_map(|p| match p {
-            crate::precondition::Precondition::Tool { tool } => Some(tool),
-            _ => None,
-        });
-        let step_allowed = crate::shell::AllowedPrograms::from_tools(step_tools);
-        if let Some(command) = &step.command {
-            lines.push(CommandLine {
-                place: format!("{place}, command"),
-                line: command.as_str(),
-                allowed: step_allowed.clone(),
-            });
-        }
-        for precondition in &step.preconditions {
-            match precondition {
-                crate::precondition::Precondition::Command { command } => {
-                    lines.push(CommandLine {
-                        place: format!("{place}, precondition command"),
-                        line: command.as_str(),
-                        allowed: step_allowed.clone(),
-                    });
-                }
-                crate::precondition::Precondition::Tool { tool } => {
-                    if let Some(version) = &tool.version {
-                        lines.push(CommandLine {
-                            place: format!("{place}, tool version"),
-                            line: version.as_str(),
-                            allowed: crate::shell::AllowedPrograms::with_arc_tool(),
-                        });
-                    }
-                }
-                _ => {}
-            }
-        }
+        crate::shell::step_command_lines(step, &mut lines);
     }
     let hooks = [
         ("on_init", &manifest.hooks.on_init),
@@ -2561,7 +2520,7 @@ fn command_lines(manifest: &Manifest) -> Vec<CommandLine<'_>> {
         if let Some(hook) = hook
             && let Some(command) = &hook.command
         {
-            lines.push(CommandLine {
+            lines.push(crate::shell::CommandLine {
                 place: format!("hook {slot}, command"),
                 line: command.as_str(),
                 allowed: crate::shell::AllowedPrograms::core(),

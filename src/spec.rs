@@ -269,6 +269,13 @@
 //!   [`build_secret_prelude`]: pure DuckDB `INSTALL`/`LOAD`/`CREATE TEMP SECRET`
 //!   prelude builder
 //!
+//! Checking a step's shell command lines (pure: parses with brush and applies the
+//! same allowed-programs rules `arc run` checks before step 1, executing nothing):
+//!
+//! - [`check_step_commands`], [`CommandFault`]: parse and check a [`Step`]'s `command:`,
+//!   `command:` preconditions, and `tool:` precondition `version:` lines, returning each
+//!   fault with its place as `arc run` names it
+//!
 //! Exported error types:
 //!
 //! - [`Error`] — `#[non_exhaustive]`; new variants are not a breaking change
@@ -466,3 +473,4 @@ pub use crate::secrets::{
     SecretRequirement, SecretSourceKind, ServiceSecret, ServiceSecretType, build_secret_prelude,
     required_secrets,
 };
+pub use crate::shell::{CommandFault, check_step_commands};
