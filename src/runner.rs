@@ -1296,11 +1296,11 @@ impl ConnectionSession {
 
 /// What a process holding `prelude` has scrubbed from what DuckDB prints: the prelude's
 /// own secrets, and any a connection's extension reads from the environment by itself.
-/// The second kind, and a value the connection `engine:` implies copies in from the
-/// environment as it is (`PGPASSWORD` and its kin), were not written by arc, so, as a
-/// dotenv value whose name looks secret, they are scrubbed only from the longer floor at
-/// which a chance match is unlikely, unless a connection also declares that value under
-/// `credentials:`. `lookup` is [`SecretResolver::connection_env_map`] (or [`connection_lookup`]).
+/// Undeclared ambient values (`PGPASSWORD`, `MOTHERDUCK_TOKEN`, Snowflake's and their kin)
+/// were not declared in the manifest, so, as a dotenv value whose name looks secret, they
+/// are scrubbed only from the longer floor at which a chance match is unlikely, unless a
+/// connection also declares that value under `credentials:`. `lookup` is
+/// [`SecretResolver::connection_env_map`] (or [`connection_lookup`]).
 pub(crate) fn connection_scrub_list(
     manifest: &Manifest,
     lookup: &HashMap<String, String>,
@@ -1312,20 +1312,20 @@ pub(crate) fn connection_scrub_list(
         .flat_map(|c| c.credentials.values())
         .filter_map(|var| lookup.get(var))
         .collect();
-    let implicit_ambient: std::collections::HashSet<&String> =
-        crate::connection::ConnectionType::from_engine_name(&manifest.engine)
-            .into_iter()
-            .flat_map(crate::connection::ambient_secret_env_vars)
-            .filter_map(|var| prelude.env_vars.get(*var))
-            .filter(|v| !declared.contains(v))
-            .collect();
+    let ambient = ambient_connection_secrets_with_lookup(manifest, |var| lookup.get(var).cloned());
+    let undeclared_ambient: std::collections::HashSet<&str> = ambient
+        .iter()
+        .filter(|v| !declared.contains(v))
+        .map(String::as_str)
+        .collect();
     let mut prelude_secrets = prelude.secret_values.clone();
     prelude_secrets.retain(|v| {
-        v.len() >= crate::engine::MIN_HEURISTIC_SECRET_LEN || !implicit_ambient.contains(v)
+        v.len() >= crate::engine::MIN_HEURISTIC_SECRET_LEN
+            || !undeclared_ambient.contains(v.as_str())
     });
     let mut secrets = prelude_secrets;
     secrets.extend(
-        ambient_connection_secrets_with_lookup(manifest, |var| lookup.get(var).cloned())
+        ambient
             .into_iter()
             .filter(|v| v.len() >= crate::engine::MIN_HEURISTIC_SECRET_LEN),
     );

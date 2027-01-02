@@ -546,6 +546,71 @@ fn short_undeclared_heuristic_values_do_not_collapse_distinct_captures() {
         state::content_hash(b"pin4299"),
         "short explicitly declared connection credential must still be redacted before hashing"
     );
+
+    // Implicit Snowflake and undeclared ambient MotherDuck connections keep the heuristic floor.
+    let sf_manifest = crate::manifest::Manifest::from_yaml_str(
+        "name: ambient_sf\nengine: snowflake\nsteps:\n  - name: q\n    sql: q.sql\n",
+    )
+    .unwrap();
+    let sf_env = std::collections::BTreeMap::from([
+        ("SNOWFLAKE_ACCOUNT".to_string(), "acct".to_string()),
+        ("SNOWFLAKE_PASSWORD".to_string(), "0".to_string()),
+    ]);
+    let sf_resolver =
+        crate::secrets::SecretResolver::with_process_env(sf_env, None, HashMap::new());
+    let sf_scrubber =
+        crate::secrets::SecretScrubber::from_run(&sf_manifest, &HashMap::new(), &sf_resolver)
+            .unwrap();
+    assert_ne!(
+        captured_hash("10", &sf_scrubber),
+        captured_hash("100", &sf_scrubber),
+        "short undeclared ambient SNOWFLAKE_PASSWORD must not collapse distinct captures"
+    );
+
+    let md_manifest = crate::manifest::Manifest::from_yaml_str(
+        "name: ambient_md\nconnections:\n  md:\n    type: motherduck\n    database: analytics\n\
+         steps:\n  - name: s\n    command: echo ok\n",
+    )
+    .unwrap();
+    let md_env =
+        std::collections::BTreeMap::from([("MOTHERDUCK_TOKEN".to_string(), "0".to_string())]);
+    let md_resolver =
+        crate::secrets::SecretResolver::with_process_env(md_env, None, HashMap::new());
+    let md_scrubber =
+        crate::secrets::SecretScrubber::from_run(&md_manifest, &HashMap::new(), &md_resolver)
+            .unwrap();
+    assert_ne!(
+        captured_hash("10", &md_scrubber),
+        captured_hash("100", &md_scrubber),
+        "short undeclared ambient MOTHERDUCK_TOKEN must not collapse distinct captures"
+    );
+}
+
+/// A multiline secret of length `>= MIN_SECRET_LEN` (such as a pretty-printed service account
+/// JSON key) redacts the full credential and its long lines without adding short structural
+/// lines (`{`, `}`) into `short_forms`.
+#[test]
+fn multiline_long_secret_does_not_turn_short_structural_lines_into_short_scrub_patterns() {
+    let sa_json =
+        "{\n  \"type\": \"service_account\",\n  \"private_key\": \"secret-key-material-12345\"\n}";
+    let scrubber = crate::secrets::SecretScrubber::new(vec![sa_json.to_string()]);
+    assert_eq!(
+        captured_hash(sa_json, &scrubber),
+        captured_hash(crate::secrets::REDACTED, &scrubber)
+    );
+    assert_eq!(
+        captured_hash("\"private_key\": \"secret-key-material-12345\"", &scrubber),
+        captured_hash(crate::secrets::REDACTED, &scrubber)
+    );
+    assert_ne!(
+        captured_hash("{", &scrubber),
+        captured_hash("}", &scrubber),
+        "short structural lines from a multiline secret must not collapse distinct captures"
+    );
+    assert_ne!(
+        captured_hash("{}", &scrubber),
+        captured_hash("{{}}", &scrubber)
+    );
 }
 
 /// A run that rebuilt a table and failed before the step that reads it leaves that step to

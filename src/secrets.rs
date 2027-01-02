@@ -1703,9 +1703,8 @@ struct SecretScrubberInner {
     /// multiline secrets and their `path_safe` forms, sorted longest-first and
     /// deduplicated.
     forms: Vec<String>,
-    /// Short patterns (`short_raw_values`, their `path_safe` forms, and trimmed non-empty
-    /// forms or lines shorter than [`MIN_SECRET_LEN`]), sorted longest-first and
-    /// deduplicated, used only by [`SecretScrubber::scrub_all`].
+    /// Short patterns (`short_raw_values`, their `path_safe` forms, and trimmed short values),
+    /// sorted longest-first and deduplicated, used only by [`SecretScrubber::scrub_all`].
     short_forms: Vec<String>,
 }
 
@@ -1792,9 +1791,6 @@ impl SecretScrubber {
                     if trimmed.len() >= MIN_SECRET_LEN {
                         forms.push(trimmed.to_string());
                         push_path_safe_variants(&mut forms, trimmed);
-                    } else if !trimmed.is_empty() {
-                        short_forms.push(trimmed.to_string());
-                        push_path_safe_variants(&mut short_forms, trimmed);
                     }
                 }
             }
