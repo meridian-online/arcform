@@ -13,7 +13,7 @@ packs:
     sha256: "bd47c04fd099228725cc6de90e40f0a1a9e574cd1917f98eb6181eb19fa1ae02"
 ```
 
-```bash
+```sh
 arc assets pull clip-vit-b32
 ```
 

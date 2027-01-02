@@ -4,21 +4,20 @@ Scores sentiment and detects the language of each row of a text column, writing 
 
 ## Columns added
 
-When `sentiment: true` (the default), five columns are added (prefixed with `prefix` when set):
+All added column names are prefixed with `prefix` when set.
 
-- `sentiment_compound` (`DOUBLE`): VADER compound score in `[-1.0, 1.0]`.
-- `sentiment_positive`, `sentiment_negative`, `sentiment_neutral` (`DOUBLE`): proportions of the text's sentiment in `[0.0, 1.0]`.
-- `sentiment_label` (`VARCHAR`): `"positive"` when `sentiment_compound >= 0.05`, `"negative"` when `<= -0.05`, and `"neutral"` otherwise.
+| Column | Type | Group | Description |
+|---|---|---|---|
+| `sentiment_compound` | `DOUBLE` | `sentiment: true` (default) | VADER compound score in `[-1.0, 1.0]`. |
+| `sentiment_positive`, `sentiment_negative`, `sentiment_neutral` | `DOUBLE` | `sentiment: true` (default) | Proportions of the text's sentiment in `[0.0, 1.0]`. |
+| `sentiment_label` | `VARCHAR` | `sentiment: true` (default) | `"positive"` when `sentiment_compound >= 0.05`, `"negative"` when `<= -0.05`, and `"neutral"` otherwise. |
+| `language_code` | `VARCHAR` | `language: true` (default) | ISO 639-3 three-letter code (`eng`, `fra`, `deu`, `spa`, `jpn`, and others). |
+| `language_name` | `VARCHAR` | `language: true` (default) | Language name in English. |
+| `language_script` | `VARCHAR` | `language: true` (default) | Detected writing script (`Latin`, `Cyrillic`, `Hiragana`, and others). |
+| `language_confidence` | `DOUBLE` | `language: true` (default) | Confidence score in `[0.0, 1.0]`. |
+| `language_reliable` | `BOOLEAN` | `language: true` (default) | Whether `whatlang` considers the detection reliable. |
 
 VADER uses an English sentiment lexicon and rule set (boosters, negation, punctuation emphasis and emoji descriptions). Non-English rows still receive numeric scores, so filter by `language_code = 'eng'` before relying on VADER scores in a multilingual table.
-
-When `language: true` (the default), five columns are added (prefixed with `prefix` when set):
-
-- `language_code` (`VARCHAR`): ISO 639-3 three-letter code (`eng`, `fra`, `deu`, `spa`, `jpn`, and others).
-- `language_name` (`VARCHAR`): language name in English.
-- `language_script` (`VARCHAR`): detected writing script (`Latin`, `Cyrillic`, `Hiragana`, and others).
-- `language_confidence` (`DOUBLE`): confidence score in `[0.0, 1.0]`.
-- `language_reliable` (`BOOLEAN`): whether `whatlang` considers the detection reliable.
 
 NULL and blank cells produce NULL across every added column; strings with no recognisable script or language (such as digits or punctuation alone) produce NULL across the language columns.
 

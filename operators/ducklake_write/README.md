@@ -1,6 +1,14 @@
 # ducklake_write
 
-Publishes a Protocol's tables into a DuckLake catalogue on object storage, such as Cloudflare R2, as one snapshot: readers attach the catalogue over https with no credentials and time-travel through every publish. Each table is upserted on its key, so a snapshot records only the rows that changed, and an unchanged rebuild commits nothing. Each table's Frictionless descriptor is written into the lake's `meta` schema in the same snapshot. Without the write credential in the environment, the step publishes into a local lake beside the Protocol instead and the run stays green; `arc run --publish` makes the live publish required. The step runs on every `arc run`, never skipped as fresh: a hash of its inputs cannot tell a local publish from a live one. Readers need DuckDB 2.0 or later. Its code lives in arc itself (`src/operator/ducklake_write.rs`, with the lake's building blocks in `src/lake/`).
+Publishes a Protocol's tables into a DuckLake catalogue on object storage, such as Cloudflare R2, as one atomic snapshot. Readers attach the catalogue over HTTPS with no credentials and can time-travel through every publish. Its code lives in arc itself (`src/operator/ducklake_write.rs`, with the lake's building blocks in `src/lake/`).
+
+## How publishing works
+
+- **Upsert and no-op snapshots:** each table is upserted on its key, so a snapshot records only the rows that changed, and an unchanged rebuild commits nothing.
+- **Frictionless descriptors:** each table's Frictionless descriptor is written into the lake's `meta` schema in the same snapshot.
+- **Local fallback vs live publish:** without the write credential in the environment, the step publishes into a local lake beside the Protocol instead and the run stays green; `arc run --publish` (or a target with `publish: required`) makes the live publish required.
+- **Always runs:** the step runs on every `arc run`, never skipped as fresh, because a hash of its inputs cannot tell a local publish from a live one.
+- **Reader requirement:** readers need DuckDB 2.0 or later.
 
 <!-- arc:reference:start -->
 
