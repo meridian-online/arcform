@@ -882,8 +882,10 @@ fn snowflake_subprocess_timeout_open_pipe_and_missing_auth_behave_safely() {
     let alive = unsafe { libc::kill(pid, 0) } == 0;
     assert!(!alive, "descendant pid {pid} must be terminated on timeout");
 
-    // 3. Fake `uv` exits 0 while a background process holds stdout open past timeout:
-    //    must report non-retryable unsure rather than retryable StepTimeout.
+    // 3. Fake `uv` creates a step-made table on run 1, then on run 2 emits `alter_committed`
+    //    for a new column and exits 0 while a background process holds stderr open past timeout:
+    //    must report non-retryable unsure, never retry, AND record the committed added column
+    //    in `_arcform_state.made_table`.
     let td2 = tempfile::tempdir().unwrap();
     let bin2 = td2.path().join("fake_bin");
     std::fs::create_dir_all(&bin2).unwrap();
@@ -894,7 +896,7 @@ fn snowflake_subprocess_timeout_open_pipe_and_missing_auth_behave_safely() {
         format!(
             "#!/bin/sh\n\
              echo x >> '{}'\n\
-             sleep 3 &\n\
+             echo '{{\"database\":\"ANALYTICS\",\"schema\":\"PUBLIC\",\"table\":\"out_tbl\",\"into\":\"PUBLIC.out_tbl\",\"created\":true,\"deleted\":0,\"inserted\":1,\"already_present\":0,\"added_columns\":[],\"made_here\":true}}'\n\
              exit 0\n",
             calls2.display()
         ),
@@ -903,7 +905,10 @@ fn snowflake_subprocess_timeout_open_pipe_and_missing_auth_behave_safely() {
     std::fs::set_permissions(&fake_uv2, std::fs::Permissions::from_mode(0o755)).unwrap();
     std::fs::write(
         td2.path().join("arcform.yaml"),
-        std::fs::read_to_string(td.path().join("arcform.yaml")).unwrap(),
+        format!(
+            "db: build/sf_open_pipe.duckdb\n{}",
+            std::fs::read_to_string(td.path().join("arcform.yaml")).unwrap()
+        ),
     )
     .unwrap();
     std::fs::write(
@@ -912,6 +917,40 @@ fn snowflake_subprocess_timeout_open_pipe_and_missing_auth_behave_safely() {
     )
     .unwrap();
     let trapped_path2 = format!("{}:{orig_path}", bin2.display());
+    let out2_create = std::process::Command::new(env!("CARGO_BIN_EXE_arc"))
+        .current_dir(td2.path())
+        .args(["run"])
+        .env("PATH", &trapped_path2)
+        .env("SF_TEST_TOK", "tok-test-value")
+        .output()
+        .expect("run arc create");
+    assert!(
+        out2_create.status.success(),
+        "run 1 create failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out2_create.stdout),
+        String::from_utf8_lossy(&out2_create.stderr)
+    );
+
+    // Run 2: emit `alter_committed` for `extra` and exit 0 with stderr held open past timeout.
+    std::fs::write(&calls2, "").unwrap();
+    std::fs::write(
+        &fake_uv2,
+        format!(
+            "#!/bin/sh\n\
+             echo x >> '{}'\n\
+             echo '{{\"progress\":\"alter_committed\",\"column\":\"extra\",\"duck_type\":\"BIGINT\"}}'\n\
+             sleep 3 >/dev/null &\n\
+             exit 0\n",
+            calls2.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_uv2, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        td2.path().join("summary.sql"),
+        "CREATE OR REPLACE TABLE summary AS SELECT 1 AS id, 2::BIGINT AS extra;\n",
+    )
+    .unwrap();
     let out2 = std::process::Command::new(env!("CARGO_BIN_EXE_arc"))
         .current_dir(td2.path())
         .args(["run"])
@@ -931,6 +970,18 @@ fn snowflake_subprocess_timeout_open_pipe_and_missing_auth_behave_safely() {
         calls2_text.lines().count(),
         1,
         "exit-0 open-pipe must never be retried: {calls2_text:?}"
+    );
+    let state_db = duckdb::Connection::open(td2.path().join("build/sf_open_pipe.duckdb")).unwrap();
+    let made_table_json: String = state_db
+        .query_row(
+            "SELECT made_table FROM _arcform_state WHERE step_name = 'send'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("made_table recorded for send");
+    assert!(
+        made_table_json.contains("\"extra\"") && made_table_json.contains("\"BIGINT\""),
+        "ExitedWithOpenPipe must still record alter_committed columns in made_table: {made_table_json}"
     );
 
     // 4. Fake `uv` emits a pre-DDL `timeout` trailer inside the step's wall-clock limit:

@@ -30,7 +30,6 @@ use crate::database::{
 use crate::engine::StepOutput;
 use crate::error::{Error, Result};
 use crate::operator::column_transform::{validate_column_name, validate_table_ref};
-use crate::operator::packaged_script::uv_run_args;
 use crate::operator::process::{CapturedProcessError, run_process_capture_preserving};
 use crate::operator::table_cells::{failed, preview_table};
 use crate::operator::{ConnectionUse, OpAssets, OpConnection, OpContext, Operator};
@@ -41,6 +40,8 @@ const NAME: &str = "database_write";
 /// The Snowflake write script, pinned into the binary.
 const SNOWFLAKE_WRITE_PY: &str = include_str!("../../operators/database_write/snowflake_write.py");
 const SNOWFLAKE_WRITE_SCRIPT_FILE: &str = "snowflake_write.py";
+const SNOWFLAKE_WRITE_PYTHON: &str = ">=3.11";
+const SNOWFLAKE_WRITE_DEP: &str = "snowflake-connector-python==5.4.0";
 const SNOWFLAKE_ERROR_TRAILER: &str = "arc-snowflake-error: ";
 
 /// The name the Protocol's own database is attached under while the step writes. A
@@ -1166,19 +1167,21 @@ impl Write<'_> {
             .map(crate::connection::snowflake_signin::normalize_snowflake_account)
             .filter(|a| !a.is_empty());
         let made_address_for_record = self.handed.made.as_ref().map(|m| m.address.as_str());
-        let made_json = self.handed.made.as_ref().and_then(|made| {
-            let prefix = sf_account.as_deref().map(|a| format!("snowflake://{a}/"))?;
-            let made_db = made.address.strip_prefix(&prefix)?;
-            if made_db.is_empty() {
-                return None;
-            }
-            let parsed = made.table.parse::<TableRef>().ok();
-            Some(serde_json::json!({
-                "database": made_db,
-                "schema": parsed.as_ref().and_then(|r| r.schema.as_deref()),
-                "table": parsed.as_ref().map_or(made.table.as_str(), |r| r.name.as_str()),
-                "columns": made.columns,
-            }))
+        let made_json = here.as_ref().and_then(|_| {
+            self.handed.made.as_ref().and_then(|made| {
+                let prefix = sf_account.as_deref().map(|a| format!("snowflake://{a}/"))?;
+                let made_db = made.address.strip_prefix(&prefix)?;
+                if made_db.is_empty() {
+                    return None;
+                }
+                let parsed = made.table.parse::<TableRef>().ok();
+                Some(serde_json::json!({
+                    "database": made_db,
+                    "schema": parsed.as_ref().and_then(|r| r.schema.as_deref()),
+                    "table": parsed.as_ref().map_or(made.table.as_str(), |r| r.name.as_str()),
+                    "columns": made.columns,
+                }))
+            })
         });
 
         let request_payload = serde_json::json!({
@@ -1244,7 +1247,15 @@ impl Write<'_> {
                 }
                 return Err(Stop::TimedOut);
             }
-            Err(CapturedProcessError::ExitedWithOpenPipe) => {
+            Err(CapturedProcessError::ExitedWithOpenPipe { stdout }) => {
+                let milestones = parse_snowflake_milestones(&stdout);
+                if !milestones.committed_columns.is_empty() && made_json.is_some() {
+                    self.remember_added_columns_at(
+                        made_address_for_record.or(here.as_deref()),
+                        &made_into(),
+                        &milestones.committed_columns,
+                    );
+                }
                 return Err(Stop::Unsure(format!(
                     "the Snowflake helper exited cleanly for {resolved}, but its output pipe \
                      remained open past the step's time limit, so look at {resolved} before \
@@ -3663,21 +3674,31 @@ fn reads_rows_first(mode: &Mode, kind: ConnectionType) -> bool {
         )
 }
 
-/// Build the `uv run --script` argument list for the copy of `snowflake_write.py`
-/// materialised inside the private per-attempt `AnswerDir`. Credentials never enter argv;
-/// only the private mode-0600 file paths do.
+/// Build the `uv run` argument list for the copy of `snowflake_write.py` materialised
+/// inside the private per-attempt `AnswerDir`. Passing `--no-project --python >=3.11
+/// --with snowflake-connector-python==5.4.0 -- python <script>` keeps the script isolated
+/// in the owner-only directory while letting `uv` key its cached environment by the pinned
+/// requirement rather than the per-attempt script path. Credentials never enter argv.
 fn snowflake_write_invocation(
     script_file: &Path,
     request_file: &Path,
     auth_file: &Path,
 ) -> Vec<String> {
-    let extra = vec![
+    vec![
+        "run".to_string(),
+        "--no-project".to_string(),
+        "--python".to_string(),
+        SNOWFLAKE_WRITE_PYTHON.to_string(),
+        "--with".to_string(),
+        SNOWFLAKE_WRITE_DEP.to_string(),
+        "--".to_string(),
+        "python".to_string(),
+        script_file.display().to_string(),
         "--request-file".to_string(),
         request_file.display().to_string(),
         "--auth-file".to_string(),
         auth_file.display().to_string(),
-    ];
-    uv_run_args(&script_file.to_string_lossy(), &extra)
+    ]
 }
 
 /// Build the JSON payload written to the mode-0600 `--auth-file` for `snowflake_write.py`,
@@ -4646,16 +4667,22 @@ mod tests {
             Path::new("/tmp/private/req.json"),
             Path::new("/tmp/private/auth.json"),
         );
-        assert_eq!(args[0], "run");
-        assert_eq!(args[1], "--script");
-        assert_eq!(args[2], "/tmp/private/snowflake_write.py");
         assert_eq!(
-            &args[3..],
+            args,
             [
+                "run",
+                "--no-project",
+                "--python",
+                ">=3.11",
+                "--with",
+                "snowflake-connector-python==5.4.0",
+                "--",
+                "python",
+                "/tmp/private/snowflake_write.py",
                 "--request-file",
                 "/tmp/private/req.json",
                 "--auth-file",
-                "/tmp/private/auth.json"
+                "/tmp/private/auth.json",
             ]
         );
     }

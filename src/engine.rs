@@ -226,6 +226,20 @@ impl CapturedPipe {
         Some(self.take())
     }
 
+    /// Like [`finish`], but returns `Err(partial)` containing whatever bytes were already
+    /// read when the pipe remains open past `left`.
+    pub(crate) fn finish_or_partial(
+        self,
+        left: Option<Duration>,
+    ) -> std::result::Result<Vec<u8>, Vec<u8>> {
+        let closed = match left {
+            None => self.done.recv().is_ok(),
+            Some(left) => self.done.recv_timeout(left.max(STDERR_SETTLE)).is_ok(),
+        };
+        let bytes = self.take();
+        if closed { Ok(bytes) } else { Err(bytes) }
+    }
+
     /// What came, once the child has exited and failed: waits up to [`STDERR_GRACE`] for the
     /// output to close, whole or not.
     pub(crate) fn finish_failed(self) -> Vec<u8> {

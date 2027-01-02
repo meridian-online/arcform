@@ -1198,6 +1198,32 @@ class SnowflakeWriteTests(unittest.TestCase):
         self.assertEqual(ctx_amb.exception.kind, "failed")
         self.assertIn("ambiguous", ctx_amb.exception.message)
 
+        # 3. Omitting `database` (database=None) must NEVER match a database-scoped ownership
+        #    record, so a table in the session's default database is refused without existing=True.
+        cur_none = FakeCursor(
+            schemas=["PUBLIC"],
+            tables=[("PUBLIC", "orders")],
+            columns=_existing_columns(),
+            existing_rows=3,
+        )
+        req_none = _base_request(
+            database=None,
+            table="orders",
+            mode="replace",
+            existing=False,
+            made={
+                "database": "DEV_DB",
+                "schema": "PUBLIC",
+                "table": "orders",
+                "columns": [["region", "VARCHAR"], ["amount", "DECIMAL(18,4)"]],
+            },
+        )
+        with self.assertRaises(sw.WriteError) as ctx_none:
+            sw.execute_write(cur_none, req_none)
+        self.assertEqual(ctx_none.exception.kind, "failed")
+        self.assertIn("this Protocol did not make it", ctx_none.exception.message)
+        self.assertFalse(any(s.upper().startswith("DELETE ") for s in cur_none.statements))
+
     def test_schema_lookup_never_falls_back_to_uppercase_sibling_and_refuses_ambiguous(
         self,
     ) -> None:

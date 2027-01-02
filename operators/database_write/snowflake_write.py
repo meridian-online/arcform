@@ -619,8 +619,8 @@ def execute_write(
         made_matches = False
         if isinstance(made, dict):
             db_ok = True
-            if isinstance(made.get("database"), str) and database is not None:
-                db_ok = made["database"] == database
+            if isinstance(made.get("database"), str):
+                db_ok = database is not None and made["database"] == database
             if db_ok and isinstance(made.get("schema"), str) and isinstance(made.get("table"), str):
                 made_matches = (made["schema"], made["table"]) == (actual_schema, actual_name)
             elif db_ok and isinstance(made.get("table"), str):

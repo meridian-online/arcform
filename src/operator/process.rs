@@ -85,9 +85,12 @@ pub(super) enum CapturedProcessError {
         stdout: String,
     },
     /// The child exited with status 0, but an output pipe stayed open past the step
-    /// deadline so the final report could not be read. Callers must treat this as an
-    /// unconfirmed write rather than a clean retryable timeout.
-    ExitedWithOpenPipe,
+    /// deadline so the final report could not be read. Carries any raw stdout bytes
+    /// already captured so callers can still record committed DDL milestones before
+    /// treating the write as unconfirmed rather than a clean retryable timeout.
+    ExitedWithOpenPipe {
+        stdout: String,
+    },
 }
 
 /// Like [`run_process_within`] in [`OutputMode::Capture`], but sets `PYTHONUNBUFFERED=1`
@@ -149,13 +152,20 @@ pub(super) fn run_process_capture_preserving(
         });
     }
     let left_out = timeout.map(|limit| limit.saturating_sub(started.elapsed()));
-    let Some(out_bytes) = stdout.finish(left_out) else {
-        let _ = stderr.finish_failed();
-        return Err(CapturedProcessError::ExitedWithOpenPipe);
+    let out_bytes = match stdout.finish_or_partial(left_out) {
+        Ok(bytes) => bytes,
+        Err(partial) => {
+            let _ = stderr.finish_failed();
+            return Err(CapturedProcessError::ExitedWithOpenPipe {
+                stdout: String::from_utf8_lossy(&partial).into_owned(),
+            });
+        }
     };
     let left_err = timeout.map(|limit| limit.saturating_sub(started.elapsed()));
     let Some(err_bytes) = stderr.finish(left_err) else {
-        return Err(CapturedProcessError::ExitedWithOpenPipe);
+        return Err(CapturedProcessError::ExitedWithOpenPipe {
+            stdout: String::from_utf8_lossy(&out_bytes).into_owned(),
+        });
     };
     Ok(StepOutput {
         stderr: ctx.scrubber.scrub(&String::from_utf8_lossy(&err_bytes)),
