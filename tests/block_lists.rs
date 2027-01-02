@@ -14149,3 +14149,156 @@ steps:
         "expected final creating step 'replace_prices' in error, got: {stderr}"
     );
 }
+
+#[test]
+fn an_items_view_can_be_dropped_replaced_or_renamed_by_a_later_step() {
+    // 1) Step 1 creates a file-backed view (materialised in-process as a view over a
+    //    scratch table); step 2 reads it and runs `DROP VIEW`. Only step 2's table stacks.
+    let dir = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: companies
+    for_each: { values: [ACME, APEX], key: ticker }
+    steps:
+      - name: stage
+        sql: stage.sql
+      - name: finish
+        sql: finish.sql
+"#,
+        ),
+        ("data/ACME.csv", "price\n10\n"),
+        ("data/APEX.csv", "price\n25\n"),
+        (
+            "stage.sql",
+            "CREATE OR REPLACE VIEW stage_v AS \
+             SELECT price FROM read_csv('data/{{ticker}}.csv', header=true);",
+        ),
+        (
+            "finish.sql",
+            "CREATE OR REPLACE TABLE prices AS SELECT price * 2 AS price2 FROM stage_v; \
+             DROP VIEW stage_v;",
+        ),
+    ]);
+
+    run_ok(dir.path());
+    assert_eq!(
+        rows(dir.path(), "SELECT ticker, price2 FROM prices ORDER BY 1"),
+        [["ACME", "20"], ["APEX", "50"]]
+    );
+    assert_eq!(
+        rows(
+            dir.path(),
+            "SELECT count(*) FROM duckdb_tables() \
+             WHERE schema_name = 'main' AND (table_name = 'stage_v' OR table_name LIKE '__arc_%')"
+        ),
+        [["0"]]
+    );
+
+    // 2) Step 1 creates a connection-backed view; step 2 replaces it with
+    //    `CREATE OR REPLACE VIEW`; step 3 renames it with `ALTER VIEW ... RENAME TO`.
+    let dir2 = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+connections:
+  ext:
+    type: duckdb
+    path: data/ext.duckdb
+steps:
+  - name: companies
+    for_each: { values: [ACME, APEX], key: ticker }
+    steps:
+      - name: seed_view
+        sql: seed_view.sql
+      - name: replace_view
+        sql: replace_view.sql
+      - name: rename_view
+        sql: rename_view.sql
+"#,
+        ),
+        (
+            "seed_view.sql",
+            "CREATE OR REPLACE VIEW ext_v AS \
+             SELECT price FROM ext.source_prices WHERE ticker = '{{ticker}}';",
+        ),
+        (
+            "replace_view.sql",
+            "CREATE OR REPLACE VIEW ext_v AS \
+             SELECT price * 10 AS price FROM ext.source_prices WHERE ticker = '{{ticker}}';",
+        ),
+        ("rename_view.sql", "ALTER VIEW ext_v RENAME TO renamed_v;"),
+    ]);
+
+    std::fs::create_dir_all(dir2.path().join("data")).unwrap();
+    let ext = duckdb::Connection::open(dir2.path().join("data/ext.duckdb")).unwrap();
+    ext.execute_batch(
+        "CREATE TABLE source_prices (ticker VARCHAR, price BIGINT);
+         INSERT INTO source_prices VALUES ('ACME', 10), ('APEX', 25);",
+    )
+    .unwrap();
+    drop(ext);
+
+    run_ok(dir2.path());
+    assert_eq!(
+        rows(
+            dir2.path(),
+            "SELECT ticker, price FROM renamed_v ORDER BY 1"
+        ),
+        [["ACME", "100"], ["APEX", "250"]]
+    );
+    assert_eq!(
+        rows(
+            dir2.path(),
+            "SELECT count(*) FROM duckdb_tables() WHERE schema_name = 'main' AND table_name = 'ext_v'"
+        ),
+        [["0"]]
+    );
+}
+
+#[test]
+fn an_items_live_view_over_local_tables_reflects_later_step_mutations() {
+    let dir = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: companies
+    for_each: { values: [ACME, APEX], key: ticker }
+    steps:
+      - name: make_raw_and_view
+        sql: make_raw_and_view.sql
+      - name: append_raw
+        sql: append_raw.sql
+"#,
+        ),
+        (
+            "make_raw_and_view.sql",
+            "CREATE OR REPLACE TABLE raw AS \
+               SELECT CASE WHEN '{{ticker}}' = 'ACME' THEN 10 ELSE 20 END AS price; \
+             CREATE OR REPLACE VIEW summary AS SELECT sum(price) AS total FROM raw;",
+        ),
+        (
+            "append_raw.sql",
+            "INSERT INTO raw VALUES (5); \
+             CREATE OR REPLACE TABLE seen_by_step2 AS SELECT total FROM summary;",
+        ),
+    ]);
+
+    run_ok(dir.path());
+    assert_eq!(
+        rows(
+            dir.path(),
+            "SELECT ticker, total FROM seen_by_step2 ORDER BY 1"
+        ),
+        [["ACME", "15"], ["APEX", "25"]]
+    );
+    assert_eq!(
+        rows(dir.path(), "SELECT ticker, total FROM summary ORDER BY 1"),
+        [["ACME", "15"], ["APEX", "25"]]
+    );
+}

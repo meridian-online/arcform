@@ -1883,6 +1883,52 @@ pub(crate) fn item_created_views(sql: &str) -> Vec<ItemCreatedView> {
     views.into_iter().map(|(_, v)| v).collect()
 }
 
+/// Whether `sql` creates or reads DuckDB session state (dot commands, statement-leading
+/// `ATTACH`/`INSTALL`/`LOAD`/`SET`/`USE`/`PRAGMA`, unquoted `TEMP`/`TEMPORARY`/`SECRET`
+/// keywords, or `getenv`/`getvariable`/`current_setting` function calls) that would not
+/// exist when a bare DuckDB connection later evaluates a view.
+pub(crate) fn sql_uses_session_state(sql: &str) -> bool {
+    let (batches, commands) = cli_batches_and_commands(sql.as_bytes());
+    if !commands.is_empty() {
+        return true;
+    }
+    for batch in &batches {
+        let normalized = strip_unicode_spaces(&batch.text);
+        let batch_sql = String::from_utf8_lossy(&normalized);
+        for (start, end) in statement_byte_ranges(&batch_sql) {
+            let Some(stmt) = batch_sql.get(start..end) else {
+                continue;
+            };
+            let tokens = tokenize_sql(stmt);
+            if let Some(SqlTok::Ident {
+                text,
+                quoted: false,
+            }) = tokens.first()
+                && matches!(
+                    text.as_str(),
+                    "attach" | "install" | "load" | "set" | "use" | "pragma"
+                )
+            {
+                return true;
+            }
+            for (idx, tok) in tokens.iter().enumerate() {
+                let SqlTok::Ident { text, quoted } = tok else {
+                    continue;
+                };
+                if !*quoted && matches!(text.as_str(), "temp" | "temporary" | "secret") {
+                    return true;
+                }
+                if matches!(text.as_str(), "getenv" | "getvariable" | "current_setting")
+                    && matches!(tokens.get(idx + 1), Some(SqlTok::Punct(b'(')))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 fn apply_item_view_stmt(
     stmt: &str,
     views: &mut Vec<(String, ItemCreatedView)>,
@@ -3250,5 +3296,33 @@ mod tests {
                 if_not_exists: true,
             }]
         );
+    }
+
+    #[test]
+    fn sql_uses_session_state_detects_session_commands_and_ignores_plain_table_views() {
+        for sql in [
+            ".mode csv\nCREATE VIEW v AS SELECT 1;",
+            "ATTACH 'ext.duckdb' AS ext; CREATE VIEW v AS SELECT * FROM ext.t;",
+            "INSTALL json; CREATE VIEW v AS SELECT 1;",
+            "LOAD json; CREATE VIEW v AS SELECT 1;",
+            "SET VARIABLE k = 1; CREATE VIEW v AS SELECT getvariable('k');",
+            "USE main; CREATE VIEW v AS SELECT 1;",
+            "PRAGMA threads=1; CREATE VIEW v AS SELECT 1;",
+            "CREATE TEMP MACRO f(x) AS x + 1; CREATE VIEW v AS SELECT f(1);",
+            "CREATE TEMPORARY TABLE t AS SELECT 1; CREATE VIEW v AS SELECT * FROM t;",
+            "CREATE SECRET s (TYPE S3); CREATE VIEW v AS SELECT 1;",
+            "CREATE VIEW v AS SELECT getenv('ARC_ITEM_K') AS k;",
+            "CREATE VIEW v AS SELECT getvariable('k') AS k;",
+            "CREATE VIEW v AS SELECT current_setting('threads') AS t;",
+        ] {
+            assert!(sql_uses_session_state(sql), "expected true for: {sql}");
+        }
+        for sql in [
+            "CREATE OR REPLACE TABLE raw AS SELECT 1 AS x; CREATE OR REPLACE VIEW summary AS SELECT sum(x) AS total FROM raw;",
+            "UPDATE raw SET x = 2; CREATE VIEW v AS SELECT * FROM raw;",
+            "CREATE VIEW v AS SELECT \"temp\", getenv FROM raw;",
+        ] {
+            assert!(!sql_uses_session_state(sql), "expected false for: {sql}");
+        }
     }
 }

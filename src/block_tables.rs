@@ -145,15 +145,16 @@ fn shape_hash(list_key: &str, non_key_cols: &[(String, String)]) -> String {
     crate::state::content_hash(buf.as_bytes())[..16].to_string()
 }
 
-/// Return the lowercased names of persistent tables currently present in `_arcform_item`.
-pub(crate) fn item_table_names(db: &Path, step_name: &str) -> Result<HashSet<String>> {
+/// Return the lowercased names of persistent tables and views currently present in
+/// `_arcform_item`.
+pub(crate) fn item_relation_names(db: &Path, step_name: &str) -> Result<HashSet<String>> {
     if !db.exists() {
         return Ok(HashSet::new());
     }
     let conn = crate::scratch_duckdb::open(db).map_err(|e| Error::BlockFailed {
         step: step_name.to_string(),
         reason: format!(
-            "step '{step_name}': could not open database {} to inspect item tables: {e}",
+            "step '{step_name}': could not open database {} to inspect item relations: {e}",
             db.display()
         ),
     })?;
@@ -161,28 +162,32 @@ pub(crate) fn item_table_names(db: &Path, step_name: &str) -> Result<HashSet<Str
         .prepare(
             "SELECT table_name FROM duckdb_tables() \
              WHERE database_name = current_database() AND schema_name = '_arcform_item' \
+               AND NOT internal AND NOT temporary \
+             UNION ALL \
+             SELECT view_name FROM duckdb_views() \
+             WHERE database_name = current_database() AND schema_name = '_arcform_item' \
                AND NOT internal AND NOT temporary",
         )
         .map_err(|e| Error::BlockFailed {
             step: step_name.to_string(),
-            reason: format!("step '{step_name}': could not list item tables: {e}"),
+            reason: format!("step '{step_name}': could not list item relations: {e}"),
         })?;
     let mut rows = stmt.query([]).map_err(|e| Error::BlockFailed {
         step: step_name.to_string(),
-        reason: format!("step '{step_name}': could not list item tables: {e}"),
+        reason: format!("step '{step_name}': could not list item relations: {e}"),
     })?;
-    let mut tables = HashSet::new();
+    let mut relations = HashSet::new();
     while let Some(row) = rows.next().map_err(|e| Error::BlockFailed {
         step: step_name.to_string(),
-        reason: format!("step '{step_name}': could not read item table name: {e}"),
+        reason: format!("step '{step_name}': could not read item relation name: {e}"),
     })? {
         let name: String = row.get(0).map_err(|e| Error::BlockFailed {
             step: step_name.to_string(),
-            reason: format!("step '{step_name}': could not read item table name: {e}"),
+            reason: format!("step '{step_name}': could not read item relation name: {e}"),
         })?;
-        tables.insert(name.to_lowercase());
+        relations.insert(name.to_lowercase());
     }
-    Ok(tables)
+    Ok(relations)
 }
 
 /// Copy every non-scratch table and view that `item` created in `_arcform_item` into keyed
@@ -1781,14 +1786,14 @@ steps:
     }
 
     #[test]
-    fn item_table_names_lists_scratch_tables_and_handles_missing_or_corrupt_db() {
+    fn item_relation_names_lists_scratch_relations_and_handles_missing_or_corrupt_db() {
         let dir = tempfile::tempdir().unwrap();
         let absent = dir.path().join("absent.duckdb");
-        assert!(item_table_names(&absent, "s").unwrap().is_empty());
+        assert!(item_relation_names(&absent, "s").unwrap().is_empty());
 
         let corrupt = dir.path().join("corrupt.duckdb");
         std::fs::write(&corrupt, b"not a duckdb database").unwrap();
-        assert!(item_table_names(&corrupt, "s").is_err());
+        assert!(item_relation_names(&corrupt, "s").is_err());
 
         let db = dir.path().join("ok.duckdb");
         let conn = duckdb::Connection::open(&db).unwrap();
@@ -1800,8 +1805,8 @@ steps:
         .unwrap();
         drop(conn);
         assert_eq!(
-            item_table_names(&db, "s").unwrap(),
-            HashSet::from(["mixedcase".to_string()])
+            item_relation_names(&db, "s").unwrap(),
+            HashSet::from(["mixedcase".to_string(), "v_only".to_string()])
         );
     }
 }

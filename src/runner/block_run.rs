@@ -2899,17 +2899,29 @@ fn run_list_block(
                     let later = &filled_steps[step_idx + 1..];
                     run.run_item_wait(filled, item, later, &owned, &question, progress)
                 }
-                None => run.run_item_step(
-                    filled,
-                    item,
-                    &list.not_found,
-                    &owned,
-                    super::step_run::ItemSqlMode {
-                        force_run_sql: item_sql_due,
-                        preflight_freshness,
-                    },
-                    progress,
-                ),
+                None => {
+                    let has_later_table_mutator =
+                        filled_steps[step_idx + 1..].iter().any(|later| {
+                            later.sql.is_some()
+                                && run
+                                    .asset_graph
+                                    .steps
+                                    .get(&later.name)
+                                    .is_none_or(|sa| sa.mutates_local_database)
+                        });
+                    run.run_item_step(
+                        filled,
+                        item,
+                        &list.not_found,
+                        &owned,
+                        super::step_run::ItemSqlMode {
+                            force_run_sql: item_sql_due,
+                            preflight_freshness,
+                            has_later_table_mutator,
+                        },
+                        progress,
+                    )
+                }
             };
             if step_res.state_touched {
                 all_nf_touched_states.insert(item_step_keys[step_idx].clone());
